@@ -22,6 +22,7 @@ import pandas as pd
 
 from src.config import get_settings
 from src.models import QueryResult
+from src.partition import PartitionCheckUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,40 @@ class DataSource(Protocol):
     def execute(self, sql: str) -> pd.DataFrame: ...
 
     def partition_exists(self, table: str, partition_key: str, value: str) -> bool: ...
+
+
+# ---------------------------------------------------------------------------
+# 给 fixture 的 SQLite 补几个 MaxCompute 函数
+#
+# 只补时间粒度表达式用到的那几个。语义要和 MaxCompute 一致（尤其 weekofyear 用的是
+# ISO 周号，不是"当年第几个自然周"）——不一致的话本地看到的数和生产不一样，
+# 而那种差异在界面上完全看不出来。
+# ---------------------------------------------------------------------------
+
+
+def _sqlite_concat(*parts: object) -> str:
+    return "".join("" if part is None else str(part) for part in parts)
+
+
+def _sqlite_to_date(value: object, fmt: object = None) -> str:
+    """`to_date('20260925', 'yyyymmdd')` → ISO 日期串，好让后面的函数能解析。"""
+    text = str(value or "")
+    if len(text) == 8 and text.isdigit():
+        return f"{text[:4]}-{text[4:6]}-{text[6:]}"
+    return text
+
+
+def _sqlite_weekofyear(value: object) -> int:
+    """ISO 周号（周一起算、第 1 周含 1 月 4 日），与 MaxCompute 的 weekofyear 一致。"""
+    from datetime import date as _date
+
+    return _date.fromisoformat(str(value)).isocalendar()[1]
+
+
+def _sqlite_quarter(value: object) -> int:
+    from datetime import date as _date
+
+    return (_date.fromisoformat(str(value)).month - 1) // 3 + 1
 
 
 class FixtureDataSource:
@@ -54,6 +89,13 @@ class FixtureDataSource:
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._lock = threading.Lock()
         self._conn.create_function("if", 3, lambda cond, a, b: a if cond else b)
+        # 时间粒度的表达式用了 MaxCompute 的函数，sqlite 没有——不补上的话
+        # 「按周」「按季」在 fixture 模式下**直接执行失败**（本地开发和 CI 都跑不了），
+        # 而且那两个表达式永远执行不到，等于没有测试覆盖。
+        self._conn.create_function("concat", -1, _sqlite_concat)
+        self._conn.create_function("to_date", 2, _sqlite_to_date)
+        self._conn.create_function("weekofyear", 1, _sqlite_weekofyear)
+        self._conn.create_function("quarter", 1, _sqlite_quarter)
         self._loaded: set[str] = set()
         self._partitions: dict[str, list[str]] = {}
         self._load_partitions()
@@ -145,16 +187,71 @@ class OdpsDataSource:
             return self._tables[name]
 
     def execute(self, sql: str) -> pd.DataFrame:
-        with self._client.execute_sql(sql).open_reader() as reader:
+        """提交并等待查询。**带超时，超时就掐掉 MC 侧实例。**
+
+        为什么要掐：MaxCompute 按扫描量计费，客户端放弃了查询它照样跑、照样计费；
+        而一个挂住的查询还会一直占着工作线程。以前这里既没有超时也没有取消，
+        线程断开（用户关页面）之后这事就没人管了。
+        """
+        settings = get_settings()
+        hints: dict[str, str] = {}
+        if settings.odps_max_scan_bytes > 0:
+            # 执行前的成本硬门控：预估扫描量超阈值时 MC 直接拒绝执行。
+            # 默认 0 = 不限（见 config.py 的说明），要用就显式配。
+            hints["odps.sql.metering.value.max"] = str(settings.odps_max_scan_bytes)
+        instance = self._client.execute_sql(sql, hints=hints or None)
+        try:
+            instance.wait_for_success(timeout=settings.odps_query_timeout_seconds)
+        except Exception as e:
+            # 超时/异常都要把 MC 侧的实例停掉，别让它继续跑着烧钱
+            try:
+                instance.stop()
+                logger.warning("查询超过 %s 秒，已请求停止 MC 实例：%s", settings.odps_query_timeout_seconds, e)
+            except Exception as stop_error:  # noqa: BLE001
+                logger.warning("停止 MC 实例也失败了（查询可能还在跑）：%s", stop_error)
+            raise
+        with instance.open_reader() as reader:
             return reader.to_pandas()
 
     def partition_exists(self, table: str, partition_key: str, value: str) -> bool:
-        try:
-            return bool(self._table(table).exist_partition(f"{partition_key}={value}"))
-        # 拿不到分区信息时按"未产出"处理，宁可让用户重试也不要冒险查一个空分区
-        except Exception as e:  # noqa: BLE001
-            logger.warning("分区检查失败 table=%s value=%s err=%s", table, value, e)
+        """分区是否已产出。
+
+        **只有"确实不存在"才返回 False。** 以前这里是 `except Exception: return False`，
+        于是 AK 缺 list-partition 权限、网络抖动、表名写错，用户看到的都是同一句
+        "分区还没有数据，请稍后再试"——他会一直等一个永远不会来的数据，
+        而真实原因只在服务端日志里。
+        """
+        spec = f"{partition_key}={value}"
+        last: Exception | None = None
+        for attempt in range(2):  # 网络抖动重试一次
+            try:
+                return bool(self._table(table).exist_partition(spec))
+            except Exception as e:  # noqa: BLE001
+                last = e
+                if attempt == 0:
+                    logger.info("分区检查失败，重试一次 table=%s value=%s err=%s", table, value, e)
+        message = str(last)
+        if any(marker in message for marker in _NOT_FOUND_MARKERS):
+            logger.info("分区不存在 table=%s value=%s", table, value)
             return False
+        raise PartitionCheckUnavailable(
+            f"查不出分区状态（{table} {spec}）：{message[:200]}。"
+            f"这不是「没有数据」，更像是权限或网络问题——"
+            f"检查 AK 是否有该表的 list-partition 权限、以及网络是否可达"
+        ) from last
+
+
+# "这个分区不存在"的报错特征（各版本 pyodps / MC 的措辞不完全一样，多收几个）。
+# 命中这些的才当"未产出"，其他一律当成"查不出来"往上抛——方向是**宁可报错也不谎报**
+_NOT_FOUND_MARKERS = (
+    "not exist",
+    "does not exist",
+    "NoSuchPartition",
+    "ObjectNotExists",
+    "TableNotFound",
+    "ODPS-0420095",  # partition not found
+    "ODPS-0130071",
+)
 
 
 def build_datasource(name: str | None = None) -> DataSource:

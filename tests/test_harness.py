@@ -31,11 +31,13 @@ class StubLLM:
         self.script = list(script)
         self.calls = []
         self.tool_choices = []   # 每次调用带过来的 tool_choice，用来断言强制策略
+        self.tool_sets = []      # 每次调用带过来的工具集，用来断言"归因时收窄"
 
     def complete_with_tools(self, system, messages, tools, *, model, max_tokens=2000,
                             tool_choice="auto"):
         self.calls.append(messages)
         self.tool_choices.append(tool_choice)
+        self.tool_sets.append(tools)
         if not self.script:
             return LLMReply(text="（脚本空了）")
         return self.script.pop(0)
@@ -413,6 +415,14 @@ def test_later_tool_without_raw_does_not_drop_the_dataset():
         ("dwd_social_call_di 有哪些字段", False),
         ("你好", False),
         ("谢谢", False),
+        # 归因词。**改造前这两条都是 False**——于是「分析下什么原因」不命中、
+        # 不强制调工具，模型就自己编了一句反问，用户拿到的是"您想分析的是什么指标"
+        # 而不是一个数。同类的「9月为什么跌」命中「跌」所以行为完全不同，
+        # 这种不一致本身就是 bug。
+        ("分析下什么原因", True),
+        ("9月为什么跌", True),
+        ("这个指标怎么回事", True),
+        ("最近订单量为什么下滑", True),
     ],
 )
 def test_data_question_detector(question, expected):
@@ -420,6 +430,60 @@ def test_data_question_detector(question, expected):
     from src.harness.loop import _looks_like_data_question
 
     assert _looks_like_data_question(question) is expected
+
+
+@pytest.mark.parametrize(
+    "question,expected",
+    [
+        ("9月为什么跌", True),
+        ("分析下什么原因", True),
+        # 归因判据**必须比 _looks_like_data_question 窄**：这个管"让不让模型挑工具"，
+        # 宽了会把"查结构"的问题硬塞给取数工具，用户拿到一段牛头不对马嘴的指标清单。
+        ("有哪些指标可以用", False),
+        ("dwd_social_call_di 有哪些字段", False),
+        ("昨天的付费率", False),
+    ],
+)
+def test_attribution_detector_is_narrower(question, expected):
+    from src.harness.loop import _looks_like_attribution
+
+    assert _looks_like_attribution(question) is expected
+
+
+def test_attribution_narrows_tools_to_the_data_tool():
+    """问"为什么"时，这一轮只能挑取数工具。
+
+    光有 tool_choice="required" 不够——那只保证"调了**某个**工具"，模型完全可能
+    去挑 query_knowledge，用户得到一段指标清单，而"答非所问"在界面上看不出来。
+    """
+    metric = SpyTool("query_metric")
+    knowledge = SpyTool("query_knowledge")
+    llm = StubLLM([_call("query_metric"), LLMReply(text="好了")])
+    loop.run(
+        "9月订单为什么跌",
+        registry=_registry(metric, knowledge),
+        ctx=ToolContext(),
+        llm=llm,
+        model="stub",
+    )
+    names = [spec["name"] for spec in llm.tool_sets[0]]
+    assert names == ["query_metric"], "归因这一轮不该把 query_knowledge 一起给模型"
+
+
+def test_plain_question_keeps_all_tools():
+    """不是归因的问题，工具集一点不动——收窄只该发生在"问原因"那一种问法上。"""
+    metric = SpyTool("query_metric")
+    knowledge = SpyTool("query_knowledge")
+    llm = StubLLM([_call("query_metric"), LLMReply(text="好了")])
+    loop.run(
+        "昨天的付费率",
+        registry=_registry(metric, knowledge),
+        ctx=ToolContext(),
+        llm=llm,
+        model="stub",
+    )
+    names = sorted(spec["name"] for spec in llm.tool_sets[0])
+    assert names == ["query_knowledge", "query_metric"]
 
 
 def test_data_question_forces_tool_call_on_first_round():

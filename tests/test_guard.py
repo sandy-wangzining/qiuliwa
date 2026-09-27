@@ -1,4 +1,4 @@
-"""护栏测试：九类坏 SQL 必须全拦，写对的也不许误拦。
+"""护栏测试：十二类坏 SQL 必须全拦，写对的也不许误拦。
 
 验收标准（README「验收记录」表）：坏 SQL 全部拦截，而且**写对的不许误拦**。
 这些断言是这套系统敢接生产数据的前提，不是凑覆盖率。
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pytest
 
+from src import guard
 from src.guard import check_sql, ensure_limit, extract_tables
 
 ALLOWED = {"dwd_social_call_di", "dwd_trade_payment_di", "dws_ug_level_stat_di"}
@@ -597,3 +598,383 @@ def test_small_limit_is_kept():
 def test_missing_limit_is_appended():
     out = ensure_limit("SELECT app_name FROM sitindw.dwd_social_call_di WHERE pt = '20260925'", 10000)
     assert out.endswith("LIMIT 10000")
+
+
+# ---------------------------------------------------------------------------
+# 多表：每张表都要有分区过滤（成本）
+#
+# `WHERE a.pt = '...' AND a.status = 'PAID'` 会把 JOIN 的第二张表放过去——
+# 那张表被全分区扫描，按扫描量计费，而这正是这条护栏存在的理由。
+# ---------------------------------------------------------------------------
+
+
+def test_join_second_table_without_partition_filter_is_blocked():
+    result = check_sql(
+        "SELECT a.app_name FROM sitindw.dwd_social_call_di a "
+        "JOIN sitindw.dwd_trade_payment_di b ON a.app_name = b.app_name "
+        "WHERE a.pt = '20260925' AND a.status = 'PAID'",
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+    )
+    assert not result.ok
+    assert "每张表都要有" in result.reason
+
+
+def test_join_with_every_table_constrained_passes():
+    ok = check_sql(
+        "SELECT a.app_name FROM sitindw.dwd_social_call_di a "
+        "JOIN sitindw.dwd_trade_payment_di b ON a.app_name = b.app_name "
+        "WHERE a.pt = '20260925' AND b.pt = '20260925' AND a.status = 'PAID'",
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+    )
+    assert ok.ok, ok.reason
+
+
+def test_single_table_is_unaffected():
+    """单表只有一条过滤就够，不该被这条检查影响。"""
+    ok = check_sql(
+        "SELECT app_name FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260925' AND status = 'PAID'",
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+    )
+    assert ok.ok, ok.reason
+
+
+def test_multi_table_sql_built_by_code_still_passes():
+    """代码拼的多表 SQL 每个分量子表各带一条无条件 pt 过滤，不能被误拦。
+
+    这条是回归：新的"每张表都要有分区过滤"是计数启发式，最容易误伤的就是代码拼出来的形态。
+    """
+    import multitable
+    from src.kb import KnowledgeBase
+
+    kb = KnowledgeBase()
+    checked = 0
+    for card in kb.cards:
+        if not card.is_multi_table:
+            continue
+        sql = multitable.build_sql(card, "pt = '20260925'", kb)
+        verdict = check_sql(
+            sql,
+            kb.allowed_table_names(),
+            partition_key="pt",
+            required_filters=multitable.declared_filters(card),
+            partition_range=("20260925", "20260925"),
+        )
+        assert verdict.ok, f"{card.qualified}: {verdict.reason}"
+        checked += 1
+    assert checked >= 1, "知识库里应该有至少一张多表卡片，否则这条测试没验到东西"
+
+
+# ---------------------------------------------------------------------------
+# 没被引用的 CTE 不算数
+#
+# `WITH dummy AS (…合格条件…) SELECT … FROM 真表`：真正执行的那段既没有分区条件
+# 也没有口径过滤，但两道检查都能在 dummy 里找到"看着合格"的条件——同时被绕过。
+# ---------------------------------------------------------------------------
+
+
+def test_unreferenced_cte_cannot_satisfy_the_checks():
+    result = check_sql(
+        "WITH dummy AS (SELECT 1 FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260925' AND status = 'PAID') "
+        "SELECT app_name FROM sitindw.dwd_trade_payment_di WHERE pt = '20260925'",
+        ALLOWED,
+        required_filters=["status = 'PAID'（只有已接通并计费的通话产生收入）"],
+        partition_range=("20260925", "20260925"),
+    )
+    assert not result.ok
+    assert "dummy" in result.reason
+
+
+def test_referenced_cte_is_fine():
+    """被引用的 CTE 里的分区与口径条件是真的生效的，必须放行。"""
+    ok = check_sql(
+        "WITH daily AS (SELECT pt, sum(amount) AS amt FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260925' AND status = 'PAID' GROUP BY pt) "
+        "SELECT pt, amt FROM daily",
+        ALLOWED,
+        required_filters=["status = 'PAID'（只有已接通并计费的通话产生收入）"],
+        partition_range=("20260925", "20260925"),
+    )
+    assert ok.ok, ok.reason
+
+
+def test_三张表只约束两张要被拦():
+    """计数启发式要真的按表数比，不是"有两处过滤就放行"。"""
+    result = check_sql(
+        "SELECT a.app_name FROM sitindw.dwd_social_call_di a "
+        "JOIN sitindw.dwd_trade_payment_di b ON a.app_name = b.app_name "
+        "JOIN sitindw.dws_ug_level_stat_di c ON a.app_name = c.level_name "
+        "WHERE a.pt = '20260925' AND b.pt = '20260925' AND a.status = 'PAID'",
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+    )
+    assert not result.ok
+    assert "每张表都要有" in result.reason
+
+
+def test_不带限定名的分区条件按出现次数算():
+    """代码拼的 SQL 每个子查询里各带一条无条件 `pt = ...`，两条就能覆盖两张表。"""
+    ok = check_sql(
+        "SELECT a.app_name FROM "
+        "(SELECT app_name FROM sitindw.dwd_social_call_di "
+        " WHERE pt = '20260925' AND status = 'PAID') a "
+        "JOIN (SELECT app_name FROM sitindw.dwd_trade_payment_di WHERE pt = '20260925') b "
+        "ON a.app_name = b.app_name",
+        ALLOWED,
+        required_filters=["status = 'PAID'（只有已接通并计费的通话产生收入）"],
+        partition_range=("20260925", "20260925"),
+    )
+    assert ok.ok, ok.reason
+
+
+def test_cte_引用链里每一环都算被用到():
+    ok = check_sql(
+        "WITH a AS (SELECT male_user_id, amount FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260925' AND status = 'PAID'), "
+        "b AS (SELECT sum(amount) AS amt FROM a) SELECT amt FROM b",
+        ALLOWED,
+        required_filters=["status = 'PAID'（只有已接通并计费的通话产生收入）"],
+        partition_range=("20260925", "20260925"),
+    )
+    assert ok.ok, ok.reason
+
+
+def test_链上掉队的那个_cte_要被点名():
+    """三个 CTE 里只有一个没被引用——报出来的应该是它，不是别的好 CTE。"""
+    result = check_sql(
+        "WITH a AS (SELECT male_user_id FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260925' AND status = 'PAID'), "
+        "orphan AS (SELECT 1 AS x FROM sitindw.dwd_trade_payment_di WHERE pt = '20260925') "
+        "SELECT male_user_id FROM a",
+        ALLOWED,
+        required_filters=["status = 'PAID'（只有已接通并计费的通话产生收入）"],
+        partition_range=("20260925", "20260925"),
+    )
+    assert not result.ok
+    assert "orphan" in result.reason
+
+
+# ---------------------------------------------------------------------------
+# 时间粒度（按月/按年分组）：表达式由代码算好，护栏核对它真的进了 SQL
+#
+# 为什么必须核：模型漏写、或自己换成 date_format(pt,'yyyy-MM')，分出来的粒度就不是
+# 用户要的那个，而 SQL 照样跑得通、数字照样"看着正常"。
+# ---------------------------------------------------------------------------
+
+
+def test_时间粒度表达式必须落进_sql():
+    result = check_sql(
+        "SELECT pt, sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+        "WHERE pt >= '20260901' AND pt <= '20260915' GROUP BY pt",
+        ALLOWED,
+        partition_range=("20260901", "20260915"),
+        required_expressions=["substr(pt, 1, 6)"],
+    )
+    assert not result.ok
+    assert "时间粒度" in result.reason
+
+
+def test_时间粒度表达式容忍空格差异():
+    ok = check_sql(
+        "SELECT substr(pt,1,6) AS stat_month, sum(amount) AS payment_amount "
+        "FROM sitindw.dwd_trade_payment_di "
+        "WHERE pt >= '20260901' AND pt <= '20260915' GROUP BY substr(pt, 1, 6)",
+        ALLOWED,
+        partition_range=("20260901", "20260915"),
+        required_expressions=["substr(pt, 1, 6)"],
+    )
+    assert ok.ok, ok.reason
+
+
+def test_没要求粒度时不检查表达式():
+    """没让按月分组的时候，不该要求 SQL 里出现 substr。"""
+    ok = check_sql(
+        "SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+        "WHERE pt = '20260925'",
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+    )
+    assert ok.ok, ok.reason
+
+
+# ---------------------------------------------------------------------------
+# 护栏自己的「声明与实现一致」
+#
+# 模块 docstring 那份清单写着「顺序即下文的执行顺序」，所以它该是**能逐条对上代码的
+# 完整枚举**，不是随手写的介绍。这两条把它钉住：写了检查却没接线、加了检查却没写进
+# 清单，都会在这里失败——而这两件事都不会让别的测试变红。
+# ---------------------------------------------------------------------------
+
+# 内联在 check_sql 里（没抽成 _check_ 函数）的检查，按执行顺序。
+# 清单第 2 条把「只允许 SELECT/WITH」和「禁止 DDL/DML」合成了一类（两条正则 +
+# 一条语句类型判断），所以这里记 5 条而不是 6 条。
+INLINE_CHECKS = (
+    "单条语句",
+    "只读（SELECT / WITH，含禁 DDL / DML）",
+    "禁 SELECT *",
+    "表白名单",
+    "禁 ADS / AL",
+)
+
+
+def _check_functions() -> list[str]:
+    import inspect
+
+    return sorted(
+        name
+        for name, obj in vars(guard).items()
+        if name.startswith("_check_") and inspect.isfunction(obj)
+    )
+
+
+def test_每个_check_函数都真的接线了():
+    """定义了却没被调用的检查等于没有，但它看起来是有的。
+
+    这个仓库里踩过同形状的坑：`merge_tool_results` 从来没被调用过、工具包的隔离
+    执行器从来没接线。护栏这边尤其不能这样——一个不跑的检查给的是"已经检查过了"
+    的错觉，比没有检查更危险。
+    """
+    import inspect
+
+    body = inspect.getsource(guard.check_sql)
+    unwired = [name for name in _check_functions() if f"{name}(" not in body]
+    assert not unwired, f"这些检查定义了但 check_sql 里没调用：{unwired}"
+
+
+def test_模块清单的条数和代码对得上():
+    """docstring 说几类，代码里就得真有几处——那份清单是给人看的唯一入口。
+
+    加了检查不补清单，清单就会开始骗人：读者按它评估"护栏覆盖了什么"，
+    而实际覆盖面已经变了。
+    """
+    import re
+
+    listed = len(re.findall(r"^\s+\d+\.", guard.__doc__ or "", re.MULTILINE))
+    expected = len(_check_functions()) + len(INLINE_CHECKS)
+    assert listed == expected, (
+        f"模块 docstring 列了 {listed} 类，代码里是 {expected} 处"
+        f"（{len(_check_functions())} 个 _check_ 函数 + {len(INLINE_CHECKS)} 处内联检查）。"
+        f"加了检查就补进清单，删了就从清单里去掉"
+    )
+
+
+# ---------------------------------------------------------------------------
+# extra_filters：SQL 里多出来的、没人认领的过滤条件
+#
+# 十二类检查只核"卡片声明的过滤有没有漏"，**不核有没有多**。模型在 WHERE 里
+# 多写一句 `AND app_name = 'sitin'`，护栏一条都不拦，而用户以为在看全平台——
+# 取数系统最危险的失败不是报错，是跑通了但数不对。
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sql,kwargs,expected",
+    [
+        (
+            "SELECT sum(amount) FROM t WHERE pt = '20260925'",
+            {},
+            [],
+        ),
+        (
+            "SELECT sum(amount) FROM t WHERE pt = '20260925' AND status = 'PAID'",
+            {"required_filters": ["status = 'PAID'（只算已支付）"]},
+            [],
+        ),
+        (
+            "SELECT sum(amount) FROM t WHERE pt = '20260925' AND status = 'PAID' AND app_name = 'sitin'",
+            {"required_filters": ["status = 'PAID'"]},
+            ["app_name = 'sitin'"],
+        ),
+        (
+            "SELECT sum(amount) FROM t WHERE pt = '20260925' AND app_name = 'haven'",
+            {"entity_filters": ["app_name = 'haven'"]},
+            [],
+        ),
+        (
+            "SELECT sum(amount) FROM t WHERE pt = '20260925' AND gid IS NOT NULL",
+            {},
+            ["gid IS NOT NULL"],
+        ),
+        (
+            "SELECT 1 FROM t WHERE pt = '20260925' AND os IN ('ios','android')",
+            {},
+            ["os IN ('ios','android')"],
+        ),
+        (
+            # 卡片声明的是复合过滤、SQL 用括号包住 → 整条就是那个条件，要认下来
+            "SELECT 1 FROM t WHERE pt = '20260925' AND (a = 1 AND b = 2)",
+            {"required_filters": ["a = 1 and b = 2"]},
+            [],
+        ),
+        (
+            # 但括号里**混着**一条没声明的 → 只报那一条，不能整组放行。
+            # 这是最危险的一种：用户以为在看全平台，实际看的是 sitin。
+            (
+                "SELECT 1 FROM t WHERE pt >= '20260901' AND pt <= '20260925'"
+                " AND (status = 'PAID' AND app_name = 'sitin')"
+            ),
+            {"required_filters": ["status = 'PAID'"]},
+            ["app_name = 'sitin'"],
+        ),
+        (
+            # BETWEEN 里的 AND 是语法的一部分，不能当成条件分隔符。
+            # 切错的话两半都不含比较符 → 整条过滤被静默丢掉。
+            (
+                "SELECT 1 FROM t WHERE pt = '20260925' AND status = 'PAID'"
+                " AND amount BETWEEN 1 AND 999999"
+            ),
+            {"required_filters": ["status = 'PAID'"]},
+            ["amount BETWEEN 1 AND 999999"],
+        ),
+        (
+            "SELECT 1 FROM t WHERE pt = '20260925' AND amount BETWEEN 1 AND 999999",
+            {"required_filters": ["amount between 1 and 999999"]},
+            [],
+        ),
+        (
+            # 以分区列开头 ≠ 分区裁剪：`<>` 只会**收窄**范围（少查一天），
+            # 而 check_sql 拦不住它（它只核"该查的在不在"，多出来的字面量收不齐）
+            "SELECT 1 FROM t WHERE pt >= '20260901' AND pt <= '20260925' AND pt <> '20260910'",
+            {},
+            ["pt <> '20260910'"],
+        ),
+        (
+            # 只是把分区区间括起来 → 不许假警报（假警报会让用户忽略这一列）
+            "SELECT 1 FROM t WHERE (pt >= '20260924' AND pt <= '20260925') AND status = 'PAID'",
+            {"required_filters": ["status = 'PAID'"]},
+            [],
+        ),
+        (
+            # 反引号写法认得出是同一个条件
+            "SELECT 1 FROM t WHERE pt = '20260925' AND `status` = 'PAID'",
+            {"required_filters": ["status = 'PAID'"]},
+            [],
+        ),
+        (
+            # 写在注释里的条件不算数——它不会被执行
+            "SELECT sum(amount) FROM t -- AND app_name = 'sitin'\nWHERE pt = '20260925'",
+            {},
+            [],
+        ),
+        (
+            # GROUP BY 的表达式不是过滤条件
+            "SELECT substr(pt,1,6) FROM t WHERE pt >= '20260801' GROUP BY substr(pt,1,6)",
+            {},
+            [],
+        ),
+        (
+            # HAVING 段也要看
+            "SELECT gid, sum(x) FROM t WHERE pt = '20260925' GROUP BY gid HAVING sum(x) > 100",
+            {},
+            ["sum(x) > 100"],
+        ),
+    ],
+)
+def test_extra_filters(sql, kwargs, expected):
+    from src.guard import extra_filters
+
+    assert extra_filters(sql, **kwargs) == expected

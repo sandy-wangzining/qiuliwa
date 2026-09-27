@@ -46,12 +46,23 @@ logger = logging.getLogger(__name__)
 # 看着像"要数据"的问题：带时间词或指标词。
 # 命中就**强制模型第一轮必须调工具**——不让它有机会凭自己的知识作答。
 # 闲聊（"你好"）不命中，照常自由回复。
+#
+# 归因词（为什么/原因/…）也在这里：**以前没有它们，于是「分析下什么原因」不命中、
+# 不强制调工具，模型就自己编了一句反问**——用户拿到的是"你要分析哪个指标"，
+# 而不是一个数。同类的「9月为什么跌」命中「跌」所以行为完全不同，这种不一致
+# 本身就是 bug。
 _DATA_QUESTION = re.compile(
     r"(昨天|今天|前天|明日|本周|上周|本月|上月|本季|上季|今年|去年|近\s*\d+|最近|过去\s*\d+|"
     r"\d{4}\s*[-/年]\s*\d{1,2}|"
-    r"率|数|量|多少|金额|收入|花费|占比|趋势|排名|top|排名|涨|跌|对比|环比|同比)",
+    r"率|数|量|多少|金额|收入|花费|占比|趋势|排名|top|排名|涨|跌|对比|环比|同比|"
+    r"为什么|为何|原因|归因|怎么回事|导致)",
     re.IGNORECASE,
 )
+
+# 归因类问题：问的是"某个指标为什么变"。
+# **故意比 _DATA_QUESTION 窄**——"有哪些表"也含疑问词，但那是查结构（该走
+# query_knowledge），把它当成归因会把用户的问题硬塞给取数工具。
+_ATTRIBUTION = re.compile(r"为什么|为何|原因|归因|怎么回事|导致", re.IGNORECASE)
 
 # 这些终止原因意味着"这一轮没能给出用户要的东西"，即使有句可读的话也不是答案。
 # ok 的含义是「用户要的东西拿到了吗」，不是「有没有话可说」——命令行要靠它决定
@@ -152,11 +163,19 @@ def run(
         # 第一轮且看着像要数据 → 强制调工具。
         # 这是把"不许编"从 prompt 约束升级成代码约束：模型连跳过工具的机会都没有。
         force = not called and _looks_like_data_question(question)
+        round_specs = specs
+        if not called and _looks_like_attribution(question):
+            # force 只保证"调了**某个**工具"——模型可能去挑 query_knowledge，
+            # 用户得到一段指标清单，而"答非所问"在界面上是看不出来的。
+            # 归因类问题只有取数工具能给答案，所以这一轮把可选工具收窄掉：
+            # 只剩一个时，tool_choice="required" 才真的等价于"必须调它"。
+            narrowed = [spec for spec in specs if spec.get("name") == "query_metric"]
+            round_specs = narrowed or specs
         try:
             reply = llm.complete_with_tools(
                 SYSTEM,
                 messages,
-                specs,
+                round_specs,
                 model=model,
                 max_tokens=max_tokens,
                 tool_choice="required" if force else "auto",
@@ -336,6 +355,16 @@ def _looks_like_data_question(question: str) -> bool:
     可能被模型凭知识作答的数据问题（那是错的数字，用户看不出来）。
     """
     return bool(_DATA_QUESTION.search(question or ""))
+
+
+def _looks_like_attribution(question: str) -> bool:
+    """像"问某个指标为什么变"的问题——这种问题只有取数工具能答，工具集要收窄。
+
+    判据比 `_looks_like_data_question` **窄**：那个管"要不要强制调工具"（宽一点
+    只是多花一次调用钱），这个管"让不让模型挑工具"（宽了会把查结构的问题
+    硬塞给取数工具）。
+    """
+    return bool(_ATTRIBUTION.search(question or ""))
 
 
 def _provider_error_type(exc: Exception) -> str:

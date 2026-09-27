@@ -8,9 +8,12 @@
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 
 from src import multitable
+from src.datasource import FixtureDataSource
 from src.guard import check_sql
 from src.kb import KnowledgeBase
 from src.models import ComputeSpec, JoinSpec, MetricCard, MetricComponent
@@ -230,6 +233,58 @@ def test_关联键不存在会报错(kb):
 
 def test_单表卡片不做多表校验(kb):
     assert multitable.validate_card(kb.match_metric("支付金额"), kb) == []
+
+
+# ---------------------------------------------------------------------------
+# 全外连接：某天只有一边有数据时，那天的度量不能丢
+# ---------------------------------------------------------------------------
+
+
+def test_全外连接取第一个非空的关联键(refund_rate, kb):
+    """`full` 关联下写 `t1.pt` 会让缺一边的那天掉进 NULL 分组。"""
+    sql = multitable.build_sql(refund_rate, "pt = '20260915'", kb, time_grain="month")
+    assert "coalesce(t1.pt, t2.pt) AS pt" in sql
+
+
+def test_全外连接缺一边时月度合计仍然完整(refund_rate, kb):
+    """真执行：退款表少一天时，那天的支付额不能从月度合计里消失。
+
+    严重性实测（9/15 只有支付、没有退款）：
+      修复前 月度 payment 少算 3051.81（掉进 NaN 月那行），比率高估 7%
+      修复后 月度 payment == 全量合计
+    这是纯语义错——SQL 语法合法、执行成功、**护栏也拦不住**（两个子查询里
+    都有 `pt = ...`，绑定检查照样通过），只能靠 SQL 形状本身防住。
+    """
+    ds = FixtureDataSource()
+    ds.execute("SELECT count(*) FROM dwd_trade_refund_di")  # 触发加载
+    with ds._lock:  # 造出「那天退款表没有数据」
+        ds._conn.execute("DELETE FROM dwd_trade_refund_di WHERE pt = '20260915'")
+
+    sql = multitable.build_sql(
+        refund_rate, "pt >= '20260901' AND pt <= '20260930'", kb, time_grain="month"
+    )
+    df = ds.execute(sql)
+
+    assert len(df) == 1, "缺一边的那天不该单独占一行（更不该是一行 NULL）"
+    expected_payment = ds.execute("SELECT sum(amount) AS v FROM dwd_trade_payment_di").iloc[0]["v"]
+    expected_refund = ds.execute("SELECT sum(amount) AS v FROM dwd_trade_refund_di").iloc[0]["v"]
+    assert df.iloc[0]["payment"] == pytest.approx(expected_payment)
+    assert df.iloc[0]["refund"] == pytest.approx(expected_refund)
+    assert df.iloc[0]["refund_rate"] == pytest.approx(
+        df.iloc[0]["refund"] / df.iloc[0]["payment"], rel=1e-9
+    )
+
+
+def test_左连接不需要_coalesce(kb):
+    """left / inner 的左表恒定有值，加了 coalesce 只是白改 SQL。
+
+    护栏与对照测试都依赖 SQL 的确定性——不该动的形状就别动。
+    """
+    left = copy.deepcopy(kb.match_metric("退款率"))  # 别改到 kb 里的那张卡（module 级 fixture）
+    left.join.type = "left"
+    sql = multitable.build_sql(left, "pt = '20260915'", kb)
+    assert "coalesce" not in sql
+    assert "t1.pt" in sql
 
 
 # ---------------------------------------------------------------------------

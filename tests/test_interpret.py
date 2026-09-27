@@ -268,3 +268,16 @@ def test_认不出分子分母的比率也不许求和():
 
     assert "合计" not in text, "比率不能求和"
     assert "比率不跨行相加" in text
+
+
+def test_NaN_和_无穷大不会把格式化炸掉():
+    """`Decimal('NaN') != 0` 这步自己就会抛 InvalidOperation——以前会炸在那儿。
+
+    数据源里出现 NaN 的概率不低（除零、聚合空集），而格式化是给人看数字的最后一步，
+    它炸掉的话整条链路会以"取数过程中出错"结束——数已经查到了，却因为写不出来而丢掉。
+    """
+    from decimal import Decimal
+
+    assert format_number(Decimal("NaN")) == "NaN"
+    assert format_number(Decimal("Infinity")) == "Infinity"
+    assert format_number(Decimal("-Infinity")) == "-Infinity"

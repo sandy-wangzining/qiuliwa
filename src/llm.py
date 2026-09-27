@@ -105,7 +105,7 @@ class AnthropicClient:
             model=model,
             max_tokens=max_tokens,
             system=system,
-            messages=[_to_anthropic_message(m) for m in messages],
+            messages=_to_anthropic_messages(messages),
             # Anthropic 用 "any" 表示"必须调一个工具"
             **({"tool_choice": {"type": "any"}} if tool_choice == "required" else {}),
             tools=[
@@ -256,26 +256,26 @@ def _to_anthropic_message(message: dict[str, Any]) -> dict[str, Any]:
     return {"role": "user", "content": [{"type": "text", "text": message.get("content", "")}]}
 
 
-def merge_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """把连续的 tool 消息合并成一条。
+def _to_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """转换成 Anthropic 的消息序列，**顺带把相邻的 user 消息合并**。
 
-    Anthropic 不允许连着两条 user 消息，而模型一次可以要求调用多个工具，
-    结果就是连续多条 tool。合并后两个 provider 都能吃。
+    为什么必须合并：模型一次可以要求调用多个工具，于是会连着来多条 tool 结果；
+    预算收尾时也会在工具结果后面追加一条 user 提示。转出来就是
+    `['user','assistant','user','user']` 这种形状。
+
+    以前有个 `merge_tool_results` 想干这件事，但它**从来没有被调用过**——而且即便接上，
+    它产出的 `tool_batch` 也没有对应的转换分支（会退化成一条空文本 user 消息）。
+    所以合并放在这里做：转换和合并是同一件事，分开写必然会再次走散。
     """
-    merged: list[dict[str, Any]] = []
+    converted: list[dict[str, Any]] = []
     for message in messages:
-        if (
-            message.get("role") == "tool"
-            and merged
-            and merged[-1].get("role") == "tool_batch"
-        ):
-            merged[-1]["items"].append(message)
+        item = _to_anthropic_message(message)
+        if converted and converted[-1]["role"] == item["role"] == "user":
+            # 同一个 role 的两条消息合成一条：content 是 block 列表，直接接上
+            converted[-1]["content"] = list(converted[-1]["content"]) + list(item["content"])
             continue
-        if message.get("role") == "tool":
-            merged.append({"role": "tool_batch", "items": [message]})
-            continue
-        merged.append(message)
-    return merged
+        converted.append(item)
+    return converted
 
 
 def _to_openai_message(message: dict[str, Any]) -> dict[str, Any]:

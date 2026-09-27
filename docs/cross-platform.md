@@ -109,7 +109,7 @@ Windows / macOS 的配置目录都会自动找，多个 PyCharm 版本都写一�
 
 ```bash
 ruff check src tests scripts run.py   # 静态检查，无平台相关告警
-pytest                           # 325 个测试，不依赖网络和 LLM
+pytest                           # 428 个测试（2026-09-28），不依赖网络和 LLM
 python -m src.cli --dry-run      # 交互入口能起
 python run.py                    # 网页能起，浏览器打开能问
 ```

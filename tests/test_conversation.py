@@ -333,3 +333,113 @@ def test_web_payload_carries_conversation_id(kb, ds, tmp_path):
     result = _run("昨天的通话收入", llm, kb, ds, tmp_path, conversation)
     assert result.conversation_id == conversation.id
     assert Path(tmp_path).exists()
+
+
+# ---------------------------------------------------------------------------
+# 归因意图：attribution / premise
+# ---------------------------------------------------------------------------
+
+
+def _parse_only_stub(payload: dict):
+    class _Stub:
+        def complete(self, system, user, *, model, max_tokens=2000):
+            return json.dumps(payload, ensure_ascii=False)
+
+    return _Stub()
+
+
+def test_归因意图被解析出来(kb):
+    """「9月为什么跌」→ attribution=True、premise="down"。
+
+    没有这两个字段时，工具层根本不知道用户问的是"为什么"——它会当成又一次
+    普通取数，把同一个数再给一遍。
+    """
+    from src.parse import parse_intent
+
+    llm = _parse_only_stub(
+        {
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "9月"},
+            "dimensions": [],
+            "explain": False,
+            "attribution": True,
+            "premise": "down",
+        }
+    )
+    intent = parse_intent("9月通话收入为什么跌", llm, "stub", kb.cards)
+    assert intent.attribution is True
+    assert intent.premise == "down"
+    assert intent.metric == "call_revenue"
+
+
+def test_只问数不带归因意图(kb):
+    from src.parse import parse_intent
+
+    llm = _parse_only_stub(
+        {
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "9月"},
+            "dimensions": [],
+            "explain": False,
+            "attribution": False,
+            "premise": "",
+        }
+    )
+    intent = parse_intent("9月通话收入是多少", llm, "stub", kb.cards)
+    assert intent.attribution is False
+    assert intent.premise == ""
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("down", "down"),
+        ("up", "up"),
+        ("下跌", "down"),
+        ("上涨", "up"),
+        ("降了", "down"),
+        ("增长", "up"),
+        ("", ""),
+        ("不确定", ""),
+        (None, ""),
+    ],
+)
+def test_变化方向归一化(raw, expected):
+    """模型有时不照 schema 填。认不出来就返回空——**不猜**：
+    宁可当成"用户没说方向"，也不要替用户安一个前提，那会平白报一个假警报。
+    """
+    from src.parse import _normalize_premise
+
+    assert _normalize_premise(raw) == expected
+
+
+def test_追问时归因意图跟着上一轮走但方向不继承(kb):
+    """「那8月呢」接着上一轮的归因；但上一轮说的"跌"是上一轮的前提，不该带过来。
+
+    带过来的话，这一句会被拿去核对一个用户根本没说的方向。
+    """
+    from src.parse import parse_followup
+
+    llm = _parse_only_stub(
+        {
+            "is_followup": True,
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "8月"},
+            "dimensions": [],
+            "explain": False,
+            "attribution": True,
+        }
+    )
+    previous = Intent(
+        metric="call_revenue",
+        time={"expr": "9月"},
+        attribution=True,
+        premise="down",
+    )
+    intent, is_followup = parse_followup("那8月呢", previous, llm, "stub", kb.cards)
+    assert is_followup is True
+    assert intent.attribution is True
+    assert intent.premise == "", "上一轮的方向不能被继承下来"

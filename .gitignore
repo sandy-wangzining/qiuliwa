@@ -28,3 +28,9 @@ config.json
 
 # 本地历史对话（含查询正文，不入库）
 data/
+
+# 内部调研文档，不随仓库分发
+docs/approaches-comparison.md
+
+# 思语的 skill / agent 参考资料（内部资料，不入库）
+reference/

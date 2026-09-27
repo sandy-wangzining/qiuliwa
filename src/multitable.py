@@ -21,7 +21,7 @@ import re
 
 from src.kb import KnowledgeBase
 from src.models import MetricCard, MetricComponent
-from src.partition import render_card_filters
+from src.partition import render_card_filters, time_grain_sql
 
 # 分量在 SQL 里的表别名：t1、t2……
 _ALIAS = "t{}"
@@ -201,6 +201,23 @@ def _render_inline_expression(
     return expression
 
 
+def _key_ref(card: MetricCard, aliases: dict[str, str], key: str) -> str:
+    """产出维度列在 SQL 里怎么写。
+
+    `full` 关联时**两边都可能缺**：某天只有一边有数据，另一边的关联键就是 NULL。
+    直接写 `t1.pt` 会让那天的度量掉进 NULL 分组——按天看是多一行怪数据，
+    按时间粒度汇总时那一行**直接消失**，比率静默算错（实测：某天只有支付、
+    没有退款时，月度退款率从 0.033 变成 0.1，界面上看不出任何异常）。
+    所以全外连接取第一个非空的。
+
+    left / inner 不需要：左表恒定有值（左表是第一个分量，见 `_join_clause` 的说明）。
+    """
+    refs = [f"{aliases[component.key]}.{key}" for component in card.components]
+    if len(refs) == 1 or card.join.type != "full":
+        return refs[0]
+    return f"coalesce({', '.join(refs)})"
+
+
 def _join_clause(card: MetricCard, aliases: dict[str, str], subqueries: list[str]) -> str:
     """拼 FROM + JOIN 链。
 
@@ -220,12 +237,22 @@ def _join_clause(card: MetricCard, aliases: dict[str, str], subqueries: list[str
     return "\n".join(parts)
 
 
-def build_sql(card: MetricCard, partition_clause: str, kb: KnowledgeBase) -> str:
+def build_sql(
+    card: MetricCard, partition_clause: str, kb: KnowledgeBase, time_grain: str | None = None
+) -> str:
     """拼出多表指标的完整 SQL。
 
     partition_clause 会原样出现在**每一个**分量的子查询里——关联的两边必须落在
     同一个分区区间上，否则算出来的比率是「今天的分子比昨天的分母」，数字毫无意义。
     """
+    core = _build_core(card, partition_clause, kb)
+    if not time_grain:
+        return core
+    return _wrap_by_time_grain(card, core, time_grain)
+
+
+def _build_core(card: MetricCard, partition_clause: str, kb: KnowledgeBase) -> str:
+    """按关联键（通常是 pt）逐一对齐的那层 SQL——即"每天一行"的那份结果。"""
     join = card.join
     aliases = component_aliases(card)
     dimensions = output_dimensions(card)
@@ -245,7 +272,7 @@ def build_sql(card: MetricCard, partition_clause: str, kb: KnowledgeBase) -> str
                 f"   FROM {component.table} WHERE {where}\n"
                 f"   GROUP BY {group})"
             )
-        selects = [f"t1.{key}" for key in dimensions]
+        selects = [f"{_key_ref(card, aliases, key)} AS {key}" for key in dimensions]
         selects += [f"{aliases[c.key]}.{c.key}" for c in card.components]
         selects.append(f"{_render_metric_expression(card, aliases)} AS {card.metric}")
         return f"SELECT {', '.join(selects)}\n{_join_clause(card, aliases, subqueries)}"
@@ -258,19 +285,73 @@ def build_sql(card: MetricCard, partition_clause: str, kb: KnowledgeBase) -> str
         where = " AND ".join([partition_clause, *component.filters])
         subqueries.append(f"(SELECT {columns_sql}\n   FROM {component.table} WHERE {where})")
 
-    selects = [f"t1.{key}" for key in dimensions]
+    selects = [f"{_key_ref(card, aliases, key)} AS {key}" for key in dimensions]
     for component in card.components:
         alias = aliases[component.key]
         value = _qualify(component.value, columns_by_key[component.key], alias)
         selects.append(f"{value} AS {component.key}")
     selects.append(f"{_render_inline_expression(card, aliases, columns_by_key)} AS {card.metric}")
 
-    group_by = ", ".join(f"t1.{dimension}" for dimension in dimensions)
+    group_by = ", ".join(_key_ref(card, aliases, dimension) for dimension in dimensions)
     return (
         f"SELECT {', '.join(selects)}\n"
         f"{_join_clause(card, aliases, subqueries)}\n"
         f"GROUP BY {group_by}"
     )
+
+
+def _outer_metric_expression(card: MetricCard) -> str:
+    """外层聚合时的度量表达式：把每个分量 key 包成 `sum(...)`。
+
+    「每月的退款率」的正确算法是 `sum(退款)/sum(支付)`——把每天的比率加起来是没有含义的
+    （小额行的极端比率会把它带偏）。所以外层必须从**分量的合计**重算，
+    而不是对内层的比率再取一次平均。
+    """
+    expression = card.compute.expression
+    for component in card.components:
+        expression = re.sub(
+            rf"\b{re.escape(component.key)}\b", f"sum({component.key})", expression
+        )
+    return expression
+
+
+def _wrap_by_time_grain(card: MetricCard, core_sql: str, time_grain: str) -> str:
+    """把"每天一行"的结果再按时间粒度汇总一层。
+
+    只在**求和类**卡片（`join.pre_aggregate=True`）上成立：那种情况下
+    内层每个分量已经是当日聚合值，外层 `sum()` 得到的正是月度分子/分母。
+    去重计数类（`pre_aggregate=False`）**不能这么干**——把"每天的去重人数"加总
+    毫无意义，所以调用方要提前拦掉（见 `supports_time_grain`）。
+    """
+    key = card.partition.key
+    expression, alias = time_grain_sql(time_grain, key)
+    columns = [f"{expression} AS {alias}"]
+    columns += [f"sum({component.key}) AS {component.key}" for component in card.components]
+    columns.append(f"{_outer_metric_expression(card)} AS {card.metric}")
+    return (
+        f"SELECT {', '.join(columns)}\n"
+        f"FROM (\n{core_sql}\n) per_day\n"
+        f"GROUP BY {expression}\n"
+        f"ORDER BY {alias}"
+    )
+
+
+def unsupported_grain_reason(card: MetricCard) -> str:
+    """这张卡片能不能换时间粒度；不能就返回一句给人看的原因，能就返回空串。"""
+    if not card.is_multi_table:
+        return ""
+    if not card.join.pre_aggregate:
+        return (
+            f"「{card.qualified}」是**去重计数类**指标（分子分母靠明细关联后去重计数），"
+            f"把每天的去重人数加总成一个月是错的，所以不支持换时间粒度。"
+            f"要支持得改卡片的关联规则（改成明细关联 + 月度去重）"
+        )
+    if card.partition.key.lower() not in {k.lower() for k in card.join.keys}:
+        return (
+            f"「{card.qualified}」的关联键里没有分区列 {card.partition.key}，"
+            f"没法按时间粒度汇总"
+        )
+    return ""
 
 
 def declared_filters(card: MetricCard, partition_clause: str = "") -> list[str]:

@@ -22,6 +22,99 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PARTITION_FORMAT = "yyyymmdd"
 
+# ---------------------------------------------------------------------------
+# 时间粒度：日 / 周 / 月 / 季 / 年
+#
+# 「按月汇总」「2026 年每个月」是最正常的取数需求之一，所以粒度是**代码的事**、
+# 不需要每张卡片声明——它作用在分区列上，而分区列和格式卡片本来就声明了。
+#
+# 表达式只碰分区列，不引入别的字段：这样 WHERE 里的分区裁剪照常生效，
+# 护栏的"分区字面量"检查也不会被绕过。四种写法都在生产库上真跑过
+# （substr→202609 / substr→2026 / weekofyear→39 / quarter→3）。
+# ---------------------------------------------------------------------------
+_GRAIN_WORDS: tuple[tuple[str, str], ...] = (
+    ("日", "day"),
+    ("天", "day"),
+    ("日报", "day"),
+    ("周", "week"),
+    ("星期", "week"),
+    ("周度", "week"),
+    ("周报", "week"),
+    ("月份", "month"),
+    ("月度", "month"),
+    ("月报", "month"),
+    ("月", "month"),
+    ("季度", "quarter"),
+    ("季报", "quarter"),
+    ("季", "quarter"),
+    ("年度", "year"),
+    ("年份", "year"),
+    ("年报", "year"),
+    ("年", "year"),
+)
+_GRAIN_PREFIXES = ("按", "分", "每个", "每", "以")
+_GRAIN_SUFFIXES = ("汇总", "拆分", "分组", "统计", "维度", "趋势", "拆", "看")
+
+# 给人看的粒度名（进 prompt、进报错文案）
+GRAIN_LABELS = {
+    "day": "天",
+    "week": "周",
+    "month": "月",
+    "quarter": "季度",
+    "year": "年",
+}
+
+
+def normalize_time_grain(text: str) -> str:
+    """把用户原话映射成粒度 key（day / week / month / quarter / year），不是粒度就返回空串。
+
+    「按月汇总」「每月」「月份」「按天」都要命中；**「按产品」「按渠道」不能命中**——
+    那是业务维度，归卡片管。
+    """
+    s = (text or "").strip().lower()
+    for prefix in _GRAIN_PREFIXES:
+        if s.startswith(prefix) and len(s) > len(prefix):
+            s = s[len(prefix) :]
+    for suffix in _GRAIN_SUFFIXES:
+        if s.endswith(suffix) and len(s) > len(suffix):
+            s = s[: -len(suffix)]
+    for word, grain in _GRAIN_WORDS:
+        if s == word:
+            return grain
+    return ""
+
+
+def time_grain_sql(grain: str, partition_key: str = "pt") -> tuple[str, str]:
+    """时间粒度的 (SQL 表达式, 建议别名)。
+
+    表达式由代码算好交给模型照抄，而不是让模型自由发挥——模型会写出
+    `date_format`、`concat` 各种花样，还可能在 WHERE 里也套一层函数、把分区裁剪弄没。
+    """
+    key = partition_key or "pt"
+    if grain == "day":
+        return key, "stat_date"
+    if grain == "week":
+        return (
+            (
+                f"concat(substr({key}, 1, 4), '-W', "
+                f"cast(weekofyear(to_date({key}, 'yyyymmdd')) as string))"
+            ),
+            "stat_week",
+        )
+    if grain == "month":
+        return f"substr({key}, 1, 6)", "stat_month"
+    if grain == "quarter":
+        return (
+            (
+                f"concat(substr({key}, 1, 4), '-Q', "
+                f"cast(quarter(to_date({key}, 'yyyymmdd')) as string))"
+            ),
+            "stat_quarter",
+        )
+    if grain == "year":
+        return f"substr({key}, 1, 4)", "stat_year"
+    raise ValueError(f"不认识的时间粒度：{grain}（可选 day / week / month / quarter / year）")
+
 # 数仓按 UTC+8 产出。服务器时区可能是 UTC，直接用 date.today() 会在临近午夜时
 # 把"昨天"算错一天，而这种错很难被发现——查出来的数看着正常，只是早了一天。
 # sitindw 的分区时区：除了投放表按北京时间，其余都是美东。
@@ -64,12 +157,27 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^本周$"), "this_week"),
     (re.compile(r"^上周$"), "last_week"),
     (re.compile(r"^(本月|这个月|当月)$"), "this_month"),
-    (re.compile(r"^上月$"), "last_month"),
+    (re.compile(r"^(上月|上个月)$"), "last_month"),
+    (re.compile(r"^(本季度|本季|这个季度)$"), "this_quarter"),
+    (re.compile(r"^(上季度|上季|上个季度)$"), "last_quarter"),
+    (re.compile(r"^(今年|本年度)$"), "this_year"),
+    (re.compile(r"^(去年|上一年|上一年度)$"), "last_year"),
 ]
 
 
 class PartitionNotReady(RuntimeError):
     """分区未产出。明确失败，绝不降级成 0。"""
+
+
+class PartitionCheckUnavailable(RuntimeError):
+    """**查不出**分区状态（权限不够、网络不通、表名不对……）。
+
+    和「分区没产出」必须分开：那个等一等就有了，这个等多久都没有。
+    以前数据源把这类异常吞成 `return False`，于是三种完全不同的原因
+    （AK 缺 list-partition 权限 / 网络抖动 / 表名写错）给用户的是**同一句话**
+    "分区还没有数据，请稍后再试"——他会一直等一个永远不会来的数据，
+    而真实原因只在服务端日志里。这一层就是为了让它说出来。
+    """
 
 
 class PartitionChecker(Protocol):
@@ -149,6 +257,110 @@ def _month_bounds(day: date) -> tuple[date, date]:
     return start, next_month - timedelta(days=1)
 
 
+def _quarter_start(day: date) -> date:
+    return date(day.year, 3 * ((day.month - 1) // 3) + 1, 1)
+
+
+def _quarter_end(day: date) -> date:
+    start = _quarter_start(day)
+    next_quarter = date(start.year + (start.month + 2) // 12, (start.month + 2) % 12 + 1, 1)
+    return next_quarter - timedelta(days=1)
+
+
+def _period_slot(expr: str, start: date, end: date, today: date) -> TimeSlot:
+    """周期区间（年 / 季 / 月 / 周）。
+
+    **未结束的周期，末端截到昨天。** 数仓是 T-1，拿"今天"当末端必然查不到分区——
+    以前"本月"就是这么写的，于是数据晚两天就直接报"数据未产出"，而它明明是有数据的
+    （回退只退一天，兜不住两天的滞后）。
+    """
+    last = max(start, min(end, today - timedelta(days=1)))
+    return TimeSlot(
+        expr=expr,
+        resolved=_iso(last),
+        is_range=True,
+        range_start=_iso(start),
+        range_end=_iso(last),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 区间端点：一句话里的日期按顺序抓出来
+#
+# 「从 2026-09-01 到 2026-09-15」「20260901~20260915」「9月1日到15日」
+# 「2026年1月到3月」都要认。**不去认分隔符**（"到""至""~""-""—"各人写法不同），
+# 而是按顺序抓端点——第一个当起点、最后一个当终点，有没有分隔符都能工作。
+# 端点本身可以是：一天 / 一个月 / 一年。
+# ---------------------------------------------------------------------------
+_DATE_TOKEN = re.compile(
+    r"(?P<iso>\d{4}[-/.]\d{1,2}[-/.]\d{1,2})"
+    r"|(?P<compact>\b\d{8}\b)"
+    r"|(?P<cn_full>\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*[日号]?)"
+    r"|(?P<cn_md>\d{1,2}\s*月\s*\d{1,2}\s*[日号])"
+    r"|(?P<cn_ym>\d{4}\s*年\s*\d{1,2}\s*月)"
+    r"|(?P<cn_y>\d{4}\s*年)"
+    r"|(?P<cn_m>\d{1,2}\s*月)"
+    r"|(?P<cn_d>\d{1,2}\s*[日号])"
+)
+
+
+def _parse_token(match: re.Match[str], today: date) -> tuple[date, date] | None:
+    """一个端点 token → (起点, 终点)。一天的话两者相同；月/年则是整个周期。"""
+    try:
+        if match.group("iso"):
+            year, month, day = re.split(r"[-/.]", match.group("iso"))
+            single = date(int(year), int(month), int(day))
+            return single, single
+        if match.group("compact"):
+            value = match.group("compact")
+            single = date(int(value[:4]), int(value[4:6]), int(value[6:]))
+            return single, single
+        if match.group("cn_full"):
+            nums = re.findall(r"\d+", match.group("cn_full"))
+            single = date(int(nums[0]), int(nums[1]), int(nums[2]))
+            return single, single
+        if match.group("cn_md"):
+            nums = re.findall(r"\d+", match.group("cn_md"))
+            single = date(today.year, int(nums[0]), int(nums[1]))
+            return single, single
+        if match.group("cn_ym"):
+            nums = re.findall(r"\d+", match.group("cn_ym"))
+            return _month_bounds(date(int(nums[0]), int(nums[1]), 1))
+        if match.group("cn_y"):
+            year = int(match.group("cn_y")[:4])
+            return date(year, 1, 1), date(year, 12, 31)
+        if match.group("cn_m"):
+            month = int(re.findall(r"\d+", match.group("cn_m"))[0])
+            return _month_bounds(date(today.year, month, 1))
+        if match.group("cn_d"):
+            day = int(re.findall(r"\d+", match.group("cn_d"))[0])
+            single = date(today.year, today.month, day)
+            return single, single
+    except ValueError:  # 2026-02-30 这种不存在的日期：当没写，交给上层报"没看懂"
+        return None
+    return None
+
+
+def parse_range_endpoints(raw: str, today: date) -> list[tuple[date, date]]:
+    """按出现顺序返回端点列表。空列表表示这句话里没有日期端点。"""
+    found: list[tuple[date, date]] = []
+    for match in _DATE_TOKEN.finditer(raw or ""):
+        if match.group("cn_d") and found:
+            # 「9月1日到15日」：第二个端点只写了"日"，沿用上一个端点的年月
+            previous = found[-1][0]
+            day = int(re.findall(r"\d+", match.group("cn_d"))[0])
+            try:
+                single = date(previous.year, previous.month, day)
+            except ValueError:
+                continue
+            found.append((single, single))
+            continue
+        parsed = _parse_token(match, today)
+        if parsed:
+            found.append(parsed)
+    return found
+
+
 def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot:
     """把自然语言时间表达解析成具体日期。
 
@@ -163,19 +375,30 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
         # 没给时间：按数据产出的常识默认到昨天，并在输出里说明
         return TimeSlot(expr="（未指定，默认昨天）", resolved=_iso(today - timedelta(days=1)))
 
-    # 绝对日期：2026-09-23 / 20260923 / 9月23日
-    iso = re.search(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", raw)
-    if iso:
-        d = date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
-        return TimeSlot(expr=raw, resolved=_iso(d))
-    compact = re.search(r"\b(\d{4})(\d{2})(\d{2})\b", raw)
-    if compact:
-        d = date(int(compact.group(1)), int(compact.group(2)), int(compact.group(3)))
-        return TimeSlot(expr=raw, resolved=_iso(d))
-    cn_date = re.search(r"(\d{1,2})月(\d{1,2})[日号]", raw)
-    if cn_date:
-        d = date(today.year, int(cn_date.group(1)), int(cn_date.group(2)))
-        return TimeSlot(expr=raw, resolved=_iso(d))
+    # 先把日期端点抓出来（**任意区间都从这儿来**）：
+    #   两个以上端点 → 区间（第一个当起点、最后一个当终点），"到/至/~/-"甚至没分隔符都认
+    #   一个端点 → 是完整一天就是单日；是月/年就是那个周期
+    endpoints = parse_range_endpoints(raw, today)
+    if len(endpoints) >= 2:
+        start, end = endpoints[0][0], endpoints[-1][1]
+        if end < start:
+            raise ValueError(
+                f"时间区间「{raw}」的起点晚于终点（{_iso(start)} > {_iso(end)}），把顺序调一下"
+            )
+        # 显式区间不裁剪：用户写的就是他要的。末端没产出时由分区检查回退并明确告知
+        return TimeSlot(
+            expr=raw,
+            resolved=_iso(end),
+            is_range=True,
+            range_start=_iso(start),
+            range_end=_iso(end),
+        )
+    if len(endpoints) == 1:
+        start, end = endpoints[0]
+        if start == end:
+            return TimeSlot(expr=raw, resolved=_iso(start))
+        # 月 / 年这类"未结束的周期"末端取昨天，见 _period_slot
+        return _period_slot(raw, start, end, today)
 
     for pattern, kind in _PATTERNS:
         match = pattern.match(raw)
@@ -197,14 +420,7 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
                 range_end=_iso(today - timedelta(days=1)),
             )
         if kind == "this_week":
-            start = today - timedelta(days=today.weekday())
-            return TimeSlot(
-                expr=raw,
-                resolved=_iso(today),
-                is_range=True,
-                range_start=_iso(start),
-                range_end=_iso(today),
-            )
+            return _period_slot(raw, today - timedelta(days=today.weekday()), today, today)
         if kind == "last_week":
             this_start = today - timedelta(days=today.weekday())
             start = this_start - timedelta(days=7)
@@ -216,13 +432,18 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
                 range_end=_iso(this_start - timedelta(days=1)),
             )
         if kind == "this_month":
-            start, _ = _month_bounds(today)
-            return TimeSlot(
-                expr=raw,
-                resolved=_iso(today),
-                is_range=True,
-                range_start=_iso(start),
-                range_end=_iso(today),
+            start, end = _month_bounds(today)
+            return _period_slot(raw, start, end, today)
+        if kind == "this_quarter":
+            return _period_slot(raw, _quarter_start(today), _quarter_end(today), today)
+        if kind == "last_quarter":
+            previous = _quarter_start(today) - timedelta(days=1)
+            return _period_slot(raw, _quarter_start(previous), _quarter_end(previous), today)
+        if kind == "this_year":
+            return _period_slot(raw, date(today.year, 1, 1), date(today.year, 12, 31), today)
+        if kind == "last_year":
+            return _period_slot(
+                raw, date(today.year - 1, 1, 1), date(today.year - 1, 12, 31), today
             )
         if kind == "last_month":
             first_of_this = today.replace(day=1)
@@ -254,6 +475,122 @@ def to_partition_literals(slot: TimeSlot, fmt: str = DEFAULT_PARTITION_FORMAT) -
     day = date.fromisoformat(slot.resolved)
     value = format_partition(day, fmt)
     return value, value
+
+
+# ---------------------------------------------------------------------------
+# 对照组：归因要找"紧邻的等长前一期"
+# ---------------------------------------------------------------------------
+
+_PERIOD_WORDS: tuple[tuple[str, str], ...] = (
+    (("周", "星期", "礼拜"), "week"),
+    (("季",), "quarter"),
+    (("月",), "month"),
+    (("年",), "year"),
+)
+
+
+def _period_kind(slot: TimeSlot, start: date, end: date) -> str:
+    """这个区间是哪种"期"？认不出来返回空串（当成显式区间处理）。
+
+    **先认用户的原话**——「本月」和「本周」在"1 号恰好是周一"那天起点相同，
+    光看日期分不出来，而 `TimeSlot.expr` 逐字保留了用户说的词。
+
+    认不出来时才看日期形状，而且**只认恰好是完整一期的**：
+    「2026-09-14到2026-09-16」的起点 9/14 恰好是周一，光看起点会被当成"本周被截断"，
+    对照就算成了 9/7~9/9（上一周的头三天）——而用户要的是紧邻的等长三天 9/11~9/13。
+    显式写出来的区间不该被日期形状劫持；反过来，用户真写了「8月1日到8月31日」，
+    那就是一整个月，按上月比才是他要的。
+    """
+    expr = slot.expr or ""
+    for words, kind in _PERIOD_WORDS:
+        if any(word in expr for word in words):
+            return kind
+    period_start, period_end = _period_bounds(start, "year")
+    if start == period_start and end == period_end:
+        return "year"
+    for kind in ("quarter", "month", "week"):
+        candidate_start, candidate_end = _period_bounds(start, kind)
+        if start == candidate_start and end == candidate_end:
+            return kind
+    return ""
+
+
+def _period_bounds(day: date, kind: str) -> tuple[date, date]:
+    """`kind` 这一类周期里，`day` 所在那一期的 (首日, 末日)。"""
+    if kind == "year":
+        return date(day.year, 1, 1), date(day.year, 12, 31)
+    if kind == "quarter":
+        return _quarter_start(day), _quarter_end(day)
+    if kind == "month":
+        return _month_bounds(day)
+    return day - timedelta(days=day.weekday()), day + timedelta(days=6 - day.weekday())
+
+
+def previous_period(slot: TimeSlot) -> TimeSlot | None:
+    """紧邻的前一期——归因的对照组。认不出来（日期残缺）返回 None。
+
+    **尽量等长，但月份长度本身就不同**：`_period_slot` 对未结束的周期会把末端截到
+    昨天（数仓 T-1），所以今天（9/28）问「9月为什么跌」，当期是 9/1–9/27（27 天）。
+    要是拿完整的 8 月（31 天）当对照，比出来的"跌幅"里有 4 天是日历造成的、
+    不是业务造成的——所以对照也裁到 27 天。
+
+    但**这是单向的**：当期比对照期长时（3 月 31 天对 2 月 28 天、Q2 91 天对 Q1 90 天），
+    对照期不可能凭空多出几天，只能短着。这是日历事实，不是 bug——所以调用方
+    **必须把两期的天数写进标签并说明**（`_partition_label` + `attribution.run` 的
+    "两期长度不同"提示），让读的人和模型都知道差值里有一部分不是业务造成的。
+    悄悄地把两期当成等长来比，才是这里真正危险的做法。
+
+    三种形态：
+    - 单日（只有 resolved）  → 前一天
+    - 周期（月/季/年/周）    → 前推一期，再按当期已过天数裁剪
+    - 显式区间（含「近7天」）→ 按长度等长位移（这种区间本就不对齐日历，见 resolve_time 注释）
+    """
+    if not slot.is_range:
+        try:
+            day = date.fromisoformat(slot.resolved)
+        except ValueError:
+            return None
+        return TimeSlot(
+            expr=f"（对照）{slot.expr}", resolved=_iso(day - timedelta(days=1))
+        )
+
+    try:
+        start = date.fromisoformat(slot.range_start)
+        end = date.fromisoformat(slot.range_end)
+    except ValueError:
+        return None
+    if end < start:
+        return None
+    days = (end - start).days + 1
+
+    kind = _period_kind(slot, start, end)
+    if kind:
+        period_start, period_end = _period_bounds(start, kind)
+        # 「确实就是一期」才按期推。跨度校验不能少：「2026年1月到3月」的起点是 1 号、
+        # 话里也有「月」，但那三个月不是"一个月"——按一期推会把对照算成 2025 年 12 月
+        # 单月（31 天对 90 天），比出来的差值全是假的。
+        if start == period_start and days <= (period_end - period_start).days + 1:
+            prev_start, prev_end = _period_bounds(start - timedelta(days=1), kind)
+            # 等长裁剪：当期过了几天，对照期就取几天（对照期比当期短时以它自己的末日为界，
+            # 比如 3 月 31 天对 2 月，只能到 2/28）
+            prev_end = min(prev_end, prev_start + timedelta(days=days - 1))
+            return TimeSlot(
+                expr=f"（对照）{slot.expr}",
+                resolved=_iso(prev_end),
+                is_range=True,
+                range_start=_iso(prev_start),
+                range_end=_iso(prev_end),
+            )
+
+    prev_end = start - timedelta(days=1)
+    prev_start = prev_end - timedelta(days=days - 1)
+    return TimeSlot(
+        expr=f"（对照）{slot.expr}",
+        resolved=_iso(prev_end),
+        is_range=True,
+        range_start=_iso(prev_start),
+        range_end=_iso(prev_end),
+    )
 
 
 def resolve_partition_or_raise(
@@ -341,8 +678,14 @@ def resolve_partition_multi(
     start, end, note = resolve_partition_or_raise(
         slot, tables[0], checker, partition_key=partition_key, fallback_days=fallback_days
     )
+    # 起点只在"主表真有这个分区"时才要求其它表对齐。
+    # 区间起点早于某张表的历史是正常的（「今年」在 fixture 上从 1 月起，而样例只有 9 月），
+    # 那种情况不该报错——单表路径也只核对末端。**末端**必须每张表都有，
+    # 因为"一边有数、一边没数"最容易发生在新数据刚产出的那一头。
+    start_exists = checker.partition_exists(tables[0], partition_key, start)
     for table in tables[1:]:
-        for value in dict.fromkeys([start, end]):
+        values = [end] if (start == end or not start_exists) else [start, end]
+        for value in dict.fromkeys(values):
             if not checker.partition_exists(table, partition_key, value):
                 raise PartitionNotReady(
                     f"{table} 的 {partition_key}={value} 分区还没有数据，"

@@ -82,6 +82,10 @@ def format_number(value: Any) -> str:
         return str(value)
 
     if isinstance(value, Decimal):
+        # NaN / Infinity 必须先拦：`Decimal('NaN') != 0` 这步自己就会抛 InvalidOperation，
+        # 后面那个 try 根本轮不到。判"是不是有限数"比判大小便宜，放前面。
+        if not value.is_finite():
+            return str(value)
         # 小数走有效数字：比率类指标全在这个区间，定点写法要么压成 0，要么一串精度尾巴
         if value != 0 and abs(value) < 1:
             return _significant(value)
@@ -157,6 +161,19 @@ def _dimension_columns(result: QueryResult, measure: int | None) -> list[int]:
 def _row_label(result: QueryResult, row: list[Any], dimension_indexes: list[int]) -> str:
     parts = [str(row[i]) for i in dimension_indexes]
     return " · ".join(parts[:2]) if parts else "—"
+
+
+def measure_and_label_columns(
+    result: QueryResult, measure_name: str = ""
+) -> tuple[int | None, list[int]]:
+    """度量列 + 标签列，一次找出来。归因要用（它得按维度值对齐两期的数）。
+
+    开一个公开入口而不是让外部去 import `_measure_column`：那条判据
+    （"优先按指标名匹配列名，匹配不上才退回第一个数值列，**不能取最后一个**"）
+    是防"把笔数当金额求和"的，只该有一份。
+    """
+    measure = _measure_column(result, measure_name)
+    return measure, _dimension_columns(result, measure)
 
 
 def build_headline(

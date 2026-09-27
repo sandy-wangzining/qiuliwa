@@ -246,6 +246,12 @@ class Intent(BaseModel):
     time: TimeSlot = Field(default_factory=TimeSlot)
     dimensions: list[str] = Field(default_factory=list)
     explain: bool = False  # "拆一下…是怎么实现的" 这类要口径的意图信号
+    # "为什么跌/涨""什么原因" 这类要归因的信号。和 explain 是两件事：
+    # explain 问的是"这个数怎么算出来的"（要口径），attribution 问的是"这个数为什么变"（要拆解）。
+    attribution: bool = False
+    # 用户话里**假定**的变化方向：down / up / ""。
+    # 这是用户的假设、不是事实——代码会拿真实数据核对它（"你说涨，实际是跌"本身就是要告诉他的一条结论）。
+    premise: str = ""
     missing: list[str] = Field(default_factory=list)
 
     @field_validator("dimensions", mode="before")
@@ -282,3 +288,20 @@ class ChartSpec(BaseModel):
 
     option: dict
     title: str = ""
+
+
+class QueryRecord(BaseModel):
+    """一次真实执行的查询，给用户看的「工具调用明细」。
+
+    为什么单独存一份、而不是从 `note()` 的文本里捞：`note(step, message)` 把 `step`
+    丢掉了（只留 message 进 `steps: list[str]`），而这个表的第一列就是类型；而「影响」
+    这一列在全仓没有任何来源。归因一次要跑好几条 SQL，用户要能看清每条查的是什么、
+    口径有没有被改动过——这是"数字为什么可信"的凭据，不是装饰。
+    """
+
+    kind: str  # 本期总计 / 对照总计 / 维度拆解 / 对照拆解
+    content: str  # 人话：指标 · 按什么维度 · 哪一段分区
+    impact: str = ""  # 口径相关的影响说明（额外过滤、口径过滤完整…）
+    sql: str = ""
+    ok: bool = True
+    error: str = ""

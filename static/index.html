@@ -5,7 +5,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>qiuliwa · 自助取数</title>
 <script src="/static/echarts.min.js"></script>
-<script src="/static/md.js"></script>
 <style>
   /* ------------------------------------------------------------------
      设计令牌。
@@ -282,6 +281,12 @@
   }
   details.meta p { margin: 0; font-size: 13px; color: var(--fg-2); line-height: 1.7; }
   .tablewrap { overflow-x: auto; margin-top: 4px; }
+  /* 数据表直接显示在回答里（不再只藏在「明细」折叠里） */
+  .datatable { margin-top: 14px; }
+  .datatable h4 { font-size: 13px; margin: 0 0 6px; color: var(--fg-2); }
+  .more { color: var(--fg-3); font-size: 12px; margin: 6px 0 0; }
+  /* 归因里某条查询没成功时，明细表里要说清原因——不能让那一行看着像查到了空值 */
+  .attr-fail { color: var(--warn, #b7791f); font-size: 12.5px; margin: 0 0 6px; }
   table { border-collapse: collapse; font-size: 12.8px; width: 100%; }
   th, td { padding: 7px 12px; text-align: left; border-bottom: 1px solid var(--bd); white-space: nowrap; }
   th { color: var(--fg-3); font-weight: 600; font-size: 12px; background: var(--bg-sub); }
@@ -331,6 +336,8 @@
 const $ = (id) => document.getElementById(id);
 const thread = $('thread'), inner = $('threadInner'), hero = $('hero'), composer = $('composer');
 let conversationId = null, busy = false;
+let inFlight = null;        // 在飞请求的 AbortController（"新会话"时用它取消）
+let cancelledByUser = false; // 用户主动取消（区别于连接断了）——两者都不该报"失败"，但话术不同
 const charts = [];
 
 function esc(s) {
@@ -346,6 +353,13 @@ function chip(text, cls) {
 }
 function disposeCharts() { while (charts.length) { try { charts.pop().dispose(); } catch (e) {} } }
 
+// 一个页面级监听服务所有图：charts 空了它自然什么都不做，不存在"摘不掉的监听"。
+// 以前是每张图各加一个匿名 resize 监听，dispose 时移除不掉——打开几次历史就攒一堆，
+// 而且它们闭包里的实例已经被 dispose 了。
+window.addEventListener('resize', () => {
+  for (const inst of charts) { try { inst.resize(); } catch (e) { /* 已销毁的实例 */ } }
+});
+
 // 一开始输入框在首页正中；问过之后落到页面底部，像正常的聊天工具
 function setEmpty(empty) {
   if (empty) {
@@ -360,6 +374,9 @@ function setEmpty(empty) {
 }
 
 function startNew() {
+  // 旧流还在跑就先掐掉：否则它的结果回来会把 conversationId 又设回旧会话，
+  // 用户以为清空了上下文，其实又回来了
+  if (busy && inFlight) { cancelledByUser = true; inFlight.abort(); }
   conversationId = null;
   disposeCharts();
   inner.innerHTML = '';
@@ -538,17 +555,32 @@ function renderResult(body, r) {
     const inst = echarts.init(pane);
     inst.setOption(r.option);
     charts.push(inst);
-    window.addEventListener('resize', () => inst.resize());
+    // resize 用页面级的共享监听（见上面），这里不再逐图注册
   }
+
+  // **数据表直接展开显示**（以前只藏在「明细」折叠里，用户得点开才看得到，
+  // 而表格恰恰是最想复制/核对的那部分）。SQL、链路这些还是留在明细里。
+  if ((d.columns || []).length && (d.rows || []).length) {
+    const tableBox = document.createElement('div');
+    tableBox.className = 'datatable';
+    tableBox.innerHTML = '<h4>数据（' + (d.row_count || 0) + ' 行）</h4>' + dataTableHtml(d, 200);
+    body.appendChild(tableBox);
+  }
+
+  // 归因：每次查询的类型/内容/影响 + SQL 原文。放在数据表之后、脚注之前。
+  if ((r.queries || []).length) renderQueries(body, r.queries);
 
   const refs = document.createElement('div');
   refs.className = 'refs';
+  if ((r.queries || []).length) refs.appendChild(chipText('归因查询 ' + r.queries.length));
   if ((r.tools_used || []).length) refs.appendChild(chipText('工具调用 ' + r.tools_used.length));
   if ((m.caveats || []).length) refs.appendChild(chipText('口径注意 ' + m.caveats.length));
   if ((r.steps || []).length) refs.appendChild(chipText('执行步骤 ' + r.steps.length));
   if (refs.children.length) body.appendChild(refs);
 
-  if (r.sql || (d.columns || []).length) {
+  // 归因回答没有单一数据集、也没有 r.sql（那几条 SQL 在 queries 折叠里），
+  // 但「口径注意」是卡片声明的，不能因为没有数据表就跟着消失。
+  if (r.sql || (d.columns || []).length || (m.caveats || []).length) {
     const det = document.createElement('details');
     det.className = 'meta';
     let html = '<summary>明细（口径链路 · SQL · 数据表）</summary>';
@@ -559,41 +591,107 @@ function renderResult(body, r) {
       html += '<h4>注意</h4><ul class="caveat">' +
               m.caveats.map(c => '<li>' + esc(c) + '</li>').join('') + '</ul>';
     }
-    if ((d.columns || []).length) {
-      html += '<h4>结果 ' + (d.row_count || 0) + ' 行</h4><div class="tablewrap"><table><thead><tr>' +
-              d.columns.map(c => '<th>' + esc(c) + '</th>').join('') + '</tr></thead><tbody>';
-      html += (d.rows || []).slice(0, 50).map(row =>
-        '<tr>' + row.map(v => '<td>' + esc(v) + '</td>').join('') + '</tr>').join('');
-      html += '</tbody></table></div>';
-      if ((d.row_count || 0) > 50) html += '<p>共 ' + d.row_count + ' 行，此处展示前 50 行</p>';
-    }
+    if ((d.columns || []).length) html += '<h4>结果 ' + (d.row_count || 0) + ' 行</h4>' + dataTableHtml(d, 50);
     det.innerHTML = html;
     body.appendChild(det);
   }
 }
 
+// 表格 HTML。单元格一律走 esc()——数据来自数仓，但渲染进 HTML 就得转义。
+// 数字走 fmtCell()：后端那边（飞书卡片、解读正文）都会格式化，网页表格以前是裸值，
+// 于是同一份数据在两处显示不一样（网页上会出现 479.23859999999996 这种浮点尾巴）。
+function fmtCell(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) return String(v);
+    if (Number.isInteger(v) && Math.abs(v) < 1e15) return v.toLocaleString('en-US');
+    // 小数：比率类用有效数字，金额类保留两位——和后端 interpret.format_number 对齐
+    if (Math.abs(v) < 1) return Number(v.toPrecision(4)).toString();
+    return v.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  }
+  if (typeof v === 'string') {
+    // 后端把 DECIMAL 序列化成字符串了。**只对带小数点的数字字符串**做格式化：
+    // 分区号 20260925、id 这类纯整数串一旦加了千分位就变成 20,260,925 了。
+    const m = /^(-?\d+)\.(\d+)$/.exec(v.trim());
+    if (!m) return v;
+    const frac = m[2].replace(/0+$/, '');
+    const grouped = Number(m[1]).toLocaleString('en-US');
+    return frac ? grouped + '.' + frac : grouped;
+  }
+  return String(v);
+}
+
+function dataTableHtml(d, limit) {
+  const rows = (d.rows || []).slice(0, limit);
+  let html = '<div class="tablewrap"><table><thead><tr>' +
+    (d.columns || []).map(c => '<th>' + esc(c) + '</th>').join('') +
+    '</tr></thead><tbody>';
+  html += rows.map(row => '<tr>' + row.map(v => '<td>' + esc(fmtCell(v)) + '</td>').join('') + '</tr>').join('');
+  html += '</tbody></table></div>';
+  if ((d.row_count || 0) > rows.length) {
+    html += '<p class="more">共 ' + d.row_count + ' 行，此处展示前 ' + rows.length + ' 行</p>';
+  }
+  return html;
+}
+
 function chipText(text) { const s = document.createElement('span'); s.textContent = text; return s; }
+
+// 归因的「工具调用明细」：类型 | 内容 | 影响，外加每次查询的 SQL 原文（可折叠）。
+//
+// 这是归因报告的**凭据**——数值由模型写在正文里，用户要能自己核对：
+// 每条查的是什么、有没有哪条的 SQL 多加了卡片没声明的过滤（那会让口径悄悄变窄，
+// 而数字看着完全正常）。所以这一块不是装饰，是让人能对账的地方。
+function renderQueries(body, queries) {
+  const box = document.createElement('div');
+  box.className = 'datatable queries';
+  let html = '<h4>归因查询明细（' + queries.length + ' 次）</h4>' + dataTableHtml({
+    columns: ['类型', '内容', '影响'],
+    rows: queries.map(q => [q.kind, q.content, q.impact || '—']),
+    row_count: queries.length,
+  }, 50);
+  const withSql = queries.filter(q => q.sql);
+  if (withSql.length) {
+    html += '<details class="meta"><summary>每次查询的 SQL</summary>' +
+      withSql.map(q => '<h4>' + esc(q.kind) + ' · ' + esc(q.content) + '</h4>' +
+        (q.ok ? '' : '<p class="attr-fail">未成功：' + esc(q.error || '原因不明') + '</p>') +
+        '<pre>' + esc(q.sql) + '</pre>').join('') +
+      '</details>';
+  }
+  box.innerHTML = html;
+  body.appendChild(box);
+}
 
 // ---------------- 提问 ----------------
 async function send() {
   const question = $('q').value.trim();
-  if (!question || busy) return;
+  if (!question) return;
+  if (busy) {
+    // 以前这里静默 return：用户回车之后什么都没发生，会以为界面卡了
+    const q = $('q'); q.value = question;
+    q.placeholder = '上一个问题还在查，等它回来再问（或点左上角"新会话"取消）';
+    return;
+  }
   busy = true; $('go').disabled = true; $('q').value = '';
+  inFlight = new AbortController();
   setEmpty(false);
   addUser(question);
   const card = addAssistant();
   scrollDown();
 
+  // gotResult 必须声明在 try 外面：它要在 finally 里被读，而 `let` 是块作用域的——
+  // 声明在 try 里的话，finally 读它就是 ReferenceError，后面"恢复按钮"那两行
+  // 永远执行不到，输入框从此点不动（外面看起来就是"聊了一句就再也发不出去了"）。
+  let gotResult = false;
   try {
     const resp = await fetch('/api/ask', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({question, conversation_id: conversationId}),
+      signal: inFlight.signal,
     });
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
-    let gotResult = false;
     while (true) {
       const {done, value} = await reader.read();
       if (done) break;
@@ -614,13 +712,22 @@ async function send() {
       }
     }
   } catch (e) {
-    card.fail('请求失败：' + e);
+    // 用户点了"新会话"导致的取消不是故障，别弹错误
+    if (e && e.name !== 'AbortError') card.fail('请求失败：' + e);
   } finally {
+    // **先复位状态，再做诊断。** 顺序反过来的话，诊断里任何一句抛错都会把
+    // 按钮永久卡在禁用状态——上面那个 bug 就是这么来的。
+    inFlight = null;
+    busy = false; $('go').disabled = false;
     // 流结束了却没有 result：反代掐断、进程被杀、连接掉了都会这样。
     // 以前这里什么都不说，用户看到的是"工具调用集合 N"加一片空白——
     // 既没有答案也没有错误，只能重问一次（再花一次扫描量）。
-    if (!gotResult) card.fail('连接中断，本次结果没拿到（服务重启或网关超时都可能），请重问一次');
-    busy = false; $('go').disabled = false;
+    try {
+      if (!gotResult && !cancelledByUser) {
+        card.fail('连接中断，本次结果没拿到（服务重启或网关超时都可能），请重问一次');
+      }
+    } catch (err) { /* 诊断失败不能影响按钮恢复 */ }
+    cancelledByUser = false;
     loadHistory();
     $('q').focus();
   }

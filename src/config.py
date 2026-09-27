@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from dotenv import load_dotenv
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,7 +55,20 @@ class Settings(BaseSettings):
     max_agent_seconds: float = 300.0  # 整轮的墙钟上限（秒）
     max_dialogue_tokens: int = 60_000  # 整轮的上下文估算上限（按字符数估，见 budget.py）
     max_chart_retry: int = 3  # option JSON 解析失败重试
+    # 归因（"为什么跌"）的两个上限。**必须显式设**：agent 循环的墙钟预算只在两次
+    # think 之间检查，而归因是在**一次工具调用内部**跑完的，那层拦不住它。
+    # 条数上限对应"一次归因最多查几条 SQL"（正常卡片是 2 + 2×可拆维度数）；
+    # 墙钟上限对应 MaxCompute 按扫描量计费——客户端放弃了它照样跑照样计费。
+    attribution_max_queries: int = 20
+    attribution_deadline_seconds: float = 180.0
     row_limit: int = 10000  # 结果集行数上限
+    # 单次 MaxCompute 查询的墙钟上限。超时会**主动停掉 MC 侧实例**——按扫描量计费，
+    # 客户端放弃了它照样跑照样计费，而且挂着的查询一直占着工作线程。
+    odps_query_timeout_seconds: int = 900
+    # 执行前的成本硬门控：预估扫描量超过这个字节数时，MaxCompute 直接拒绝执行
+    # （对应 `odps.sql.metering.value.max`）。**默认 0 = 不限**——不设默认上限，
+    # 免得把正常查询挡掉；要用就显式配，例如 50GB = 53687091200。
+    odps_max_scan_bytes: int = 0
     # 分区未产出时回退的天数（0 = 不回退，直接提示数据未产出）
     partition_fallback_days: int = 1
 
@@ -83,6 +97,22 @@ class Settings(BaseSettings):
     # ---- 服务 ----
     host: str = "0.0.0.0"
     port: int = 18050
+    # 本地数据目录（历史对话 history.db、缺口台账 gaps.db）。
+    # 单独抽成配置是为了**测试隔离**：跑冒烟/联调时把它指到临时目录，
+    # 就不会往使用者的真实历史里写测试问答（踩过）。
+    data_dir: Path = ROOT / "data"
+
+    @field_validator("data_dir", mode="before")
+    @classmethod
+    def _empty_data_dir_means_default(cls, value: object) -> object:
+        """`.env` 里写 `QIULIWA_DATA_DIR=`（留空）时用默认目录。
+
+        不留这个校验的话，空字符串会被解析成 `Path(".")`——历史和台账就写到
+        当前工作目录去了，比"没配"危险得多（看不见、还会散落一地）。
+        """
+        if value is None or str(value).strip() == "":
+            return ROOT / "data"
+        return value
 
 
 @lru_cache
@@ -110,5 +140,5 @@ def load_settings() -> Settings:
         raise SystemExit(
             "配置有问题，起不来：\n"
             + "\n".join(lines)
-            + "\n改 .env 里对应的键。注意：**留空不等于用默认值**，要默认值就把那一行删掉。"
+            + "\n改 .env 里对应的键。注意：留空不等于用默认值，要默认值就把那一行删掉。"
         ) from e

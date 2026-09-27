@@ -131,6 +131,29 @@ def test_required_filter_is_injected_into_prompt(kb, ds, out):
     assert "pt = '20260925'" in sql_prompts[-1]
 
 
+def test_分区条件以代码算的为准_问题里的日期不能覆盖它(kb, ds, out):
+    """「用户问题」在 prompt 最末（对模型最近），模型会照抄问题里写的日期，
+    而不是照抄代码算好的分区条件。
+
+    普通取数时两者一致，看不出来；**归因时必然冲突**——问题里的日期是本期的，
+    而查对照期要用另一段。实测（真模型）模型三次都照抄了问题的日期、三次被护栏拦下，
+    整条对照期查询失败。所以 prompt 里必须明说以分区条件为准。
+
+    这一条同时钉住第二层保险：真照抄了的话，护栏会**拦下**而不是静默查错区间。
+    """
+    llm = StubLLM()
+    pipeline.run("sitindw 昨天的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
+    sql_prompts = [p for p in llm.prompts if "硬性约束" in p]
+    assert "以这一条为准" in sql_prompts[-1], "分区条件必须被声明为权威来源"
+
+    # 第二层保险：照着问题里的日期写（和算出来的不符）→ 护栏拦下
+    wrong = "SELECT sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di WHERE pt = '20260924' AND status = 'PAID'"
+    llm2 = StubLLM(sql=wrong)
+    result = pipeline.run("sitin 昨天的通话收入", llm=llm2, kb=kb, datasource=ds, today=TODAY, output_dir=out)
+    assert not result.ok
+    assert "超出了统计区间" in result.message
+
+
 def test_guard_failure_feeds_error_back_and_retries(kb, ds, out):
     """护栏拦下第一版 SQL 后，错误要回灌进下一轮 prompt，第二版才对。"""
     bad = "SELECT * FROM sitindw.dwd_social_call_di WHERE pt = '20260925'"
@@ -597,3 +620,297 @@ def test_度量列换个别名不算发明指标(kb, ds, out):
     assert result.ok, result.message
     assert list(result.result.columns) == ["total"]
     assert llm.calls == 1, "不该因为改了别名就重来一次"
+
+
+# ---------------------------------------------------------------------------
+# 时间粒度与区间：按月/按年汇总、任意区间都是正常需求
+# ---------------------------------------------------------------------------
+
+
+class _WindowLLM:
+    """SQL 里的分区区间从 prompt 里抠出来，避免把日期写死在测试里。"""
+
+    def __init__(self, intent: dict, group_expression: str = "substr(pt, 1, 6)",
+                 alias: str = "stat_month"):
+        self.intent = intent
+        self.group_expression = group_expression
+        self.alias = alias
+        self.prompts: list[str] = []
+
+    def complete(self, system: str, user: str, *, model: str, max_tokens: int = 2000) -> str:
+        self.prompts.append(user)
+        if "解析器" in system:
+            return json.dumps(self.intent, ensure_ascii=False)
+        if "可视化专家" in system:
+            rows = int(re.search(r"共 (\d+) 行", user).group(1))
+            return json.dumps(
+                {"title": "t", "xAxis": {"type": "category", "data": [f"m{i}" for i in range(rows)]},
+                 "yAxis": {"type": "value"}, "series": [{"type": "bar", "data": [1] * rows}]},
+                ensure_ascii=False,
+            )
+        if "数据分析师" in system:
+            return "按月分布平稳。"
+        window = re.search(r"必须带分区字面量过滤：pt >= '(\d{8})' AND pt <= '(\d{8})'", user)
+        if window:
+            where = f"pt >= '{window.group(1)}' AND pt <= '{window.group(2)}'"
+        else:
+            day = re.search(r"必须带分区字面量过滤：pt = '(\d{8})'", user).group(1)
+            where = f"pt = '{day}'"
+        return (
+            f"```sql\nSELECT {self.group_expression} AS {self.alias}, "
+            f"sum(amount) AS payment_amount\n"
+            f"FROM sitindw.dwd_trade_payment_di\nWHERE {where}\n"
+            f"GROUP BY {self.group_expression}\nORDER BY {self.alias}\n```"
+        )
+
+
+def test_按月汇总能正常取数(kb, ds, out):
+    """「按月汇总」是最正常的取数需求，不该被"卡片没声明月"拦下来。"""
+    llm = _WindowLLM(
+        {"metric": "payment_amount", "entity": None, "time": {"expr": "2026年"},
+         "dimensions": ["月"], "explain": False}
+    )
+
+    result = pipeline.run(
+        "查一下2026年每个月的总收入，不分app，按月汇总就行",
+        llm=llm, kb=kb, datasource=ds, today=date(2026, 9, 27), output_dir=out,
+    )
+
+    assert result.ok, result.message
+    assert result.result.columns[0] == "stat_month"
+    sql_prompt = [p for p in llm.prompts if "硬性约束" in p][-1]
+    assert "substr(pt, 1, 6)" in sql_prompt, "分组表达式要写进 prompt 让模型照抄"
+    assert "pt >= '20260101'" in result.sql, "年份区间要落到 SQL 里"
+
+
+def test_按月分组漏写会被拦(kb, ds, out):
+    """模型不按算好的表达式分组（比如直接 group by pt）→ 粒度不对，必须拦。"""
+    llm = _WindowLLM(
+        {"metric": "payment_amount", "entity": None, "time": {"expr": "2026年"},
+         "dimensions": ["月"], "explain": False},
+        group_expression="pt", alias="stat_date",
+    )
+
+    result = pipeline.run(
+        "查一下2026年每个月的总收入，按月汇总就行",
+        llm=llm, kb=kb, datasource=ds, today=date(2026, 9, 27), output_dir=out,
+    )
+
+    assert not result.ok
+    assert "时间粒度" in result.message
+
+
+def test_显式区间能取数(kb, ds, out):
+    """「X 到 Y」这种写法也要能用（fixture 覆盖 20260912~20260925）。"""
+    # 用户没要求分组 → SQL 就是一个汇总值（护栏的 prompt 也是这么要求的）
+    class _RangeLLM(_WindowLLM):
+        def complete(self, system, user, *, model, max_tokens=2000):
+            if "硬性约束" not in user:
+                return super().complete(system, user, model=model, max_tokens=max_tokens)
+            self.prompts.append(user)
+            window = re.search(r"必须带分区字面量过滤：pt >= '(\d{8})' AND pt <= '(\d{8})'", user)
+            return (
+                "```sql\nSELECT sum(amount) AS payment_amount\n"
+                "FROM sitindw.dwd_trade_payment_di\n"
+                f"WHERE pt >= '{window.group(1)}' AND pt <= '{window.group(2)}'\n```"
+            )
+
+    llm = _RangeLLM(
+        {"metric": "payment_amount", "entity": None,
+         "time": {"expr": "2026-09-14到2026-09-16"}, "dimensions": [], "explain": False}
+    )
+
+    result = pipeline.run(
+        "查一下2026-09-14到2026-09-16的收入",
+        llm=llm, kb=kb, datasource=ds, today=date(2026, 9, 27), output_dir=out,
+    )
+
+    assert result.ok, result.message
+    assert "pt >= '20260914' AND pt <= '20260916'" in result.sql
+    assert result.result.row_count == 1, "没要求分组就是一个汇总值"
+
+
+def test_按天汇总能取数(kb, ds, out):
+    """按天粒度的表达式就是分区列本身（`pt AS stat_date`）。
+
+    这条是回归：fixture 里 pt 是整数列，别名列会被"模型自己发明了指标列"那道检查
+    误判——代码自己造的列必须排除在外。
+    """
+    llm = _WindowLLM(
+        {"metric": "payment_amount", "entity": None,
+         "time": {"expr": "2026-09-14到2026-09-16"}, "dimensions": ["天"], "explain": False},
+        group_expression="pt", alias="stat_date",
+    )
+
+    result = pipeline.run(
+        "2026-09-14到2026-09-16 每天的收入",
+        llm=llm, kb=kb, datasource=ds, today=date(2026, 9, 27), output_dir=out,
+    )
+
+    assert result.ok, result.message
+    assert result.result.columns[0] == "stat_date"
+    assert result.result.row_count == 3, "三天各一行"
+
+
+def test_多表指标按月要明确说不支持(kb, ds, out):
+    """求和类的多表指标**能**按月算（月度比率 = sum(分子)/sum(分母)）；
+    去重计数类不能（把每天的去重人数加总毫无意义），那种要明确说不支持。"""
+    llm = _WindowLLM(
+        {"metric": "refund_rate", "entity": None, "time": {"expr": "2026年"},
+         "dimensions": ["月"], "explain": False}
+    )
+
+    result = pipeline.run(
+        "2026年每月的退款率", llm=llm, kb=kb, datasource=ds, today=date(2026, 9, 27), output_dir=out
+    )
+
+    assert result.ok, result.message
+    assert "sum(refund) / sum(payment)" in result.sql, "月度比率要从分量的合计重算"
+    assert "GROUP BY substr(pt, 1, 6)" in result.sql
+    # 月度值必须等于"月度分子 / 月度分母"，而不是每天比率的平均
+    row = dict(zip(result.result.columns, result.result.rows[0]))
+    assert row["refund_rate"] == pytest.approx(row["refund"] / row["payment"], rel=1e-9)
+
+
+def test_去重计数类的多表指标不能换粒度(kb, ds, out):
+    """去重计数类（分子分母靠明细关联后去重）把每天的值加总是错的，必须拦住。"""
+    from src import multitable
+    from src.models import (
+        ComputeSpec,
+        JoinSpec,
+        MetricCard,
+        MetricComponent,
+    )
+
+    card = MetricCard(
+        metric="ring_ctr",
+        aliases=["角色CTR"],
+        domain="sitin",
+        definition="进入页面的人数 / 曝光人数",
+        layer="DWD",
+        components=[
+            MetricComponent(key="exposure", table="sitindw.dwd_byteplus_event_hi",
+                            value="count(distinct uid)", filters=["event = 'exposure'"]),
+            MetricComponent(key="entry", table="sitindw.dwd_byteplus_event_hi",
+                            value="count(distinct uid)", filters=["event = 'entry'"]),
+        ],
+        join=JoinSpec(type="left", pre_aggregate=False, keys=["pt"], extra_keys=["uid"]),
+        compute=ComputeSpec(expression="entry / exposure"),
+    )
+
+    reason = multitable.unsupported_grain_reason(card)
+    assert "去重计数" in reason, reason
+
+
+def test_总收入不会被路由成净营收(kb, ds, out):
+    """「总收入」在支付金额的别名里，但模型偶尔会选净营收——而净营收是个**看着正常**的数
+    （扣了退款），用户分不出来。代码按别名契约纠正，并把纠正写进过程里。"""
+
+    class MisrouteLLM(_WindowLLM):
+        """故意把「总收入」解析成 net_revenue（实测真模型会这么干，而且同一句两次结果不同）。"""
+
+        def complete(self, system, user, *, model, max_tokens=2000):
+            if "解析器" in system:
+                return json.dumps(
+                    {"metric": "net_revenue", "entity": None, "time": {"expr": "2026年"},
+                     "dimensions": ["月"], "explain": False},
+                    ensure_ascii=False,
+                )
+            return super().complete(system, user, model=model, max_tokens=max_tokens)
+
+    result = pipeline.run(
+        "查一下2026年每个月的总收入，不分app，按月汇总就行",
+        llm=MisrouteLLM({}), kb=kb, datasource=ds, today=date(2026, 9, 27), output_dir=out,
+    )
+
+    assert result.ok, result.message
+    assert result.card.metric == "payment_amount", "别名契约：总收入 → 支付金额"
+    assert any("别名契约" in s for s in result.steps), "纠正必须写进过程，可审计"
+
+
+def test_带减法标记时不动模型的净类选择(kb, ds, out):
+    """「扣掉退款后的收入」说得很清楚，模型选净营收是对的，代码不该纠正它。"""
+
+    class NetLLM(_WindowLLM):
+        def complete(self, system, user, *, model, max_tokens=2000):
+            if "解析器" in system:
+                return json.dumps(
+                    {"metric": "net_revenue", "entity": None, "time": {"expr": "2026年"},
+                     "dimensions": [], "explain": False},
+                    ensure_ascii=False,
+                )
+            return super().complete(system, user, model=model, max_tokens=max_tokens)
+
+    result = pipeline.run(
+        "2026年扣掉退款后的收入",
+        llm=NetLLM({}), kb=kb, datasource=ds, today=date(2026, 9, 27), output_dir=out,
+    )
+
+    assert result.ok, result.message
+    assert result.card.metric == "net_revenue"
+    assert not any("别名契约" in s for s in result.steps)
+
+
+def test_结果被截断时必须说出来(kb, ds, out, monkeypatch):
+    """行数顶到上限时，用户必须知道"这不是全量"。
+
+    `truncated` 这个字段以前一直没人写：结果被 LIMIT 截断，而回答里的"合计"
+    看起来是全量合计——正是这个系统最怕的"看起来正常但不对"。
+    """
+    from src.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "row_limit", 2)
+    llm = StubLLM(
+        sql=CALL_BY_APP_SQL,
+        intent={
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "昨天"},
+            "dimensions": ["app_name"],
+            "explain": False,
+        },
+    )
+
+    result = pipeline.run(
+        "拆一下昨天各产品的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
+    )
+
+    assert result.ok, result.message
+    assert result.result.truncated is True
+    assert "行数上限" in result.message
+    assert "只取了前 2 行" in result.message
+
+
+# ---------------------------------------------------------------------------
+# 分区检查失败（权限 / 网络）：不能谎报成"没产出"
+# ---------------------------------------------------------------------------
+
+
+def test_查不出分区状态时说的是查不出来而不是没数据(kb, out):
+    """"分区没产出"和"查不出分区状态"要分成两句话。
+
+    前者等一等就有，后者等多久都没有——以前数据源把任何异常都吞成 False，
+    用户看到的是"分区还没有数据，请稍后再试"，然后一直等一个永远不会来的数，
+    真实原因（AK 缺 list-partition 权限、表名写错、网络不通）只在服务端日志里。
+    """
+    from src.partition import PartitionCheckUnavailable
+
+    class _UnavailableDS(FixtureDataSource):
+        def partition_exists(self, table, partition_key, value):
+            raise PartitionCheckUnavailable(
+                f"查不出分区状态（{table} {partition_key}={value}）：AccessDenied"
+            )
+
+    result = pipeline.run(
+        "查一下 sitin 昨天的通话收入",
+        llm=StubLLM(),
+        kb=kb,
+        datasource=_UnavailableDS(),
+        today=TODAY,
+        output_dir=out,
+    )
+
+    assert not result.ok
+    assert "查不出分区状态" in result.message, "要如实说是查不出来"
+    assert "工具执行出错" not in result.message, "这不是工具崩了，是环境问题"
+    assert "未产出" not in result.message, "别把它说成「没数据」，那会让人一直等"

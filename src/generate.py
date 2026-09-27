@@ -16,7 +16,7 @@ import logging
 
 from src.llm import LLMClient, extract_sql
 from src.models import Intent, MetricCard
-from src.partition import render_card_filters, render_reference_sql
+from src.partition import GRAIN_LABELS, render_card_filters, render_reference_sql, time_grain_sql
 from src.retrieve import RetrievalContext
 
 logger = logging.getLogger(__name__)
@@ -48,9 +48,11 @@ def _render_reference(card: MetricCard, partition_clause: str) -> str:
         f"```sql\n{sql}\n```\n"
     )
 
+# 【用户问题】放在**最后**：它前面的卡片信息、字段清单、硬性约束对同一张卡片是固定的，
+# 放前面的话问题一变、后面 1k+ token 的前缀缓存全部失效（实测同卡片换问法命中率掉到 0）。
+# 放末尾则同卡片的所有问题共享同一段前缀。
 PROMPT = """根据下面的信息生成一条 MaxCompute SQL。
 
-【用户问题】{question}
 【指标口径】{definition}
 【指标名称】{metric}
 【目标表】{table}（{layer} 层，分区字段 {partition_key}，格式 yyyyMMdd）
@@ -64,6 +66,9 @@ PROMPT = """根据下面的信息生成一条 MaxCompute SQL。
 {dimension_hint}{entity_hint}{reference_hint}
 【硬性约束】
 1. 必须带分区字面量过滤：{partition_clause}
+   **以这一条为准，照抄它**——问题正文里写的日期可能和它不一样（分区回退了一天、
+   或者问的是一段区间而这一次查的是其中的某一期）。不要拿问题里的日期覆盖它：
+   写错区间会多扫分区（按扫描量计费），而且数字也不对
 2. 只允许 SELECT，禁止 DDL / DML，禁止 SELECT *
 3. 只能使用上面列出的表和字段；WHERE / GROUP BY 里只能出现上面列出的字段，
    不要自己添加任何未声明的过滤条件——多加一个条件就会改变口径
@@ -80,6 +85,8 @@ PROMPT = """根据下面的信息生成一条 MaxCompute SQL。
    `total` / `amount` 之类的名字——下游按这个名字认指标列，换名字会被当成
    多算了一个口径，白跑一轮
 {sql_style_hint}
+
+【用户问题】{question}
 只输出 SQL，用 ```sql 代码块包裹。"""
 
 
@@ -94,8 +101,19 @@ def build_prompt(
 ) -> str:
     card = ctx.card
     dimension_hint = ""
+    wants: list[str] = []
+    for grain in ctx.time_grains:
+        # 时间粒度的表达式由代码算好，模型照抄——它自己发挥的话，很容易在 WHERE 里
+        # 也套一层函数，把分区裁剪弄没（那就是全表扫描）
+        expression, alias = time_grain_sql(grain, card.partition.key)
+        wants.append(
+            f"{GRAIN_LABELS.get(grain, grain)}（SELECT 里写 `{expression} AS {alias}`，"
+            f"并 `GROUP BY {expression}`）"
+        )
     if ctx.dimensions:
-        dimension_hint = f"【分组要求】必须按 {'、'.join(ctx.dimensions)} 分组（GROUP BY）\n"
+        wants.append("、".join(ctx.dimensions))
+    if wants:
+        dimension_hint = f"【分组要求】必须按 {'；'.join(wants)} 分组（GROUP BY）\n"
 
     entity_hint = ""
     if entity_filters:

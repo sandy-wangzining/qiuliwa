@@ -15,6 +15,7 @@
 | 左右表顺序反了 | 未点击的用户被过滤掉，CTR 直接变 100% |
 | 求和类用明细关联 | 一笔支付对上三笔退款，金额翻三倍 |
 | 一边分区没产出 | 比率是「今天的分子比昨天的分母」，或者静默变成 0 |
+| **某天只有一边有数据**（另一边当天没产出，或那天确实是零值） | 那天的度量掉进 NULL 分组：按天看是多一行怪数据，**按时段汇总时那一行直接消失**，比率静默算错 |
 
 这几种都**跑得通、有数、图也画得出来**，界面上没有任何异常信号。所以拼装规则写死在代码里。
 
@@ -35,12 +36,15 @@ compute: {expression: "refund / payment"}
 拼出来：
 
 ```sql
-SELECT t1.pt, t1.refund, t2.payment, t1.refund / t2.payment AS refund_rate
+SELECT coalesce(t1.pt, t2.pt) AS pt, t1.refund, t2.payment,
+       t1.refund / t2.payment AS refund_rate
 FROM (SELECT pt, sum(amount) AS refund  FROM ... WHERE pt = '20260925' GROUP BY pt) t1
 FULL OUTER JOIN
      (SELECT pt, sum(amount) AS payment FROM ... WHERE pt = '20260925' GROUP BY pt) t2
 ON t1.pt = t2.pt
 ```
+
+**关联键为什么要 `coalesce`**：`full` 关联两边都可能缺——某天只有支付、没有退款时，`t2.pt` 是 NULL，而 `t1.pt` 在相反的情况下是 NULL。写死 `t1.pt` 会让缺的那一边整天掉进 NULL 分组，按时段汇总时**那一行直接消失**（实测：某天只有支付时，月度退款率从 0.033 变成 0.1，差 3 倍而界面看不出异常）。`left` / `inner` 不需要——左表恒定有值（左表是第一个分量）。
 
 **`pre_aggregate: false`（明细关联后聚合）——去重计数类走这条。**
 

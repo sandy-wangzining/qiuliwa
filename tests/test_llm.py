@@ -75,3 +75,33 @@ def test_孤立代理字符给一句能看懂的报错():
     with pytest.raises(LLMError, match="非法字符"):
         llm_mod._guard_encoding("正常文本 \udc8b", "prompt")
     assert llm_mod._guard_encoding("正常文本", "prompt") == "正常文本"
+
+
+def test_anthropic_路径把相邻的_user_消息合并(monkeypatch):
+    """模型一次要调多个工具时，会连着来多条 tool 结果；预算收尾还会再追加一条 user 提示。
+
+    转出来就是 `['user','assistant','user','user']` 这种形状，而 Anthropic 不接受连续两条
+    同类消息。以前有个 `merge_tool_results` 想干这件事，但**从没被调用过**，
+    而且它产出的 `tool_batch` 也没有对应的转换分支——所以合并放在转换里做。
+    """
+    from src.llm import _to_anthropic_messages
+
+    class _Call:
+        def __init__(self, cid: str):
+            self.id, self.name, self.arguments = cid, "query_metric", {}
+
+    messages = [
+        {"role": "user", "content": "昨天的支付金额"},
+        {"role": "assistant", "content": "", "tool_calls": [_Call("1"), _Call("2")]},
+        {"role": "tool", "tool_call_id": "1", "name": "query_metric", "content": "结果1"},
+        {"role": "tool", "tool_call_id": "2", "name": "query_metric", "content": "结果2"},
+        {"role": "user", "content": "预算到了，请收尾"},
+    ]
+
+    out = _to_anthropic_messages(messages)
+
+    roles = [m["role"] for m in out]
+    assert roles == ["user", "assistant", "user"], f"不能有连续同类消息：{roles}"
+    # 两条工具结果 + 那条收尾提示，都在同一条 user 消息里
+    assert len(out[-1]["content"]) == 3
+    assert [b.get("type") for b in out[-1]["content"]] == ["tool_result", "tool_result", "text"]

@@ -106,8 +106,16 @@ def load_entities(
     if use_cache and cache_key in _ENTITIES_CACHE:
         return _ENTITIES_CACHE[cache_key]
 
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    entries = [EntityEntry.model_validate(item) for item in raw.get("entries", [])]
+    # 解析失败要包成 KnowledgeBaseError：YAMLError 不是 ValueError，
+    # 以前会一路落到最外层的兜底，用户看到的是"取数过程中出错：…"，
+    # 而真正要改的是那个 yaml 文件——错误信息里得写出文件名
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        entries = [EntityEntry.model_validate(item) for item in raw.get("entries", [])]
+    except yaml.YAMLError as e:
+        raise KnowledgeBaseError(f"业务字典 {path.name} 不是合法 YAML：{e}") from e
+    except ValueError as e:  # pydantic 的 ValidationError 是 ValueError
+        raise KnowledgeBaseError(f"业务字典 {path.name} 里有条目写错了：{e}") from e
     result: tuple[str, list[EntityEntry]] = (str(raw.get("column") or "").strip(), entries)
     if use_cache:
         # 顺手清掉这个文件的旧版本，别让缓存随改文件一直涨
@@ -155,6 +163,8 @@ class KnowledgeBase:
         self.schema = schema if schema is not None else load_schema_cache()
         self._stamp = self._snapshot()
         self.reloads = 0
+        # 连续加载失败次数：一次是手滑，连续三次就是"服务在用旧口径回答"
+        self.reload_failures = 0
 
     # ---- 热更新 ----
 
@@ -197,11 +207,28 @@ class KnowledgeBase:
             cards = load_metric_cards(self._metrics_dir) if self._reload_cards else self.cards
             schema = load_schema_cache() if self._reload_schema else self.schema
         except Exception as e:  # noqa: BLE001 — 半截文件不该让服务不可用
-            logger.warning("知识库文件有变动但加载失败，继续用上一版：%s", e)
+            self.reload_failures += 1
+            if self.reload_failures < 3:
+                # 第一次失败多半是"文件正写了一半"，保留上一版是对的
+                logger.warning(
+                    "知识库文件有变动但加载失败，继续用上一版（第 %d 次）：%s "
+                    "keyword=kb_reload_failed",
+                    self.reload_failures,
+                    e,
+                )
+            else:
+                # 连续失败就不是手滑了：服务在拿旧口径回答，而没人知道
+                logger.error(
+                    "知识库连续 %d 次加载失败，**一直在用旧口径**，请立刻检查 "
+                    "knowledge/ 下的文件：%s keyword=kb_reload_failed",
+                    self.reload_failures,
+                    e,
+                )
             return False
         self.cards, self.schema = cards, schema
         self._stamp = current
         self.reloads += 1
+        self.reload_failures = 0
         logger.info(
             "知识库已热更新 指标=%d 表=%d reloads=%d keyword=kb_reloaded",
             len(self.cards),
@@ -244,6 +271,30 @@ class KnowledgeBase:
                 f"指标「{card.metric}」不支持按 {'、'.join(rejected)} 拆分。可拆维度：{options}"
             )
         return [allowed[d.lower()] for d in dimensions]
+
+    # ---- 别名契约复核：给 LLM 的指标选择做一道确定性兜底 ----
+    #
+    # 为什么需要：别名清单是"契约"（[1] 步把别名喂给模型就是为了让它归一化到指标名），
+    # 但模型偶尔会选错，而且**错的答案是看着正常的**——实测「2026年每个月的总收入」
+    # 两次跑出两个指标：一次 payment_amount（对），一次 net_revenue（净营收，扣了退款）。
+    # 用户分不出后者答错了。
+
+    def matches_any_alias(self, card: MetricCard, text: str) -> bool:
+        """这张卡片的指标名或任一别名，有没有出现在这段话里。"""
+        haystack = (text or "").lower()
+        return any(
+            alias and alias.lower() in haystack for alias in [card.metric, *card.aliases]
+        )
+
+    def match_by_alias_in_text(self, text: str) -> MetricCard | None:
+        """在这段话里找**最长**的别名命中（长别名更具体：「总收入」优先于「收入」）。"""
+        haystack = (text or "").lower()
+        best: tuple[int, MetricCard] | None = None
+        for card in self.cards:
+            for alias in [card.metric, *card.aliases]:
+                if alias and alias.lower() in haystack and (best is None or len(alias) > best[0]):
+                    best = (len(alias), card)
+        return best[1] if best else None
 
     def table(self, name: str) -> TableSchema:
         candidates = [name, name.split(".")[-1]]

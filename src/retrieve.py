@@ -14,11 +14,12 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from src import multitable
 from src.kb import KnowledgeBase
 from src.models import MetricCard
+from src.partition import normalize_time_grain
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,9 @@ class RetrievalContext:
     columns_text: str
     dimensions: list[str]
     extra_tables: list[str]
+    # 时间粒度（day / week / month / quarter / year）。它不是卡片声明的业务维度，
+    # 而是作用在分区列上的粒度——「按月汇总」不需要每张卡片再声明一遍
+    time_grains: list[str] = field(default_factory=list)
 
     @property
     def dimension_hint(self) -> str:
@@ -51,16 +55,40 @@ def locate_metric(metric_name: str, kb: KnowledgeBase) -> MetricCard:
     return card
 
 
-def resolve_dimensions(card: MetricCard, requested: list[str], kb: KnowledgeBase) -> list[str]:
-    """"拆"的维度必须是卡片声明过的字段——模型不能自己发明维度名。
+@dataclass
+class ResolvedDimensions:
+    """用户说的"拆解要求"解析结果：业务维度 + 时间粒度，两类分开处理。
 
-    用户说的是中文（国家、系统），卡片里存的是英文字段名，这里做一次对齐。
+    为什么要分开：业务维度必须卡片声明过（防模型发明字段），而**时间粒度作用在分区列上**，
+    分区列和格式卡片本来就声明了——所以「按月汇总」不该被"卡片没声明月"拦下来，
+    那是最正常的取数需求之一。
     """
-    if not requested:
-        return []
-    normalized = [_normalize_dimension(dim, card) for dim in requested]
-    normalized = [d for d in normalized if d]
-    return kb.match_metric_for_dimensions(card, normalized)
+
+    columns: list[str] = field(default_factory=list)
+    time_grains: list[str] = field(default_factory=list)
+
+
+def resolve_dimensions(
+    card: MetricCard, requested: list[str], kb: KnowledgeBase
+) -> ResolvedDimensions:
+    """"拆"的维度：业务维度必须是卡片声明过的字段（模型不能自己发明），时间粒度由代码认。
+
+    用户说的是中文（国家、系统、按月），卡片里存的是英文字段名，这里做一次对齐。
+    """
+    columns: list[str] = []
+    grains: list[str] = []
+    for raw in requested or []:
+        grain = normalize_time_grain(raw)
+        if grain:
+            if grain not in grains:
+                grains.append(grain)
+            continue
+        column = _normalize_dimension(raw, card)
+        if column:
+            columns.append(column)
+    return ResolvedDimensions(
+        columns=kb.match_metric_for_dimensions(card, columns), time_grains=grains
+    )
 
 
 def _normalize_dimension(dim: str, card: MetricCard) -> str:
@@ -88,7 +116,9 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     return dim
 
 
-def build_multi_context(card: MetricCard, kb: KnowledgeBase) -> RetrievalContext:
+def build_multi_context(
+    card: MetricCard, kb: KnowledgeBase, time_grains: list[str] | None = None
+) -> RetrievalContext:
     """多表指标的上下文。
 
     和单表最大的不同是**产出维度不由用户决定**，而是关联规则决定的：
@@ -108,10 +138,16 @@ def build_multi_context(card: MetricCard, kb: KnowledgeBase) -> RetrievalContext
         columns_text="\n".join(blocks),
         dimensions=dimensions,
         extra_tables=card.tables[1:],
+        time_grains=list(time_grains or []),
     )
 
 
-def build_context(card: MetricCard, dimensions: list[str], kb: KnowledgeBase) -> RetrievalContext:
+def build_context(
+    card: MetricCard,
+    dimensions: list[str],
+    kb: KnowledgeBase,
+    time_grains: list[str] | None = None,
+) -> RetrievalContext:
     """组装注入 prompt 的上下文。
 
     字段清单只列这张表的**全部字段**（含注释），不裁剪——字段中文注释是模型写对 SQL 的主要依据。
@@ -132,4 +168,5 @@ def build_context(card: MetricCard, dimensions: list[str], kb: KnowledgeBase) ->
         columns_text=table.render_columns(),
         dimensions=dimensions,
         extra_tables=[],
+        time_grains=list(time_grains or []),
     )

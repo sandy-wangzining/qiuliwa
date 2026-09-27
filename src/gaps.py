@@ -180,9 +180,10 @@ def get_ledger() -> GapLedger | None:
     with _LEDGER_LOCK:
         if _LEDGER is None:
             try:
-                from src.config import ROOT
+                from src.config import get_settings
 
-                _LEDGER = GapLedger(ROOT / "data" / "gaps.db")
+                # 走配置里的 data_dir：测试/冒烟时指到临时目录，不污染使用者的真实台账
+                _LEDGER = GapLedger(get_settings().data_dir / "gaps.db")
             except Exception as e:  # noqa: BLE001
                 logger.warning("缺口台账初始化失败，本次不记录：%s", e)
                 return None

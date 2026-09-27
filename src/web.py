@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from src import agent, pipeline
-from src.config import OUTPUT_DIR, ROOT, STATIC_DIR, get_settings
+from src.config import OUTPUT_DIR, STATIC_DIR, get_settings
 from src.conversation import Conversation
 from src.datasource import build_datasource
 from src.history import SqliteConversationStore
@@ -106,7 +106,7 @@ app = FastAPI(title="qiuliwa", description="自助取数：自然语言 → SQL 
 _kb = KnowledgeBase()
 _datasource = build_datasource()
 # 历史落 SQLite：重启不丢，且用户能自己拿 SQL 去看
-_conversations = SqliteConversationStore(ROOT / "data" / "history.db")
+_conversations = SqliteConversationStore(get_settings().data_dir / "history.db")
 
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -165,6 +165,12 @@ def _result_payload(result: agent.loop.AgentResult, conversation_id: str = "") -
             "partition": result.result.partition,
             "partition_note": result.partition_note,
         }
+    if result.queries:
+        # 归因时每次真实执行的查询（类型 | 内容 | 影响）。
+        # 数值本身由模型写在正文里，这一块是**凭据**：用户要能看清每条查的是什么、
+        # SQL 有没有被改动过口径。以前这些信息只以纯文本进 SSE，类型在前端被丢掉，
+        # 而「影响」这一列全仓没有来源。
+        payload["queries"] = [record.model_dump() for record in result.queries]
     if result.option:
         payload["option"] = result.option
     if result.html_path:

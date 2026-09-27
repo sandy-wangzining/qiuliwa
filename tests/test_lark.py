@@ -49,6 +49,15 @@ def test_没配凭证时不启动(monkeypatch):
     assert web.start_lark_bot() is None
 
 
+def test_双向问答关着时网页不拉长连接(monkeypatch):
+    """默认就是关的。这条钉住"网页服务启动时不该起后台线程"——
+    排障表让人看 `keyword=lark_bot_started`，日志说起了其实没起是最坏的误导。"""
+    monkeypatch.setattr(lark, "is_configured", lambda: True)
+    monkeypatch.setattr(lark, "bot_enabled", lambda: False)
+
+    assert web.start_lark_bot() is None
+
+
 def test_启用了就放到后台线程里(monkeypatch):
     """长连接是阻塞的，必须和网页服务共处一个进程且不挡启动。"""
     monkeypatch.setattr(lark, "is_configured", lambda: True)

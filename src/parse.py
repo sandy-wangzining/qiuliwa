@@ -23,7 +23,9 @@ SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆�
   "entity": {"type": "app|channel|country|none", "value": "用户提到的实体名，没有就空字符串"},
   "time": {"expr": "时间表达原样抄下来，如 昨天 / 近7天 / 上周 / 2026-09-20"},
   "dimensions": ["要拆解的维度，按用户原话填，如 产品 / 国家 / 操作系统"],
-  "explain": false
+  "explain": false,
+  "attribution": false,
+  "premise": ""
 }
 
 规则：
@@ -32,6 +34,9 @@ SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆�
 2. 用户没说时间时，time.expr 留空字符串——不要自己假设。默认值由代码决定。
 3. dimensions 只在用户明确要求"拆""按…分""分组"时才填，否则给空数组。
    **按用户的原话填，不要翻译成英文，也不要猜库里的字段名**——字段名由代码查卡片映射。
+   **时间粒度也算拆解**：用户说「按月汇总」「按天看」「按年拆」时，把「月」「天」「年」
+   原样填进 dimensions。代码认这些词（日/周/月/季/年）并自己算分组表达式，
+   不需要知识库里的卡片声明过——所以别把它们丢掉，也别自己翻译成 SQL 函数。
 4. 库名、项目名、表名不是实体（如 sitindw），不要填进 entity。
    **entity 是"具体的某一个"有名字的对象**（haven、Facebook、美国），
    而 **"各渠道""所有产品""按国家"这类泛指是拆解维度，填 dimensions 不填 entity**。
@@ -39,6 +44,13 @@ SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆�
 5. explain 填 true 当用户问的是"这个数怎么算的""口径是什么""怎么实现的"。
 6. 用户问的是派生指标（付费率、留存率、转化率），metric 就照填——代码会判断知识库里有没有。
 7. 不确定的字段留空，不要编。
+8. attribution 填 true 当用户问的是**某个指标为什么变**："为什么跌/涨""是什么原因"
+   "怎么回事""是谁导致的""分析一下为什么"。只是要一个数（"9月收入多少"）不填。
+   注意：问"有哪些表""某个字段是什么意思"是**查结构**，不是归因，不填。
+9. premise 填用户话里**假定**的变化方向："down"（跌/降/下滑/减少）、
+   "up"（涨/增/上升/增长）、""（没说方向、或只问"为什么"）。
+   **这是用户的假设、不是事实**——代码会拿真实数据去核对它（说涨而实际在跌，
+   那本身就是要告诉他的一条结论）。所以照实填，不要因为"感觉应该是跌"就改。
 
 只输出 JSON，不要解释文字，不要 markdown 代码块。"""
 
@@ -53,7 +65,9 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
   "entity": {"type": "app|channel|country|none", "value": "..."},
   "time": {"expr": "..."},
   "dimensions": [...],
-  "explain": false
+  "explain": false,
+  "attribution": false,
+  "premise": ""
 }
 
 规则：
@@ -70,14 +84,23 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
 5. metric 必须填【已录入的指标】里的英文指标名，不要填别名。
 6. **dimensions 按用户原话填，只在用户明确要求"拆""按…分""各…"时才填。**
    "换成投放花费"只换了指标，没要求拆解，dimensions 就该是空数组——
-   不要因为换了指标就顺手补上几个看起来合理的维度，那会让用户拿到
-   一个他没要的分组结果。不确定就留空。
+  不要因为换了指标就顺手补上几个看起来合理的维度，那会让用户拿到
+  一个他没要的分组结果。不确定就留空。
+   **时间粒度（按月/按天/按周/按季/按年）也算拆解**，按原话填进 dimensions。
 7. **"各渠道""各产品"这类泛指是 dimensions，不是 entity。**
    entity 是"具体的某一个"（haven、Facebook）；"每个都列出来"是 dimension。
 8. **用户说"总的""整体的""全部的""所有产品加起来"时，必须清掉上一轮的 entity 和 dimensions。**
    这是最容易出错的地方：上一轮问了「haven 的支付金额」，这一句说「那总的呢」，
    如果不把 entity 清成 null，用户拿到的还是 haven 的数，他会以为系统答错了。
-   同理"不分产品""不要拆"也要清 dimensions。"""
+   同理"不分产品""不要拆"也要清 dimensions。
+9. **时间可以是一段区间**：用户写「9月1日到9月15日」「2026-09-01~2026-09-15」
+   「2026年1月到3月」时，time.expr 原样抄下来——不要自己换算成"近N天"之类的说法，
+   代码认区间端点（天/月/年都能当端点）。
+10. **attribution 接着上一轮**：上一轮在归因、这一句只是换了时间或实体
+    （「那8月呢」「只看 haven」），attribution 继续填 true；
+    这一句换了指标或换了话题，填 false。
+11. **premise 只看这一句，不要继承上一轮**：用户这一句没说方向（「那8月呢」）就填空字符串——
+    上一轮的"跌"是上一轮的前提，不是这一句的。"""
 
 
 def parse_followup(
@@ -106,6 +129,13 @@ def parse_followup(
     is_followup = bool(data.get("is_followup", True))
     intent = _to_intent(data, fallback_metric=previous.metric if is_followup else "")
     intent.explain = bool(data.get("explain", previous.explain if is_followup else False))
+    # 归因意图跟着上一轮走（"9月为什么跌" → "那8月呢" 还是要归因）
+    intent.attribution = bool(
+        data.get("attribution", previous.attribution if is_followup else False)
+    )
+    # premise 不继承：上一轮说"跌"是上一轮的前提，这一句「那8月呢」没有方向。
+    # 拿上一轮的方向去核对这一句，会平白报一个"你说跌、实际涨"的假警报。
+    intent.premise = _normalize_premise(data.get("premise"))
     return intent, is_followup
 
 
@@ -141,10 +171,28 @@ def _to_intent(data: dict, fallback_metric: str = "") -> Intent:
         time=time_slot,
         dimensions=data.get("dimensions") or [],
         explain=bool(data.get("explain")),
+        attribution=bool(data.get("attribution")),
+        premise=_normalize_premise(data.get("premise")),
     )
     if not intent.metric:
         intent.missing.append("metric")
     return intent
+
+
+def _normalize_premise(value: object) -> str:
+    """把模型填的"变化方向"归一化到 down / up / ""。
+
+    模型有时不照 schema 填（写「下跌」「上涨」而不是 down/up），这里兜一层——
+    但**不猜**：认不出来就返回空，宁可当成"用户没说方向"，也不要替用户安一个前提。
+    """
+    text = str(value or "").strip().lower()
+    if text in {"down", "up"}:
+        return text
+    if any(word in text for word in ("跌", "降", "下滑", "减少")):
+        return "down"
+    if any(word in text for word in ("涨", "增", "上升", "增长")):
+        return "up"
+    return ""
 
 
 def parse_intent(question: str, llm: LLMClient, model: str, cards) -> Intent:

@@ -7,6 +7,7 @@
 
 | 边界 | 拦在哪 |
 |---|---|
+| 只允许单条语句（防多语句注入） | `src/guard.py` 的分号检查 |
 | 只允许 SELECT，禁止 DDL/DML | `src/guard.py` 的语句类型检查 |
 | **禁止 ADS / AL 层取数**（只走 DWD / DWS） | `src/guard.py` 的表名前缀检查 |
 | 必须有分区字面量过滤 | `src/guard.py`；MC 按扫描量计费，这条直接关系到钱 |
@@ -15,6 +16,9 @@
 | 禁止 `SELECT *`（含 `t.*`、`distinct a.*`） | `src/guard.py` |
 | **禁止查询手机号 / 邮箱** | `src/guard.py` 的敏感字段检查 |
 | **卡片声明的口径过滤不能漏** | `src/guard.py`——`level = 'account'`、`status = 'PAID'` 漏了数字就不对 |
+| **代码算好的时间粒度必须原样出现** | `src/guard.py`——模型自己换个写法（`date_format`）分出来的粒度就不对，而 SQL 照样跑得通 |
+| **多表时每张表都要有自己的分区过滤** | `src/guard.py`——JOIN 的第二张表漏了就是全分区扫描 |
+| **没被引用的 CTE 不算数** | `src/guard.py`——把分区条件和口径过滤写在用不到的 CTE 里骗不过检查 |
 | **多表指标的关联规则不可改** | `src/multitable.py`——左右表顺序、关联键、聚合时机都由代码执行 |
 | 权限只给 Select | RAM 子账号策略（账号层兜底） |
 
