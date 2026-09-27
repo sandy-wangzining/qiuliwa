@@ -388,6 +388,42 @@ def test_预算到点时说明原因并数真实的维度(kb, ds, out, monkeypat
     assert "的拆解没取到（查询数已达上限" in result.message
 
 
+def test_维度结果被截断时要说出来(kb, ds, out):
+    """模型给维度查询写了自己的 LIMIT 时，维度值会静默丢掉几个。
+
+    后果不是"少几行"——是**分项加不到总数**，而模型很可能把差额写成"其余可忽略"，
+    或者把整体变化全归给剩下的那几个。所以必须让它出现在「影响」列和材料里。
+    """
+
+    class Limited(AttrStubLLM):
+        def complete(self, system, user, *, model, max_tokens=2000):
+            if "生成 SQL" not in user and "硬性约束" not in user:
+                return super().complete(system, user, model=model, max_tokens=max_tokens)
+            self.prompts.append(user)
+            clause = re.search(r"必须带分区字面量过滤：(.+)", user).group(1).strip()
+            metric = re.search(r"【指标名称】(\S+)", user).group(1)
+            grouped = re.search(r"必须按 (\S+) 分组", user)
+            measure = f"sum(if(status = 'PAID', 1, 0)) AS {metric}"
+            tail = f"FROM sitindw.dwd_social_call_di WHERE {clause} AND status = 'PAID'"
+            if grouped:
+                dim = grouped.group(1)
+                return (
+                    f"```sql\nSELECT {dim}, {measure} {tail} "
+                    f"GROUP BY {dim} ORDER BY {dim} LIMIT 3\n```"
+                )
+            return f"```sql\nSELECT {measure} {tail}\n```"
+
+    llm = Limited(intent=_intent("2026-09-24到2026-09-25"))
+    result = _run("订单为什么跌", llm, kb, ds, out)
+
+    assert result.ok, result.message
+    dims = [q for q in result.queries if q.kind == "维度拆解"]
+    assert dims and all("LIMIT 3" in q.impact for q in dims)
+    material = next(p for p in llm.prompts if "【按 产品名称（app_name）】" in p)
+    assert "结果被截断了" in material
+    assert "其余可忽略" in material
+
+
 def test_报告生成失败时数不能丢(kb, ds, out):
     """模型写不出报告时退成"只给数据"——已经查到的数不能跟着丢。"""
     llm = AttrStubLLM(intent=_intent("2026-09-24到2026-09-25"), fail_report=True)
