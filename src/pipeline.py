@@ -1,0 +1,60 @@
+"""取数的对外入口 —— 薄兼容层。
+
+真正的实现在 `src/tools/query_metric.py`。搬过去是为了让"取数"成为一个独立的**能力**，
+能被 harness 的 loop 当作工具选择，而不是主干里一段写死的流程。
+
+这里保留一层是因为网页、命令行和 56 个测试都在调 `pipeline.run()`——
+内部怎么重构是内部的事，接口不该跟着变。
+
+**行为与重构前完全一致**，56 个测试是这条约束的验收标准。
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+
+from src.conversation import Conversation
+from src.datasource import DataSource
+from src.harness.base import ToolContext
+from src.kb import KnowledgeBase
+from src.llm import LLMClient
+from src.tools.query_metric import (
+    NAME as TOOL_NAME,
+)
+from src.tools.query_metric import (
+    PipelineResult,
+    QueryMetricTool,
+    resolve_time_safe,
+)
+
+__all__ = ["TOOL_NAME", "PipelineResult", "resolve_time_safe", "run"]
+
+_TOOL = QueryMetricTool()
+
+
+def run(
+    question: str,
+    *,
+    llm: LLMClient | None = None,
+    kb: KnowledgeBase | None = None,
+    datasource: DataSource | None = None,
+    emit=None,
+    approve=None,
+    today: date | None = None,
+    output_dir: Path | None = None,
+    conversation: Conversation | None = None,
+) -> PipelineResult:
+    """跑一轮取数。依赖传 None 表示用默认的——构造时机与重构前一致。"""
+    ctx = ToolContext(
+        kb=kb,
+        datasource=datasource,
+        llm=llm,
+        emit=emit,
+        conversation=conversation,
+        today=today,
+        output_dir=output_dir,
+        approve=approve,
+    )
+    result = _TOOL.run({"question": question}, ctx)
+    return result.raw

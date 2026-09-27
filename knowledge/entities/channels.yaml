@@ -1,0 +1,13 @@
+# 业务字典：用户怎么说 → 库里哪一列等于什么值。
+# 由 src.sync_schema.py --entities 从维表自动生成，**不要手工编辑**。
+# 实体解析只查这里，查不到就报错让用户确认——绝不允许模型推测名称，
+# 猜错的后果是查出别人的数据，比报错危险得多。
+kind: channel
+column: channel
+entries:
+  - key: Facebook
+    value: Facebook
+  - key: Google
+    value: Google
+  - key: TikTok
+    value: TikTok

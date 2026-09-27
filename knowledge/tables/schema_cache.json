@@ -1,0 +1,3190 @@
+{
+  "dim_byteplus_user_profile_df": {
+    "name": "dim_byteplus_user_profile_df",
+    "comment": "BytePlus 用户画像展开",
+    "columns": [
+      {
+        "name": "app_id",
+        "type": "BIGINT",
+        "comment": "BytePlus 应用 ID（21 个应用；当前 pt 内每行都有值）"
+      },
+      {
+        "name": "ssid",
+        "type": "STRING",
+        "comment": "用户统计口径 ID（DataFinder 默认用户标识；实测本表内唯一，= 分组粒度）"
+      },
+      {
+        "name": "user_unique_id",
+        "type": "STRING",
+        "comment": "用户唯一标识（可空 9.75% = 匿名用户；与 ssid 1:1）"
+      },
+      {
+        "name": "device_id",
+        "type": "BIGINT",
+        "comment": "设备 ID（非键：一个用户可能跨设备）"
+      },
+      {
+        "name": "uid",
+        "type": "STRING",
+        "comment": "应用侧账号 ID（profile.uid，20 个应用）；⚠️ 实测 **≠ user_unique_id**（67.6 万行不等），别混用"
+      },
+      {
+        "name": "user_name",
+        "type": "STRING",
+        "comment": "昵称（profile.user_name，20 个应用，PII，勿外发）；**未做哨兵过滤**（自由文本，盲滤会删真昵称）"
+      },
+      {
+        "name": "client_ip",
+        "type": "STRING",
+        "comment": "最近客户端 IP（profile.last_client_ip，PII，勿外发）"
+      },
+      {
+        "name": "first_event_ts",
+        "type": "BIGINT",
+        "comment": "首次事件时间，**秒**（profile.first_event_ts）；2147483647(=2^31-1) 与非法值已置 NULL"
+      },
+      {
+        "name": "first_event_time",
+        "type": "STRING",
+        "comment": "首次事件时间（美东 yyyy-MM-dd HH:mi:ss），由 first_event_ts×1000 换算"
+      },
+      {
+        "name": "last_active_ts",
+        "type": "BIGINT",
+        "comment": "最近活跃时间，**毫秒**（profile.last_active_date）；0 与非法值已置 NULL"
+      },
+      {
+        "name": "last_active_time",
+        "type": "STRING",
+        "comment": "最近活跃时间（美东 yyyy-MM-dd HH:mi:ss）"
+      },
+      {
+        "name": "last_active_date",
+        "type": "STRING",
+        "comment": "最近活跃日期（美东 yyyy-MM-dd），按天分析用"
+      },
+      {
+        "name": "update_ts",
+        "type": "BIGINT",
+        "comment": "画像更新时间，**毫秒**（ODS.update_ts）；每次属性更新都会变"
+      },
+      {
+        "name": "update_time",
+        "type": "STRING",
+        "comment": "画像更新时间（美东 yyyy-MM-dd HH:mi:ss）"
+      },
+      {
+        "name": "os_name",
+        "type": "STRING",
+        "comment": "操作系统，已归一为小写（profile.last_os_name）：ios/android/windows/linux/mac/unknown"
+      },
+      {
+        "name": "os_version",
+        "type": "STRING",
+        "comment": "系统版本（profile.last_os_version）"
+      },
+      {
+        "name": "platform",
+        "type": "STRING",
+        "comment": "平台，已归一为小写（profile.last_platform）：ios/android/wap/app/web/h5（源值 ios/Android 大小写不一）"
+      },
+      {
+        "name": "sdk_lib",
+        "type": "STRING",
+        "comment": "埋点 SDK 宿主（profile.last_sdk_lib）：ios/android 等"
+      },
+      {
+        "name": "sdk_version",
+        "type": "STRING",
+        "comment": "埋点 SDK 版本（profile.last_sdk_version）"
+      },
+      {
+        "name": "device_brand",
+        "type": "STRING",
+        "comment": "设备品牌，已归一为小写（profile.last_device_brand，如 apple）"
+      },
+      {
+        "name": "device_model",
+        "type": "STRING",
+        "comment": "设备机型（profile.last_device_model，如 iphone13,3）"
+      },
+      {
+        "name": "resolution",
+        "type": "STRING",
+        "comment": "屏幕分辨率（profile.last_resolution，形如 1170*2532）"
+      },
+      {
+        "name": "network_type",
+        "type": "STRING",
+        "comment": "网络类型（profile.last_network_type）：wifi/mobile/5g/4g/3g/2g/unknown"
+      },
+      {
+        "name": "network_carrier",
+        "type": "STRING",
+        "comment": "运营商（profile.last_network_carrier；大量为 unknown）"
+      },
+      {
+        "name": "country_id",
+        "type": "STRING",
+        "comment": "国家码 = **GeoNames 数字码**（profile.last_loc_country_id，⚠️ 未翻译原码）：6252001=美国, 2635167=英国… 完整码表未收录；已只保留正整数（滤掉字面量 null 与负数码）"
+      },
+      {
+        "name": "province_id",
+        "type": "STRING",
+        "comment": "省/州 GeoNames 码（profile.last_loc_province_id，未翻译）；已只保留正整数（源含 null/-1/-2/-3）"
+      },
+      {
+        "name": "city_id",
+        "type": "STRING",
+        "comment": "城市 GeoNames 码（profile.last_loc_city_id，未翻译）；已只保留正整数（⚠️ 源里 38.93% 是字面量 null）"
+      },
+      {
+        "name": "region",
+        "type": "STRING",
+        "comment": "国家/地区二字码（profile.last_region）：US/CN/GB/FR…"
+      },
+      {
+        "name": "app_region",
+        "type": "STRING",
+        "comment": "应用侧地区码（profile.last_app_region）"
+      },
+      {
+        "name": "language",
+        "type": "STRING",
+        "comment": "语言原始值（profile.last_language）：en/en-us/es/pt/zh/zh-cn… 共 433 种（含区域变体）"
+      },
+      {
+        "name": "language_main",
+        "type": "STRING",
+        "comment": "主语言（由 language 取 \"-\" 前并小写）：en-us→en；做语言分组建议用它"
+      },
+      {
+        "name": "app_language",
+        "type": "STRING",
+        "comment": "应用内语言（profile.last_app_language）"
+      },
+      {
+        "name": "is_us",
+        "type": "BOOLEAN",
+        "comment": "是否美国（country_id=6252001）；与日活画像口径同一判据。⚠️ **三态**：TRUE=美国 / FALSE=非美国 / NULL=画像缺国家（10.9%）→ 要区分「未知」时用 is_us IS NOT NULL"
+      },
+      {
+        "name": "is_us_en",
+        "type": "BOOLEAN",
+        "comment": "是否「美国+英语」（country_id=6252001 AND language=en）；**对齐日活口径**，注意 en-us 不算。⚠️ 同 is_us，缺国家时为 NULL"
+      },
+      {
+        "name": "timezone",
+        "type": "BIGINT",
+        "comment": "时区偏移小时（profile.last_timezone，如 -5/-4/+8）"
+      },
+      {
+        "name": "tz_name",
+        "type": "STRING",
+        "comment": "IANA 时区名（profile.last_tz_name，如 America/New_York）"
+      },
+      {
+        "name": "app_channel",
+        "type": "STRING",
+        "comment": "安装渠道（profile.last_app_channel）：app store/android/nalo_android/…（含 unknown）"
+      },
+      {
+        "name": "package",
+        "type": "STRING",
+        "comment": "埋点上报的包名（profile.last_package）"
+      },
+      {
+        "name": "app_package",
+        "type": "STRING",
+        "comment": "应用最新包名（profile.last_app_package）"
+      },
+      {
+        "name": "app_version",
+        "type": "STRING",
+        "comment": "应用最新版本（profile.last_app_version）"
+      },
+      {
+        "name": "app_version_minor",
+        "type": "STRING",
+        "comment": "应用次版本号（profile.last_app_version_minor，覆盖率 41.6%/13 个应用）"
+      },
+      {
+        "name": "app_version_profile",
+        "type": "STRING",
+        "comment": "画像里的版本（profile.version，20 个应用；与 last_app_version 可能不同源）"
+      },
+      {
+        "name": "ab_version",
+        "type": "STRING",
+        "comment": "命中的 AB 实验 ID 列表（profile.last_ab_version，**逗号分隔**，非单值，勿当维度直接 group by）"
+      },
+      {
+        "name": "browser",
+        "type": "STRING",
+        "comment": "浏览器（profile.last_browser）⚠️ 实测**恒为 unknown**（1 个取值），暂无分析价值"
+      },
+      {
+        "name": "browser_version",
+        "type": "STRING",
+        "comment": "浏览器版本（profile.last_browser_version）⚠️ 实测**恒为 unknown**"
+      },
+      {
+        "name": "presence_app_name",
+        "type": "STRING",
+        "comment": "产品线名（profile.presence_app_name，如 haven；13 个应用）"
+      },
+      {
+        "name": "is_registered",
+        "type": "BOOLEAN",
+        "comment": "是否已注册（profile.is_registered，20 个应用）"
+      },
+      {
+        "name": "is_invited",
+        "type": "BOOLEAN",
+        "comment": "是否被邀请（profile.is_invited，20 个应用；实测只有 false）"
+      },
+      {
+        "name": "is_vip",
+        "type": "BOOLEAN",
+        "comment": "是否 VIP（profile.is_vip，14 个应用）"
+      },
+      {
+        "name": "is_paid",
+        "type": "BOOLEAN",
+        "comment": "是否付费（profile.is_paid，10 个应用）"
+      },
+      {
+        "name": "is_recharge",
+        "type": "BOOLEAN",
+        "comment": "是否充值过（profile.is_recharge，10 个应用）"
+      },
+      {
+        "name": "is_humans_available",
+        "type": "BOOLEAN",
+        "comment": "是否有真人可聊（profile.is_humans_available，11 个应用）"
+      },
+      {
+        "name": "is_notification_enabled",
+        "type": "BOOLEAN",
+        "comment": "是否开启通知（profile.is_notification_enabled，11 个应用）"
+      },
+      {
+        "name": "enable_notification_permission",
+        "type": "BOOLEAN",
+        "comment": "通知权限是否授予（profile.enable_notification_permission，11 个应用；与上一列语义不同）"
+      },
+      {
+        "name": "is_newui",
+        "type": "BOOLEAN",
+        "comment": "是否新 UI（profile.is_newui，9 个应用）"
+      },
+      {
+        "name": "is_old",
+        "type": "BOOLEAN",
+        "comment": "是否老用户（profile.is_old，9 个应用）"
+      },
+      {
+        "name": "use_rec_bot",
+        "type": "BOOLEAN",
+        "comment": "是否用推荐机器人（profile.useRecBot，9 个应用）"
+      },
+      {
+        "name": "in_rv",
+        "type": "BOOLEAN",
+        "comment": "是否在 RV 实验里（profile.inRV，10 个应用；实测只有 false）"
+      },
+      {
+        "name": "sandbox_payment",
+        "type": "BOOLEAN",
+        "comment": "是否沙箱支付（profile.sandbox_payment，10 个应用；test 流量识别用）"
+      },
+      {
+        "name": "is_fraud",
+        "type": "BOOLEAN",
+        "comment": "是否欺诈（profile.is_fraud，**仅 2 个应用**；源值混有垃圾 \"AIPrison.isFraudKey\" 53,376 行 → 已置 NULL）"
+      },
+      {
+        "name": "organic",
+        "type": "STRING",
+        "comment": "归因来源（profile.organic）：Organic/Non-organic/official（10 个应用）"
+      },
+      {
+        "name": "media_source",
+        "type": "STRING",
+        "comment": "媒体渠道（profile.media_source）：Facebook Ads/tiktokglobal_int/googleadwords_int/restricted…（10 个应用）"
+      },
+      {
+        "name": "campaign",
+        "type": "STRING",
+        "comment": "投放计划名（profile.campaign，14 个应用；自由文本，含中文，非维度）；已滤字面量 <null>"
+      },
+      {
+        "name": "information_completion",
+        "type": "STRING",
+        "comment": "资料完善度（profile.information_completion，形如 \"36%\"，10 个应用；STRING 不是数值）"
+      },
+      {
+        "name": "race",
+        "type": "STRING",
+        "comment": "种族，已归一为小写（profile.race）：white/black/brown/asian/hispanic/unrecognized（9 个应用）"
+      },
+      {
+        "name": "user_gender",
+        "type": "STRING",
+        "comment": "性别 · DataFinder 属性（20 个应用），已归一（profile.user_gender）：male/female/non_binary/others→NULL（源 16 种：大小写不一、空串、数字码 1/2/3、nonbinary/non_binary/NON_BINARY）"
+      },
+      {
+        "name": "gender",
+        "type": "STRING",
+        "comment": "性别 · 应用业务字段，已归一（profile.gender，11 个应用）：male/female/non_binary/others→NULL；⚠️ 与 user_gender 不同源，别混用"
+      },
+      {
+        "name": "user_age",
+        "type": "BIGINT",
+        "comment": "年龄（profile.user_age，20 个应用）：已清洗，仅保留 1~100；实测脏值 ≤0 与 >100 共 42.3 万行已置 NULL"
+      },
+      {
+        "name": "user_device_id",
+        "type": "STRING",
+        "comment": "设备唯一标识（profile.user_device_id，11 个应用；PII，勿外发）"
+      },
+      {
+        "name": "current_token",
+        "type": "BIGINT",
+        "comment": "当前代币/次数余额（profile.current_token，20 个应用；源类型混 str/int，已统一为 BIGINT）"
+      },
+      {
+        "name": "sus_bot",
+        "type": "BIGINT",
+        "comment": "疑似机器人风险分（profile.sus_bot，10 个应用；0 = 无风险）"
+      },
+      {
+        "name": "facescore",
+        "type": "BIGINT",
+        "comment": "颜值分（profile.facescore，9 个应用）"
+      },
+      {
+        "name": "profile",
+        "type": "STRING",
+        "comment": "画像 JSON 原文（未展开的 102 个长尾键都在此；要补字段不必回 ODS 重取）"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "快照日期，格式 yyyyMMdd（与 ODS 同口径，UTC0）"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dim_pub_app_df": {
+    "name": "dim_pub_app_df",
+    "comment": "appid映射维表全量快照",
+    "columns": [
+      {
+        "name": "app_id",
+        "type": "BIGINT",
+        "comment": "app_id"
+      },
+      {
+        "name": "app_name",
+        "type": "STRING",
+        "comment": "app_name"
+      },
+      {
+        "name": "platform",
+        "type": "STRING",
+        "comment": "ios/android"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "快照日期，yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dim_trade_fee_rate_df": {
+    "name": "dim_trade_fee_rate_df",
+    "comment": "商业化抽成费率全量快照",
+    "columns": [
+      {
+        "name": "channel",
+        "type": "STRING",
+        "comment": "支付渠道：apple pay、google pay、waffo、onerway、payer_max、clink 等"
+      },
+      {
+        "name": "rate",
+        "type": "DECIMAL(10,4)",
+        "comment": "抽成费率，如 0.30 = 30%；填 0 表示不抽成；null 表示费率待定"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "快照日期，yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dim_trade_product_price_df": {
+    "name": "dim_trade_product_price_df",
+    "comment": "商品价格全量快照",
+    "columns": [
+      {
+        "name": "product_id",
+        "type": "STRING",
+        "comment": "商品 ID"
+      },
+      {
+        "name": "price_usd",
+        "type": "DECIMAL(10,2)",
+        "comment": "配置价格，美元"
+      },
+      {
+        "name": "product_type",
+        "type": "STRING",
+        "comment": "SUBSCRIPTION 订阅，COIN 金币"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "快照日期，yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dim_ug_promotion_detail_df": {
+    "name": "dim_ug_promotion_detail_df",
+    "comment": "增长投放账号维表",
+    "columns": [
+      {
+        "name": "channel",
+        "type": "STRING",
+        "comment": "投放渠道：Facebook / Google / TikTok"
+      },
+      {
+        "name": "ad_id",
+        "type": "STRING",
+        "comment": "广告ID"
+      },
+      {
+        "name": "ad_name",
+        "type": "STRING",
+        "comment": "广告名称"
+      },
+      {
+        "name": "account_id",
+        "type": "STRING",
+        "comment": "账号ID"
+      },
+      {
+        "name": "account_name",
+        "type": "STRING",
+        "comment": "账号名称"
+      },
+      {
+        "name": "campaign_id",
+        "type": "STRING",
+        "comment": "投放计划ID"
+      },
+      {
+        "name": "campaign_name",
+        "type": "STRING",
+        "comment": "投放计划名称"
+      },
+      {
+        "name": "adset_id",
+        "type": "STRING",
+        "comment": "广告组ID"
+      },
+      {
+        "name": "adset_name",
+        "type": "STRING",
+        "comment": "广告组名称"
+      },
+      {
+        "name": "promoted_app_id",
+        "type": "STRING",
+        "comment": ""
+      },
+      {
+        "name": "app_package",
+        "type": "STRING",
+        "comment": "应用包名"
+      },
+      {
+        "name": "app_store",
+        "type": "STRING",
+        "comment": "应用市场"
+      },
+      {
+        "name": "app_store_url",
+        "type": "STRING",
+        "comment": "应用市场链接"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dim_user_info_df": {
+    "name": "dim_user_info_df",
+    "comment": "用户信息全量快照维表",
+    "columns": [
+      {
+        "name": "user_id",
+        "type": "BIGINT",
+        "comment": "用户 ID"
+      },
+      {
+        "name": "username",
+        "type": "STRING",
+        "comment": "用户名"
+      },
+      {
+        "name": "nickname",
+        "type": "STRING",
+        "comment": "昵称"
+      },
+      {
+        "name": "gender",
+        "type": "STRING",
+        "comment": "性别名称；0、NULL=unknown；1=male，2=female，3=non_binary；未识别码=unknown"
+      },
+      {
+        "name": "age",
+        "type": "BIGINT",
+        "comment": "年龄"
+      },
+      {
+        "name": "birthday",
+        "type": "STRING",
+        "comment": "生日；NULL 或空串=unknown"
+      },
+      {
+        "name": "race",
+        "type": "STRING",
+        "comment": "种族名称；0、NULL=unknown；1=white，2=black，3=hispanic，4=asian，5=non_black，6=brown；未识别码=unknown"
+      },
+      {
+        "name": "app_name",
+        "type": "STRING",
+        "comment": "所属 App 名称；通过 dim_pub_app_df 维表映射；无匹配=unknown"
+      },
+      {
+        "name": "platform",
+        "type": "STRING",
+        "comment": "客户端平台名称；0、NULL=unknown；1=ios，2=android，3=pc；未识别码=unknown"
+      },
+      {
+        "name": "cai_user_type",
+        "type": "STRING",
+        "comment": "用户类型名称；0、NULL=unknown；1=user，2=cai_bot，3=digital_human，4=user_fake；未识别码=unknown"
+      },
+      {
+        "name": "regulation_status",
+        "type": "STRING",
+        "comment": "账号状态名称；NULL=unknown；0=active，1=kgroup，2=banned，3=admin，4=collaborator，5=suspended，6=reported；未识别码=unknown"
+      },
+      {
+        "name": "locale",
+        "type": "STRING",
+        "comment": "语言代码；NULL=unknown；0=en，1=es，2=de，3=id，4=fil，5=it，6=fr，7=pt，8=in；未识别码=unknown"
+      },
+      {
+        "name": "pending",
+        "type": "BOOLEAN",
+        "comment": "资料待完善标识：true=占位用户，false=已完善资料"
+      },
+      {
+        "name": "user_source",
+        "type": "STRING",
+        "comment": "注册或归因来源"
+      },
+      {
+        "name": "apps_flyer_id",
+        "type": "STRING",
+        "comment": "AppsFlyer 用户 ID"
+      },
+      {
+        "name": "ref_code",
+        "type": "STRING",
+        "comment": "推荐码"
+      },
+      {
+        "name": "phone_number",
+        "type": "STRING",
+        "comment": "手机号码"
+      },
+      {
+        "name": "email",
+        "type": "STRING",
+        "comment": "邮箱"
+      },
+      {
+        "name": "ins_id",
+        "type": "STRING",
+        "comment": "Instagram ID"
+      },
+      {
+        "name": "ins_avatar",
+        "type": "STRING",
+        "comment": "Instagram 头像"
+      },
+      {
+        "name": "country",
+        "type": "STRING",
+        "comment": "国家；无地区记录=unknown"
+      },
+      {
+        "name": "region",
+        "type": "STRING",
+        "comment": "地区；无地区记录=unknown"
+      },
+      {
+        "name": "province",
+        "type": "STRING",
+        "comment": "省或州；无地区记录=unknown"
+      },
+      {
+        "name": "city",
+        "type": "STRING",
+        "comment": "城市；无地区记录=unknown"
+      },
+      {
+        "name": "zip_code",
+        "type": "STRING",
+        "comment": "邮政编码"
+      },
+      {
+        "name": "preferred_location",
+        "type": "STRING",
+        "comment": "偏好城市和省州"
+      },
+      {
+        "name": "longitude",
+        "type": "STRING",
+        "comment": "经度"
+      },
+      {
+        "name": "latitude",
+        "type": "STRING",
+        "comment": "纬度"
+      },
+      {
+        "name": "ip",
+        "type": "STRING",
+        "comment": "IP 地址；无地区记录=unknown"
+      },
+      {
+        "name": "face_score",
+        "type": "STRING",
+        "comment": "颜值分；NULL 或源值 0=unknown"
+      },
+      {
+        "name": "sexual_score",
+        "type": "STRING",
+        "comment": "性吸引力分数；NULL 或源值 0=unknown"
+      },
+      {
+        "name": "condition",
+        "type": "STRING",
+        "comment": "状态分；NULL 或源值 0=unknown"
+      },
+      {
+        "name": "sus_bot",
+        "type": "STRING",
+        "comment": "疑似机器人风险分；NULL 或源值 0=unknown"
+      },
+      {
+        "name": "height",
+        "type": "STRING",
+        "comment": "身高；NULL 或 0=unknown"
+      },
+      {
+        "name": "is_face_verified",
+        "type": "BOOLEAN",
+        "comment": "是否通过人脸验证"
+      },
+      {
+        "name": "is_pwa_video_verify",
+        "type": "BOOLEAN",
+        "comment": "是否通过 PWA 视频验证"
+      },
+      {
+        "name": "profession",
+        "type": "STRING",
+        "comment": "职业"
+      },
+      {
+        "name": "education",
+        "type": "STRING",
+        "comment": "教育信息"
+      },
+      {
+        "name": "bio",
+        "type": "STRING",
+        "comment": "个人简介"
+      },
+      {
+        "name": "avatar_id",
+        "type": "STRING",
+        "comment": "头像 ID"
+      },
+      {
+        "name": "profile_image",
+        "type": "STRING",
+        "comment": "主页图片"
+      },
+      {
+        "name": "custom_avatar",
+        "type": "STRING",
+        "comment": "自定义头像"
+      },
+      {
+        "name": "review_custom_avatar",
+        "type": "STRING",
+        "comment": "待审核自定义头像"
+      },
+      {
+        "name": "selfie",
+        "type": "STRING",
+        "comment": "自拍图片"
+      },
+      {
+        "name": "beautified_avatar",
+        "type": "STRING",
+        "comment": "美化头像"
+      },
+      {
+        "name": "avatar_desc",
+        "type": "STRING",
+        "comment": "头像描述"
+      },
+      {
+        "name": "photo_style",
+        "type": "STRING",
+        "comment": "照片风格"
+      },
+      {
+        "name": "photo_describe",
+        "type": "STRING",
+        "comment": "照片描述"
+      },
+      {
+        "name": "emoji_avatar",
+        "type": "STRING",
+        "comment": "Emoji 头像"
+      },
+      {
+        "name": "emoji_avatar_grey",
+        "type": "STRING",
+        "comment": "灰色或休眠状态 Emoji 头像"
+      },
+      {
+        "name": "emoji_avatar_work",
+        "type": "STRING",
+        "comment": "工作状态 Emoji 头像"
+      },
+      {
+        "name": "created_at",
+        "type": "STRING",
+        "comment": "注册时间；格式 yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "updated_at",
+        "type": "STRING",
+        "comment": "用户更新时间；格式 yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "deleted_at",
+        "type": "STRING",
+        "comment": "用户删除时间；NULL 表示未删除，格式 yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "last_visit_time",
+        "type": "STRING",
+        "comment": "最近访问时间；源字段为 timestamp，格式 yyyy-MM-dd HH:mm:ss；无操作记录或源值 NULL 时保留 NULL，美东时间"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "快照日期，格式 yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_appsflyer_event_di": {
+    "name": "dwd_appsflyer_event_di",
+    "comment": "AffsFlyer回传埋点明细数据",
+    "columns": [
+      {
+        "name": "id",
+        "type": "BIGINT",
+        "comment": ""
+      },
+      {
+        "name": "source",
+        "type": "STRING",
+        "comment": "广告渠道"
+      },
+      {
+        "name": "app_id",
+        "type": "STRING",
+        "comment": ""
+      },
+      {
+        "name": "event_name",
+        "type": "STRING",
+        "comment": "事件名称"
+      },
+      {
+        "name": "push_time",
+        "type": "STRING",
+        "comment": "事件推送时间(美东时间)"
+      },
+      {
+        "name": "revenue",
+        "type": "DECIMAL(38,18)",
+        "comment": "付费金额"
+      },
+      {
+        "name": "currency",
+        "type": "STRING",
+        "comment": "货币"
+      },
+      {
+        "name": "campaign",
+        "type": "STRING",
+        "comment": "投放计划名称"
+      },
+      {
+        "name": "media_source",
+        "type": "STRING",
+        "comment": "媒体渠道"
+      },
+      {
+        "name": "ad_id",
+        "type": "STRING",
+        "comment": "广告ID"
+      },
+      {
+        "name": "adset",
+        "type": "STRING",
+        "comment": "广告组名称"
+      },
+      {
+        "name": "country",
+        "type": "STRING",
+        "comment": "国家"
+      },
+      {
+        "name": "device_id",
+        "type": "STRING",
+        "comment": "设备ID"
+      },
+      {
+        "name": "install_time",
+        "type": "STRING",
+        "comment": "安装时间（美东时间）"
+      },
+      {
+        "name": "is_retargeting",
+        "type": "BIGINT",
+        "comment": "是否重定向"
+      },
+      {
+        "name": "payload",
+        "type": "STRING",
+        "comment": "自定义参数(json格式)"
+      },
+      {
+        "name": "user_id",
+        "type": "BIGINT",
+        "comment": "用户ID"
+      },
+      {
+        "name": "adset_id",
+        "type": "STRING",
+        "comment": "广告组ID"
+      },
+      {
+        "name": "event_time",
+        "type": "STRING",
+        "comment": "事件时间（美东时间）"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "事件推送日期(美东时间)"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_byteplus_event_hi": {
+    "name": "dwd_byteplus_event_hi",
+    "comment": "BytePlus 埋点实时明细（公共字段解析）；分区 = 美东事件小时 yyyyMMddHH",
+    "columns": [
+      {
+        "name": "kafka_partition",
+        "type": "BIGINT",
+        "comment": "Kafka 分区号（源 ODS._partition_）"
+      },
+      {
+        "name": "kafka_offset",
+        "type": "BIGINT",
+        "comment": "分区内偏移量（源 ODS._offset_）；(kafka_partition,kafka_offset) 唯一，去重/回溯用"
+      },
+      {
+        "name": "ingest_ms",
+        "type": "BIGINT",
+        "comment": "入库时间戳，毫秒（源 ODS._timestamp_，北京时钟）"
+      },
+      {
+        "name": "trace_id",
+        "type": "STRING",
+        "comment": "链路追踪 ID（header.trace_id）"
+      },
+      {
+        "name": "log_type",
+        "type": "STRING",
+        "comment": "日志类型：mario_event=客户端埋点事件 / server=服务端上报 / launch / terminate"
+      },
+      {
+        "name": "event",
+        "type": "STRING",
+        "comment": "事件名（源 event_name；沿用批量表 ods_byteplus_origin_event_di 的列名）"
+      },
+      {
+        "name": "event_id",
+        "type": "STRING",
+        "comment": "事件 ID（源为 uint64，含 2^64-1 哨兵 → 必须 STRING）"
+      },
+      {
+        "name": "seq_id",
+        "type": "BIGINT",
+        "comment": "客户端事件序号（源 seq_id）"
+      },
+      {
+        "name": "rnd",
+        "type": "STRING",
+        "comment": "事件去重串（源 rnd，实测 ne0011 / pb0000）"
+      },
+      {
+        "name": "session_id",
+        "type": "STRING",
+        "comment": "会话 ID（**可空**；注意 ≠ ssid）"
+      },
+      {
+        "name": "ssid",
+        "type": "STRING",
+        "comment": "用户统计口径 ID"
+      },
+      {
+        "name": "event_time",
+        "type": "TIMESTAMP_NTZ",
+        "comment": "客户端事件发生时间（**美东墙上时间**，DST 自适应；NTZ=不带时区，值即美东显示值）"
+      },
+      {
+        "name": "event_time_ms",
+        "type": "BIGINT",
+        "comment": "客户端事件发生时间，毫秒时间戳（源 local_time_ms）—— pt 由它算出"
+      },
+      {
+        "name": "server_time",
+        "type": "BIGINT",
+        "comment": "服务端接收时间，UTC 秒（源 server_time）"
+      },
+      {
+        "name": "server_time_ts",
+        "type": "TIMESTAMP_NTZ",
+        "comment": "服务端接收时间（**美东墙上时间**）"
+      },
+      {
+        "name": "ingest_lag_ms",
+        "type": "BIGINT",
+        "comment": "入库延迟 = ingest_ms - event_time_ms"
+      },
+      {
+        "name": "app_id",
+        "type": "BIGINT",
+        "comment": "BytePlus 应用 ID（header.app_id，与 metadata/apps 同源）"
+      },
+      {
+        "name": "app_install_id",
+        "type": "STRING",
+        "comment": "安装 ID（header.install_id）"
+      },
+      {
+        "name": "app_package",
+        "type": "STRING",
+        "comment": "包名（header.app_package）"
+      },
+      {
+        "name": "app_name",
+        "type": "STRING",
+        "comment": "应用名（header.app_name）"
+      },
+      {
+        "name": "app_version",
+        "type": "STRING",
+        "comment": "应用版本（header.app_version）"
+      },
+      {
+        "name": "app_version_minor",
+        "type": "STRING",
+        "comment": "应用版本（数字形态，header.app_version_minor；实测可能为空串）"
+      },
+      {
+        "name": "app_channel",
+        "type": "STRING",
+        "comment": "应用渠道（header.app_channel）"
+      },
+      {
+        "name": "app_language",
+        "type": "STRING",
+        "comment": "应用语言（header.app_language）"
+      },
+      {
+        "name": "ab_version",
+        "type": "STRING",
+        "comment": "A/B 实验分组（header.ab_version）—— **逗号分隔的实验 ID 列表**"
+      },
+      {
+        "name": "os_name",
+        "type": "STRING",
+        "comment": "操作系统（header.os_name）—— 含 mac/linux/windows"
+      },
+      {
+        "name": "os_version",
+        "type": "STRING",
+        "comment": "系统版本（header.os_version）"
+      },
+      {
+        "name": "platform",
+        "type": "STRING",
+        "comment": "运行形态（header.platform）：ios/Android/app/web/wap/h5 —— **与 os_name 语义不同**"
+      },
+      {
+        "name": "device_model",
+        "type": "STRING",
+        "comment": "设备型号（header.device_model）"
+      },
+      {
+        "name": "device_brand",
+        "type": "STRING",
+        "comment": "设备品牌（header.device_brand，Android 专有）"
+      },
+      {
+        "name": "device_manufacturer",
+        "type": "STRING",
+        "comment": "设备厂商（header.device_manufacturer，Android 专有）"
+      },
+      {
+        "name": "device_timezone",
+        "type": "BIGINT",
+        "comment": "**设备所在**时区偏移（小时，header.timezone）—— ≠ 本表分区的美东时区"
+      },
+      {
+        "name": "tz_name",
+        "type": "STRING",
+        "comment": "设备时区名（header.tz_name，如 America/Chicago）"
+      },
+      {
+        "name": "tz_offset",
+        "type": "BIGINT",
+        "comment": "设备时区偏移（秒，header.tz_offset）"
+      },
+      {
+        "name": "screen_resolution",
+        "type": "STRING",
+        "comment": "分辨率（header.resolution）"
+      },
+      {
+        "name": "screen_density",
+        "type": "STRING",
+        "comment": "屏幕密度档（header.display_density）"
+      },
+      {
+        "name": "network_type",
+        "type": "STRING",
+        "comment": "网络类型（header.access：wifi/mobile/5g…）"
+      },
+      {
+        "name": "network_carrier",
+        "type": "STRING",
+        "comment": "运营商（header.carrier；实测常为空串）"
+      },
+      {
+        "name": "client_ip",
+        "type": "STRING",
+        "comment": "客户端 IP（header.client_ip）"
+      },
+      {
+        "name": "mcc_mnc",
+        "type": "STRING",
+        "comment": "移动国家码+网络码（header.mcc_mnc）"
+      },
+      {
+        "name": "language",
+        "type": "STRING",
+        "comment": "系统语言（header.language）"
+      },
+      {
+        "name": "region",
+        "type": "STRING",
+        "comment": "地区（header.region）"
+      },
+      {
+        "name": "app_region",
+        "type": "STRING",
+        "comment": "应用地区（header.app_region）"
+      },
+      {
+        "name": "data_center",
+        "type": "STRING",
+        "comment": "数据中心（header.data_center，如 mya/myb）"
+      },
+      {
+        "name": "sdk_version",
+        "type": "STRING",
+        "comment": "SDK 版本（header.sdk_version_v2）"
+      },
+      {
+        "name": "sdk_lib",
+        "type": "STRING",
+        "comment": "SDK 形态（header.sdk_lib）"
+      },
+      {
+        "name": "user_agent",
+        "type": "STRING",
+        "comment": "UA（header.user_agent）"
+      },
+      {
+        "name": "user_unique_id",
+        "type": "STRING",
+        "comment": "登录用户 ID"
+      },
+      {
+        "name": "user_id",
+        "type": "STRING",
+        "comment": "业务用户 ID（user.user_id，雪花 ID）"
+      },
+      {
+        "name": "device_id",
+        "type": "STRING",
+        "comment": "设备 ID（user.device_id）"
+      },
+      {
+        "name": "user_is_login",
+        "type": "BOOLEAN",
+        "comment": "是否登录（user.user_is_login）；⚠️ NULL = 未上报，≠ false"
+      },
+      {
+        "name": "user_is_auth",
+        "type": "BOOLEAN",
+        "comment": "是否认证（user.user_is_auth）"
+      },
+      {
+        "name": "is_upgrade_user",
+        "type": "BOOLEAN",
+        "comment": "是否升级用户（user.is_upgrade_user）"
+      },
+      {
+        "name": "user_type",
+        "type": "BIGINT",
+        "comment": "用户类型（user.user_type）"
+      },
+      {
+        "name": "idfa",
+        "type": "STRING",
+        "comment": "IDFA（user.idfa；实测常见全 0 占位）"
+      },
+      {
+        "name": "web_id",
+        "type": "STRING",
+        "comment": "Web ID（user.web_id）"
+      },
+      {
+        "name": "debug_flag",
+        "type": "BOOLEAN",
+        "comment": "调试态（debug_flag）；⚠️ NULL = 未上报，≠ false"
+      },
+      {
+        "name": "staging_flag",
+        "type": "BOOLEAN",
+        "comment": "预发态（staging_flag）"
+      },
+      {
+        "name": "params",
+        "type": "STRING",
+        "comment": "事件参数 JSON 原文（键随事件而变，且可能以 $ 开头）"
+      },
+      {
+        "name": "header_custom",
+        "type": "STRING",
+        "comment": "header.custom JSON 原文（含 bd_did / register_time / pwa_url 等私有字段）"
+      },
+      {
+        "name": "raw_value",
+        "type": "STRING",
+        "comment": "整条消息体原文（= ODS._value_）"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "美东事件小时 yyyyMMddHH（America/New_York，DST 自适应）"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_currency_flow_di": {
+    "name": "dwd_currency_flow_di",
+    "comment": "货币流水表",
+    "columns": [
+      {
+        "name": "id",
+        "type": "BIGINT",
+        "comment": "流水 ID"
+      },
+      {
+        "name": "from_user_id",
+        "type": "BIGINT",
+        "comment": "支出用户 ID"
+      },
+      {
+        "name": "to_user_id",
+        "type": "BIGINT",
+        "comment": "收入用户 ID"
+      },
+      {
+        "name": "type",
+        "type": "STRING",
+        "comment": "货币变更类型"
+      },
+      {
+        "name": "op_type",
+        "type": "TINYINT",
+        "comment": "操作类型：1=增加，2=减少"
+      },
+      {
+        "name": "coin_value",
+        "type": "BIGINT",
+        "comment": "金币变动数量"
+      },
+      {
+        "name": "left_coin",
+        "type": "BIGINT",
+        "comment": "金币余额"
+      },
+      {
+        "name": "ext",
+        "type": "STRING",
+        "comment": "扩展信息"
+      },
+      {
+        "name": "created_at",
+        "type": "STRING",
+        "comment": "创建时间（源值），格式 yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "源日期，格式 yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_social_call_di": {
+    "name": "dwd_social_call_di",
+    "comment": "DWD 社交域用户通话订单明细表，一条通话订单一行",
+    "columns": [
+      {
+        "name": "id",
+        "type": "BIGINT",
+        "comment": "通话订单 ID，业务主键"
+      },
+      {
+        "name": "male_user_id",
+        "type": "BIGINT",
+        "comment": "男方用户 ID，发起或付费方，同时作为用户归属关联键"
+      },
+      {
+        "name": "female_user_id",
+        "type": "BIGINT",
+        "comment": "女方用户 ID，被叫或收益方"
+      },
+      {
+        "name": "create_user_id",
+        "type": "BIGINT",
+        "comment": "发起方用户 ID，来源 create_user_id；允许为空，不作为 App 归属键"
+      },
+      {
+        "name": "app_name",
+        "type": "STRING",
+        "comment": "男方用户所属产品名称，由 userinfo.app_name 经 dim_pub_app_df 映射；无匹配为 unknown"
+      },
+      {
+        "name": "order_type",
+        "type": "STRING",
+        "comment": "通话类型：VIDEO_CALL 真人视频通话；MOCK_VIDEO 模拟或数字人视频通话"
+      },
+      {
+        "name": "status",
+        "type": "STRING",
+        "comment": "订单状态：PAID 已接通并计费；INIT 已发起未接通；MISS_CALL 未接或漏接"
+      },
+      {
+        "name": "reason_type",
+        "type": "STRING",
+        "comment": "结束或未接原因：NORMAL、NORMAL_MALE_HANG_UP、TIM_CALLBACK_FINISH、MALE_CANCEL_WITHIN_5S、MALE_CANCEL_TIMEOUT_5S、FEMALE_BUSY、FEMALE_NO_RESPONSE、FEMALE_NO_RESPONSE_BACKEND、FEMALE_CALL_REJECT、INIT_FEMALE_CANCEL、INIT_MALE_CANCEL；INIT 未接通时为空"
+      },
+      {
+        "name": "call_duration",
+        "type": "BIGINT",
+        "comment": "总通话时长，单位秒；免费时长不额外叠加；源值为空时输出 0；异常值 -1 保留"
+      },
+      {
+        "name": "free_call_duration",
+        "type": "BIGINT",
+        "comment": "免费额度，单位秒；先抵扣后计费"
+      },
+      {
+        "name": "amount",
+        "type": "DECIMAL(19,4)",
+        "comment": "女方实际收入，单位美元；约等于 price 乘以计费分钟数；免费窗口内为 0"
+      },
+      {
+        "name": "price",
+        "type": "DECIMAL(19,4)",
+        "comment": "每分钟单价，单位美元；计费分钟按总通话时长扣除免费额度后计算"
+      },
+      {
+        "name": "call_order_rank",
+        "type": "BIGINT",
+        "comment": "下单时女方视频质量等级快照，取值 0-5；底表字段可空，业务取不到时通常写 0"
+      },
+      {
+        "name": "created_at",
+        "type": "STRING",
+        "comment": "通话发起时间，源值格式 yyyy-MM-dd HH:mi:ss"
+      },
+      {
+        "name": "updated_at",
+        "type": "STRING",
+        "comment": "通话记录更新时间，源值格式 yyyy-MM-dd HH:mi:ss"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "业务日期，格式 yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_trade_aliyun_bill_di": {
+    "name": "dwd_trade_aliyun_bill_di",
+    "comment": "阿里云实例账单明细",
+    "columns": [
+      {
+        "name": "billing_cycle",
+        "type": "STRING",
+        "comment": "账期，yyyy-MM"
+      },
+      {
+        "name": "billing_time",
+        "type": "STRING",
+        "comment": "账单日期，yyyy-MM-dd"
+      },
+      {
+        "name": "product_code",
+        "type": "STRING",
+        "comment": "产品代码"
+      },
+      {
+        "name": "product_name",
+        "type": "STRING",
+        "comment": "产品名称（已清洗特殊空格）"
+      },
+      {
+        "name": "product_detail",
+        "type": "STRING",
+        "comment": "产品明细"
+      },
+      {
+        "name": "product_type",
+        "type": "STRING",
+        "comment": "产品类型"
+      },
+      {
+        "name": "commodity_code",
+        "type": "STRING",
+        "comment": "商品代码"
+      },
+      {
+        "name": "pip_code",
+        "type": "STRING",
+        "comment": "计费产品代码"
+      },
+      {
+        "name": "subscription_type",
+        "type": "STRING",
+        "comment": "订阅类型：Subscription/PayAsYouGo"
+      },
+      {
+        "name": "item_type",
+        "type": "STRING",
+        "comment": "账单类型：SubscriptionOrder/PayAsYouGoBill/Refund/Adjustment/WipeZero"
+      },
+      {
+        "name": "billing_item",
+        "type": "STRING",
+        "comment": "计费项"
+      },
+      {
+        "name": "billing_type",
+        "type": "STRING",
+        "comment": "计费类型"
+      },
+      {
+        "name": "instance_id",
+        "type": "STRING",
+        "comment": "实例ID"
+      },
+      {
+        "name": "instance_spec",
+        "type": "STRING",
+        "comment": "实例规格"
+      },
+      {
+        "name": "instance_config",
+        "type": "STRING",
+        "comment": "实例配置"
+      },
+      {
+        "name": "instance_nick_name",
+        "type": "STRING",
+        "comment": "实例昵称"
+      },
+      {
+        "name": "region",
+        "type": "STRING",
+        "comment": "地域"
+      },
+      {
+        "name": "zone",
+        "type": "STRING",
+        "comment": "可用区"
+      },
+      {
+        "name": "internet_ip",
+        "type": "STRING",
+        "comment": "公网IP"
+      },
+      {
+        "name": "intranet_ip",
+        "type": "STRING",
+        "comment": "私网IP"
+      },
+      {
+        "name": "resource_group",
+        "type": "STRING",
+        "comment": "资源组"
+      },
+      {
+        "name": "cost_unit",
+        "type": "STRING",
+        "comment": "财务单元（未分配时为 Not Allocated）"
+      },
+      {
+        "name": "tag",
+        "type": "STRING",
+        "comment": "标签"
+      },
+      {
+        "name": "account_id",
+        "type": "STRING",
+        "comment": "账号ID"
+      },
+      {
+        "name": "currency",
+        "type": "STRING",
+        "comment": "币种"
+      },
+      {
+        "name": "list_price",
+        "type": "DECIMAL(19,4)",
+        "comment": "单价"
+      },
+      {
+        "name": "list_price_unit",
+        "type": "STRING",
+        "comment": "单价单位"
+      },
+      {
+        "name": "pretax_gross_amount",
+        "type": "DECIMAL(19,4)",
+        "comment": "官网价"
+      },
+      {
+        "name": "discount_amount",
+        "type": "DECIMAL(19,4)",
+        "comment": "优惠金额"
+      },
+      {
+        "name": "coupon_amount",
+        "type": "DECIMAL(19,4)",
+        "comment": "优惠券抵扣金额"
+      },
+      {
+        "name": "resource_package_amount",
+        "type": "DECIMAL(19,4)",
+        "comment": "资源包抵扣金额"
+      },
+      {
+        "name": "pretax_amount",
+        "type": "DECIMAL(19,4)",
+        "comment": "应付金额"
+      },
+      {
+        "name": "usage",
+        "type": "STRING",
+        "comment": "用量"
+      },
+      {
+        "name": "usage_unit",
+        "type": "STRING",
+        "comment": "用量单位"
+      },
+      {
+        "name": "service_period",
+        "type": "STRING",
+        "comment": "服务周期"
+      },
+      {
+        "name": "service_period_unit",
+        "type": "STRING",
+        "comment": "服务周期单位"
+      },
+      {
+        "name": "source_account",
+        "type": "STRING",
+        "comment": "来源账号（配置里的 name，多账号时区分归属）"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "数据日期，yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_trade_clink_settlement_di": {
+    "name": "dwd_trade_clink_settlement_di",
+    "comment": "Clink 结算明细：逐笔交易（含渠道费、净结算额），按交易日期（美东）分区",
+    "columns": [
+      {
+        "name": "tenant_name",
+        "type": "STRING",
+        "comment": "租户名（源 Tenant name）"
+      },
+      {
+        "name": "merchant_name",
+        "type": "STRING",
+        "comment": "商户名（源 Merchant name）"
+      },
+      {
+        "name": "merchant_id",
+        "type": "STRING",
+        "comment": "商户 ID（源 Merchant ID）"
+      },
+      {
+        "name": "transaction_type",
+        "type": "STRING",
+        "comment": "交易类型：payment 支付、refund 退款、dispute 拒付（渠道原值）"
+      },
+      {
+        "name": "order_id",
+        "type": "STRING",
+        "comment": "Clink 订单号（源 Order ID）"
+      },
+      {
+        "name": "txn_id",
+        "type": "STRING",
+        "comment": "渠道交易号（源 Txn ID，可能为空）"
+      },
+      {
+        "name": "merchant_reference",
+        "type": "STRING",
+        "comment": "商户侧参考号（源 Merchant reference）"
+      },
+      {
+        "name": "pay_method",
+        "type": "STRING",
+        "comment": "支付方式：APPLEPAY、CARD、CASHAPP 等（源 Payment method）"
+      },
+      {
+        "name": "created_time",
+        "type": "STRING",
+        "comment": "交易创建时间（UTC，源 Created time），原样保留"
+      },
+      {
+        "name": "created_time_et",
+        "type": "STRING",
+        "comment": "交易创建时间（美东），由 UTC 换算，yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "settlement_time",
+        "type": "STRING",
+        "comment": "结算时间（源 Settlement time，可能为空）"
+      },
+      {
+        "name": "transaction_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "交易金额（交易币种）"
+      },
+      {
+        "name": "transaction_currency",
+        "type": "STRING",
+        "comment": "交易币种（源 Transaction currency）"
+      },
+      {
+        "name": "payment_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "支付金额（支付币种）"
+      },
+      {
+        "name": "payment_currency",
+        "type": "STRING",
+        "comment": "支付币种（源 Payment currency）"
+      },
+      {
+        "name": "settlement_currency",
+        "type": "STRING",
+        "comment": "结算币种（源 Settlement currency）"
+      },
+      {
+        "name": "exchange_rate",
+        "type": "STRING",
+        "comment": "汇率（源 Exchange rate，原样保留，可能为空）"
+      },
+      {
+        "name": "settlement_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "结算金额（结算币种）"
+      },
+      {
+        "name": "fee_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "渠道费（负数=向商户收取）"
+      },
+      {
+        "name": "deposit_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "保证金/预扣款（负数=扣）"
+      },
+      {
+        "name": "tax_settlement_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "税费结算额（结算币种）"
+      },
+      {
+        "name": "net_settlement_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "净结算额"
+      },
+      {
+        "name": "tax_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "税额"
+      },
+      {
+        "name": "tax_currency",
+        "type": "STRING",
+        "comment": "税币种（源 Tax currency）"
+      },
+      {
+        "name": "tax_exchange_rate",
+        "type": "STRING",
+        "comment": "税汇率（源 Tax exchange rate，原样保留）"
+      },
+      {
+        "name": "payout_batch_number",
+        "type": "STRING",
+        "comment": "打款批次号（源 Payout batch number）"
+      },
+      {
+        "name": "description",
+        "type": "STRING",
+        "comment": "备注（源 Description）"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "交易日期（美东），yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_trade_onerway_settlement_di": {
+    "name": "dwd_trade_onerway_settlement_di",
+    "comment": "Onerway 结算明细：按结算批次展开的逐笔交易，含各项费用与结算净额",
+    "columns": [
+      {
+        "name": "settlement_date",
+        "type": "STRING",
+        "comment": "结算日期（源 Settlement Date），yyyy-MM-dd"
+      },
+      {
+        "name": "settlement_batch_id",
+        "type": "STRING",
+        "comment": "结算批次号（源 Settlement Batch ID）"
+      },
+      {
+        "name": "transaction_id",
+        "type": "STRING",
+        "comment": "交易流水号（源 Transaction ID）"
+      },
+      {
+        "name": "merchant_order_id",
+        "type": "STRING",
+        "comment": "商户订单号（源 Merchant Order ID）"
+      },
+      {
+        "name": "product_type",
+        "type": "STRING",
+        "comment": "产品类型（源 Production Type），如 CARD"
+      },
+      {
+        "name": "card_type",
+        "type": "STRING",
+        "comment": "卡组织：VISA、MASTERCARD 等"
+      },
+      {
+        "name": "app_id",
+        "type": "STRING",
+        "comment": "应用 ID（源 APP ID）"
+      },
+      {
+        "name": "transaction_url",
+        "type": "STRING",
+        "comment": "交易来源站点/应用地址"
+      },
+      {
+        "name": "order_currency",
+        "type": "STRING",
+        "comment": "订单币种"
+      },
+      {
+        "name": "order_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "订单金额，订单币种"
+      },
+      {
+        "name": "transaction_type",
+        "type": "STRING",
+        "comment": "交易类型：SALE 支付、REFUND 退款、CB 拒付、CB_APPEAL 拒付申诉、APP_FEE、MONTHLY_FEE"
+      },
+      {
+        "name": "transaction_status",
+        "type": "STRING",
+        "comment": "交易状态：S 成功、F 失败等，渠道原值"
+      },
+      {
+        "name": "settlement_currency",
+        "type": "STRING",
+        "comment": "结算币种"
+      },
+      {
+        "name": "transaction_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "交易金额，结算币种；退款为负"
+      },
+      {
+        "name": "processing_fee_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "处理费，负数为向商户收取"
+      },
+      {
+        "name": "fee_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "手续费"
+      },
+      {
+        "name": "interchange_fee_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "交换费（IC++ 模式）"
+      },
+      {
+        "name": "scheme_fee_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "卡组织费（IC++ 模式）"
+      },
+      {
+        "name": "markup_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "加价（IC++ 模式）"
+      },
+      {
+        "name": "deposit_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "保证金"
+      },
+      {
+        "name": "settlement_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "单笔结算金额 = 交易金额 + 各项费用"
+      },
+      {
+        "name": "settlement_status",
+        "type": "STRING",
+        "comment": "结算状态：SETTLE/OPS/OP 等"
+      },
+      {
+        "name": "wallet_type_code",
+        "type": "STRING",
+        "comment": "钱包类型码"
+      },
+      {
+        "name": "merchant_order_time",
+        "type": "STRING",
+        "comment": "商户下单时间，yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "platform_type",
+        "type": "STRING",
+        "comment": "平台类型，源里整列为空"
+      },
+      {
+        "name": "platform_fee_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "平台费"
+      },
+      {
+        "name": "fraud_administration_fee_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "欺诈管理费"
+      },
+      {
+        "name": "card_product",
+        "type": "STRING",
+        "comment": "卡产品，渠道原值"
+      },
+      {
+        "name": "card_category",
+        "type": "STRING",
+        "comment": "卡类别，渠道原值：D/C/P 等"
+      },
+      {
+        "name": "decision_management_fee_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "风控决策费"
+      },
+      {
+        "name": "fee_percentage",
+        "type": "STRING",
+        "comment": "手续费率（源原值，带 % 的百分数如 1.000000%；空串转 null）"
+      },
+      {
+        "name": "markup_fixed_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "固定加价金额，源多为空串"
+      },
+      {
+        "name": "markup_fixed_currency",
+        "type": "STRING",
+        "comment": "固定加价币种"
+      },
+      {
+        "name": "markup_percentage",
+        "type": "STRING",
+        "comment": "加价率（源原值，带 % 的百分数如 1.000000%；空串转 null）"
+      },
+      {
+        "name": "transaction_complete_time",
+        "type": "STRING",
+        "comment": "交易完成时间，yyyy-MM-ddTHH:mm:ss"
+      },
+      {
+        "name": "original_transaction_id",
+        "type": "STRING",
+        "comment": "原交易流水号，退款/拒付关联"
+      },
+      {
+        "name": "original_merchant_order_id",
+        "type": "STRING",
+        "comment": "原商户订单号（源 Original transaction merchant order ID）"
+      },
+      {
+        "name": "remark",
+        "type": "STRING",
+        "comment": "备注"
+      },
+      {
+        "name": "other_charges_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "其他费用"
+      },
+      {
+        "name": "transaction_time_gmt8",
+        "type": "STRING",
+        "comment": "交易时间（东八区），源值原样保留；格式 yyyy-MM-ddTHH:mm:ss，少量为 yyyy-MM-ddTHH:mm"
+      },
+      {
+        "name": "transaction_time_et",
+        "type": "STRING",
+        "comment": "交易时间（美东），由东八区换算，yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "交易日期（美东），yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_trade_payment_di": {
+    "name": "dwd_trade_payment_di",
+    "comment": "营收支付交易明细",
+    "columns": [
+      {
+        "name": "record_id",
+        "type": "STRING",
+        "comment": "源记录 ID，用于溯源：iOS/Android 为源表 id，Unified 为交易流水表 id"
+      },
+      {
+        "name": "order_id",
+        "type": "STRING",
+        "comment": "支付订单号：iOS 为 ios_transaction_id，Android 为源表 order_id，Unified 为 provider_tx_id"
+      },
+      {
+        "name": "user_id",
+        "type": "BIGINT",
+        "comment": "支付用户 ID"
+      },
+      {
+        "name": "app_name",
+        "type": "STRING",
+        "comment": "产品名称，由 dim_pub_app_df 按 userinfo.app_name 映射；无匹配为 unknown"
+      },
+      {
+        "name": "platform",
+        "type": "STRING",
+        "comment": "用户所属平台：ios、android，由 dim_pub_app_df 映射；无匹配为 unknown"
+      },
+      {
+        "name": "product_id",
+        "type": "STRING",
+        "comment": "商品 ID"
+      },
+      {
+        "name": "product_type",
+        "type": "STRING",
+        "comment": "商品类型：subscription 订阅，coin 金币；无匹配为 unknown"
+      },
+      {
+        "name": "pay_source",
+        "type": "STRING",
+        "comment": "支付来源：ios、android 为应用内购，unified 为三方网关/信用卡支付"
+      },
+      {
+        "name": "channel",
+        "type": "STRING",
+        "comment": "支付渠道：内购为 apple pay/google pay，unified 为网关名：waffo、onerway、payer_max、clink"
+      },
+      {
+        "name": "pay_method",
+        "type": "STRING",
+        "comment": "支付方式，仅 Unified 有值：APPLE_PAY、GOOGLE_PAY、CREDIT_CARD 等"
+      },
+      {
+        "name": "currency",
+        "type": "STRING",
+        "comment": "交易币种，仅 Unified 有值，如 USD"
+      },
+      {
+        "name": "amount",
+        "type": "DECIMAL(19,4)",
+        "comment": "支付金额，美元；Unified 为真实金额，IAP 取自商品价目表，未命中为 0"
+      },
+      {
+        "name": "is_new_user",
+        "type": "INT",
+        "comment": "是否新用户：1 是，0 否（支付日与 userinfo.created_at 同天）"
+      },
+      {
+        "name": "pay_time",
+        "type": "STRING",
+        "comment": "支付时间，yyyy-MM-dd HH:mi:ss"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "支付日期，yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_trade_refund_di": {
+    "name": "dwd_trade_refund_di",
+    "comment": "退款交易明细",
+    "columns": [
+      {
+        "name": "record_id",
+        "type": "STRING",
+        "comment": "源记录 ID，用于溯源：iOS/Android 为源表 id，Unified 为退款流水表 id"
+      },
+      {
+        "name": "order_id",
+        "type": "STRING",
+        "comment": "退款订单号：iOS 为 ios_transaction_id，Android 为通知 orderId，Unified 为 provider_tx_id"
+      },
+      {
+        "name": "user_id",
+        "type": "BIGINT",
+        "comment": "退款用户 ID，Android 通知源无用户时为空"
+      },
+      {
+        "name": "app_name",
+        "type": "STRING",
+        "comment": "产品名称，由 dim_pub_app_df 映射；无匹配为 unknown"
+      },
+      {
+        "name": "platform",
+        "type": "STRING",
+        "comment": "用户所属平台：ios、android，由 dim_pub_app_df 映射；无匹配为 unknown"
+      },
+      {
+        "name": "product_id",
+        "type": "STRING",
+        "comment": "商品 ID"
+      },
+      {
+        "name": "product_type",
+        "type": "STRING",
+        "comment": "商品类型：subscription 订阅，coin 金币；无匹配为 unknown"
+      },
+      {
+        "name": "pay_source",
+        "type": "STRING",
+        "comment": "支付来源：ios、android 为应用内购，unified 为三方网关/信用卡支付"
+      },
+      {
+        "name": "channel",
+        "type": "STRING",
+        "comment": "退款渠道：内购为 apple pay/google pay，unified 为网关名：waffo、onerway、payer_max、clink"
+      },
+      {
+        "name": "pay_method",
+        "type": "STRING",
+        "comment": "支付方式，仅 Unified 有值：APPLE_PAY、GOOGLE_PAY、CREDIT_CARD 等"
+      },
+      {
+        "name": "currency",
+        "type": "STRING",
+        "comment": "交易币种，仅 Unified 有值，如 USD"
+      },
+      {
+        "name": "amount",
+        "type": "DECIMAL(19,4)",
+        "comment": "退款金额，美元，正数；Unified 为真实金额，IAP 取自商品价目表，未命中为 0"
+      },
+      {
+        "name": "is_new_user",
+        "type": "INT",
+        "comment": "是否新用户：1 是，0 否（退款日与 userinfo.created_at 同天）"
+      },
+      {
+        "name": "refund_time",
+        "type": "STRING",
+        "comment": "退款时间，yyyy-MM-dd HH:mi:ss"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "退款日期，yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_trade_waffo_settlement_di": {
+    "name": "dwd_trade_waffo_settlement_di",
+    "comment": "Waffo 结算明细：按结算批次展开的逐笔交易，含手续费、税费与结算净额",
+    "columns": [
+      {
+        "name": "merchant_id",
+        "type": "STRING",
+        "comment": "商户 ID（源 Merchant Id）"
+      },
+      {
+        "name": "sub_merchant_id",
+        "type": "STRING",
+        "comment": "二级商户 ID（源 Sub Merchant Id）"
+      },
+      {
+        "name": "settlement_batch_id",
+        "type": "STRING",
+        "comment": "结算批次号（源 Settlement Batch Id）"
+      },
+      {
+        "name": "settlement_date",
+        "type": "STRING",
+        "comment": "结算日期（源 Settlement Date），文件生成日，yyyy-MM-dd"
+      },
+      {
+        "name": "order_id",
+        "type": "STRING",
+        "comment": "Waffo 订单号（源 Order Id）：支付 A 开头、拒付 D 开头、拒付预警 CBA- 开头"
+      },
+      {
+        "name": "merchant_order_id",
+        "type": "STRING",
+        "comment": "商户订单号（源 Merchant Order Id）"
+      },
+      {
+        "name": "payment_request_id",
+        "type": "STRING",
+        "comment": "支付请求号（源 Payment Request Id）"
+      },
+      {
+        "name": "original_order_id",
+        "type": "STRING",
+        "comment": "原交易订单号（源 Original Order Id），退款/拒付关联"
+      },
+      {
+        "name": "order_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "订单金额，订单币种"
+      },
+      {
+        "name": "order_currency",
+        "type": "STRING",
+        "comment": "订单币种"
+      },
+      {
+        "name": "order_amount_settle",
+        "type": "DECIMAL(19,10)",
+        "comment": "订单金额，结算币种"
+      },
+      {
+        "name": "transaction_type",
+        "type": "STRING",
+        "comment": "交易类型：PAYMENT 支付、REFUND 退款、CHARGEBACK 拒付、CHARGEBACK_ALERT 拒付预警"
+      },
+      {
+        "name": "event_type",
+        "type": "STRING",
+        "comment": "事件类型（源 Event Type）：正常支付为空，另有 AUTHORIZATION_FAILURE、FIRST_CB_PRE_DEDUCT 等"
+      },
+      {
+        "name": "payment_method_type",
+        "type": "STRING",
+        "comment": "支付方式大类（源 Payment Method Type）"
+      },
+      {
+        "name": "payment_method",
+        "type": "STRING",
+        "comment": "支付方式（源 Payment Method）：DC_VISA、CC_MASTERCARD 等"
+      },
+      {
+        "name": "payment_option",
+        "type": "STRING",
+        "comment": "支付子方式（源 Payment Option），如 CROSSBORDER"
+      },
+      {
+        "name": "payment_request_datetime",
+        "type": "STRING",
+        "comment": "支付请求时间（UTC+8，源值原样保留），yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "payment_request_datetime_et",
+        "type": "STRING",
+        "comment": "支付请求时间（美东），由 UTC+8 换算，yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "payment_date",
+        "type": "STRING",
+        "comment": "支付日期（UTC+8，源值原样保留），yyyy-MM-dd"
+      },
+      {
+        "name": "payment_time",
+        "type": "STRING",
+        "comment": "支付时间（UTC+8，源值原样保留），HH:mm:ss"
+      },
+      {
+        "name": "product_name",
+        "type": "STRING",
+        "comment": "产品名（源 Product Name）：SUBSCRIPTION / ONE_TIME_PAYMENT"
+      },
+      {
+        "name": "forex_currency_pair",
+        "type": "STRING",
+        "comment": "结算汇兑币对（源 Forex Currency Pair），无换汇为空"
+      },
+      {
+        "name": "forex_rate",
+        "type": "DECIMAL(19,10)",
+        "comment": "汇率（源 Forex Rate）"
+      },
+      {
+        "name": "fee_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "通道费，原币（源 Fee Amount）"
+      },
+      {
+        "name": "fee_amount_settle",
+        "type": "DECIMAL(19,10)",
+        "comment": "通道费，结算币（源 Fee Amount (Settlement Currency)）"
+      },
+      {
+        "name": "fee_currency",
+        "type": "STRING",
+        "comment": "通道费币种（源 Fee Currency）"
+      },
+      {
+        "name": "tax_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "税费，原币（源 Tax Amount）"
+      },
+      {
+        "name": "tax_amount_settle",
+        "type": "DECIMAL(19,10)",
+        "comment": "税费，结算币（源 Tax Amount (Settlement Currency)）"
+      },
+      {
+        "name": "tax_currency",
+        "type": "STRING",
+        "comment": "税费币种（源 Tax Currency）"
+      },
+      {
+        "name": "settlement_amount",
+        "type": "DECIMAL(19,10)",
+        "comment": "结算净额，结算币（源 Settlement Amount）"
+      },
+      {
+        "name": "settlement_currency",
+        "type": "STRING",
+        "comment": "结算币种（源 Settlement Currency）"
+      },
+      {
+        "name": "comments",
+        "type": "STRING",
+        "comment": "备注（源 Comments）"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "交易日期（美东），yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_ug_ad_data_di": {
+    "name": "dwd_ug_ad_data_di",
+    "comment": "三渠道广告各层明细",
+    "columns": [
+      {
+        "name": "channel",
+        "type": "STRING",
+        "comment": "投放渠道：Facebook / Google / TikTok"
+      },
+      {
+        "name": "level",
+        "type": "STRING",
+        "comment": "层级。Facebook：account / campaign / adset / ad；TikTok、Google：account / campaign / adgroup / ad"
+      },
+      {
+        "name": "level_id",
+        "type": "STRING",
+        "comment": "本层对象官方 ID，取 $.id"
+      },
+      {
+        "name": "level_name",
+        "type": "STRING",
+        "comment": "本层对象官方名称，取 $.name"
+      },
+      {
+        "name": "currency",
+        "type": "STRING",
+        "comment": "消耗币种，一般为 USD；仅账户层有值。spend 是这个币种，未做汇率换算"
+      },
+      {
+        "name": "status",
+        "type": "STRING",
+        "comment": "本层对象状态原值，按渠道取字段。Facebook 账户为 account_status 整数；计划/广告组/广告为 status。TikTok 账户为 account_status；计划/广告组/广告为 operation_status。Google 账户为 account_status；计划/广告组/广告为 status。含义见 status_name"
+      },
+      {
+        "name": "status_name",
+        "type": "STRING",
+        "comment": "本层对象状态含义，按渠道、层级各自枚举映射"
+      },
+      {
+        "name": "spend",
+        "type": "DOUBLE",
+        "comment": "买量花费，账户币种（一般为 USD，未做汇率换算）；对账和 ROI 用这个。Google 已从 cost_micros/1e6 换算。不要用 budget 当花费"
+      },
+      {
+        "name": "impressions",
+        "type": "BIGINT",
+        "comment": "展示次数（曝光）"
+      },
+      {
+        "name": "clicks",
+        "type": "BIGINT",
+        "comment": "点击次数"
+      },
+      {
+        "name": "ctr",
+        "type": "DOUBLE",
+        "comment": "点击率（%）"
+      },
+      {
+        "name": "cpc",
+        "type": "DOUBLE",
+        "comment": "单次点击成本"
+      },
+      {
+        "name": "cpm",
+        "type": "DOUBLE",
+        "comment": "千次展示成本"
+      },
+      {
+        "name": "installs",
+        "type": "BIGINT",
+        "comment": "安装数，脚本按渠道挑一个：Facebook 优先 mobile_app_install 否则 omni；TikTok 优先 app_install 否则 skan；Google 为 DOWNLOAD 类别转化。insights 为 null 时为 0。不要和 conversions 相加"
+      },
+      {
+        "name": "conversions",
+        "type": "DOUBLE",
+        "comment": "平台主转化次数，不一定是安装。TikTok：insights.conversion；Google：insights.conversions（可能带小数）；Facebook 无对应字段为空。不要和 installs 相加"
+      },
+      {
+        "name": "purchase_cnt",
+        "type": "BIGINT",
+        "comment": "付费次数，不是金额。Facebook：App 付费 fb_mobile_purchase；TikTok：insights.purchase；Google 无单独付费次数为空"
+      },
+      {
+        "name": "purchase_value",
+        "type": "DOUBLE",
+        "comment": "付费金额，不是买量花费。Facebook：App 付费金额；TikTok：total_purchase_value；Google 无单独付费金额为空。ROAS 用付费金额/spend"
+      },
+      {
+        "name": "payload",
+        "type": "STRING",
+        "comment": "原始 JSON。渠道私有字段暂不拆列，需要时从这里取"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "分区日期，yyyyMMdd，北京时间（因为投放账号都是挂在北京时区下）"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dws_ug_level_stat_di": {
+    "name": "dws_ug_level_stat_di",
+    "comment": "投放转化统计",
+    "columns": [
+      {
+        "name": "channel",
+        "type": "STRING",
+        "comment": "广告渠道"
+      },
+      {
+        "name": "level",
+        "type": "STRING",
+        "comment": "层级"
+      },
+      {
+        "name": "level_id",
+        "type": "STRING",
+        "comment": "本层对象官方 ID"
+      },
+      {
+        "name": "level_name",
+        "type": "STRING",
+        "comment": "本层对象官方名称"
+      },
+      {
+        "name": "currency",
+        "type": "STRING",
+        "comment": "消耗币种，一般为 USD"
+      },
+      {
+        "name": "status",
+        "type": "STRING",
+        "comment": "本层对象状态原值"
+      },
+      {
+        "name": "status_name",
+        "type": "STRING",
+        "comment": "本层对象状态含义，按渠道、层级各自枚举映射"
+      },
+      {
+        "name": "spend",
+        "type": "DOUBLE",
+        "comment": "买量花费，账户币种（一般为 USD，未做汇率换算）；对账和 ROI 用这个"
+      },
+      {
+        "name": "impressions",
+        "type": "BIGINT",
+        "comment": "展示次数（曝光）"
+      },
+      {
+        "name": "clicks",
+        "type": "BIGINT",
+        "comment": "点击次数"
+      },
+      {
+        "name": "ctr",
+        "type": "DOUBLE",
+        "comment": "点击率（%）"
+      },
+      {
+        "name": "cpc",
+        "type": "DOUBLE",
+        "comment": "单次点击成本"
+      },
+      {
+        "name": "cpm",
+        "type": "DOUBLE",
+        "comment": "千次展示成本"
+      },
+      {
+        "name": "installs",
+        "type": "BIGINT",
+        "comment": "安装数，脚本按渠道挑一个：Facebook 优先 mobile_app_install 否则 omni；TikTok 优先 app_install 否则 skan；Google 为 DOWNLOAD 类别转化。insights 为 null 时为 0。不要和 conversions 相加"
+      },
+      {
+        "name": "conversions",
+        "type": "DOUBLE",
+        "comment": "平台主转化次数，不一定是安装。TikTok：insights.conversion；Google：insights.conversions（可能带小数）；Facebook 无对应字段为空。不要和 installs 相加"
+      },
+      {
+        "name": "purchase_cnt",
+        "type": "BIGINT",
+        "comment": "付费次数，不是金额。Facebook：App 付费 fb_mobile_purchase；TikTok：insights.purchase；Google 无单独付费次数为空"
+      },
+      {
+        "name": "purchase_value",
+        "type": "DOUBLE",
+        "comment": "付费金额"
+      },
+      {
+        "name": "revenue",
+        "type": "DOUBLE",
+        "comment": "基于af付费归因事件关联统计得到的 付费金额"
+      },
+      {
+        "name": "roas",
+        "type": "DOUBLE",
+        "comment": "ROAS = revenue/spend"
+      },
+      {
+        "name": "new_revenue",
+        "type": "DOUBLE",
+        "comment": "基于af付费归因事件关联统计得到的 新用户付费金额"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "分区日期，yyyyMMdd，北京时间（因为投放账号都是挂在北京时区下）"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dws_user_active_profile_df": {
+    "name": "dws_user_active_profile_df",
+    "comment": "用户活跃标签",
+    "columns": [
+      {
+        "name": "user_id",
+        "type": "BIGINT",
+        "comment": "用户ID"
+      },
+      {
+        "name": "last_visit_time",
+        "type": "STRING",
+        "comment": "末次活跃时间，美东时间 yyyy-MM-dd HH:mi:SS格式"
+      },
+      {
+        "name": "last_visit_date",
+        "type": "STRING",
+        "comment": "末次活跃日期，美东时间 yyyy-MM-dd格式"
+      },
+      {
+        "name": "video_ring_exposure_count",
+        "type": "BIGINT",
+        "comment": "近7日恋爱铃被曝光次数（女端）"
+      },
+      {
+        "name": "video_ring_click_count",
+        "type": "BIGINT",
+        "comment": "近7日恋爱铃被点击次数（女端）"
+      },
+      {
+        "name": "video_ring_ctr",
+        "type": "DOUBLE",
+        "comment": "近7日恋爱铃CTR（女端）（点击次数 / 曝光次数）"
+      },
+      {
+        "name": "video_connect_recieve_cnt",
+        "type": "BIGINT",
+        "comment": "近7日收到视频来电次数（女端）"
+      },
+      {
+        "name": "video_connect_succ_cnt",
+        "type": "BIGINT",
+        "comment": "近7日视频通话（接通）次数（女端）"
+      },
+      {
+        "name": "video_connect_call_duration",
+        "type": "BIGINT",
+        "comment": "近7日视频通话总时长（秒）（女端）"
+      },
+      {
+        "name": "avg_video_connect_call_duration",
+        "type": "DOUBLE",
+        "comment": "近7日平均视频通话总时长（秒）（女端）"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "日期，格式 yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dws_user_profile_df": {
+    "name": "dws_user_profile_df",
+    "comment": "注册用户标签",
+    "columns": [
+      {
+        "name": "user_id",
+        "type": "BIGINT",
+        "comment": "用户ID"
+      },
+      {
+        "name": "username",
+        "type": "STRING",
+        "comment": "用户名"
+      },
+      {
+        "name": "nickname",
+        "type": "STRING",
+        "comment": "昵称"
+      },
+      {
+        "name": "gender",
+        "type": "STRING",
+        "comment": "性别名称；0、NULL=unknown；1=male，2=female，3=non_binary；未识别码=unknown"
+      },
+      {
+        "name": "age",
+        "type": "BIGINT",
+        "comment": "年龄"
+      },
+      {
+        "name": "birthday",
+        "type": "STRING",
+        "comment": "生日；NULL 或空串=unknown"
+      },
+      {
+        "name": "race",
+        "type": "STRING",
+        "comment": "种族名称；0、NULL=unknown；1=white，2=black，3=hispanic，4=asian，5=non_black，6=brown；未识别码=unknown"
+      },
+      {
+        "name": "app_name",
+        "type": "STRING",
+        "comment": "所属 App 名称；通过 dim_pub_app_df 维表映射；无匹配=unknown"
+      },
+      {
+        "name": "platform",
+        "type": "STRING",
+        "comment": "客户端平台名称；0、NULL=unknown；1=ios，2=android，3=pc；未识别码=unknown"
+      },
+      {
+        "name": "cai_user_type",
+        "type": "STRING",
+        "comment": "用户类型名称；0、NULL=unknown；1=user，2=cai_bot，3=digital_human，4=user_fake；未识别码=unknown"
+      },
+      {
+        "name": "regulation_status",
+        "type": "STRING",
+        "comment": "账号状态名称；NULL=unknown；0=active，1=kgroup，2=banned，3=admin，4=collaborator，5=suspended，6=reported；未识别码=unknown"
+      },
+      {
+        "name": "locale",
+        "type": "STRING",
+        "comment": "语言代码；NULL=unknown；0=en，1=es，2=de，3=id，4=fil，5=it，6=fr，7=pt，8=in；未识别码=unknown"
+      },
+      {
+        "name": "pending",
+        "type": "BOOLEAN",
+        "comment": "资料待完善标识：true=占位用户，false=已完善资料"
+      },
+      {
+        "name": "user_source",
+        "type": "STRING",
+        "comment": "注册或归因来源"
+      },
+      {
+        "name": "apps_flyer_id",
+        "type": "STRING",
+        "comment": "AppsFlyer 用户 ID"
+      },
+      {
+        "name": "ref_code",
+        "type": "STRING",
+        "comment": "推荐码"
+      },
+      {
+        "name": "phone_number",
+        "type": "STRING",
+        "comment": "手机号码"
+      },
+      {
+        "name": "email",
+        "type": "STRING",
+        "comment": "邮箱"
+      },
+      {
+        "name": "ins_id",
+        "type": "STRING",
+        "comment": "Instagram ID"
+      },
+      {
+        "name": "ins_avatar",
+        "type": "STRING",
+        "comment": "Instagram 头像"
+      },
+      {
+        "name": "country",
+        "type": "STRING",
+        "comment": "国家；无地区记录=unknown"
+      },
+      {
+        "name": "region",
+        "type": "STRING",
+        "comment": "地区；无地区记录=unknown"
+      },
+      {
+        "name": "province",
+        "type": "STRING",
+        "comment": "省或州；无地区记录=unknown"
+      },
+      {
+        "name": "city",
+        "type": "STRING",
+        "comment": "城市；无地区记录=unknown"
+      },
+      {
+        "name": "zip_code",
+        "type": "STRING",
+        "comment": "邮政编码"
+      },
+      {
+        "name": "preferred_location",
+        "type": "STRING",
+        "comment": "偏好城市和省州"
+      },
+      {
+        "name": "longitude",
+        "type": "DOUBLE",
+        "comment": "经度"
+      },
+      {
+        "name": "latitude",
+        "type": "DOUBLE",
+        "comment": "纬度"
+      },
+      {
+        "name": "ip",
+        "type": "STRING",
+        "comment": "IP 地址；无地区记录=unknown"
+      },
+      {
+        "name": "face_score",
+        "type": "BIGINT",
+        "comment": "颜值分；NULL 或源值 0=unknown"
+      },
+      {
+        "name": "sexual_score",
+        "type": "BIGINT",
+        "comment": "性吸引力分数；NULL 或源值 0=unknown"
+      },
+      {
+        "name": "condition",
+        "type": "BIGINT",
+        "comment": "状态分；NULL 或源值 0=unknown"
+      },
+      {
+        "name": "sus_bot",
+        "type": "BIGINT",
+        "comment": "疑似机器人风险分；NULL 或源值 0=unknown"
+      },
+      {
+        "name": "height",
+        "type": "BIGINT",
+        "comment": "身高；NULL 或 0=unknown"
+      },
+      {
+        "name": "is_face_verified",
+        "type": "BOOLEAN",
+        "comment": "是否通过人脸验证"
+      },
+      {
+        "name": "is_pwa_video_verify",
+        "type": "BOOLEAN",
+        "comment": "是否通过 PWA 视频验证"
+      },
+      {
+        "name": "profession",
+        "type": "STRING",
+        "comment": "职业"
+      },
+      {
+        "name": "education",
+        "type": "STRING",
+        "comment": "教育信息"
+      },
+      {
+        "name": "bio",
+        "type": "STRING",
+        "comment": "个人简介"
+      },
+      {
+        "name": "avatar_id",
+        "type": "STRING",
+        "comment": "头像 ID"
+      },
+      {
+        "name": "profile_image",
+        "type": "STRING",
+        "comment": "主页图片"
+      },
+      {
+        "name": "custom_avatar",
+        "type": "STRING",
+        "comment": "自定义头像"
+      },
+      {
+        "name": "review_custom_avatar",
+        "type": "STRING",
+        "comment": "待审核自定义头像"
+      },
+      {
+        "name": "selfie",
+        "type": "STRING",
+        "comment": "自拍图片"
+      },
+      {
+        "name": "beautified_avatar",
+        "type": "STRING",
+        "comment": "美化头像"
+      },
+      {
+        "name": "avatar_desc",
+        "type": "STRING",
+        "comment": "头像描述"
+      },
+      {
+        "name": "photo_style",
+        "type": "STRING",
+        "comment": "照片风格"
+      },
+      {
+        "name": "photo_describe",
+        "type": "STRING",
+        "comment": "照片描述"
+      },
+      {
+        "name": "emoji_avatar",
+        "type": "STRING",
+        "comment": "Emoji 头像"
+      },
+      {
+        "name": "emoji_avatar_grey",
+        "type": "STRING",
+        "comment": "灰色或休眠状态 Emoji 头像"
+      },
+      {
+        "name": "emoji_avatar_work",
+        "type": "STRING",
+        "comment": "工作状态 Emoji 头像"
+      },
+      {
+        "name": "created_at",
+        "type": "STRING",
+        "comment": "注册时间；格式 yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "updated_at",
+        "type": "STRING",
+        "comment": "用户更新时间；格式 yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "deleted_at",
+        "type": "STRING",
+        "comment": "用户删除时间；NULL 表示未删除，格式 yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "last_visit_time",
+        "type": "STRING",
+        "comment": "最近访问时间；源字段为 timestamp，格式 yyyy-MM-dd HH:mm:ss；无操作记录或源值 NULL 时保留 NULL，美东时间"
+      },
+      {
+        "name": "last_visit_date",
+        "type": "STRING",
+        "comment": "末次活跃日期，美东时间 yyyy-MM-dd格式"
+      },
+      {
+        "name": "video_ring_exposure_count",
+        "type": "BIGINT",
+        "comment": "近7日恋爱铃被曝光次数（女端）"
+      },
+      {
+        "name": "video_ring_click_count",
+        "type": "BIGINT",
+        "comment": "近7日恋爱铃被点击次数（女端）"
+      },
+      {
+        "name": "video_ring_ctr",
+        "type": "DOUBLE",
+        "comment": "近7日恋爱铃CTR（女端）（点击次数 / 曝光次数）"
+      },
+      {
+        "name": "video_connect_recieve_cnt",
+        "type": "BIGINT",
+        "comment": "近7日收到视频来电次数（女端）"
+      },
+      {
+        "name": "video_connect_succ_cnt",
+        "type": "BIGINT",
+        "comment": "近7日视频通话（接通）次数（女端）"
+      },
+      {
+        "name": "video_connect_call_duration",
+        "type": "BIGINT",
+        "comment": "近7日视频通话总时长（秒）（女端）"
+      },
+      {
+        "name": "avg_video_connect_call_duration",
+        "type": "DOUBLE",
+        "comment": "近7日平均视频通话总时长（秒）（女端）"
+      },
+      {
+        "name": "channel",
+        "type": "STRING",
+        "comment": "广告渠道"
+      },
+      {
+        "name": "account_id",
+        "type": "STRING",
+        "comment": "账号ID"
+      },
+      {
+        "name": "account_name",
+        "type": "STRING",
+        "comment": "账号名称"
+      },
+      {
+        "name": "campaign_id",
+        "type": "STRING",
+        "comment": "投放计划ID"
+      },
+      {
+        "name": "campaign_name",
+        "type": "STRING",
+        "comment": "投放计划名称"
+      },
+      {
+        "name": "adset_id",
+        "type": "STRING",
+        "comment": "广告组ID"
+      },
+      {
+        "name": "adset_name",
+        "type": "STRING",
+        "comment": "广告组名称"
+      },
+      {
+        "name": "ad_id",
+        "type": "STRING",
+        "comment": "广告ID"
+      },
+      {
+        "name": "ad_name",
+        "type": "STRING",
+        "comment": "广告名称"
+      },
+      {
+        "name": "promoted_app_id",
+        "type": "STRING",
+        "comment": "推广应用ID"
+      },
+      {
+        "name": "app_package",
+        "type": "STRING",
+        "comment": "应用包名"
+      },
+      {
+        "name": "app_store",
+        "type": "STRING",
+        "comment": "应用市场"
+      },
+      {
+        "name": "app_store_url",
+        "type": "STRING",
+        "comment": "应用市场链接"
+      },
+      {
+        "name": "af_payload",
+        "type": "STRING",
+        "comment": "appflyer事件自定义参数"
+      },
+      {
+        "name": "attr_time",
+        "type": "STRING",
+        "comment": "归因事件时间（美东时区） yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "push_time",
+        "type": "STRING",
+        "comment": "注册事件推送时间（美东时区） yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "日期，格式 yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dws_user_ug_profile_df": {
+    "name": "dws_user_ug_profile_df",
+    "comment": "投放转化注册用户归因信息",
+    "columns": [
+      {
+        "name": "user_id",
+        "type": "BIGINT",
+        "comment": "用户ID"
+      },
+      {
+        "name": "channel",
+        "type": "STRING",
+        "comment": "广告渠道"
+      },
+      {
+        "name": "account_id",
+        "type": "STRING",
+        "comment": "账号ID"
+      },
+      {
+        "name": "account_name",
+        "type": "STRING",
+        "comment": "账号名称"
+      },
+      {
+        "name": "campaign_id",
+        "type": "STRING",
+        "comment": "投放计划ID"
+      },
+      {
+        "name": "campaign_name",
+        "type": "STRING",
+        "comment": "投放计划名称"
+      },
+      {
+        "name": "adset_id",
+        "type": "STRING",
+        "comment": "广告组ID"
+      },
+      {
+        "name": "adset_name",
+        "type": "STRING",
+        "comment": "广告组名称"
+      },
+      {
+        "name": "ad_id",
+        "type": "STRING",
+        "comment": "广告ID"
+      },
+      {
+        "name": "ad_name",
+        "type": "STRING",
+        "comment": "广告名称"
+      },
+      {
+        "name": "promoted_app_id",
+        "type": "STRING",
+        "comment": "推广应用ID"
+      },
+      {
+        "name": "app_package",
+        "type": "STRING",
+        "comment": "应用包名"
+      },
+      {
+        "name": "app_store",
+        "type": "STRING",
+        "comment": "应用市场"
+      },
+      {
+        "name": "app_store_url",
+        "type": "STRING",
+        "comment": "应用市场链接"
+      },
+      {
+        "name": "af_payload",
+        "type": "STRING",
+        "comment": "appflyer事件自定义参数"
+      },
+      {
+        "name": "attr_time",
+        "type": "STRING",
+        "comment": "归因事件时间（美东时区） yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "push_time",
+        "type": "STRING",
+        "comment": "注册事件推送时间（美东时区） yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  }
+}

@@ -1,0 +1,251 @@
+"""知识库查询工具：问结构，不是要数字。
+
+回答"这张表有哪些字段""有哪些指标可以用""这个指标怎么算""数据什么时候产出"这类问题。
+
+三个设计点：
+
+**① 纯本地查表，不产生任何 SQL。** 答案来自 `knowledge/tables/schema_cache.json`
+和 `knowledge/metrics/*.yaml`——零扫描量、零等待、不需要 LLM。这和取数是两条完全不同的路：
+取数要钱要时间，这个不要。
+
+**② 参数是结构化的，不让工具自己解析人话。** 理解人话是 loop 那层 LLM 的活，
+工具只负责"给定表名，把字段列出来"。分工清楚，工具才好测——不需要 LLM 就能跑测试。
+
+**③ 参数取值容错。** 模型可能给 `dwd_social_call_di`，也可能给 `omigo_dw.dwd_social_call_di`
+或只是个后缀。都认，认不到就列出相近的名字让它重试——比直接报错有用。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from src.harness.base import ToolContext, ToolResult
+from src.harness.metrics import ERR_INVALID_CALL, ERR_TOOL_FAILED
+from src.kb import KnowledgeBase
+
+logger = logging.getLogger(__name__)
+
+NAME = "query_knowledge"
+
+KIND_TABLES = "tables"
+KIND_TABLE_FIELDS = "table_fields"
+KIND_METRIC_LIST = "metric_list"
+KIND_METRIC_DETAIL = "metric_detail"
+KIND_CATALOG = "catalog"
+
+VALID_KINDS = (KIND_CATALOG, KIND_TABLES, KIND_TABLE_FIELDS, KIND_METRIC_LIST, KIND_METRIC_DETAIL)
+
+
+def _match_table(kb: KnowledgeBase, target: str):
+    """按 全名 → 裸名 → 后缀 → 包含 逐级放宽。"""
+    needle = (target or "").strip().lower()
+    if not needle:
+        return None
+    for name, schema in kb.schema.items():
+        if name.lower() == needle:
+            return schema
+    for name, schema in kb.schema.items():
+        if schema.bare_name.lower() == needle:
+            return schema
+    for name, schema in kb.schema.items():
+        if schema.bare_name.lower().endswith(needle) or needle.endswith(schema.bare_name.lower()):
+            return schema
+    for name, schema in kb.schema.items():
+        if needle in name.lower():
+            return schema
+    return None
+
+
+def _match_card(kb: KnowledgeBase, target: str):
+    try:
+        return kb.match_metric(target)
+    except Exception:  # noqa: BLE001 — 匹配不到就走"相近提示"分支
+        return None
+
+
+def _suggest_tables(kb: KnowledgeBase, target: str, limit: int = 5) -> str:
+    needle = (target or "").strip().lower()
+    tokens = [t for t in needle.replace("-", "_").split("_") if len(t) >= 3]
+    hits = [n for n in kb.schema if any(t in n.lower() for t in tokens)]
+    if not hits:
+        hits = list(kb.schema)[:limit]
+    return "、".join(n.split(".")[-1] for n in hits[:limit])
+
+
+class QueryKnowledgeTool:
+    """查知识库：表结构、字段含义、指标清单。"""
+
+    name = NAME
+
+    def spec(self) -> dict[str, Any]:
+        return {
+            "name": NAME,
+            "description": (
+                "查询知识库里的**结构信息**，不查数据、不产生任何查询开销。用于回答：\n"
+                "- 有哪些表 / 某张表是干什么的 → kind=tables 或 catalog\n"
+                "- 某张表有哪些字段、字段什么含义 → kind=table_fields，target=表名\n"
+                "- 有哪些指标可以用 → kind=metric_list\n"
+                "- 某个指标的口径、在哪张表、怎么算 → kind=metric_detail，target=指标名\n"
+                "如果用户要的是**具体数值**（如「昨天各渠道花费是多少」），用 query_metric。"
+            ),
+            "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": list(VALID_KINDS),
+                            "description": "要查哪一类信息",
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "表名或指标名。kind=table_fields / metric_detail 时必填",
+                        },
+                    },
+                    "required": ["kind"],
+            },
+        }
+
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        kind = str(args.get("kind") or "").strip()
+        target = str(args.get("target") or "").strip()
+        kb = ctx.kb
+        if kb is None:
+            return ToolResult(ok=False, message="知识库未初始化", error_type=ERR_TOOL_FAILED)
+        # 表结构 / 指标卡片改了要立刻反映在回答里，不能等重启
+        kb.refresh_if_changed()
+        if kind not in VALID_KINDS:
+            return ToolResult(
+                ok=False,
+                message=f"不认识的 kind：{kind!r}，可选 {'/'.join(VALID_KINDS)}",
+                error_type=ERR_INVALID_CALL,
+            )
+
+        handler = {
+            KIND_CATALOG: self._catalog,
+            KIND_TABLES: self._tables,
+            KIND_TABLE_FIELDS: self._table_fields,
+            KIND_METRIC_LIST: self._metric_list,
+            KIND_METRIC_DETAIL: self._metric_detail,
+        }[kind]
+        result = handler(kb, target)
+        # 这个工具产出的就是完整回答（表清单、字段表），直接交付，不让模型复述
+        if result.ok:
+            result.is_final = True
+        return result
+
+    # ---- 各类查询：纯本地读 ----
+
+    def _catalog(self, kb: KnowledgeBase, target: str) -> ToolResult:
+        # 子调用失败时不能把错误文案当"表清单"拼进一个成功的结果里——
+        # 那会让模型（和用户）以为知识库是空的，而真正的原因（缓存没同步）被吞掉了
+        tables = self._tables(kb, "")
+        metrics = self._metric_list(kb, "")
+        if not tables.ok or not metrics.ok:
+            failed = metrics if not metrics.ok else tables
+            return ToolResult(
+                ok=False, message=failed.message, error_type=ERR_TOOL_FAILED, data=failed.data
+            )
+        return ToolResult(
+            ok=True,
+            message=f"{metrics.message}\n\n{tables.message}",
+            data={"metric_count": len(kb.cards), "table_count": len(kb.schema)},
+        )
+
+    def _tables(self, kb: KnowledgeBase, target: str) -> ToolResult:
+        if not kb.schema:
+            return ToolResult(ok=False, message="表结构缓存是空的，先跑 sync_schema 同步", error_type=ERR_TOOL_FAILED)
+        lines = [f"知识库里共 {len(kb.schema)} 张表：", ""]
+        for name, schema in sorted(kb.schema.items()):
+            parts = "、".join(f"{p.name}" for p in schema.partitions) or "无分区"
+            comment = schema.comment or "（无表注释）"
+            lines.append(f"- {schema.bare_name}（{len(schema.columns)} 字段，分区 {parts}）：{comment}")
+        return ToolResult(ok=True, message="\n".join(lines), data={"tables": sorted(kb.schema)})
+
+    def _table_fields(self, kb: KnowledgeBase, target: str) -> ToolResult:
+        if not target:
+            return ToolResult(ok=False, message="要查哪张表？请给表名", error_type=ERR_INVALID_CALL)
+        schema = _match_table(kb, target)
+        if schema is None:
+            return ToolResult(
+                ok=False,
+                message=(
+                    f"知识库里没有表「{target}」。相近的有：{_suggest_tables(kb, target)}。"
+                    f"如果确实需要这张表，先把它同步进知识库"
+                ),
+                error_type=ERR_TOOL_FAILED,
+            )
+        lines = [f"{schema.name}（{len(schema.columns)} 个字段）", schema.comment, ""]
+        parts = "、".join(f"{p.name}（{p.comment or '无注释'}）" for p in schema.partitions)
+        lines.append(f"分区：{parts or '无分区'}")
+        lines.append("")
+        lines.append("| 字段 | 类型 | 注释 |")
+        lines.append("|---|---|---|")
+        for col in schema.columns:
+            lines.append(f"| {col.name} | {col.type} | {col.comment or '⚠️ 缺注释'} |")
+        missing = [c.name for c in schema.columns if not c.comment.strip()]
+        if missing:
+            lines.append("")
+            lines.append(f"注意：{'、'.join(missing)} 这几个字段没有注释，取数时容易用错。")
+        return ToolResult(
+            ok=True,
+            message="\n".join(lines),
+            data={"table": schema.name, "column_count": len(schema.columns)},
+        )
+
+    def _metric_list(self, kb: KnowledgeBase, target: str) -> ToolResult:
+        if not kb.cards:
+            return ToolResult(ok=False, message="知识库里还没有指标卡片", error_type=ERR_TOOL_FAILED)
+        lines = [f"已录入 {len(kb.cards)} 个指标：", ""]
+        for card in kb.cards:
+            lines.append(f"- {card.metric}：{card.definition}（来源 {' + '.join(card.tables)}）")
+        lines.append("")
+        lines.append("问某个指标的详细口径，用 kind=metric_detail。")
+        return ToolResult(
+            ok=True, message="\n".join(lines), data={"metrics": [c.qualified for c in kb.cards]}
+        )
+
+    def _metric_detail(self, kb: KnowledgeBase, target: str) -> ToolResult:
+        if not target:
+            return ToolResult(ok=False, message="要查哪个指标？请给指标名", error_type=ERR_INVALID_CALL)
+        card = _match_card(kb, target)
+        if card is None:
+            known = "、".join(c.metric for c in kb.cards)
+            return ToolResult(
+                ok=False,
+                message=f"知识库里没有指标「{target}」。已录入的有：{known}",
+                error_type=ERR_TOOL_FAILED,
+            )
+        lines = [
+            f"{card.metric}",
+            f"口径：{card.definition}",
+            f"来源表：{' + '.join(card.tables)}（{card.layer} 层）",
+            f"计算方式：{card.compute.expression}",
+        ]
+        if card.is_multi_table:
+            for component in card.components:
+                condition = f"，过滤 {' AND '.join(component.filters)}" if component.filters else ""
+                lines.append(
+                    f"  分量 {component.key} = {component.value}，来自 {component.table}{condition}"
+                )
+            join = card.join
+            links = " + ".join(join.keys + join.extra_keys)
+            lines.append(
+                f"  关联：{'/'.join(card.components[i].key for i in range(len(card.components)))}"
+                f" 按 {links} {'LEFT JOIN' if join.type == 'left' else join.type.upper() + ' JOIN'}"
+                f"，{'先各自聚合再关联' if join.pre_aggregate else '明细关联后再聚合'}"
+            )
+        if card.compute.note:
+            lines.append(f"说明：{card.compute.note.strip()}")
+        if card.entity_columns:
+            cols = "、".join(f"{c.name}（{c.desc}）" for c in card.entity_columns)
+            lines.append(f"可拆维度：{cols}")
+        if card.required_filters:
+            lines.append(f"固定过滤：{'；'.join(card.required_filters)}")
+        if card.refresh:
+            lines.append(f"产出时间：{card.refresh}")
+        if card.caveats:
+            lines.append("")
+            lines.append("注意：")
+            lines.extend(f"- {c}" for c in card.caveats)
+        return ToolResult(ok=True, message="\n".join(lines), data={"metric": card.qualified})

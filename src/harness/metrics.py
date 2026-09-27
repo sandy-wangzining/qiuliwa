@@ -1,0 +1,108 @@
+"""治理指标：终止原因、错误分桶、会话级摘要。
+
+抄 siyu_analyst 的做法（`agent_loop.py` + `constants.py`）——它在生产上验证过，
+排障时这两个东西最有用：
+
+  termination_reason         这一轮为什么结束的（11 个枚举，见下）
+  error_type@tool_name       哪类错发生在哪个工具上
+
+没有这两样，线上出问题时你只知道"没给出结果"，不知道是预算耗尽、模型没按格式
+调工具、还是工具本身报错。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+# ---- 终止原因（10 个，与 siyu 对齐）----
+TR_FINAL_ANSWER = "final_answer"
+TR_STEP_BUDGET_REACHED = "step_budget_reached"
+TR_TOOL_CAP_REACHED = "tool_cap_reached"
+TR_TIME_BUDGET_REACHED = "time_budget_reached"
+TR_TOKEN_BUDGET_REACHED = "token_budget_reached"
+TR_TOOL_PARSE_ERROR = "tool_parse_error"
+TR_CLIENT_CANCELLED = "client_cancelled"
+TR_PROVIDER_NO_STOP_EVENT = "provider_no_stop_event"
+TR_TOOL_EXECUTION_DISABLED = "tool_execution_disabled"
+# 强制要求调工具，模型却自己写了一句话（provider 不认 tool_choice 时会这样）。
+# 这轮的文本里可能有编的数字，所以**不算答案**——单独一个枚举，排障时能一眼和
+# "模型没吐内容"区分开。
+TR_TOOL_NOT_CALLED = "tool_not_called"
+TR_UNKNOWN = "unknown"
+
+ALL_TERMINATION_REASONS = frozenset(
+    {
+        TR_FINAL_ANSWER,
+        TR_STEP_BUDGET_REACHED,
+        TR_TOOL_CAP_REACHED,
+        TR_TIME_BUDGET_REACHED,
+        TR_TOKEN_BUDGET_REACHED,
+        TR_TOOL_PARSE_ERROR,
+        TR_CLIENT_CANCELLED,
+        TR_PROVIDER_NO_STOP_EVENT,
+        TR_TOOL_EXECUTION_DISABLED,
+        TR_TOOL_NOT_CALLED,
+        TR_UNKNOWN,
+    }
+)
+
+# ---- 工具错误类型（进分桶，也就是进治理大盘）----
+ERR_TIMEOUT = "timeout"
+ERR_INVALID_CALL = "invalid_call"  # 模型给的参数不合法
+ERR_TOOL_FAILED = "tool_failed"  # 工具内部失败
+ERR_RATE_LIMITED = "rate_limited"
+ERR_UNKNOWN_TOOL = "unknown_tool"  # 模型编了一个不存在的工具名
+# provider 调用本身失败（网关不通、key 错、5xx）。归到 `...@llm` 这个桶里，
+# 治理大盘上就能把"模型服务出问题"和"工具出问题"分开看。
+ERR_PROVIDER = "provider_error"
+
+
+def record_tool_error(
+    metrics: dict[str, Any], error_type: str, tool_name: str
+) -> None:
+    """按 `error_type@tool_name` 记一笔。
+
+    两个维度都要：只有 error_type 不知道去修哪个工具，只有 tool_name 不知道错在哪。
+    """
+    if not error_type:
+        return
+    counts = metrics.setdefault("tool_error_counts", {})
+    counts[error_type] = int(counts.get(error_type, 0)) + 1
+
+    pairs = metrics.setdefault("tool_error_type_tool_counts", {})
+    key = f"{error_type}@{tool_name or 'unknown'}"
+    pairs[key] = int(pairs.get(key, 0)) + 1
+
+
+def seal(metrics: dict[str, Any], reason: str) -> dict[str, Any]:
+    """收尾：写入终止原因并校验取值合法。
+
+    写一个枚举外的值进去，治理大盘就对不上了——所以这里硬校验，而不是信任调用方。
+    """
+    if reason not in ALL_TERMINATION_REASONS:
+        logger.warning("终止原因 %r 不在枚举内，记为 unknown", reason)
+        reason = TR_UNKNOWN
+    metrics["termination_reason"] = reason
+    return metrics
+
+
+def log_summary(metrics: dict[str, Any], *, question: str = "", elapsed_ms: int = 0) -> None:
+    """会话级治理摘要。排障时一眼看到这一轮的完整画像。
+
+    这里的 token 数是**供应商侧没给、我们也拿不到**的东西（要真数就得接 tokenizer），
+    所以不再打 `prompt_tokens=0 completion_tokens=0`——排障时看到 0 会以为"这一轮没消耗"，
+    比不打印更误导。轮次、工具次数、耗时这几项是真实值。
+    """
+    logger.info(
+        "agent 治理摘要 reason=%s rounds=%s tool_calls=%s tool_errors=%s "
+        "elapsed_ms=%d question_len=%d keyword=agent_governance_summary",
+        metrics.get("termination_reason") or TR_UNKNOWN,
+        metrics.get("rounds", 0),
+        metrics.get("tool_calls_total", 0),
+        metrics.get("tool_error_counts") or {},
+        elapsed_ms,
+        len(question),
+    )

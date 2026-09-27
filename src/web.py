@@ -1,0 +1,357 @@
+"""网页入口：FastAPI + SSE。
+
+SSE 事件用到底，是为了让用户**看到系统在做什么**：解析中 → 命中哪张卡片 → 分区是多少 →
+生成第几版 SQL → 护栏拦了什么 → 出图。这把黑盒变成了透明盒，也是用户建立信任的方式。
+
+取数在主线程外跑（LLM 调用是阻塞的），事件通过队列回灌给 SSE 生成器。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import threading
+import time
+from contextlib import asynccontextmanager
+from queue import Empty, Queue
+
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from src import agent, pipeline
+from src.config import OUTPUT_DIR, ROOT, STATIC_DIR, get_settings
+from src.conversation import Conversation
+from src.datasource import build_datasource
+from src.history import SqliteConversationStore
+from src.kb import KnowledgeBase
+
+logger = logging.getLogger(__name__)
+
+
+def start_lark_bot() -> threading.Thread | None:
+    """把飞书双向机器人放到后台线程里起。
+
+    为什么是后台线程：长连接是阻塞的（`client.start()` 不返回），而它必须和网页
+    服务共处一个进程——分两个进程部署就多一套配置和一套依赖。
+
+    起不来不算错：没配凭证、没装 lark-oapi、连不上，都只影响飞书通道本身，
+    HTTP 照常服务。这也是以前这里最大的问题——**没人调用它**，于是"双向通道
+    已经好了"只存在于文档里。
+    """
+    from src import lark
+
+    if not lark.is_configured():
+        logger.info("未配置飞书应用凭证，跳过双向机器人 keyword=lark_bot_skipped")
+        return None
+    if not lark.bot_enabled():
+        # 判据要在这里问一遍，不能只让线程里的 start() 自己退出：那样这句话会先打出去
+        # （"已交给后台线程"），而线程立刻就结束了——排障表恰恰让人看这个关键字，
+        # 日志说启动了、其实没有，是最坏的一种误导。
+        logger.info(
+            "飞书双向问答已关闭（QIULIWA_LARK_BOT_ENABLED=false），不拉长连接。"
+            "要恢复：设成 true 再重启 keyword=lark_bot_disabled"
+        )
+        return None
+    acquired = threading.Event()
+    thread = threading.Thread(
+        target=lark.start, kwargs={"acquired": acquired}, name="lark-bot", daemon=True
+    )
+    thread.start()
+    # 等它真的抢到单实例锁再报"已启动"。锁被占（发新版时先起新进程、再停老进程，
+    # 这个场景很常见）时线程会立刻退出——那时候还打 lark_bot_started 就是在说谎，
+    # 而排障表恰恰让人看这个关键字：查的人会去查凭证和 lark-oapi，方向全错。
+    if not acquired.wait(2.0):
+        logger.info(
+            "飞书双向机器人没起来（多半是本机已有一个在跑，看上一行的 error）"
+            " keyword=lark_bot_locked"
+        )
+        return thread
+    logger.info("飞书双向机器人已交给后台线程 keyword=lark_bot_started")
+    return thread
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """启动时把**能点开**的地址写进日志。
+
+    uvicorn 自己那行 "Uvicorn running on http://0.0.0.0:18050" 里的 0.0.0.0
+    是监听地址，不是访问地址——照它去浏览器会打不开（真踩过）。
+    """
+    settings = get_settings()
+    # 端口以实际监听为准：run.py --port 会覆盖配置，而 get_settings 是带缓存的，
+    # 这里读它拿到的还是 .env 里的默认值，日志就会指错端口
+    port = int(os.environ.get("QIULIWA_ACTUAL_PORT") or settings.port)
+    url = f"http://127.0.0.1:{port}/"
+    # 只记日志、不再 print——run.py 已经打过一行更好看的地址了，
+    # 这里再来一次会变成两条一模一样的"浏览器打开"。这行留着是因为
+    # 直接 `uvicorn src.web:app` 起服务时它才是唯一的地址来源。
+    logger.info(
+        "qiuliwa 已启动 url=%s 数据源=%s 指标=%d 表=%d keyword=service_started",
+        url,
+        settings.datasource,
+        len(_kb.cards),
+        len(_kb.schema),
+    )
+    # 飞书双向问答：配了凭证就跟着服务一起起（后台线程，阻塞的是它自己）
+    start_lark_bot()
+    yield
+
+
+app = FastAPI(title="qiuliwa", description="自助取数：自然语言 → SQL → 图表", lifespan=lifespan)
+
+_kb = KnowledgeBase()
+_datasource = build_datasource()
+# 历史落 SQLite：重启不丢，且用户能自己拿 SQL 去看
+_conversations = SqliteConversationStore(ROOT / "data" / "history.db")
+
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.mount("/output", StaticFiles(directory=str(OUTPUT_DIR)), name="output")
+
+
+class AskRequest(BaseModel):
+    # 长度上限：问题会进 LLM 上下文、进会话库、进侧边栏标题、进飞书通知卡片。
+    # 不设上限时，200 万字符的问题会被原样受理（实测），一次就能把通知卡片撑爆。
+    question: str = Field(min_length=1, max_length=2000)
+    # 带上它就能接着上一轮问（"近7天呢"）；不带就是新会话
+    conversation_id: str | None = None
+
+
+def _result_payload(result: agent.loop.AgentResult, conversation_id: str = "") -> dict:
+    """agent 的结果。取数那条路会在 raw 里带上 PipelineResult，图表和口径都从它取。
+
+    `conversation_id` 由调用方传进来：查知识库那条路（raw 不是 PipelineResult）没有
+    取数结果可依，以前这里给的是空串，于是前端**串不起会话**——用户接着问"近7天呢"
+    会开一个新会话，历史里留一堆孤儿。多轮追问是这工具的卖点，这条路径每次都会踩。
+    """
+    metric = result.raw if isinstance(result.raw, pipeline.PipelineResult) else None
+    payload: dict = {
+        "type": "result",
+        "ok": result.ok,
+        "message": result.message,
+        "sql": metric.sql if metric else "",
+        "conversation_id": (metric.conversation_id if metric else "") or conversation_id,
+        "is_followup": metric.is_followup if metric else False,
+        "tools_used": result.tool_calls,
+        # 每一步的中间产物。前端拿它渲染「工具调用集合」那个可折叠区块——
+        # 用户能看到系统在做什么，这是把黑盒变透明盒的地方
+        "steps": result.steps,
+    }
+    if metric is None:
+        # 查知识库这类回答：只有文本，没有图表和数据集
+        return payload
+    result = metric
+    if result.card:
+        payload["metric"] = {
+            "name": result.card.qualified,
+            "definition": result.card.definition,
+            "table": result.card.source_table,
+            "upstream": result.card.upstream,
+            "refresh": result.card.refresh,
+            "owner": result.card.owner,
+            "caveats": result.card.caveats,
+        }
+    if result.result:
+        payload["data"] = {
+            "columns": result.result.columns,
+            "rows": result.result.rows[:500],
+            "row_count": result.result.row_count,
+            "table": result.result.table,
+            "partition": result.result.partition,
+            "partition_note": result.partition_note,
+        }
+    if result.option:
+        payload["option"] = result.option
+    if result.html_path:
+        payload["html_url"] = f"/output/{result.html_path.name}"
+    return payload
+
+
+@app.get("/api/health")
+async def health() -> dict:
+    """存活探针。
+
+    **只回 ok**：以前连指标名清单和表数量一起回，而这个接口不需要认证——
+    局域网上任何人都能拿到"这家公司在算哪些经营指标"。诊断信息走日志。
+    """
+    return {"ok": True}
+
+
+@app.post("/api/ask")
+async def ask(req: AskRequest, request: Request) -> StreamingResponse:
+    loop = asyncio.get_running_loop()
+    queue: Queue = Queue()
+    # 客户端断开时置位：后台线程不再继续花钱（LLM 调用 + MaxCompute 扫描量）
+    cancel = threading.Event()
+    # 会话 id 先在主线程定下来：锁是按会话 id 拿的，而"没带 id"时要先造一个，
+    # 否则两个并发的"新会话"请求谁也锁不住谁
+    conversation_id = req.conversation_id or Conversation().id
+
+    def emit(step: str, message: str) -> None:
+        loop.call_soon_threadsafe(
+            queue.put_nowait, {"type": "step", "step": step, "message": message}
+        )
+
+    def work() -> None:
+        try:
+            # 同一个会话串行：并发请求各自读一份、各自写回，后写的会盖掉先写的
+            with _conversations.lock_for(conversation_id):
+                conversation = _conversations.get_or_create(conversation_id)
+                result = agent.ask(
+                    req.question,
+                    kb=_kb,
+                    datasource=_datasource,
+                    emit=emit,
+                    conversation=conversation,
+                    cancel=cancel,
+                )
+                # 存历史。失败的轮次也存——用户回来能看到"上次为什么没成"
+                try:
+                    _conversations.save(conversation)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("会话落库失败（不影响本次结果）：%s", e)
+            loop.call_soon_threadsafe(
+                queue.put_nowait, _result_payload(result, conversation_id=conversation_id)
+            )
+        except Exception as e:  # 兜底：任何未捕获异常都要如实告诉用户，不能静默
+            logger.exception("取数失败")
+            loop.call_soon_threadsafe(
+                queue.put_nowait, {"type": "result", "ok": False, "message": f"系统出错：{e}"}
+            )
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    asyncio.get_running_loop().run_in_executor(None, work)
+
+    async def events():
+        last_beat = time.monotonic()
+        try:
+            while True:
+                # 用户关了标签页就停下——不然一次已经没人看的查询还会把
+                # LLM 调用和扫描量跑完
+                if await request.is_disconnected():
+                    cancel.set()
+                    break
+                try:
+                    item = queue.get_nowait()
+                except Empty:
+                    # 心跳：一次取数几十秒到几分钟，中间可能一句话都没有，
+                    # 而 nginx 默认 proxy_read_timeout 60s——没有心跳的话，
+                    # 长查询会被中间层掐断，用户看到半截回复、还以为查完了。
+                    # SSE 注释行（`: ` 开头）不会被前端当事件，只是保活。
+                    if time.monotonic() - last_beat >= 15:
+                        last_beat = time.monotonic()
+                        yield ": keep-alive\n\n"
+                    await asyncio.sleep(0.05)
+                    continue
+                if item is None:
+                    break
+                yield f"data: {json.dumps(item, ensure_ascii=False, default=str)}\n\n"
+        finally:
+            # 客户端断开时 Starlette 会直接取消这个生成器，`is_disconnected()`
+            # 不一定轮得到执行——所以退出路径上统一置位一次，两种情况都覆盖。
+            # 正常结束时后台线程也已经收工，置位是无害的。
+            cancel.set()
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/catalog")
+async def catalog() -> dict:
+    """首页要用的东西：有什么指标、有哪些表。
+
+    空状态首页最忌讳一片白——把"这里能干什么"直接摆出来，用户点一下就问了。
+    """
+    metrics = []
+    for card in _kb.cards:
+        label = card.aliases[0] if card.aliases else card.metric
+        metrics.append(
+            {
+                "name": card.qualified,
+                "label": label,
+                "metric": card.metric,
+                "definition": card.definition,
+                "source_table": card.source_table,
+            }
+        )
+    tables = [
+        {"name": schema.bare_name, "comment": schema.comment, "columns": len(schema.columns)}
+        for schema in sorted(_kb.schema.values(), key=lambda s: s.bare_name)
+    ]
+    settings = get_settings()
+    return {
+        "datasource": settings.datasource,
+        "project": os.environ.get("MC_PROJECT", ""),
+        "metrics": metrics,
+        "tables": tables,
+        "table_count": len(tables),
+    }
+
+
+@app.get("/api/conversations")
+async def list_conversations(limit: int = Query(50, ge=1, le=200)) -> dict:
+    """左侧历史列表。
+
+    `limit` 有上下界：以前传负数等于不限量（SQLite 的 `LIMIT -1`），
+    一次请求就能把整库会话拉回去。
+    """
+    return {
+        "items": [
+            {
+                "id": m.id,
+                "title": m.title,
+                "updated_at": m.updated_at,
+                "updated_at_text": m.updated_at_text,
+                "turn_count": m.turn_count,
+            }
+            for m in _conversations.list_recent(limit)
+        ]
+    }
+
+
+@app.get("/api/conversations/{conversation_id}")
+async def get_conversation(conversation_id: str) -> dict:
+    """打开一个旧对话：返回它的全部轮次，前端直接渲染。
+
+    意图槽位也在库里，所以接着这个会话继续问时，多轮继承照常工作。
+    """
+    # 直接按 id 查，不要"从最近 200 条里找"：更早的会话会被判成不存在，
+    # 而它的数据还在库里——前端点旧会话什么都不发生，用户以为数据丢了
+    meta = _conversations.meta(conversation_id)
+    if meta is None:
+        return {"found": False, "id": conversation_id, "title": "", "messages": []}
+    return {
+        "found": True,
+        "id": conversation_id,
+        "title": meta.title,
+        "messages": _conversations.messages(conversation_id),
+    }
+
+
+@app.delete("/api/conversations/{conversation_id}")
+async def delete_conversation(conversation_id: str) -> dict:
+    _conversations.delete(conversation_id)
+    return {"deleted": True, "id": conversation_id}
+
+
+@app.get("/")
+async def index():
+    """首页。
+
+    `FileResponse` 对不存在的文件是抛异常 → 用户看到 500 加一行英文，
+    真因（部署包漏了 static/）只在服务端日志里。这里提前判一下，给一句人话。
+    """
+    page = STATIC_DIR / "index.html"
+    if not page.exists():
+        logger.error("static/index.html 不存在（%s），部署包是不是漏了 static/？", STATIC_DIR)
+        return PlainTextResponse("前端文件缺失：static/index.html 不在部署包里，请联系维护者", status_code=500)
+    return FileResponse(page)

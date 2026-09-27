@@ -1,0 +1,166 @@
+"""[1] 意图解析：自然语言 → 结构化槽位。
+
+为什么这一步用 LLM：自然语言的表达无穷——"拆一下""看下""最近""近七天""上周到今天""上个月同期"，
+规则枚举不完。但输出必须是严格的结构化 JSON，好让下游代码处理。
+
+注意：这里只解析出**时间表达式**，不换算成日期——换算归 src/partition.py，那是纯计算。
+"""
+
+from __future__ import annotations
+
+import logging
+
+from src.llm import LLMClient, complete_json
+from src.models import EntitySlot, Intent, TimeSlot
+
+logger = logging.getLogger(__name__)
+
+SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆成结构化槽位。
+
+只输出一个 JSON 对象，字段如下：
+{
+  "metric": "指标名，用最通用的叫法（如 dau、充值金额、订阅金额）",
+  "entity": {"type": "app|channel|country|none", "value": "用户提到的实体名，没有就空字符串"},
+  "time": {"expr": "时间表达原样抄下来，如 昨天 / 近7天 / 上周 / 2026-09-20"},
+  "dimensions": ["要拆解的维度，按用户原话填，如 产品 / 国家 / 操作系统"],
+  "explain": false
+}
+
+规则：
+1. metric 只填指标本身，不要把时间和维度混进去。"昨天各产品通话收入" 的 metric 是 "通话收入"，
+   dimensions 是 ["产品"]。
+2. 用户没说时间时，time.expr 留空字符串——不要自己假设。默认值由代码决定。
+3. dimensions 只在用户明确要求"拆""按…分""分组"时才填，否则给空数组。
+   **按用户的原话填，不要翻译成英文，也不要猜库里的字段名**——字段名由代码查卡片映射。
+4. 库名、项目名、表名不是实体（如 sitindw），不要填进 entity。
+   **entity 是"具体的某一个"有名字的对象**（haven、Facebook、美国），
+   而 **"各渠道""所有产品""按国家"这类泛指是拆解维度，填 dimensions 不填 entity**。
+   判断方法：能不能换成"=某个值"？能 → entity；是"每个都列出来" → dimension。
+5. explain 填 true 当用户问的是"这个数怎么算的""口径是什么""怎么实现的"。
+6. 用户问的是派生指标（付费率、留存率、转化率），metric 就照填——代码会判断知识库里有没有。
+7. 不确定的字段留空，不要编。
+
+只输出 JSON，不要解释文字，不要 markdown 代码块。"""
+
+
+FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同一个会话里连续提问，
+你要判断这一句是**接着上一轮问**，还是**换了新话题**。
+
+只输出一个 JSON 对象：
+{
+  "is_followup": true 或 false,
+  "metric": "...",
+  "entity": {"type": "app|channel|country|none", "value": "..."},
+  "time": {"expr": "..."},
+  "dimensions": [...],
+  "explain": false
+}
+
+规则：
+1. 接着问 → is_followup=true，输出**合并后的完整槽位**：四个字段都要填，
+   用户没改的从上一轮继承。
+2. 换话题 → is_followup=false，当作全新问题解析，不要继承上一轮任何东西。
+3. 判断标准是**这句话能不能单独成立**：
+   - "近7天呢" 单独看没说指标 → 接上上一轮
+   - "只看 sitin" 没说指标和时间 → 接上上一轮，只覆盖实体
+   - "换成投放花费" 说了指标但没说时间 → 接上上一轮的时间
+   - "昨天投放花费多少" 指标和时间都齐 → 新话题
+4. **时间必须用这一句的原话**，不要继承上一轮的时间表达式——用户两天后再问"昨天"，
+   指的是另一天。上一轮是"昨天"、这一句没说时间，才原样继承 "昨天"。
+5. metric 必须填【已录入的指标】里的英文指标名，不要填别名。
+6. **dimensions 按用户原话填，只在用户明确要求"拆""按…分""各…"时才填。**
+   "换成投放花费"只换了指标，没要求拆解，dimensions 就该是空数组——
+   不要因为换了指标就顺手补上几个看起来合理的维度，那会让用户拿到
+   一个他没要的分组结果。不确定就留空。
+7. **"各渠道""各产品"这类泛指是 dimensions，不是 entity。**
+   entity 是"具体的某一个"（haven、Facebook）；"每个都列出来"是 dimension。
+8. **用户说"总的""整体的""全部的""所有产品加起来"时，必须清掉上一轮的 entity 和 dimensions。**
+   这是最容易出错的地方：上一轮问了「haven 的支付金额」，这一句说「那总的呢」，
+   如果不把 entity 清成 null，用户拿到的还是 haven 的数，他会以为系统答错了。
+   同理"不分产品""不要拆"也要清 dimensions。"""
+
+
+def parse_followup(
+    question: str,
+    previous: Intent,
+    llm: LLMClient,
+    model: str,
+    cards,
+) -> tuple[Intent, bool]:
+    """把这一句和上一轮的槽位合并。返回 (合并后的意图, 是否是追问)。"""
+    prev_summary = {
+        "metric": previous.metric,
+        "entity": previous.entity.model_dump() if previous.entity else None,
+        "time": {"expr": previous.time.expr},
+        "dimensions": previous.dimensions,
+    }
+    import json as _json
+
+    user = (
+        f"【上一轮的槽位】\n{_json.dumps(prev_summary, ensure_ascii=False)}\n\n"
+        f"【用户这一句】\n{question}"
+        + _metric_hint(cards)
+        + "\n\n只输出 JSON，不要解释文字，不要 markdown 代码块。"
+    )
+    data = complete_json(llm, system=FOLLOWUP_SYSTEM, user=user, model=model, max_tokens=800)
+    is_followup = bool(data.get("is_followup", True))
+    intent = _to_intent(data, fallback_metric=previous.metric if is_followup else "")
+    intent.explain = bool(data.get("explain", previous.explain if is_followup else False))
+    return intent, is_followup
+
+
+def _metric_hint(cards) -> str:
+    lines = []
+    for card in cards:
+        if card.aliases:
+            lines.append(f"- {card.metric}（也叫：{'、'.join(card.aliases)}）")
+        else:
+            lines.append(f"- {card.metric}")
+    return "\n\n【已录入的指标】\n" + "\n".join(lines)
+
+
+def _to_intent(data: dict, fallback_metric: str = "") -> Intent:
+    entity_raw = data.get("entity") or {}
+    entity = None
+    if isinstance(entity_raw, dict) and str(entity_raw.get("value", "")).strip():
+        entity = EntitySlot(
+            type=str(entity_raw.get("type") or "app").strip(),
+            value=str(entity_raw["value"]).strip(),
+        )
+    elif isinstance(entity_raw, str) and entity_raw.strip():
+        entity = EntitySlot(type="app", value=entity_raw.strip())
+
+    time_raw = data.get("time") or {}
+    time_slot = TimeSlot(
+        expr=str(time_raw.get("expr", "") if isinstance(time_raw, dict) else time_raw)
+    )
+
+    intent = Intent(
+        metric=str(data.get("metric") or fallback_metric).strip(),
+        entity=entity,
+        time=time_slot,
+        dimensions=data.get("dimensions") or [],
+        explain=bool(data.get("explain")),
+    )
+    if not intent.metric:
+        intent.missing.append("metric")
+    return intent
+
+
+def parse_intent(question: str, llm: LLMClient, model: str, cards) -> Intent:
+    """cards 是知识库里的指标卡片列表。
+
+    把**别名**一起喂给模型，是这一步准确率的关键：只给指标名时，模型看到
+    「ROI」不知道它就是 ug_roas、看到「通话营收」不知道它就是 call_revenue，
+    只好把用户原话原样返回，下游的确定性匹配就落空了。给了别名，模型才有
+    归一化的依据——语义泛化本来就该在这一步完成，不该留给检索。
+    """
+    hint = (
+        _metric_hint(cards)
+        + "\n\nmetric 字段**必须填上面某个指标名**（用英文名，不是别名）。"
+        "\n例如用户说「ROI 怎么样」应填 ug_roas；说「妹子们挣了多少」应填 call_revenue。"
+        "\n如果用户问的确实不在上面，metric 照实填它的名字，不要往上靠。"
+    )
+    data = complete_json(llm, system=SYSTEM, user=question + hint, model=model, max_tokens=800)
+    # 槽位缺失由代码判定（在 _to_intent 里），不交给模型自述——模型倾向说"齐了"
+    return _to_intent(data)

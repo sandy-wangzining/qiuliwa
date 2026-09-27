@@ -1,0 +1,335 @@
+"""多轮追问：槽位合并、话题切换、失败不继承。
+
+为什么这件事值得单独测：多轮最容易出的错不是崩溃，是**静默地把上一轮的东西
+带过来**——用户问"换成投放花费"，系统却还按通话表的维度分组；或者上一轮失败了，
+这一轮把那个坏槽位继承下去。这类错误很难从结果上看出来。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from src import pipeline
+from src.conversation import Conversation, ConversationStore, Turn
+from src.datasource import FixtureDataSource
+from src.kb import KnowledgeBase
+from src.models import Intent
+
+TODAY = date(2026, 9, 26)
+
+# 分区区间必须和意图算出来的一致——护栏会核对，写 7 天而意图是"昨天"会被拦下。
+# 这不是测试的负担，是护栏在保护生产：SQL 里写 20200101 会扫两年分区。
+CALL_SQL = """
+SELECT app_name, sum(amount) AS call_revenue
+FROM sitindw.dwd_social_call_di
+WHERE pt = '20260925' AND status = 'PAID'
+GROUP BY app_name
+ORDER BY call_revenue DESC
+"""
+CALL_RANGE_SQL = """
+SELECT app_name, sum(amount) AS call_revenue
+FROM sitindw.dwd_social_call_di
+WHERE pt >= '20260919' AND pt <= '20260925' AND status = 'PAID'
+GROUP BY app_name
+ORDER BY call_revenue DESC
+"""
+SPEND_SQL = """
+SELECT channel, sum(spend) AS ug_spend
+FROM sitindw.dws_ug_level_stat_di
+WHERE pt = '20260925' AND level = 'account'
+GROUP BY channel
+ORDER BY ug_spend DESC
+"""
+# 问「近 7 天」的桩必须给区间：给单天会被护栏按"区间写窄"拦下——
+# 写窄不会多花钱，但数字会小 7 倍而界面看不出来，拦得对
+SPEND_RANGE_SQL = """
+SELECT channel, sum(spend) AS ug_spend
+FROM sitindw.dws_ug_level_stat_di
+WHERE pt >= '20260919' AND pt <= '20260925' AND level = 'account'
+GROUP BY channel
+ORDER BY ug_spend DESC
+"""
+
+CALL_INTENT = {
+    "metric": "call_revenue",
+    "entity": None,
+    "time": {"expr": "近7天"},
+    "dimensions": ["产品"],
+    "explain": False,
+}
+
+
+class FollowupStubLLM:
+    """parse_intent 和 parse_followup 各有一套响应队列，按调用次数往后取。"""
+
+    def __init__(self, first_intent: dict | list[dict], followups: list[dict], sqls: list[str]):
+        self.intents = first_intent if isinstance(first_intent, list) else [first_intent]
+        self.followups = followups
+        self.sqls = sqls
+        self.intent_calls = 0
+        self.followup_calls = 0
+        self.sql_calls = 0
+        self.prompts: list[str] = []
+
+    def complete(self, system: str, user: str, *, model: str, max_tokens: int = 2000) -> str:
+        self.prompts.append(user)
+        if "接着上一轮问" in system:
+            item = self.followups[min(self.followup_calls, len(self.followups) - 1)]
+            self.followup_calls += 1
+            return json.dumps(item, ensure_ascii=False)
+        if "解析器" in system:
+            item = self.intents[min(self.intent_calls, len(self.intents) - 1)]
+            self.intent_calls += 1
+            return json.dumps(item, ensure_ascii=False)
+        if "可视化专家" in system:
+            rows = int(re.search(r"共 (\d+) 行", user).group(1))
+            return json.dumps(
+                {
+                    "title": "t",
+                    "xAxis": {"type": "category", "data": [str(i) for i in range(rows)]},
+                    "yAxis": {"type": "value"},
+                    "series": [{"type": "bar", "data": [1] * rows}],
+                },
+                ensure_ascii=False,
+            )
+        if "数据分析师" in system:
+            return "结论。"
+        sql = self.sqls[min(self.sql_calls, len(self.sqls) - 1)]
+        self.sql_calls += 1
+        return f"```sql\n{sql}\n```"
+
+
+@pytest.fixture
+def kb() -> KnowledgeBase:
+    return KnowledgeBase()
+
+
+@pytest.fixture
+def ds() -> FixtureDataSource:
+    return FixtureDataSource()
+
+
+def _run(question, llm, kb, ds, out, conversation):
+    return pipeline.run(
+        question,
+        llm=llm,
+        kb=kb,
+        datasource=ds,
+        conversation=conversation,
+        output_dir=out,
+        today=TODAY,
+    )
+
+
+def test_followup_merges_previous_slots(kb, ds, tmp_path):
+    """「近7天呢」单独看没有指标，接上上一轮才有意义。"""
+    llm = FollowupStubLLM(
+        first_intent={
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "昨天"},
+            "dimensions": ["产品"],
+            "explain": False,
+        },
+        followups=[dict(CALL_INTENT, is_followup=True)],
+        sqls=[CALL_SQL, CALL_RANGE_SQL],
+    )
+    conversation = Conversation()
+
+    first = _run("各产品的通话收入", llm, kb, ds, tmp_path, conversation)
+    assert first.ok, first.message
+    assert conversation.last_intent() is not None
+
+    second = _run("近7天呢", llm, kb, ds, tmp_path, conversation)
+    assert second.ok, second.message
+    assert second.is_followup
+    # 指标和维度从上一轮继承过来，时间用这一句的原话
+    sql_prompt = [p for p in llm.prompts if "硬性约束" in p][-1]
+    assert "count" in sql_prompt.lower() or "sum(amount)" in sql_prompt
+    assert "app_name" in sql_prompt, "维度应从上一轮继承"
+    assert "20260919" in sql_prompt and "20260925" in sql_prompt, "时间应换成近7天"
+
+
+def test_new_topic_does_not_inherit(kb, ds, tmp_path):
+    llm = FollowupStubLLM(
+        first_intent={
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "昨天"},
+            "dimensions": ["产品"],
+            "explain": False,
+        },
+        followups=[
+            {
+                "is_followup": False,
+                "metric": "ug_spend",
+                "entity": None,
+                "time": {"expr": "昨天"},
+                "dimensions": ["渠道"],
+                "explain": False,
+            }
+        ],
+        sqls=[CALL_SQL, SPEND_SQL],
+    )
+    conversation = Conversation()
+    _run("各产品的通话收入", llm, kb, ds, tmp_path, conversation)
+
+    second = _run("昨天各渠道的投放花费", llm, kb, ds, tmp_path, conversation)
+    assert second.ok, second.message
+    assert not second.is_followup
+    assert second.card is not None and second.card.metric == "ug_spend"
+    assert "dws_ug_level_stat_di" in second.sql
+
+
+def test_failed_turn_is_not_inherited(kb, ds, tmp_path):
+    """上一轮没成，下一轮必须从零解析，不能把半截槽位继承下去。"""
+    llm = FollowupStubLLM(
+        first_intent=[
+            {
+                "metric": "付费率",  # 知识库里没有
+                "entity": None,
+                "time": {"expr": "昨天"},
+                "dimensions": [],
+                "explain": False,
+            },
+            {
+                "metric": "call_revenue",
+                "entity": None,
+                "time": {"expr": "昨天"},
+                "dimensions": [],
+                "explain": False,
+            },
+        ],
+        followups=[dict(CALL_INTENT, is_followup=True)],
+        sqls=[CALL_SQL],
+    )
+    conversation = Conversation()
+
+    failed = _run("昨天的付费率", llm, kb, ds, tmp_path, conversation)
+    assert not failed.ok
+    assert conversation.last_intent() is None, "失败的轮次不该被继承"
+
+    second = _run("昨天的通话收入", llm, kb, ds, tmp_path, conversation)
+    assert second.ok, second.message
+    assert llm.followup_calls == 0, "上一轮失败后应走全新解析，不该按追问处理"
+    assert not second.is_followup
+
+
+def test_inherited_dimension_dropped_when_metric_changes(kb, ds, tmp_path):
+    """换成投放表后，通话表才有的「产品」维度必须被丢掉，而不是报错挡住用户。"""
+    llm = FollowupStubLLM(
+        first_intent={
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "昨天"},
+            "dimensions": ["产品"],
+            "explain": False,
+        },
+        followups=[
+            {
+                "is_followup": True,
+                "metric": "ug_spend",
+                # 模型把上一轮的维度一起继承了，但它在投放表里不存在
+                "entity": None,
+                "time": {"expr": "近7天"},
+                "dimensions": ["产品"],
+                "explain": False,
+            }
+        ],
+        sqls=[CALL_SQL, SPEND_RANGE_SQL],
+    )
+    conversation = Conversation()
+    _run("各产品的通话收入", llm, kb, ds, tmp_path, conversation)
+
+    second = _run("换成投放花费", llm, kb, ds, tmp_path, conversation)
+    assert second.ok, second.message
+    assert any("不支持继承来的维度" in s for s in second.steps), "丢弃维度必须明确告知"
+    assert "app_name" not in second.sql
+
+
+def test_time_expression_is_not_frozen_across_turns(kb, ds, tmp_path):
+    """存的是时间表达式而不是算好的日期——用户后天再问"昨天"指的是另一天。"""
+    llm = FollowupStubLLM(
+        first_intent={
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "昨天"},
+            "dimensions": [],
+            "explain": False,
+        },
+        followups=[{"is_followup": True, "metric": "call_revenue", "entity": None,
+                    "time": {"expr": "昨天"}, "dimensions": [], "explain": False}],
+        sqls=[CALL_SQL],
+    )
+    conversation = Conversation()
+    _run("昨天的通话收入", llm, kb, ds, tmp_path, conversation)
+    assert conversation.last_turn().resolved_time == "2026-09-25"
+
+    # 第二天再问同样的「昨天」，应当重新解析成 09-26 而不是沿用 09-25。
+    # （样例数据只到 09-25，所以分区会回退，但 resolved_time 记录的是解析结果——
+    #  正是这个字段证明了表达式没被冻结。）
+    later = pipeline.run(
+        "那昨天的呢",
+        llm=llm,
+        kb=kb,
+        datasource=ds,
+        conversation=conversation,
+        output_dir=tmp_path,
+        today=date(2026, 9, 27),
+    )
+    assert later.ok, later.message
+    assert conversation.last_turn().resolved_time == "2026-09-26"
+    assert "尚未产出" in later.partition_note, "09-26 没数据，应回退并告知"
+
+
+def test_conversation_keeps_all_turns_with_monotonic_seq():
+    """会话列表本身不截断——它是历史对话的事实来源，截断会丢最早那几句。
+
+    追问只用到最后一轮（`last_intent()`），所以"上下文窗口"本来就不需要
+    靠删历史来实现。以前两者共用一个常量，问满 5 句之后最早的问题就从
+    侧边栏消失了。
+    """
+    conv = Conversation()
+    for i in range(10):
+        conv.add(Turn(question=f"q{i}", intent=Intent(metric="dau"), ok=True))
+    assert len(conv.turns) == 10
+    assert [t.seq for t in conv.turns] == list(range(10))
+    assert conv.turns[-1].question == "q9"
+
+    # 开新话题只是清上下文，序号继续往后走——不能绕回 0 去覆盖旧轮次
+    conv.reset()
+    conv.add(Turn(question="新话题", intent=Intent(metric="dau"), ok=True))
+    assert conv.turns[-1].seq == 10
+
+
+def test_store_reuses_by_id_and_expires():
+    store = ConversationStore(ttl_seconds=0)
+    first = store.get_or_create(None)
+    assert store.get(first.id) is first
+    # ttl=0 时下次拿就过期了，会新建一个
+    second = store.get_or_create(None)
+    assert second.id != first.id or second is not first
+
+
+def test_web_payload_carries_conversation_id(kb, ds, tmp_path):
+    """网页靠 conversation_id 串起多轮，这个字段不能丢。"""
+    llm = FollowupStubLLM(
+        first_intent={
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "昨天"},
+            "dimensions": [],
+            "explain": False,
+        },
+        followups=[],
+        sqls=[CALL_SQL],
+    )
+    conversation = Conversation()
+    result = _run("昨天的通话收入", llm, kb, ds, tmp_path, conversation)
+    assert result.conversation_id == conversation.id
+    assert Path(tmp_path).exists()

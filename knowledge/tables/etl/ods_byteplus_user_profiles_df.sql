@@ -1,0 +1,67 @@
+-- ods_byteplus_user_profiles_df
+-- 由 DataWorks GetNodeCode 拉取（项目 sitindw）
+
+{
+	"extend":{
+		"mode":"wizard",
+		"resourceGroup":"Serverless_res_group_753051428923042_803700425654336",
+		"cu":2,
+		"__new__":true,
+		"formatType":"filespec"
+	},
+	"type":"job",
+	"version":"2.0",
+	"steps":[
+		{
+			"stepType":"hybriddb_for_postgresql",
+			"parameter":{
+				"datasource":"sitin_bi_sitindw",
+				"column":[
+					"app_id",
+					"ssid",
+					"user_unique_id",
+					"device_id",
+					"profile",
+					"update_ts"
+				],
+				"where":"pt = '${bizdate}'",
+				"table":"public.byteplus_user_profiles"
+			},
+			"name":"Reader",
+			"category":"reader"
+		},
+		{
+			"stepType":"odps",
+			"parameter":{
+				"partition":"pt=${bizdate}",
+				"isCompress":true,
+				"truncate":true,
+				"datasource":"sitindw",
+				"tunnelQuota":"default",
+				"column":[
+					"app_id",
+					"ssid",
+					"user_unique_id",
+					"device_id",
+					"profile",
+					"update_ts"
+				],
+				"emptyAsNull":false,
+				"table":"ods_byteplus_user_profiles_df",
+				"consistencyCommit":false
+			},
+			"name":"Writer",
+			"category":"writer"
+		}
+	],
+	"setting":{
+		"errorLimit":{
+			"record":"0"
+		},
+		"locale":"zh_CN",
+		"speed":{
+			"throttle":false,
+			"concurrent":2
+		}
+	}
+}

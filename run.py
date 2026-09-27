@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""启动网页服务。
+
+启动后会打印**能点开的**地址：绑 0.0.0.0 是为了让局域网能连，
+但 0.0.0.0 本身不是任何主机，浏览器打开会失败。照打印出来的那个用。
+
+与 siyu 家族一致的取舍：uvicorn 收到 SIGTERM 后要把在途的 SSE 跑完再退出，
+否则前端会看到 `transfer closed with outstanding read data`。
+编排层（supervisor / systemd / K8s）请保证 SIGTERM 后的等待时长不小于
+timeout_graceful_shutdown，别过早 SIGKILL。
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# 解释器自检。
+#
+# 在 PyCharm 里点运行最常见的一种失败是：项目解释器指向了系统 Python 或 Anaconda，
+# 而依赖（pyodps / pydantic-settings / …）装在项目自带的 .venv 里。
+# 那时抛的是 "ModuleNotFoundError: No module named 'pyodps'"，看不出该改哪儿。
+#
+# 这里把**整条导入链**都包住，直接说清楚"用哪个解释器"和"去哪儿改"。
+# 只包 uvicorn 是不够的——Anaconda 里恰好有 uvicorn，会在更后面才炸。
+# ---------------------------------------------------------------------------
+try:
+    import socket
+
+    import uvicorn
+
+    from src.config import load_settings
+except ModuleNotFoundError as exc:  # pragma: no cover - 只在解释器选错时走到
+    here = Path(__file__).resolve().parent
+    good = here / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    sys.exit(
+        f"\n跑不起来：当前解释器里缺少 {exc.name}。\n"
+        f"  当前解释器  {sys.executable}\n"
+        f"  应该用它    {good}\n\n"
+        f"PyCharm 里改：Settings → Project: {here.name} → Python Interpreter →\n"
+        f"  Add Interpreter → Existing → 选上面那个路径\n"
+        f"或者直接跑：{good} {here / 'run.py'}\n"
+    )
+
+# 日志走 stdout，不走 stderr。
+#
+# logging 默认写 stderr，而**编辑器和 IDE 普遍把 stderr 整片标红**——
+# 于是一堆正常 INFO 在 PyCharm 里看着像满屏报错。uvicorn 自带的日志也是往
+# stderr 写的，所以下面 uvicorn.run 要显式传 log_config 换到 stdout。
+LOG_CONFIG: dict = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "default": {
+            "()": "uvicorn.logging.DefaultFormatter",
+            "fmt": "%(levelname)s:     %(message)s",
+            "use_colors": True,
+        },
+        "app": {
+            "format": "%(asctime)s [%(levelname)s] %(name)s %(message)s",
+            "datefmt": "%Y-%m-%d %H:%M:%S",
+        },
+    },
+    "handlers": {
+        "default": {
+            "formatter": "default",
+            "class": "logging.StreamHandler",
+            "stream": "ext://sys.stdout",
+        },
+        "app": {
+            "formatter": "app",
+            "class": "logging.StreamHandler",
+            "stream": "ext://sys.stdout",
+        },
+    },
+    "loggers": {
+        "uvicorn": {"handlers": ["default"], "level": "INFO", "propagate": False},
+        "uvicorn.error": {"level": "INFO"},
+        "uvicorn.access": {"handlers": ["default"], "level": "INFO", "propagate": False},
+        # 本项目的 logger（src.*）沿用可检索的格式，同样走 stdout
+        "src": {"handlers": ["app"], "level": "INFO", "propagate": False},
+    },
+}
+
+
+def browse_url(host: str, port: int) -> str:
+    """给出一个**能点开**的地址。
+
+    监听地址和访问地址不是一回事：绑 0.0.0.0 是为了让局域网其它机器也能连，
+    但 0.0.0.0 本身不是任何一台主机的地址，浏览器打开只会报错。
+    """
+    if host in ("0.0.0.0", "::", ""):
+        return f"http://127.0.0.1:{port}/"
+    return f"http://{host}:{port}/"
+
+
+def main(argv: list[str] | None = None) -> int:
+    settings = load_settings()
+    parser = argparse.ArgumentParser(description="启动 qiuliwa 网页服务")
+    parser.add_argument("--host", default=settings.host)
+    parser.add_argument("--port", type=int, default=settings.port)
+    parser.add_argument("--reload", action="store_true", help="开发时热重载")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s [%(levelname)s] %(name)s %(message)s",
+        stream=sys.stdout,
+    )
+
+    # 端口先探一次：uvicorn 绑不上时会**先把日志和"浏览器打开这个地址"打出去**，
+    # 再报一句 bind 失败退出（码 3）。于是排障表让人搜的 `service_started` 在启动失败时
+    # 照样出现，"用这个地址"也已经打给用户了——一次典型的"看起来启动成功"。
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            # 不设 SO_REUSEADDR：Windows 上它允许绑定已被占用的端口，探测就失效了
+            probe.bind(("", args.port))
+        finally:
+            probe.close()
+    except OSError as e:
+        print(
+            f"端口 {args.port} 用不了（{e}）。换一个：--port {args.port + 1}，"
+            f"或先停掉占着它的进程（Windows: netstat -ano | findstr :{args.port}）",
+            file=sys.stderr,
+        )
+        return 1
+
+    # 让 web.py 的启动日志能拿到真实端口（get_settings 带缓存，拿不到 --port 的覆盖值）
+    os.environ["QIULIWA_ACTUAL_PORT"] = str(args.port)
+
+    print("qiuliwa 启动中…")
+    print(f"  数据源    {settings.datasource}")
+    print(f"  浏览器打开 {browse_url(args.host, args.port)}    ← 用这个")
+    if args.host in ("0.0.0.0", "::"):
+        print(f"  （监听 {args.host}:{args.port}，局域网内其它机器用本机 IP 访问）")
+    uvicorn.run(
+        "src.web:app",
+        host=args.host,
+        port=args.port,
+        reload=args.reload,
+        timeout_keep_alive=600,
+        timeout_graceful_shutdown=600,
+        log_config=LOG_CONFIG,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

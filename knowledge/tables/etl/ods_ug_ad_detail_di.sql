@@ -1,0 +1,63 @@
+-- ods_ug_ad_detail_di
+-- 由 DataWorks GetNodeCode 拉取（项目 sitindw）
+
+{
+	"extend":{
+		"mode":"wizard",
+		"resourceGroup":"Serverless_res_group_753051428923042_803700425654336",
+		"cu":0.5,
+		"__new__":true,
+		"formatType":"filespec"
+	},
+	"type":"job",
+	"version":"2.0",
+	"steps":[
+		{
+			"stepType":"hybriddb_for_postgresql",
+			"parameter":{
+				"datasource":"sitin_bi_sitindw",
+				"column":[
+					"channel",
+					"level",
+					"stat_day",
+					"payload"
+				],
+				"where":"stat_day >=  (TO_DATE('${bizdate}' , 'YYYYMMDD') - 6)",
+				"table":"public.ug_ad_record"
+			},
+			"name":"Reader",
+			"category":"reader"
+		},
+		{
+			"stepType":"odps",
+			"parameter":{
+				"partition":"pt=${bizdate}",
+				"isCompress":true,
+				"truncate":true,
+				"datasource":"sitindw",
+				"tunnelQuota":"default",
+				"column":[
+					"channel",
+					"level",
+					"stat_day",
+					"payload"
+				],
+				"emptyAsNull":false,
+				"table":"ods_ug_ad_detail_di",
+				"consistencyCommit":false
+			},
+			"name":"Writer",
+			"category":"writer"
+		}
+	],
+	"setting":{
+		"errorLimit":{
+			"record":"0"
+		},
+		"locale":"zh_CN",
+		"speed":{
+			"throttle":false,
+			"concurrent":2
+		}
+	}
+}

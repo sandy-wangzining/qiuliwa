@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>qiuliwa · 自助取数</title>
+<script src="/static/echarts.min.js"></script>
+<script src="/static/md.js"></script>
+<style>
+  /* ------------------------------------------------------------------
+     设计令牌。
+
+     对照了 Open WebUI（15 万星）/ NextChat（8.9 万）/ LobeChat（8.2 万）
+     那一代聊天界面的共同做法：
+
+       中性灰底 + 一个克制的强调色，不堆颜色
+       边框近乎不可见（只做分界），靠留白和浅阴影分层
+       助手内容是**纯内容**，不套卡片边框——套上就像线框图
+       统一圆角阶梯与间距节奏，不随手写数值
+     ------------------------------------------------------------------ */
+  :root {
+    --bg: #ffffff;
+    --bg-sub: #fafafa;
+    --bg-sunken: #f4f4f5;
+    --bg-hover: #f4f4f5;
+    --bd: #ececf0;
+    --bd-2: #e4e4e7;
+    --bd-3: #d4d4d8;
+
+    --fg: #18181b;
+    --fg-2: #52525b;
+    --fg-3: #a1a1aa;
+
+    --accent: #4f46e5;
+    --accent-hover: #4338ca;
+    --accent-soft: #eef2ff;
+    --success: #16a34a;
+    --warn: #d97706;
+    --danger: #dc2626;
+
+    --r-sm: 8px; --r: 12px; --r-lg: 16px; --r-xl: 20px;
+    /* 取值对齐 Tailwind 的 shadow-sm / shadow / shadow-lg，
+       这样和 Open WebUI / NextChat 那一代的观感一致 */
+    --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / .05);
+    --shadow: 0 1px 3px 0 rgb(0 0 0 / .1), 0 1px 2px -1px rgb(0 0 0 / .1);
+    --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / .1), 0 4px 6px -4px rgb(0 0 0 / .1);
+    --sidebar-w: 272px;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+                 "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 15px; line-height: 1.7;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input { font-family: inherit; }
+  .layout { display: flex; height: 100vh; }
+
+  /* ---------------- 侧栏 ---------------- */
+  .sidebar {
+    width: var(--sidebar-w); flex: 0 0 var(--sidebar-w);
+    background: var(--bg-sub); display: flex; flex-direction: column;
+  }
+  .side-head { padding: 18px 16px 12px; }
+  .brand {
+    display: flex; align-items: center; gap: 9px;
+    font-weight: 600; font-size: 15px; letter-spacing: -.01em; margin-bottom: 14px;
+  }
+  .brand .mark {
+    width: 24px; height: 24px; border-radius: 7px; background: var(--accent);
+    color: #fff; font-size: 13px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .brand small { font-weight: 400; color: var(--fg-3); font-size: 12.5px; }
+  .btn-new {
+    width: 100%; padding: 9px 14px; font-size: 14px; border-radius: var(--r-sm);
+    border: 1px solid var(--bd-3); background: var(--bg); color: var(--fg);
+    cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px;
+    box-shadow: var(--shadow-sm); transition: border-color .12s, color .12s;
+  }
+  .btn-new:hover { border-color: var(--accent); color: var(--accent); }
+  .side-label {
+    padding: 6px 22px 6px; font-size: 11.5px; color: var(--fg-3);
+    font-weight: 600; letter-spacing: .04em;
+  }
+  .side-body { flex: 1; overflow-y: auto; padding: 0 10px 16px; }
+  .group { font-size: 11.5px; color: var(--fg-3); padding: 14px 12px 5px; font-weight: 600; }
+  .conv {
+    padding: 8px 12px; border-radius: var(--r-sm); cursor: pointer; position: relative;
+    font-size: 13.5px; line-height: 1.5; color: var(--fg-2);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    transition: background .12s, color .12s;
+  }
+  .conv:hover { background: var(--bg-hover); color: var(--fg); }
+  .conv.active { background: var(--bg); color: var(--fg); font-weight: 500; box-shadow: var(--shadow-sm); }
+  .conv .del {
+    position: absolute; right: 6px; top: 6px; display: none; border: 0; background: none;
+    color: var(--fg-3); cursor: pointer; font-size: 15px; line-height: 1; padding: 3px 5px;
+    border-radius: 5px;
+  }
+  .conv:hover .del { display: block; }
+  .conv .del:hover { background: #fee2e2; color: var(--danger); }
+  .conv-empty { color: var(--fg-3); font-size: 13px; padding: 8px 12px; line-height: 1.8; }
+
+  /* ---------------- 主区 ---------------- */
+  .chat { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .thread { flex: 1; overflow-y: auto; }
+  .thread-inner { max-width: 760px; margin: 0 auto; padding: 32px 28px 12px; }
+
+  /* ------- 空状态 ------- */
+  .hero {
+    min-height: 100%; display: flex; flex-direction: column;
+    justify-content: center; align-items: center;
+    padding: 48px 28px 40px; text-align: center;
+  }
+  .hero .mark {
+    width: 56px; height: 56px; border-radius: 18px; background: var(--accent);
+    color: #fff; font-size: 28px; font-weight: 700; line-height: 56px;
+    margin-bottom: 20px; box-shadow: var(--shadow-lg);
+  }
+  .hero h1 { font-size: 26px; margin: 0 0 8px; font-weight: 650; letter-spacing: -.02em; }
+  .hero .sub { color: var(--fg-2); font-size: 14.5px; margin: 0 0 36px; }
+  .hero-sec { width: 100%; max-width: 640px; margin-bottom: 26px; }
+  .hero-sec-title {
+    font-size: 12px; color: var(--fg-3); font-weight: 600;
+    letter-spacing: .06em; margin-bottom: 11px;
+  }
+  .chiprow { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  .chip {
+    font-size: 13.5px; padding: 8px 16px; border-radius: 12px; cursor: pointer;
+    border: 1px solid var(--bd-2); background: var(--bg); color: var(--fg-2);
+    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    transition: border-color .12s, color .12s, background .12s, box-shadow .12s;
+  }
+  .chip:hover {
+    border-color: var(--accent); color: var(--accent); background: var(--accent-soft);
+    box-shadow: var(--shadow-sm); transform: translateY(-1px);
+  }
+  .chip.dim { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; }
+  .chip.more { border-style: dashed; color: var(--fg-3); }
+  .hero-slot { width: 100%; max-width: 640px; margin-top: 4px; }
+
+  /* ---------------- 输入区 ---------------- */
+  .composer { padding: 8px 28px 20px; background: var(--bg); }
+  .composer.inline { padding: 0; }
+  .composer-inner { max-width: 760px; margin: 0 auto; }
+  .composer.inline .composer-inner { max-width: none; }
+  .inputrow {
+    display: flex; align-items: flex-end; gap: 8px;
+    border: 1px solid var(--bd-2); border-radius: 24px; padding: 8px 8px 8px 18px;
+    background: var(--bg); box-shadow: var(--shadow-lg);
+    transition: border-color .15s, box-shadow .15s;
+  }
+  .inputrow:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-lg); }
+  .inputrow input {
+    flex: 1; border: 0; outline: none; font-size: 15px; line-height: 1.6;
+    padding: 8px 0; background: none; min-width: 0; color: var(--fg);
+  }
+  .inputrow input::placeholder { color: var(--fg-3); }
+  .btn-send {
+    width: 38px; height: 38px; flex: 0 0 38px; border-radius: 50%; border: 0; cursor: pointer;
+    background: var(--accent); color: #fff; font-size: 17px; line-height: 1;
+    display: flex; align-items: center; justify-content: center;
+    transition: background .12s;
+  }
+  .btn-send:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn-send:disabled { background: var(--bd-3); cursor: default; }
+  .hint { font-size: 11.5px; color: var(--fg-3); text-align: center; margin-top: 11px; }
+
+  /* ---------------- 消息 ---------------- */
+  .msg { margin-bottom: 28px; }
+  .msg.user { display: flex; justify-content: flex-end; }
+  .msg.user .bubble {
+    max-width: 78%; padding: 10px 16px; border-radius: 18px 18px 4px 18px;
+    background: var(--accent-soft); color: #312e81; white-space: pre-wrap;
+    font-size: 14.5px; line-height: 1.65;
+  }
+  .msg.bot { display: flex; gap: 12px; }
+  .msg.bot .mark {
+    flex: 0 0 26px; width: 26px; height: 26px; border-radius: 8px;
+    background: var(--accent); color: #fff; font-size: 13px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; margin-top: 3px;
+  }
+  .msg.bot .content { flex: 1; min-width: 0; }
+  .msg.bot.err .content { color: var(--danger); }
+
+  /* 工具调用：轻量行内折叠，不用边框卡片 */
+  details.tools { margin: 0 0 10px; }
+  details.tools summary {
+    cursor: pointer; font-size: 12.5px; color: var(--fg-3); list-style: none;
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px;
+    border-radius: 7px; background: var(--bg-sub); transition: color .12s;
+  }
+  details.tools summary::-webkit-details-marker { display: none; }
+  details.tools summary::before { content: "▸"; font-size: 9px; transition: transform .15s; }
+  details.tools[open] summary::before { transform: rotate(90deg); }
+  details.tools summary:hover { color: var(--fg-2); }
+  .steplog { margin: 8px 0 6px; padding-left: 4px; }
+  .steplog .s {
+    font-size: 12.5px; color: var(--fg-3); padding: 3px 0 3px 18px; position: relative;
+    line-height: 1.6;
+  }
+  .steplog .s::before {
+    content: ""; position: absolute; left: 3px; top: 11px;
+    width: 5px; height: 5px; border-radius: 50%; background: var(--bd-3);
+  }
+  .steplog .s.done::before { background: var(--success); }
+  .steplog .s.warn::before { background: var(--warn); }
+  .steplog .s.err::before { background: var(--danger); }
+
+  .answer { font-size: 15px; line-height: 1.75; white-space: pre-wrap; margin: 0 0 10px; }
+  .answer:last-child { margin-bottom: 0; }
+  .md-h { font-size: 15px; font-weight: 650; margin: 16px 0 6px; }
+  .md-list { margin: 6px 0 10px; padding-left: 22px; }
+  .md-list li { font-size: 14.5px; line-height: 1.7; margin: 3px 0; }
+  .md-table { overflow-x: auto; margin: 10px 0 4px; border: 1px solid var(--bd); border-radius: var(--r); }
+  .md-table table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .md-table th, .md-table td {
+    padding: 8px 13px; text-align: left; border-bottom: 1px solid var(--bd);
+    white-space: nowrap;
+  }
+  .md-table th {
+    background: var(--bg-sub); color: var(--fg-2); font-weight: 600; font-size: 12.5px;
+  }
+  .md-table tr:last-child td { border-bottom: 0; }
+  .md-table tr:hover td { background: var(--bg-sub); }
+  .answer code, .md-table code, .md-list code {
+    font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px;
+    background: var(--bg-sunken); border-radius: 4px; padding: 1px 5px;
+  }
+  pre.plain {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px; line-height: 1.7; white-space: pre-wrap;
+    background: var(--bg-sub); border-radius: var(--r); padding: 14px 16px;
+    margin: 8px 0 0; overflow-x: auto;
+  }
+  .caliber {
+    margin-top: 14px; padding: 10px 14px; border-left: 2px solid var(--bd-3);
+    font-size: 13px; color: var(--fg-2); line-height: 1.7;
+  }
+  .caliber b { color: var(--fg); font-weight: 600; }
+
+  .chartbox { margin-top: 14px; border: 1px solid var(--bd); border-radius: var(--r); overflow: hidden; }
+  .chart-tabs {
+    display: flex; align-items: center; gap: 2px; padding: 6px 8px;
+    background: var(--bg-sub); border-bottom: 1px solid var(--bd);
+  }
+  .chart-tabs button {
+    border: 0; background: none; font-size: 12.5px; color: var(--fg-3);
+    padding: 4px 11px; border-radius: 6px; cursor: pointer; transition: all .12s;
+  }
+  .chart-tabs button:hover { color: var(--fg-2); }
+  .chart-tabs button.on { background: var(--bg); color: var(--fg); font-weight: 500; box-shadow: var(--shadow-sm); }
+  .chart-tabs .spacer { flex: 1; }
+  .chart-tabs a { font-size: 12.5px; color: var(--fg-3); text-decoration: none; padding: 4px 8px; border-radius: 6px; }
+  .chart-tabs a:hover { color: var(--accent); background: var(--accent-soft); }
+  .chart-pane { height: 340px; }
+  .code-pane { max-height: 340px; overflow: auto; background: var(--bg); }
+  .code-pane pre {
+    margin: 0; padding: 14px 16px; font-size: 12px; line-height: 1.65;
+    font-family: ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap;
+  }
+
+  .refs { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .refs span {
+    font-size: 11.5px; color: var(--fg-3); background: var(--bg-sub);
+    border-radius: 999px; padding: 4px 12px;
+  }
+  details.meta { margin-top: 12px; }
+  details.meta summary { cursor: pointer; font-size: 12.5px; color: var(--fg-3); }
+  details.meta summary:hover { color: var(--fg-2); }
+  details.meta h4 {
+    font-size: 12px; color: var(--fg-3); font-weight: 600; letter-spacing: .04em;
+    margin: 14px 0 5px;
+  }
+  details.meta pre {
+    background: var(--bg-sub); border-radius: var(--r-sm); padding: 12px 14px;
+    overflow-x: auto; font-size: 12.4px; line-height: 1.7; margin: 0;
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+  }
+  details.meta p { margin: 0; font-size: 13px; color: var(--fg-2); line-height: 1.7; }
+  .tablewrap { overflow-x: auto; margin-top: 4px; }
+  table { border-collapse: collapse; font-size: 12.8px; width: 100%; }
+  th, td { padding: 7px 12px; text-align: left; border-bottom: 1px solid var(--bd); white-space: nowrap; }
+  th { color: var(--fg-3); font-weight: 600; font-size: 12px; background: var(--bg-sub); }
+  tr:last-child td { border-bottom: 0; }
+  .caveat { color: var(--warn); margin: 6px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.7; }
+  .caveat li { margin: 2px 0; }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="side-head">
+      <div class="brand"><span class="mark">q</span> qiuliwa <small>自助取数</small></div>
+      <button class="btn-new" id="new">＋ 新会话</button>
+    </div>
+    <div class="side-label">近期会话</div>
+    <div class="side-body" id="convList"></div>
+  </aside>
+
+  <main class="chat" id="chat">
+    <div class="thread" id="thread">
+      <div class="thread-inner" id="threadInner"></div>
+      <div class="hero" id="hero">
+        <div class="mark">q</div>
+        <h1>你好，我是 qiuliwa</h1>
+        <p class="sub">说一句话，我给你数字、口径和它的来历</p>
+        <div class="hero-sec">
+          <div class="hero-sec-title">已录入的指标 · 点一下直接问</div>
+          <div class="chiprow" id="metricChips"></div>
+        </div>
+        <div class="hero-slot" id="composerSlot"></div>
+      </div>
+    </div>
+    <div class="composer" id="composer">
+      <div class="composer-inner">
+        <div class="inputrow">
+          <input type="text" id="q" placeholder="随心输入，比如「拆一下 sitin 昨天各产品的通话收入」" autocomplete="off">
+          <button class="btn-send" id="go" title="发送">↑</button>
+        </div>
+        <div class="hint">内容由AI生成，请仔细甄别</div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const thread = $('thread'), inner = $('threadInner'), hero = $('hero'), composer = $('composer');
+let conversationId = null, busy = false;
+const charts = [];
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"]/g, c =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+function scrollDown() { thread.scrollTop = thread.scrollHeight; }
+function chip(text, cls) {
+  const b = document.createElement('button');
+  b.className = 'chip' + (cls ? ' ' + cls : '');
+  b.textContent = text;
+  return b;
+}
+function disposeCharts() { while (charts.length) { try { charts.pop().dispose(); } catch (e) {} } }
+
+// 一开始输入框在首页正中；问过之后落到页面底部，像正常的聊天工具
+function setEmpty(empty) {
+  if (empty) {
+    hero.style.display = '';
+    $('composerSlot').appendChild(composer);
+    composer.classList.add('inline');
+  } else {
+    hero.style.display = 'none';
+    $('chat').appendChild(composer);
+    composer.classList.remove('inline');
+  }
+}
+
+function startNew() {
+  conversationId = null;
+  disposeCharts();
+  inner.innerHTML = '';
+  setEmpty(true);
+  markActive(null);
+  $('q').focus();
+}
+
+// ---------------- 首页内容 ----------------
+async function loadCatalog() {
+  let data;
+  try { data = await (await fetch('/api/catalog')).json(); } catch (e) { return; }
+
+  const mc = $('metricChips');
+  mc.innerHTML = '';
+  data.metrics.forEach(m => {
+    const b = chip(m.label);
+    b.title = m.definition + '\n来源 ' + m.source_table;
+    b.onclick = () => ask('昨天的' + m.label);
+    mc.appendChild(b);
+  });
+}
+
+function ask(text) { $('q').value = text; send(); }
+
+// ---------------- 历史 ----------------
+function groupLabel(ts) {
+  const d = new Date(ts * 1000), now = new Date();
+  if (d.toDateString() === now.toDateString()) return '今天';
+  const y = new Date(now.getTime() - 86400000);
+  if (d.toDateString() === y.toDateString()) return '昨天';
+  if (d.getFullYear() === now.getFullYear()) return (d.getMonth() + 1) + '月';
+  return d.getFullYear() + '年' + (d.getMonth() + 1) + '月';
+}
+
+async function loadHistory() {
+  try {
+    const items = (await (await fetch('/api/conversations')).json()).items || [];
+    const box = $('convList');
+    if (!items.length) {
+      box.innerHTML = '<div class="conv-empty">还没有历史对话<br>问一句就自动存下来</div>';
+      return;
+    }
+    let html = '', lastGroup = '';
+    for (const it of items) {
+      const g = groupLabel(it.updated_at);
+      if (g !== lastGroup) { html += '<div class="group">' + esc(g) + '</div>'; lastGroup = g; }
+      html += '<div class="conv" data-id="' + esc(it.id) + '" title="' + esc(it.title) + '">' +
+              esc(it.title) + '<button class="del" title="删除">×</button></div>';
+    }
+    box.innerHTML = html;
+    box.querySelectorAll('.conv').forEach(el => {
+      el.onclick = (ev) => { if (!ev.target.classList.contains('del')) openConversation(el.dataset.id); };
+      el.querySelector('.del').onclick = async (ev) => {
+        ev.stopPropagation();
+        await fetch('/api/conversations/' + encodeURIComponent(el.dataset.id), {method: 'DELETE'});
+        if (conversationId === el.dataset.id) startNew();
+        loadHistory();
+      };
+    });
+    markActive(conversationId);
+  } catch (e) { /* 历史拉不到不该挡住提问 */ }
+}
+
+function markActive(id) {
+  document.querySelectorAll('.conv').forEach(el => el.classList.toggle('active', el.dataset.id === id));
+}
+
+async function openConversation(id) {
+  const data = await (await fetch('/api/conversations/' + encodeURIComponent(id))).json();
+  if (!data.found) { loadHistory(); return; }
+
+  conversationId = id;
+  disposeCharts();
+  inner.innerHTML = '';
+  setEmpty(false);
+  markActive(id);
+
+  for (const m of data.messages) {
+    addUser(m.question + (m.is_followup ? '（接着上一轮）' : ''));
+    const card = addAssistant();
+    if (!m.ok) { card.fail(m.message); continue; }
+    card.render({ok: true, message: m.message, sql: m.sql, option: m.chart,
+                 metric: {}, data: {}, tools_used: []});
+  }
+  scrollDown();
+}
+
+// ---------------- 消息 ----------------
+function addUser(text) {
+  const wrap = document.createElement('div');
+  wrap.className = 'msg user';
+  wrap.innerHTML = '<div class="bubble">' + esc(text) + '</div>';
+  inner.appendChild(wrap);
+  scrollDown();
+}
+
+function addAssistant() {
+  const wrap = document.createElement('div');
+  wrap.className = 'msg bot';
+  wrap.innerHTML = '<div class="mark">q</div><div class="content"></div>';
+  inner.appendChild(wrap);
+  scrollDown();
+
+  const content = wrap.querySelector('.content');
+  let tools = null, steplog = null, stepCount = 0;
+
+  return {
+    step(text, cls) {
+      if (!tools) {
+        tools = document.createElement('details');
+        tools.className = 'tools';
+        tools.open = true;
+        tools.innerHTML = '<summary></summary><div class="steplog"></div>';
+        content.appendChild(tools);
+        steplog = tools.querySelector('.steplog');
+      }
+      stepCount += 1;
+      tools.querySelector('summary').textContent = '工具调用集合 ' + stepCount;
+      const row = document.createElement('div');
+      row.className = 's ' + (cls || 'done');
+      row.textContent = text;
+      steplog.appendChild(row);
+      scrollDown();
+    },
+    finishTools() { if (tools) tools.open = false; },
+    fail(message) {
+      wrap.classList.add('err');
+      content.innerHTML = '<p class="answer">' + esc(message) + '</p>';
+      scrollDown();
+    },
+    render(r) { renderResult(content, r); scrollDown(); },
+  };
+}
+
+function renderResult(body, r) {
+  const d = r.data || {}, m = r.metric || {};
+
+  const isTable = /\n\s*\|/.test(r.message || '');
+  body.insertAdjacentHTML('beforeend', isTable
+    ? '<pre class="plain">' + esc(r.message) + '</pre>'
+    : '<p class="answer">' + esc(r.message) + '</p>');
+
+  if (m.definition) {
+    const cal = document.createElement('div');
+    cal.className = 'caliber';
+    cal.innerHTML = '<b>数据口径</b> ' + esc(m.definition) +
+      (d.table ? '（来源 ' + esc(d.table) + '，分区 ' + esc(d.partition || '') +
+        (d.partition_note ? '，' + esc(d.partition_note) : '') + '）' : '');
+    body.appendChild(cal);
+  }
+
+  if (r.option) {
+    const id = 'chart' + Math.random().toString(36).slice(2, 9);
+    const box = document.createElement('div');
+    box.className = 'chartbox';
+    box.innerHTML =
+      '<div class="chart-tabs"><button class="on" data-pane="chart">图表</button>' +
+      '<button data-pane="code">代码</button><span class="spacer"></span>' +
+      (r.html_url ? '<a href="' + esc(r.html_url) + '" target="_blank">独立页</a>' : '') +
+      '</div><div class="chart-pane" id="' + id + '"></div>' +
+      '<div class="code-pane" style="display:none"><pre>' +
+      esc(JSON.stringify(r.option, null, 2)) + '</pre></div>';
+    body.appendChild(box);
+
+    const pane = box.querySelector('.chart-pane'), code = box.querySelector('.code-pane');
+    box.querySelectorAll('.chart-tabs button').forEach(btn => {
+      btn.onclick = () => {
+        const wantChart = btn.dataset.pane === 'chart';
+        box.querySelectorAll('.chart-tabs button').forEach(b => b.classList.toggle('on', b === btn));
+        pane.style.display = wantChart ? '' : 'none';
+        code.style.display = wantChart ? 'none' : '';
+        if (wantChart) { const c = charts.find(x => x.getDom() === pane); if (c) c.resize(); }
+      };
+    });
+    const inst = echarts.init(pane);
+    inst.setOption(r.option);
+    charts.push(inst);
+    window.addEventListener('resize', () => inst.resize());
+  }
+
+  const refs = document.createElement('div');
+  refs.className = 'refs';
+  if ((r.tools_used || []).length) refs.appendChild(chipText('工具调用 ' + r.tools_used.length));
+  if ((m.caveats || []).length) refs.appendChild(chipText('口径注意 ' + m.caveats.length));
+  if ((r.steps || []).length) refs.appendChild(chipText('执行步骤 ' + r.steps.length));
+  if (refs.children.length) body.appendChild(refs);
+
+  if (r.sql || (d.columns || []).length) {
+    const det = document.createElement('details');
+    det.className = 'meta';
+    let html = '<summary>明细（口径链路 · SQL · 数据表）</summary>';
+    if (m.upstream) html += '<h4>实现链路</h4><p>' + esc(m.upstream) + '</p>';
+    if (m.refresh) html += '<h4>产出时间</h4><p>' + esc(m.refresh) + '</p>';
+    if (r.sql) html += '<h4>实际执行的 SQL</h4><pre>' + esc(r.sql) + '</pre>';
+    if ((m.caveats || []).length) {
+      html += '<h4>注意</h4><ul class="caveat">' +
+              m.caveats.map(c => '<li>' + esc(c) + '</li>').join('') + '</ul>';
+    }
+    if ((d.columns || []).length) {
+      html += '<h4>结果 ' + (d.row_count || 0) + ' 行</h4><div class="tablewrap"><table><thead><tr>' +
+              d.columns.map(c => '<th>' + esc(c) + '</th>').join('') + '</tr></thead><tbody>';
+      html += (d.rows || []).slice(0, 50).map(row =>
+        '<tr>' + row.map(v => '<td>' + esc(v) + '</td>').join('') + '</tr>').join('');
+      html += '</tbody></table></div>';
+      if ((d.row_count || 0) > 50) html += '<p>共 ' + d.row_count + ' 行，此处展示前 50 行</p>';
+    }
+    det.innerHTML = html;
+    body.appendChild(det);
+  }
+}
+
+function chipText(text) { const s = document.createElement('span'); s.textContent = text; return s; }
+
+// ---------------- 提问 ----------------
+async function send() {
+  const question = $('q').value.trim();
+  if (!question || busy) return;
+  busy = true; $('go').disabled = true; $('q').value = '';
+  setEmpty(false);
+  addUser(question);
+  const card = addAssistant();
+  scrollDown();
+
+  try {
+    const resp = await fetch('/api/ask', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({question, conversation_id: conversationId}),
+    });
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let gotResult = false;
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, {stream: true});
+      const parts = buffer.split('\n\n');
+      buffer = parts.pop();
+      for (const part of parts) {
+        if (!part.startsWith('data: ')) continue;
+        const evt = JSON.parse(part.slice(6));
+        if (evt.type === 'step') {
+          card.step(evt.message, /失败|拦下|出错/.test(evt.message) ? 'warn' : 'done');
+        } else if (evt.type === 'result') {
+          gotResult = true;
+          if (evt.conversation_id) { conversationId = evt.conversation_id; markActive(conversationId); }
+          card.finishTools();
+          if (!evt.ok) card.fail(evt.message); else card.render(evt);
+        }
+      }
+    }
+  } catch (e) {
+    card.fail('请求失败：' + e);
+  } finally {
+    // 流结束了却没有 result：反代掐断、进程被杀、连接掉了都会这样。
+    // 以前这里什么都不说，用户看到的是"工具调用集合 N"加一片空白——
+    // 既没有答案也没有错误，只能重问一次（再花一次扫描量）。
+    if (!gotResult) card.fail('连接中断，本次结果没拿到（服务重启或网关超时都可能），请重问一次');
+    busy = false; $('go').disabled = false;
+    loadHistory();
+    $('q').focus();
+  }
+}
+
+$('go').onclick = send;
+$('q').addEventListener('keydown', e => { if (e.key === 'Enter') send(); });
+$('new').onclick = () => startNew();
+
+setEmpty(true);
+loadCatalog();
+loadHistory();
+$('q').focus();
+</script>
+</body>
+</html>

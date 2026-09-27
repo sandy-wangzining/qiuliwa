@@ -1,0 +1,93 @@
+"""四层预算。
+
+一层不够。只有步数上限时，模型可以在一步里把一个工具调 50 次；
+只有时间上限时，一次长查询就能把整轮拖死。四层各自独立触发：
+
+    步数      模型的 think 轮数
+    单工具次数 同一个工具被调了几次（防"反复查同一张表"）
+    时间      整轮墙钟
+    token     dialogue 估算
+
+触发后不是直接掐断，而是**告诉模型"预算到了，基于已有信息给最终回答"**——
+让它体面收尾，比直接抛异常给用户的体验好得多。
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+from src.harness.metrics import (
+    TR_STEP_BUDGET_REACHED,
+    TR_TIME_BUDGET_REACHED,
+    TR_TOKEN_BUDGET_REACHED,
+    TR_TOOL_CAP_REACHED,
+)
+
+
+@dataclass
+class Budget:
+    """一轮对话的预算。触发后返回原因字符串，没触发返回空串。"""
+
+    max_steps: int = 8
+    max_tool_calls_per_tool: int = 4
+    max_seconds: float = 300.0
+    max_dialogue_tokens: int = 60_000
+
+    started_at: float = field(default_factory=time.monotonic)
+    steps: int = 0
+    tool_calls: dict[str, int] = field(default_factory=dict)
+    dialogue_tokens: int = 0
+
+    # ---- 记账 ----
+
+    def count_step(self) -> None:
+        self.steps += 1
+
+    def count_tool_call(self, tool_name: str) -> None:
+        self.tool_calls[tool_name] = self.tool_calls.get(tool_name, 0) + 1
+
+    def count_tokens(self, tokens: int) -> None:
+        self.dialogue_tokens += max(0, int(tokens))
+
+    @property
+    def elapsed_seconds(self) -> float:
+        return time.monotonic() - self.started_at
+
+    # ---- 检查：返回空串表示还没到 ----
+
+    def exceeded(self) -> str:
+        if self.steps >= self.max_steps:
+            return TR_STEP_BUDGET_REACHED
+        if self.elapsed_seconds >= self.max_seconds:
+            return TR_TIME_BUDGET_REACHED
+        if self.dialogue_tokens >= self.max_dialogue_tokens:
+            return TR_TOKEN_BUDGET_REACHED
+        return ""
+
+    def tool_exceeded(self, tool_name: str) -> str:
+        if self.tool_calls.get(tool_name, 0) >= self.max_tool_calls_per_tool:
+            return TR_TOOL_CAP_REACHED
+        return ""
+
+
+def budget_hint(reason: str) -> str:
+    """预算触发时回给模型的话——让它体面收尾，而不是硬切断。"""
+    if reason == TR_STEP_BUDGET_REACHED:
+        return "[系统提示] 本轮对话的步数已达上限，无法继续调用工具。请基于已有信息给出最终回答。"
+    if reason == TR_TIME_BUDGET_REACHED:
+        return "[系统提示] 本轮对话处理时间已达上限，无法继续调用工具。请基于已有信息给出最终回答。"
+    if reason == TR_TOOL_CAP_REACHED:
+        return "[系统提示] 该工具的调用次数已达上限，无法继续调用。请基于已有信息给出最终回答。"
+    if reason == TR_TOKEN_BUDGET_REACHED:
+        return "[系统提示] 本轮对话的上下文长度已达上限，无法继续调用工具。请基于已有信息给出最终回答。"
+    return "[系统提示] 本轮预算已达上限，请基于已有信息给出最终回答。"
+
+
+def count_tokens_approx(text: str) -> int:
+    """粗略估 token：中英文混排按字符数 / 1.5 估。
+
+    不引入 tiktoken——它要联网下词表，而它在这里的作用只是"预算到没到"的近似判断，
+    差 20% 不影响。
+    """
+    return int(len(text) / 1.5) + 1

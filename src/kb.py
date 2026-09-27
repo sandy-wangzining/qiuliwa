@@ -1,0 +1,304 @@
+"""知识库加载与检索。
+
+知识库只手工维护两样东西：指标口径（knowledge/metrics/*.yaml）和业务字典（knowledge/entities/*.yaml）。
+表结构是 sync_schema.py 从元数据同步生成的，不手工维护。
+
+检索用关键词 + 别名匹配，不用向量检索——表名有分层前缀、字段有中文注释、
+卡片有名有别名，这些强结构化信号下关键词匹配更准且零依赖（设计文档坑 #7）。
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from pathlib import Path
+
+import yaml
+
+from src import cardfile
+from src.config import KB_DIR
+from src.models import EntityEntry, MetricCard, TableSchema
+from src.sync_schema import SCHEMA_CACHE, load_cache
+
+logger = logging.getLogger(__name__)
+
+METRICS_DIR = KB_DIR / "metrics"
+ENTITIES_DIR = KB_DIR / "entities"
+
+# 业务字典很小（几十到几百条），但每次实体解析都要重读一遍 YAML。
+# 按 (文件, mtime) 缓存。**改文件立即生效**——改完业务字典还得重启服务，
+# 那"知识库随时可改"这句话就是假的。
+_ENTITIES_CACHE: dict[tuple[str, int], tuple[str, list[EntityEntry]]] = {}
+
+
+class KnowledgeBaseError(LookupError):
+    """知识库里查不到——必须明确报错，不允许猜。"""
+
+
+class MetricNotRecorded(KnowledgeBaseError):
+    """指标没录入知识库。
+
+    单独成一个类型（而不是靠匹配错误文案）是为了让调用方能**精确地**知道
+    "这是缺指标"，从而推一条通知给维护者——知识库里该有哪些指标是用户问出来的，
+    不问不知道。
+    """
+
+    def __init__(self, metric: str, known: list[str]) -> None:
+        self.metric = metric
+        self.known = known
+        known_text = "、".join(known) or "（知识库为空）"
+        super().__init__(
+            f"「{metric}」还没有录入知识库。已知指标：{known_text}。"
+            f"如果要查的是派生指标（如付费率、留存率），需要口径 owner 先确认它的计算方式"
+        )
+
+
+def load_metric_cards(metrics_dir: Path = METRICS_DIR) -> list[MetricCard]:
+    # 旧格式还留在目录里就明确报错，而不是跳过它——跳过等于那张卡片连同它的
+    # 口径一起消失了，用户问的时候只会看到"未录入"，没人知道文件其实还在
+    stale = sorted(p.name for p in metrics_dir.glob("*.yaml"))
+    if stale:
+        raise KnowledgeBaseError(
+            f"这些卡片还是旧的纯 YAML 格式：{'、'.join(stale)}。"
+            f"现在的卡片是 front-matter + Markdown 正文，照 "
+            f"knowledge/metrics/_模板.md 改一下：机器读的字段留在 --- 之间，"
+            f"口径说明和坑用 Markdown 写在下面"
+        )
+
+    cards: list[MetricCard] = []
+    for path in sorted(metrics_dir.glob("*.md")):
+        if path.name.startswith("_"):
+            continue  # _模板.md 这类下划线开头的是给人看的说明，不是卡片
+        try:
+            blocks = cardfile.load_cards(path)
+        except Exception as e:
+            raise KnowledgeBaseError(f"卡片文件 {path.name} 读不出来：{e}") from e
+        for raw in blocks:
+            try:
+                cards.append(MetricCard.model_validate(raw))
+            except Exception as e:  # 卡片写错就明确报出来，不要静默跳过
+                raise KnowledgeBaseError(
+                    f"{path.name} 里的指标「{raw.get('metric') or '（没写 metric）'}」"
+                    f"格式不合法：{e}"
+                ) from e
+    return cards
+
+
+def load_entities(
+    kind: str, entities_dir: Path = ENTITIES_DIR, use_cache: bool = True
+) -> tuple[str, list[EntityEntry]]:
+    """返回 (落到 SQL 的列名, 条目列表)。
+
+    **必须把文件头的 `column:` 带出来**——它才是该往哪个列上过滤。丢掉它去用
+    「实体类型」当列名，会生成 `app = 'haven'` 这种不存在的列，
+    SQL 报 no such column，重试三次后用户只看到一句「重试仍未成功」。
+    """
+    path = _entities_path(kind, entities_dir)
+    if path is None:
+        return ("", [])
+    # mtime 进 cache key：以前注释写着"mtime 变了才重读"，代码里却没有这个判断，
+    # 于是改完业务字典必须重启服务才生效，而文档写的是改完就能用。
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:  # 正好被删/改名，当成未命中
+        stamp = 0
+    cache_key = (str(path), stamp)
+    if use_cache and cache_key in _ENTITIES_CACHE:
+        return _ENTITIES_CACHE[cache_key]
+
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    entries = [EntityEntry.model_validate(item) for item in raw.get("entries", [])]
+    result: tuple[str, list[EntityEntry]] = (str(raw.get("column") or "").strip(), entries)
+    if use_cache:
+        # 顺手清掉这个文件的旧版本，别让缓存随改文件一直涨
+        for stale in [key for key in _ENTITIES_CACHE if key[0] == str(path)]:
+            _ENTITIES_CACHE.pop(stale, None)
+        _ENTITIES_CACHE[cache_key] = result
+    return result
+
+
+def _entities_path(kind: str, entities_dir: Path) -> Path | None:
+    for candidate in (f"{kind}.yaml", f"{kind}s.yaml"):
+        path = entities_dir / candidate
+        if path.exists():
+            return path
+    return None
+
+
+def load_schema_cache() -> dict[str, TableSchema]:
+    cache = load_cache()
+    if not cache:
+        logger.warning("knowledge/tables/schema_cache.json 为空，先跑 src.sync_schema")
+    return cache
+
+
+class KnowledgeBase:
+    """一次加载、多次查询。流水线每一步都从这里取上下文。
+
+    卡片和表结构是**热更新**的：`refresh_if_changed()` 比对文件的 mtime，变了就重载。
+    所以"加了指标不用重启"这句话是真的——以前它只对命令行成立（命令行每次新建
+    一个实例），网页那边持有的是导入时的那一份，改了文件得重启才生效，
+    而 README 和 knowledge/README 都写着不用重启。
+    """
+
+    def __init__(
+        self,
+        cards: list[MetricCard] | None = None,
+        schema: dict[str, TableSchema] | None = None,
+        metrics_dir: Path | None = None,
+    ) -> None:
+        self._metrics_dir = Path(metrics_dir or METRICS_DIR)
+        # 显式传进来的部分不参与自动刷新——测试里的桩数据被"刷新"掉就是灾难
+        self._reload_cards = cards is None
+        self._reload_schema = schema is None
+        self.cards = cards if cards is not None else load_metric_cards(self._metrics_dir)
+        self.schema = schema if schema is not None else load_schema_cache()
+        self._stamp = self._snapshot()
+        self.reloads = 0
+
+    # ---- 热更新 ----
+
+    def _snapshot(self) -> tuple[tuple[str, int], ...]:
+        """知识库文件的"版本"：卡片文件的 mtime + 表结构缓存的 mtime。
+
+        用 mtime 而不是内容哈希：这里只需要判断"变没变"，读一遍文件属性就够，
+        每次都哈希一遍全部卡片是白花的开销。代价是同一纳秒内改两次看不出来——
+        手写文档快不到那个程度。
+        """
+        stamp: list[tuple[str, int]] = []
+        if self._reload_cards:
+            try:
+                stamp += [
+                    (path.name, path.stat().st_mtime_ns)
+                    for path in sorted(self._metrics_dir.glob("*.md"))
+                ]
+            except OSError:
+                pass
+        if self._reload_schema:
+            try:
+                stamp.append(("schema_cache", SCHEMA_CACHE.stat().st_mtime_ns))
+            except OSError:
+                pass
+        return tuple(stamp)
+
+    def refresh_if_changed(self) -> bool:
+        """文件变了就重载，返回是否真的重载了。
+
+        加载失败（正在编辑、YAML 只写了一半）时**保留上一版**并告警：知识库是
+        整条链路的核心，不该因为一次手滑让所有取数都开始报错——用户宁可拿到
+        一分钟前的口径，也不要拿到"知识库加载失败"。
+        """
+        if not (self._reload_cards or self._reload_schema):
+            return False
+        current = self._snapshot()
+        if current == self._stamp:
+            return False
+        try:
+            cards = load_metric_cards(self._metrics_dir) if self._reload_cards else self.cards
+            schema = load_schema_cache() if self._reload_schema else self.schema
+        except Exception as e:  # noqa: BLE001 — 半截文件不该让服务不可用
+            logger.warning("知识库文件有变动但加载失败，继续用上一版：%s", e)
+            return False
+        self.cards, self.schema = cards, schema
+        self._stamp = current
+        self.reloads += 1
+        logger.info(
+            "知识库已热更新 指标=%d 表=%d reloads=%d keyword=kb_reloaded",
+            len(self.cards),
+            len(self.schema),
+            self.reloads,
+        )
+        return True
+
+    # ---- [2] 指标定位：确定性匹配，不用 LLM ----
+
+    def match_metric(self, name: str) -> MetricCard:
+        """按 metric 名 + aliases 精确匹配卡片。
+
+        刻意不做模糊/包含匹配：包含匹配会把「付费率」命中到「付费金额」上，
+        而付费率是派生指标（要 DAU 做分母），口径完全不同。宁可报"还没录入"，
+        也不要返回一个看起来正常的错数——这是本系统最容易犯也最贵的错误。
+
+        先用 LLM 做这件事同样不可取：日志里说不清"命中哪张卡片、匹配的是哪个别名"。
+        """
+        if not name or not name.strip():
+            raise KnowledgeBaseError("没听出你要查哪个指标，请说明指标名（如 DAU、充值金额）")
+        needle = name.strip().lower()
+
+        for card in self.cards:
+            if card.metric.lower() == needle:
+                return card
+        for card in self.cards:
+            if any(alias.lower() == needle for alias in card.aliases):
+                return card
+
+        raise MetricNotRecorded(name.strip(), sorted({c.metric for c in self.cards}))
+
+    def match_metric_for_dimensions(self, card: MetricCard, dimensions: list[str]) -> list[str]:
+        """校验"拆"的维度必须是卡片声明过的字段——模型不能自己发明维度名。"""
+        allowed = {c.name.lower(): c.name for c in card.entity_columns}
+        rejected = [d for d in dimensions if d.lower() not in allowed]
+        if rejected:
+            options = "、".join(c.name for c in card.entity_columns) or "（这张卡片没有可拆维度）"
+            raise KnowledgeBaseError(
+                f"指标「{card.metric}」不支持按 {'、'.join(rejected)} 拆分。可拆维度：{options}"
+            )
+        return [allowed[d.lower()] for d in dimensions]
+
+    def table(self, name: str) -> TableSchema:
+        candidates = [name, name.split(".")[-1]]
+        for key in candidates:
+            for table_name, schema in self.schema.items():
+                if table_name == key or table_name.split(".")[-1] == key:
+                    return schema
+        raise KnowledgeBaseError(f"表 {name} 不在知识库缓存里，先跑 src.sync_schema 同步")
+
+    def allowed_table_names(self) -> set[str]:
+        """护栏用的白名单：只认知识库里的表，防模型编表名。"""
+        return {name.split(".")[-1].lower() for name in self.schema}
+
+    # ---- [3] 实体解析：只能查字典 ----
+
+    def resolve_entity(self, kind: str, value: str) -> EntityEntry:
+        """实体解析只查字典。查不到就报错让用户确认，绝不接受模型推测。
+
+        只允许"用户输入里包含条目名"这一个方向（"omigo 主应用" → omigo），
+        反过来（"omi" → omigo）是危险的：猜出来的包名查的是别人的数据。
+        """
+        column, entries = load_entities(kind)
+        needle = (value or "").strip().lower()
+        if not needle:
+            raise KnowledgeBaseError(f"没听出是哪个 {kind}，请说明")
+
+        for entry in entries:
+            if entry.key.lower() == needle:
+                return entry.model_copy(update={"column": entry.column or column})
+
+        # 包含方向要按**词边界**，不能是裸子串：字典里的 `af` 是 "afterpay" 的子串，
+        # 裸子串会让"afterpay"静默查成 af 那个 app 的数据——而界面上完全看不出来。
+        # 词边界用 [a-z0-9] 卡：`omigo 主应用`、`omigo主应用` 都算命中，
+        # `afterpay` 不算命中 `af`。
+        contained = [
+            e
+            for e in entries
+            if re.search(rf"(?<![a-z0-9]){re.escape(e.key.lower())}(?![a-z0-9])", needle)
+        ]
+        if len(contained) > 1:
+            # 取**最长**的那个键，而不是文件里的第一条：字典里 22 条是另一条的子串
+            # （beth ⊂ beth_android、haven ⊂ haven_pwa），按顺序取会静默命中错的应用——
+            # "afterpay" 曾经匹配到 "af"，查出来的是另一个 app 的数据，
+            # 而界面上完全看不出来。这是"绝不猜"要防的第一类错。
+            longest = max(len(e.key) for e in contained)
+            winners = [e for e in contained if len(e.key) == longest]
+            if len(winners) > 1:
+                names = "、".join(e.key for e in winners)
+                raise KnowledgeBaseError(f"「{value}」同时匹配到 {names}，请说明是哪一个")
+            return winners[0].model_copy(update={"column": winners[0].column or column})
+        if len(contained) == 1:
+            # 文件头声明的列名回填到条目上，实体解析才知道该过滤哪一列
+            return contained[0].model_copy(update={"column": contained[0].column or column})
+
+        raise KnowledgeBaseError(
+            f"业务字典里没有「{value}」（{kind}）。请确认名称，"
+            f"或让口径 owner 把它加进 knowledge/entities/{kind}s.yaml"
+        )

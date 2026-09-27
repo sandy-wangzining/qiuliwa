@@ -1,0 +1,34 @@
+[project]
+name = "qiuliwa"
+version = "0.1.0"
+description = "自助取数 Agent：自然语言 → SQL → 图表"
+requires-python = ">=3.10"
+dependencies = [
+    "pyodps>=0.11",
+    "pandas>=2.0",
+    "pyyaml>=6.0",
+    "python-dotenv>=1.0",
+    "pydantic>=2.0",
+    "pydantic-settings>=2.0",
+    "tabulate>=0.9",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "anthropic>=0.40",
+    "openai>=1.40",
+    "lark-oapi>=1.4",
+    # 时区库。Linux 有系统 tzdata，**Windows 没有**——`ZoneInfo("America/New_York")`
+    # 在 Windows 上要靠这个包，而它只是 zoneinfo 的传递依赖、不显式声明的话
+    # 换台机器就可能拿不到时区（分区日期边界会差一天）。
+    "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+render = ["playwright>=1.40"]
+dev = ["pytest>=8.0", "ruff>=0.5"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

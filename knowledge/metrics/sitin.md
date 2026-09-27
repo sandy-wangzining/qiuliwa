@@ -1,0 +1,754 @@
+# sitindw 指标知识库
+
+全部指标卡片。**加指标 = 在对应域下面追加一节**，格式见 `_模板.md`。
+
+域这一层只是阅读顺序，不进逻辑——指标属于哪个域看它 yaml 里的 `domain` 字段，
+所以跨域的指标（比如付费率同时涉及交易和用户）不用硬挑一个。
+
+## 交易域
+
+支付、退款、营收。都基于交易域 DWD 明细表，分区同为美东 T-1 产出。
+
+### payment_amount 支付金额
+
+```yaml
+metric: payment_amount
+aliases: [支付金额, 支付流水, 付费金额, 充值金额, 流水, 充值情况, 进账, 收入, 营收, 总收入]
+domain: sitin
+definition: 当日支付成功的交易金额（美元），含订阅与金币，含应用内购与三方网关；DWD 支付明细口径
+source_table: sitindw.dwd_trade_payment_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(amount) AS payment_amount}
+entity_columns:
+- {name: app_name, desc: 产品名称（由 dim_pub_app_df 按 userinfo.app_name 映射，无匹配为 unknown）}
+- {name: platform, desc: 用户所属平台：ios / android / unknown}
+- {name: product_type, desc: 商品类型：subscription 订阅，coin 金币}
+- {name: pay_source, desc: 支付来源：ios / android 为应用内购，unified 为三方网关}
+- {name: channel, desc: 支付渠道：内购为 apple pay / google pay，unified 为网关名}
+- {name: pay_method, desc: 支付方式，仅 unified 有值}
+- {name: is_new_user, desc: 是否新用户：1 是，0 否（支付日与注册日同天）}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+同一张卡片上的兄弟表达：支付笔数 = count(1)， 付费用户数 = count(distinct user_id)， 新用户支付金额 = sum(if(is_new_user = 1, amount, 0))。
+按类型拆：product_type = 'subscription' 订阅 / 'coin' 金币。
+
+#### 上游
+
+整合三条支付来源：iOS 内购、Android 内购、Unified 三方网关（waffo / onerway / payer_max / clink）， 一条交易一行。
+iOS/Android 源记录逐行保留不去重；
+Unified 按 provider_tx_id 去重并按 created_at 取最新， 交易类型含 PAY 与网关续费 SUBSCRIPTION_RENEWAL。
+三个来源 union all 后 inner join userinfo， 关联不上用户则整条丢弃。
+最终产品归属以 userinfo.app_name 为准。
+
+#### 参考 SQL
+
+```sql
+select sum(amount) AS payment_amount
+from sitindw.dwd_trade_payment_di
+where {partition}
+```
+
+#### 坑
+
+- 这是流水（毛收入），不是净收入。退款在 dwd_trade_refund_di；
+  渠道手续费与结算净额在dwd_trade_clink_settlement_di / dwd_trade_onerway_settlement_di / dwd_trade_waffo_settlement_di，要净额必须另行关联，不要拿本表当净收入
+- IAP 的 amount 取自商品价目表，未命中商品时为 0；所以 IAP 金额依赖价目表维护的完整度
+- 三来源 union 后 inner join userinfo，关联不上用户整条丢弃——所以本表总额可能略小于网关对账数
+- 历史上曾对 iOS/Android 源表做 22 个 App 的白名单过滤，**该过滤已停用**；旧文档提到白名单是过时信息
+- 分区时区按美东推断，待 owner 确认
+
+### pay_count 付费笔数
+
+```yaml
+metric: pay_count
+aliases: [付费笔数, 支付笔数, 交易笔数, 付费次数, 支付订单数, 成功支付笔数]
+domain: sitin
+definition: 当日支付成功的交易笔数（按支付明细行计数，不按订单号去重）
+source_table: sitindw.dwd_trade_payment_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS pay_count}
+entity_columns:
+- {name: app_name, desc: 产品名称（由 dim_pub_app_df 按 userinfo.app_name 映射，无匹配为 unknown）}
+- {name: platform, desc: 用户所属平台：ios / android / unknown}
+- {name: product_type, desc: 商品类型：subscription 订阅，coin 金币}
+- {name: pay_source, desc: 支付来源：ios / android 为应用内购，unified 为三方网关}
+- {name: channel, desc: 支付渠道：内购为 apple pay / google pay，unified 为网关名}
+- {name: is_new_user, desc: 是否新用户：1 是，0 否}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+底表一条交易一行，所以 count(1) 就是笔数。
+付费用户数是另一个指标（person 维度），见 pay_uv——一笔一人和一人数笔 是两个不同的数，别混。按产品/平台/类型拆笔数用本卡片的维度。
+
+#### 上游
+
+同 payment_amount：三条来源（iOS 内购、Android 内购、Unified 三方网关）union all 后 inner join userinfo。
+unified 已按 provider_tx_id 去重，所以一笔网关交易不会重复计数。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS pay_count
+from sitindw.dwd_trade_payment_di
+where {partition}
+```
+
+#### 坑
+
+- **笔数 ≠ 人数**。当天 100 笔支付可能只来自 30 个人，看商业健康度要看人数（pay_uv），看交易活跃度才看笔数
+- unified 网关续费（SUBSCRIPTION_RENEWAL）也计入笔数——续费是真实收款，不该排除
+- inner join userinfo 关联不上的记录整条丢弃，所以笔数可能略小于网关对账数
+- 分区时区按美东推断，待 owner 确认
+
+### pay_uv 付费用户数
+
+```yaml
+metric: pay_uv
+aliases: [付费用户数, 付费人数, 支付用户数, 充值用户数, 付费人数去重, 有多少人付费]
+domain: sitin
+definition: 当日支付成功的去重用户数（按支付 user_id 去重）
+source_table: sitindw.dwd_trade_payment_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(distinct user_id) AS pay_uv}
+entity_columns:
+- {name: app_name, desc: 产品名称（由 dim_pub_app_df 按 userinfo.app_name 映射，无匹配为 unknown）}
+- {name: platform, desc: 用户所属平台：ios / android / unknown}
+- {name: product_type, desc: 商品类型：subscription 订阅，coin 金币}
+- {name: pay_source, desc: 支付来源：ios / android 为应用内购，unified 为三方网关}
+- {name: is_new_user, desc: 是否新用户：1 是，0 否}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+一个人当天买三次只算一个。同表的兄弟表达：付费笔数 = count(1)（见 pay_count）， 两者相除就是人均笔数。
+按新老用户拆用 is_new_user。
+
+#### 上游
+
+同 payment_amount。user_id 来自支付 DWD，已完成三来源整合；
+unified 按 provider_tx_id 去重后每个用户的多笔交易仍各占一行，所以必须 count(distinct) 才是人数。
+
+#### 参考 SQL
+
+```sql
+select count(distinct user_id) AS pay_uv
+from sitindw.dwd_trade_payment_di
+where {partition}
+```
+
+#### 坑
+
+- **这是支付口径的付费用户数，不是通话口径。** 通话付费用户数（call_payers）只统计有已接通通话的男方用户，比这个小得多，两者不可互相验证
+- 同一个 user_id 在不同 App 下会被分别计入——按 app_name 拆时各 App 的人数之和大于总数，因为跨 App 的用户被重复计算
+- inner join userinfo 关联不上的记录整条丢弃，人数会略小于实际
+- 分区时区按美东推断，待 owner 确认
+
+### refund_amount 退款
+
+```yaml
+metric: refund_amount
+aliases: [退款, 退款金额, 退费, 退单金额, 退款额]
+domain: sitin
+definition: 当日发生的退款金额（美元，正数）
+source_table: sitindw.dwd_trade_refund_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(amount) AS refund_amount}
+entity_columns:
+- {name: app_name, desc: 产品名称（由 dim_pub_app_df 映射，无匹配为 unknown）}
+- {name: platform, desc: 用户所属平台：ios / android / unknown}
+- {name: product_type, desc: 商品类型：subscription 订阅，coin 金币}
+- {name: pay_source, desc: 支付来源：ios / android 为应用内购，unified 为三方网关}
+- {name: channel, desc: 退款渠道：内购为 apple pay / google pay，unified 为网关名}
+- {name: is_new_user, desc: 是否新用户：1 是，0 否}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+同一张卡片上的兄弟指标：退款笔数 = count(1)， 退款用户数 = count(distinct user_id)， 按平台拆 = sum(if(platform = 'ios', amount, 0)) / sum(if(platform = 'android', amount, 0))。
+退款率要自己算：退款金额 / 支付金额（支付金额在 dwd_trade_payment_di，同一分区）。
+
+#### 上游
+
+整合 iOS / Android / Unified 三条来源的退款明细，一条退款记录一行。
+底表已完成来源级去重：iOS 按 ios_transaction_id、Android 按通知 JSON 里的 orderId、 unified 按 provider_tx_id，各自取最新一条。
+退款金额为正数。
+
+#### 参考 SQL
+
+```sql
+select sum(amount) AS refund_amount
+from sitindw.dwd_trade_refund_di
+where {partition}
+```
+
+#### 坑
+
+- **退款归到退款发生的日期（pt），不是原订单的日期**。所以看某天的退款要理解成「那天发生的退」，不是「那天下单后来退了」
+- Unified 的 IAP 金额取自商品价目表，未命中商品时为 0
+- Android 通知源的 user_id 可能为空，所以 count(distinct user_id) 会少于实际退款笔数
+- 这是毛退款额，没有考虑它冲减了哪笔收入的渠道抽成——要净额得跟结算表关联
+- 分区时区按美东推断，待 owner 确认
+
+### refund_count 退款笔数
+
+```yaml
+metric: refund_count
+aliases: [退款笔数, 退款次数, 退单数, 退款订单数]
+domain: sitin
+definition: 当日发生的退款笔数（按退款明细行计数）
+source_table: sitindw.dwd_trade_refund_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS refund_count}
+entity_columns:
+- {name: app_name, desc: 产品名称（由 dim_pub_app_df 映射，无匹配为 unknown）}
+- {name: platform, desc: 用户所属平台：ios / android / unknown}
+- {name: product_type, desc: 商品类型：subscription 订阅，coin 金币}
+- {name: pay_source, desc: 支付来源：ios / android 为应用内购，unified 为三方网关}
+- {name: channel, desc: 退款渠道：内购为 apple pay / google pay，unified 为网关名}
+- {name: is_new_user, desc: 是否新用户：1 是，0 否}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+一条退款记录一行，所以 count(1) 就是笔数。
+兄弟表达：退款金额 = sum(amount)（refund_amount）， 退款用户数 = count(distinct user_id)——但 Android 通知源的 user_id 可能为空， 那个数会偏小，别拿它当权威。
+
+#### 上游
+
+同 refund_amount。
+三个来源各自按来源维度去重（iOS 按 ios_transaction_id、 Android 按通知 JSON 的 orderId、unified 按 provider_tx_id），各取最新一条。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS refund_count
+from sitindw.dwd_trade_refund_di
+where {partition}
+```
+
+#### 坑
+
+- **退款归到退款发生的日期（pt），不是原订单的日期**。看某天的退款笔数，是「那天发生的退」
+- 退款笔数 / 付费笔数 得到的比率要跨表算，而且分子分母不是同一批订单——只能当趋势看，不能当「这批订单的退货率」
+- unified 的 IAP 退款金额取自商品价目表估算，未命中商品时为 0——笔数还是算的，金额会偏小
+- 分区时区按美东推断，待 owner 确认
+
+### refund_rate 退款率
+
+```yaml
+metric: refund_rate
+aliases: [退款率, 退款比例, 退费率, 退款占比]
+domain: sitin
+definition: 当日退款金额 / 当日支付金额（同日口径，美元）
+components:
+- key: refund
+  table: sitindw.dwd_trade_refund_di
+  value: sum(amount)
+  filters: []
+- key: payment
+  table: sitindw.dwd_trade_payment_di
+  value: sum(amount)
+  filters: []
+join:
+  type: full
+  pre_aggregate: true
+  keys: [pt]
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: refund / payment}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+同日口径：分子是当天发生的退款（按退款发生日归集，不是原订单日）， 分母是当天发生的支付。两张表的分区都按美东切。
+如果要算「某天支付的钱最终被退了多少」，那要把退款表往后看分区、 并按 order_id 关联原订单——是另一个口径，不能拿这张卡片的结果当它用。
+
+#### 上游
+
+dwd_trade_refund_di 与 dwd_trade_payment_di 都是交易域的明细表， 分区对齐（同为美东 T-1 产出），所以可以按 pt 直接关联。
+
+#### 参考 SQL
+
+```sql
+SELECT t1.pt, t1.refund, t2.payment, t1.refund / t2.payment AS refund_rate
+FROM (SELECT pt, sum(amount) AS refund
+   FROM sitindw.dwd_trade_refund_di WHERE {partition}
+   GROUP BY pt) t1
+FULL OUTER JOIN (SELECT pt, sum(amount) AS payment
+   FROM sitindw.dwd_trade_payment_di WHERE {partition}
+   GROUP BY pt) t2 ON t1.pt = t2.pt
+```
+
+#### 坑
+
+- **这是同日口径，不是同批订单口径。** 今天的退款里包含昨天甚至上个月下单的订单，分子分母不是同一批订单
+- 分母（当日支付金额）为 0 时结果是 null，不是 0——没有支付就没有退款率可言。
+  **这里和 ads_commercialization_di 不一致**：那张报表的兜底策略是「营收为 0 就给 0」，本卡片给 null。
+  0% 是个看着完全合理的值，而「那天没支付」和「退款率 0%」是两件事
+- `required_filters` 为空不是漏写：两张表都是全量明细，没有需要锁定的口径过滤
+- 退款金额是正数，所以退款率一般是正数；如果看到负数说明上游口径变了
+
+### net_revenue 净营收
+
+```yaml
+metric: net_revenue
+aliases: [净营收, 净收入, 净流水, 净收款, 扣除退款后的收入]
+domain: sitin
+definition: 当日支付金额减去当日退款金额（美元），不扣渠道抽成
+components:
+- key: pay
+  table: sitindw.dwd_trade_payment_di
+  value: sum(amount)
+  filters: []
+- key: refund
+  table: sitindw.dwd_trade_refund_di
+  value: sum(amount)
+  filters: []
+join:
+  type: full
+  pre_aggregate: true
+  keys: [pt]
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: 'pay - coalesce(refund, 0)'}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+coalesce 不能省：某天一笔退款都没有时，退款那一侧的子查询不产出任何行， FULL JOIN 之后 refund 是 NULL，而 NULL - 数字 = NULL—— 结果是"查不到"而不是"净营收等于营收"，看着像数据没产出。
+注意这是毛净额（营收减退款），**没有扣渠道抽成**；
+要扣抽成的口径是「预计到账」，那需要按 channel 关联 dim_trade_fee_rate_df。
+
+#### 上游
+
+两边都是交易域 DWD 明细，分区对齐（同为美东 T-1 产出），按 pt 关联。
+与 ads_core_index_di 的 net_amount 是同一个口径（那边叫"净营收"）。
+
+#### 参考 SQL
+
+```sql
+SELECT t1.pt, t1.pay, t2.refund, t1.pay - coalesce(t2.refund, 0) AS net_revenue
+FROM (SELECT pt, sum(amount) AS pay
+   FROM sitindw.dwd_trade_payment_di WHERE {partition}
+   GROUP BY pt) t1
+FULL OUTER JOIN (SELECT pt, sum(amount) AS refund
+   FROM sitindw.dwd_trade_refund_di WHERE {partition}
+   GROUP BY pt) t2 ON t1.pt = t2.pt
+```
+
+#### 坑
+
+- **分子分母不同批订单**：今天的退款里包含更早下单的订单，所以净营收不是「今天这批订单的净额」。同日口径，看趋势可以，别当批次核算
+- **没扣渠道抽成**。
+  真实到手还要减 fee_amount（按 channel 关联 dim_trade_fee_rate_df 的费率），那是另一个口径
+- 退款表某天无数据时靠 coalesce 兜底成 0，此时净营收 = 支付金额；如果两侧都查不到会报「查不到数据」而不是 0
+- 与 ads_commercialization_di 的 net_amount 不同：那边还减了抽成（营收 - 抽成 - 退款），本卡片只减退款
+
+## 社交域
+
+通话订单相关。来源是社交域通话订单明细，付费方是男方。
+
+### call_orders 通话订单数
+
+```yaml
+metric: call_orders
+aliases: [通话订单数, 通话次数, 通话笔数, 接通次数]
+domain: sitin
+definition: 当日已接通并计费的通话订单数
+source_table: sitindw.dwd_social_call_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: 'sum(if(status = ''PAID'', 1, 0)) AS call_orders'}
+entity_columns:
+- {name: app_name, desc: 产品名称（男方用户所属产品）}
+- {name: order_type, desc: 通话类型：VIDEO_CALL 真人视频，MOCK_VIDEO 模拟或数字人}
+required_filters: [status = 'PAID'（只有已接通并计费的通话才算；不过滤会把未接通、漏接的也算进来）]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+兄弟指标：通话收入 = sum(amount)（同样先过滤 status='PAID'）， 通话总时长分钟 = sum(if(status = 'PAID', call_duration, 0)) / 60。
+
+#### 上游
+
+社交域通话订单明细，一条通话订单一行。
+
+#### 参考 SQL
+
+```sql
+select sum(if(status = 'PAID', 1, 0)) AS call_orders
+from sitindw.dwd_social_call_di
+where {partition}
+  and status = 'PAID'
+```
+
+#### 坑
+
+- 必须过滤 status = 'PAID'。这是订单数不是收入——不过滤会把 INIT（未接通）和 MISS_CALL（漏接）算进来
+- order_type 含 MOCK_VIDEO（模拟/数字人），只看真人通话要显式过滤
+- 只看收费用量时段的话，还要注意免费额度内 amount 为 0 但订单仍是 PAID
+
+### call_payers 通话付费用户数
+
+```yaml
+metric: call_payers
+aliases: [通话付费用户数, 通话付费人数, 通话付费用户]
+domain: sitin
+definition: 当日有已接通通话的男方用户去重数
+source_table: sitindw.dwd_social_call_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: 'count(distinct if(status = ''PAID'', male_user_id, null)) AS call_payers'}
+entity_columns:
+- {name: app_name, desc: 产品名称（男方用户所属产品）}
+- {name: order_type, desc: 通话类型：VIDEO_CALL 真人视频，MOCK_VIDEO 模拟或数字人}
+required_filters: [status = 'PAID'（只有已接通并计费的通话才算付费用户）]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+用 male_user_id 而不是 female_user_id——男方是付费方， 这张表按男方归属产品（app_name 也是男方的）。
+
+#### 上游
+
+社交域通话订单明细，一条通话订单一行；付费方是男方（male_user_id）。
+
+#### 参考 SQL
+
+```sql
+select count(distinct if(status = 'PAID', male_user_id, null)) AS call_payers
+from sitindw.dwd_social_call_di
+where {partition}
+  and status = 'PAID'
+```
+
+#### 坑
+
+- 必须过滤 status = 'PAID'
+- 一个用户一天可以有多笔订单，所以是 count(distinct) 不是 count
+- 这是**通话场景**的付费用户数，比支付口径的 pay_uv 小得多——只有有已接通通话的男方才算。两者不可互相验证
+
+### call_revenue 通话收入
+
+```yaml
+metric: call_revenue
+aliases: [通话收入, 通话金额, 通话流水, 女方收入, 通话付费金额, 通话收益, 通话营收, 通话营收额, 通话总营收, 妹子挣的, 通话付费]
+domain: sitin
+definition: 当日已接通并计费的通话中，女方获得的总收入（美元）
+source_table: sitindw.dwd_social_call_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(amount) AS call_revenue}
+entity_columns:
+- {name: app_name, desc: 产品名称（男方用户所属产品，由 dim_pub_app_df 映射）}
+- {name: order_type, desc: 通话类型：VIDEO_CALL 真人视频，MOCK_VIDEO 模拟或数字人}
+- {name: call_order_rank, desc: 下单时女方视频质量等级快照，0-5}
+required_filters: [status = 'PAID'（只有已接通并计费的通话产生收入；INIT 未接通、MISS_CALL 漏接的 amount 都是 0）]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+同一张卡片上的兄弟表达：已接通通话数 = sum(if(status = 'PAID', 1, 0))， 通话总时长分钟 = sum(if(status = 'PAID', call_duration, 0)) / 60， 付费用户数 = count(distinct if(status = 'PAID', male_user_id, null))。
+按通话类型拆：order_type = 'VIDEO_CALL' 真人视频 / 'MOCK_VIDEO' 模拟或数字人视频。
+
+#### 上游
+
+社交域通话订单明细，一条通话订单一行。amount 为女方实际收入， 约等于 price（每分钟单价）乘以扣除免费额度后的计费分钟数；免费窗口内为 0。
+ETL 原话：「amount = 0 的免费通话仍保留，收入口径由下游按 order_type/status/amount 筛选」—— 底表不做筛选，过滤条件必须由取数侧自己加。
+
+#### 参考 SQL
+
+```sql
+select sum(amount) AS call_revenue
+from sitindw.dwd_social_call_di
+where {partition}
+  and status = 'PAID'
+```
+
+#### 坑
+
+- 必须过滤 status = 'PAID'。不过滤虽然金额仍是 0，但用它统计通话数会虚高
+- amount 是女方收入，不是男方支付金额——两者因平台抽成不同而不相等，别人为它们应该对得上
+- order_type 含 MOCK_VIDEO（模拟/数字人通话）。只看真人通话时必须显式过滤 order_type = VIDEO_CALL
+- app_name 是**男方**用户所属产品。按产品拆分时口径是「男方归属的产品」
+- 分区时区按美东（依据：同域结算表注释明确写美东），ETL 未对该表做时区换算，待 owner 确认
+
+## 用户域
+
+活跃与女端行为。基于用户日快照表，一人一行；恋爱铃和视频通话是**滚动近 7 日**窗口。
+
+### dau 日活
+
+```yaml
+metric: dau
+aliases: [日活, 日活跃用户数, 活跃用户数, 日活跃用户, 当天活跃用户数]
+domain: sitin
+definition: 当日活跃的去重用户数（末次活跃日期 = 当天的用户）
+source_table: sitindw.dws_user_active_profile_df
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(distinct user_id) AS dau}
+entity_columns:
+- {name: last_visit_date, desc: 末次活跃日期，美东时间 yyyy-MM-dd 格式}
+required_filters: ['last_visit_date = ''{date}''（必须锁当天。不加这个条件统计的是所有有档案的用户，不是活跃用户）']
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+底表是**用户粒度的每日快照**（每个用户一行），带 last_visit_time / last_visit_date 两个字段。
+所以「当天活跃」= last_visit_date = 当天，再对 user_id 去重。
+用 count(distinct user_id) 而不是 count(1)：底表按 user_id 关联多个来源， 万一上游出现重复行，count(1) 会把同一个人算两次。
+required_filters 里的 {date} 是日期占位符，取数时由代码换成 '2026-09-25' 这种格式 （pt 是紧凑的 20260925，last_visit_date 是带横线的，两者格式不同）。
+
+#### 上游
+
+以 dim_user_info_df（pt = 业务日期）的全量用户为基准，左关联近 7 日的恋爱铃曝光点击 和视频通话接通情况。
+所以这张表**每个用户一行，活跃与否看 last_visit_date**。
+
+#### 参考 SQL
+
+```sql
+select count(distinct user_id) AS dau
+from sitindw.dws_user_active_profile_df
+where {partition}
+  and last_visit_date = '{date}'
+```
+
+#### 坑
+
+- **last_visit_date 是美东日期、格式带横线**（2026-09-25），和分区 pt（20260925）不是同一种写法。
+  卡片里的 {date} 占位符由代码渲染，不要手写成固定日期
+- 活跃的定义是「有末次活跃时间」，口径由 dim_user_info_df 决定——具体什么行为算活跃，要问 owner 确认
+- 这是**末次活跃**，不是当天的行为明细。
+  要问「当天做了什么」得用埋点表（dwd_byteplus_event_hi / dwd_appsflyer_event_di）
+- **只能问单天**。跨天区间下 {date} 只取区间起始那天，得到的是起始日活跃数而不是区间内去重活跃——那样问要换成按天分组的写法
+- 用户量级的表，别按 user_id 拆维度看明细
+
+### video_ring_ctr 恋爱铃CTR
+
+```yaml
+metric: video_ring_ctr
+aliases: [恋爱铃CTR, 恋爱铃点击率, 恋爱铃曝光点击率]
+domain: sitin
+definition: 近 7 日恋爱铃点击次数 / 曝光次数（女端）
+source_table: sitindw.dws_user_active_profile_df
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: 'sum(video_ring_click_count) / nullif(sum(video_ring_exposure_count), 0) AS video_ring_ctr'}
+entity_columns:
+- {name: last_visit_date, desc: 末次活跃日期，美东时间 yyyy-MM-dd 格式}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+**必须用 sum(点击) / sum(曝光) 重算，不能 avg(video_ring_ctr)。
+** 底表每行是"某个用户近 7 日的值"，各行曝光量差好几个数量级， 直接平均会被只有几次曝光的长尾用户带偏（和 ug_roas 不能 avg(roas) 是同一个坑）。
+nullif 用来避免除零，无人曝光时返回 NULL 而不是报错。
+同一张卡片上的兄弟表达：曝光总量 = sum(video_ring_exposure_count)， 点击总量 = sum(video_ring_click_count)。
+
+#### 上游
+
+来自 PG 侧的每日监控表（ods_prod_pg_alert_db_monitor_pwa_daily_data_rt）近 7 日窗口， 按 user_id 汇总后左关联到用户快照上。
+**窗口是表自带的**——每行代表"近 7 日"， 不是当天，所以本指标天然是滚动 7 日的口径。
+
+#### 参考 SQL
+
+```sql
+select sum(video_ring_click_count) / nullif(sum(video_ring_exposure_count), 0) AS video_ring_ctr
+from sitindw.dws_user_active_profile_df
+where {partition}
+```
+
+#### 坑
+
+- **这是滚动近 7 日的口径，不是当天。** 换分区只能挪动窗口的右端，拿不到单日 CTR——要单日得回到埋点表
+- **只统计女端**。男端的恋爱铃曝光点击不在这个字段里
+- 分母是曝光**次数**不是曝光人数，所以这个 CTR 是次数口径，和「曝光UV 里多少人点了」不是一回事
+- 底表带一列算好的 video_ring_ctr，那是**行级值**，只能看单个用户，聚合时必须重算
+- 曝光为 0 时返回 NULL——没有曝光就没有点击率可言，不是 0
+
+### video_connect_rate 视频接通率
+
+```yaml
+metric: video_connect_rate
+aliases: [视频接通率, 视频通话接通率, 视频通话成功率]
+domain: sitin
+definition: 近 7 日视频通话接通次数 / 收到视频来电次数（女端）
+source_table: sitindw.dws_user_active_profile_df
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: 'sum(video_connect_succ_cnt) / nullif(sum(video_connect_recieve_cnt), 0) AS video_connect_rate'}
+entity_columns:
+- {name: last_visit_date, desc: 末次活跃日期，美东时间 yyyy-MM-dd 格式}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+两个分量的定义在上游 ETL 里写死了，取数侧不要再改： 收到来电 = 非 FEMALE_BUSY 且非 CALL_BACK（回拨不算新来电）；
+接通 = 在收到来电的基础上再加 call_duration > 0。 所以"没接通"里包含女方忙、用户回拨、接通了但时长为 0 这几种情况。
+同卡片的兄弟表达：通话总时长 = sum(video_connect_call_duration)， 平均时长 = sum(时长) / sum(接通次数)（**不能 avg(avg_video_connect_call_duration)**，同样的行级陷阱）。
+
+#### 上游
+
+来自 PG 侧通话订单表（ods_prod_pg_dora_archat_user_call_order_rt）近 7 日窗口， 按 female_user_id 汇总后左关联到用户快照。
+**窗口是表自带的**，天然是滚动 7 日口径。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_succ_cnt) / nullif(sum(video_connect_recieve_cnt), 0) AS video_connect_rate
+from sitindw.dws_user_active_profile_df
+where {partition}
+```
+
+#### 坑
+
+- **这是滚动近 7 日的口径，不是当天**——换分区只是挪窗口右端
+- **只统计女端**（female_user_id 维度）
+- 接通的定义是「非忙线、非回拨、时长 > 0」，其中时长还要求 < 10000 秒（异常值不计入时长）。这三个条件改一个，比率就变，不要自己加过滤条件
+- 收到来电次数为 0 时返回 NULL，不是 0
+- 和 dwd_social_call_di 的通话订单不是一套：那张是交易域的订单明细（有金额），这张是 PG 侧的呼叫行为统计，同一时段两边对不上是正常的，别互相验证
+
+## 投放域
+
+买量花费与回报。**时区是北京时间**（投放账号挂在北京时区下），和其他域不一样。
+
+### ug_spend 投放花费
+
+```yaml
+metric: ug_spend
+aliases: [投放花费, 买量花费, 广告花费, 广告消耗, 投放消耗, 投放费用, 买量花的钱, 广告花了多少, 媒体花费, 渠道花费, 投放成本]
+domain: sitin
+definition: 当日广告投放花费（账户币种，一般为 USD，未做汇率换算）
+source_table: sitindw.dws_ug_level_stat_di
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
+compute: {expression: sum(spend) AS ug_spend}
+entity_columns:
+- {name: channel, desc: 广告渠道：Facebook / Google / TikTok}
+- {name: level_name, desc: 本层对象名称，如账户名、计划名}
+- {name: status_name, desc: 本层对象状态含义}
+required_filters: [level = 'account'（必须锁单层。同一批花费在 account / campaign / adset / ad 四层各存一份，不锁层直接求和会翻几倍）]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+同一张卡片上的兄弟表达：曝光 = sum(impressions)，点击 = sum(clicks)， 安装 = sum(installs)，平台转化 = sum(conversions)，平台付费次数 = sum(purchase_cnt)。
+按天看趋势时把 pt 加进 GROUP BY。
+
+#### 上游
+
+三渠道（Facebook / Google / TikTok）广告 API 各层明细按日汇总，经 dim_ug_promotion_detail_df 关联。
+ETL 里四个层级是四次 union all 各聚合一份。
+spend 为账户币种金额，未做汇率换算 （Google 已从 cost_micros/1e6 换算）。
+ETL 原话：「不要用 budget 当花费」。
+
+#### 参考 SQL
+
+```sql
+select sum(spend) AS ug_spend
+from sitindw.dws_ug_level_stat_di
+where {partition}
+  and level = 'account'
+```
+
+#### 坑
+
+- 必须带 level 过滤，这是本表最容易算错的地方。按渠道看总量用 level = 'account'，看某个计划用 level = campaign
+- 表里只有 spend > 0 的行（ETL 结尾 where nvl(spend, 0) > 0）。
+  某渠道今天没花费表现为**没有行**，不是 spend = 0
+- spend 是账户币种原始值未做汇率换算；跨币种相加前先确认 currency 一致（currency 仅账户层有值）
+- installs 和 conversions 不要相加（安装口径 vs 平台主转化口径，会重复计数）
+- 分区按北京时间（投放账号挂在北京时区下，ETL 里有显式的 Asia/Shanghai 换算）
+
+### ug_roas ROAS
+
+```yaml
+metric: ug_roas
+aliases: [ROAS, 投放ROI, 广告ROI, 投放回报, 投放回报率, 投放产出比, 投入产出比]
+domain: sitin
+definition: 投放回报率 = 归因付费金额 / 投放花费
+source_table: sitindw.dws_ug_level_stat_di
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
+compute: {expression: 'sum(revenue) / nullif(sum(spend), 0) AS ug_roas'}
+entity_columns:
+- {name: channel, desc: 广告渠道：Facebook / Google / TikTok}
+- {name: level_name, desc: 本层对象名称}
+required_filters: [level = 'account'（必须锁单层。分子分母都会跨层重复计算，不锁层结果完全失真）]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+必须用 sum(revenue) / sum(spend) 重算，不能 sum(roas) 也不能 avg(roas)—— 表里的 roas 是行级值，各行花费差异很大，直接平均会被小花费的行带偏。
+nullif 用来避免除零，无花费时返回 NULL 而不是报错。
+新用户口径同理：sum(new_revenue) / nullif(sum(spend), 0)。
+
+#### 上游
+
+revenue 是基于 AppsFlyer 付费归因事件关联统计得到的付费金额；
+new_revenue 是同口径下的新用户付费金额——ETL 里「新用户」的定义是 安装时间与付费时间间隔小于 24 小时，不是「注册当天付费」。
+
+#### 参考 SQL
+
+```sql
+select sum(revenue) / nullif(sum(spend), 0) AS ug_roas
+from sitindw.dws_ug_level_stat_di
+where {partition}
+  and level = 'account'
+```
+
+#### 坑
+
+- 禁止 sum(roas) 或 avg(roas)。ROAS 是比值，只能 sum(分子) / sum(分母)
+- 必须带 level 过滤，理由同 ug_spend
+- ROAS 是归因口径（AF 付费归因事件），与支付表里的实际到账金额不是一回事，不要拿两边互相验证
+- new_revenue 的「新用户」口径由 ETL 固定为安装→付费 < 24 小时，取数侧不要再加条件
+- 分区按北京时间

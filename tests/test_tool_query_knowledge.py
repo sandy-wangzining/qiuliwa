@@ -1,0 +1,128 @@
+"""query_knowledge：问结构，不查数。
+
+最要紧的断言是最后那条——**这个工具绝不能碰数据源**。
+它是纯本地查表（schema_cache.json + 指标卡片），零扫描量、零等待。
+万一哪天有人图省事让它去查 information_schema，MaxCompute 就开始按扫描量收费了，
+而且用户只是问"这张表有哪些字段"，不该产生任何查询开销。
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from src.harness.base import ToolContext
+from src.kb import KnowledgeBase
+from src.tools.query_knowledge import (
+    KIND_CATALOG,
+    KIND_METRIC_DETAIL,
+    KIND_METRIC_LIST,
+    KIND_TABLE_FIELDS,
+    KIND_TABLES,
+    QueryKnowledgeTool,
+)
+
+
+class ExplodingDataSource:
+    """一旦被调用就炸——用来证明工具没碰数据源。"""
+
+    def execute(self, sql):
+        raise AssertionError(f"查知识库不该执行 SQL：{sql}")
+
+    def partition_exists(self, table, partition_key, value):
+        raise AssertionError("查知识库不该检查分区")
+
+
+@pytest.fixture
+def tool() -> QueryKnowledgeTool:
+    return QueryKnowledgeTool()
+
+
+@pytest.fixture
+def ctx() -> ToolContext:
+    return ToolContext(kb=KnowledgeBase(), datasource=ExplodingDataSource())
+
+
+def test_spec_parameters_are_valid_json_schema(tool):
+    spec = tool.spec()
+    assert spec["name"] == "query_knowledge"
+    params = spec["parameters"]
+    assert params["type"] == "object"
+    assert "kind" in params["properties"]
+    assert params["required"] == ["kind"]
+
+
+def test_list_metrics(tool, ctx):
+    result = tool.run({"kind": KIND_METRIC_LIST}, ctx)
+    assert result.ok and result.is_final
+    assert "call_revenue" in result.message
+    assert "ug_spend" in result.message
+
+
+def test_table_fields_returns_columns_with_comments(tool, ctx):
+    result = tool.run({"kind": KIND_TABLE_FIELDS, "target": "dwd_social_call_di"}, ctx)
+    assert result.ok
+    assert "male_user_id" in result.message
+    assert "男方用户 ID" in result.message, "字段注释要带上——这是模型写对 SQL 的依据"
+
+
+def test_table_lookup_tolerates_qualified_and_partial_names(tool, ctx):
+    for target in ("dwd_social_call_di", "sitindw.dwd_social_call_di", "social_call"):
+        assert tool.run({"kind": KIND_TABLE_FIELDS, "target": target}, ctx).ok, target
+
+
+def test_partial_table_name_is_accepted(tool, ctx):
+    """模型可能只给表名的一段，"trade_payment" 应该能落到 dwd_trade_payment_di。"""
+    result = tool.run({"kind": KIND_TABLE_FIELDS, "target": "trade_payment"}, ctx)
+    assert result.ok
+    assert result.data["table"] == "dwd_trade_payment_di"
+
+
+def test_unknown_table_suggests_close_names(tool, ctx):
+    result = tool.run({"kind": KIND_TABLE_FIELDS, "target": "user_login"}, ctx)
+    assert not result.ok
+    assert "相近的有" in result.message
+
+
+def test_metric_detail_includes_caliber_and_caveats(tool, ctx):
+    result = tool.run({"kind": KIND_METRIC_DETAIL, "target": "通话收入"}, ctx)
+    assert result.ok
+    for keyword in ("口径", "来源表", "计算方式", "可拆维度"):
+        assert keyword in result.message
+
+
+def test_list_tables(tool, ctx):
+    result = tool.run({"kind": KIND_TABLES}, ctx)
+    assert result.ok
+    assert "dwd_social_call_di" in result.message
+    assert "分区 pt" in result.message
+
+
+def test_catalog_covers_both(tool, ctx):
+    result = tool.run({"kind": KIND_CATALOG}, ctx)
+    assert result.ok
+    assert "指标" in result.message and "张表" in result.message
+
+
+def test_invalid_kind_is_rejected_with_options(tool, ctx):
+    result = tool.run({"kind": "随便编一个"}, ctx)
+    assert not result.ok
+    assert result.error_type == "invalid_call"
+    assert "table_fields" in result.message
+
+
+def test_missing_target_is_rejected(tool, ctx):
+    result = tool.run({"kind": KIND_TABLE_FIELDS}, ctx)
+    assert not result.ok
+    assert "要查哪张表" in result.message
+
+
+def test_never_touches_datasource(tool, ctx):
+    """所有分支都跑一遍——任何一个碰了数据源都会让 ExplodingDataSource 抛异常。"""
+    for args in (
+        {"kind": KIND_CATALOG},
+        {"kind": KIND_TABLES},
+        {"kind": KIND_TABLE_FIELDS, "target": "dwd_social_call_di"},
+        {"kind": KIND_METRIC_LIST},
+        {"kind": KIND_METRIC_DETAIL, "target": "call_revenue"},
+    ):
+        assert tool.run(args, ctx).ok, args

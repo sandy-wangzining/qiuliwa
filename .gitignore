@@ -1,0 +1,30 @@
+# 环境与密钥
+.env
+*.env.local
+
+# 运行产物
+output/
+# 打包/安装元数据（uv pip install -e . 生成，不是源码）
+*.egg-info/
+*.pyc
+__pycache__/
+.venv/
+venv/
+
+# 工具
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+config.json
+
+# PyCharm / IntelliJ
+# misc.xml / modules.xml / *.iml 提交（含解释器绑定，团队共用）；下面这些是每人不同的
+.idea/workspace.xml
+.idea/shelf/
+.idea/httpRequests/
+.idea/usage.statistics.xml
+.idea/dictionaries/
+.idea/tasks.xml
+
+# 本地历史对话（含查询正文，不入库）
+data/

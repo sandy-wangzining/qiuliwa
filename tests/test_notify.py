@@ -1,0 +1,413 @@
+"""未知指标要推飞书给维护者，并且**记下被问了几次**。
+
+知识库里该有哪些指标，**是用户问出来的**——不推的话只能坐在那儿猜。
+但没有台账时每次"未录入"都是孤立的：同一个指标被问 5 次和被问 1 次看起来一样，
+"先补哪个"只能拍脑袋。所以这条链路有两件事要钉住：
+推送（别刷屏）和计数（决定优先级）。
+
+用本地 HTTP 服务当接收端，不依赖真实飞书。
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+
+from src import gaps, notify
+from src.config import get_settings
+
+
+class _Receiver:
+    """收 webhook 的小服务。"""
+
+    def __init__(self) -> None:
+        self.received: list[dict] = []
+        receiver = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers["Content-Length"])
+                receiver.received.append(json.loads(self.rfile.read(length).decode("utf-8")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"code":0}')
+
+            def log_message(self, *args):
+                pass
+
+        self._server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_port}/hook"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def stop(self) -> None:
+        self._server.shutdown()
+
+    def wait(self, count: int, timeout: float = 3.0) -> None:
+        deadline = time.time() + timeout
+        while len(self.received) < count and time.time() < deadline:
+            time.sleep(0.05)
+
+    def text(self, index: int = 0) -> str:
+        card = self.received[index]["card"]
+        return " ".join(
+            element["text"]["content"] for element in card["elements"] if element.get("tag") == "div"
+        )
+
+
+@pytest.fixture
+def ledger(_isolate_gap_ledger):
+    """别名：用 conftest 里那个全局隔离的临时台账。"""
+    return _isolate_gap_ledger
+
+
+_LARK_KEYS = (
+    "QIULIWA_LARK_APP_ID",
+    "QIULIWA_LARK_APP_SECRET",
+    "QIULIWA_LARK_WEBHOOK",
+    "QIULIWA_LARK_NOTIFY_TO",
+    "QIULIWA_LARK_NOTIFY_ID_TYPE",
+)
+
+
+@pytest.fixture
+def lark(monkeypatch, ledger):
+    """配置飞书通道，并**把开发机 .env 里的值全部清掉**。
+
+    踩过的坑：本地 .env 配好 NOTIFY_TO 之后，几个"没配通道"的用例全挂了——
+    它们测的是"我这台机器现在什么配置"，不是"代码在这个配置下怎么表现"。
+
+    环境变量优先级高于 dotenv 文件，所以置空就能盖掉。
+    （`Settings(_env_file=None)` 这条路走不通——实测这个版本仍会读文件。）
+    """
+    def configure(**overrides) -> None:
+        for key in _LARK_KEYS:
+            monkeypatch.setenv(key, "")
+        for key, value in overrides.items():
+            monkeypatch.setenv(f"QIULIWA_{key.upper()}", value)
+        get_settings.cache_clear()
+
+    configure()
+    yield configure
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def receiver(lark):
+    r = _Receiver()
+    lark(lark_webhook=r.url)
+    yield r
+    r.stop()
+
+
+def _wait(predicate, timeout: float = 3.0) -> None:
+    deadline = time.time() + timeout
+    while not predicate() and time.time() < deadline:
+        time.sleep(0.05)
+
+
+# ---------------------------------------------------------------------------
+# webhook 通道
+# ---------------------------------------------------------------------------
+
+
+def test_missing_metric_pushes_a_feishu_card(receiver):
+    notify.notify_missing_metric("付费率", "昨天的付费率")
+    receiver.wait(1)
+
+    assert len(receiver.received) == 1
+    card = receiver.received[0]["card"]
+    assert receiver.received[0]["msg_type"] == "interactive"
+    assert "没录入" in card["header"]["title"]["content"]
+
+    text = receiver.text()
+    assert "付费率" in text, "要让维护者知道是哪个指标"
+    assert "昨天的付费率" in text, "原始问题要带上——语境比指标名有用"
+    assert "knowledge/metrics/" in text, "要告诉他去哪儿补"
+
+
+def test_same_metric_is_throttled(receiver):
+    """一个人反复问同一个不存在的指标，不该刷屏。"""
+    for _ in range(5):
+        notify.notify_missing_metric("付费率", "昨天的付费率")
+    receiver.wait(1)
+    assert len(receiver.received) == 1
+
+
+def test_different_metrics_each_push(receiver):
+    notify.notify_missing_metric("付费率", "昨天的付费率")
+    notify.notify_missing_metric("留存率", "昨天的留存率")
+    receiver.wait(2)
+    assert len(receiver.received) == 2
+
+
+def test_no_webhook_configured_is_silent(lark, ledger):
+    """没配通道时只记账，不能报错——通知是辅助手段。"""
+    lark()  # 全部为空
+    assert not notify.enabled()
+    notify.notify_missing_metric("付费率", "昨天的付费率")  # 不该抛
+    assert ledger.entry("付费率").hits == 1, "没配通道也要记账"
+
+
+# ---------------------------------------------------------------------------
+# 计数与排行
+# ---------------------------------------------------------------------------
+
+
+def test_刷屏被挡但计数照记(receiver, ledger):
+    """节流管的是别刷屏，计数管的是优先级——两件事不能混。"""
+    for _ in range(5):
+        notify.notify_missing_metric("付费率", "昨天的付费率")
+    receiver.wait(1)
+
+    assert len(receiver.received) == 1, "只推一条"
+    assert ledger.entry("付费率").hits == 5, "但五次都要记账"
+
+
+def test_重复问的指标在卡片上标出次数(receiver, ledger):
+    """「第 2 次被问」和「第一次被问」是两种优先级，卡片上要看得出来。
+
+    卡片是推送那一刻的快照，所以要点在**隔了一段又问**的那次能看出来——
+    这正是节流的那个窗口过去之后会发生的事。
+    """
+    notify.notify_missing_metric("付费率", "昨天的付费率")
+    receiver.wait(1)
+    assert "第一次被问到" in receiver.text(0)
+
+    # 把推送时间拨回两小时前，模拟隔了一阵子又被问到
+    ledger.mark_notified("付费率", at=time.time() - 7200)
+    notify.notify_missing_metric("付费率", "各渠道付费率")
+    receiver.wait(2)
+
+    assert len(receiver.received) == 2, "过了节流窗口就要再推一次"
+    assert "第 2 次被问到" in receiver.text(1)
+
+
+def test_补完卡片就从排行里消失(receiver, ledger):
+    """补上之后旧记录不能永远挂着，否则台账越积越多，该补的反而看不见。"""
+    notify.notify_missing_metric("付费率", "昨天的付费率")
+    notify.notify_missing_metric("留存率", "昨天的留存率")
+    receiver.wait(2)
+
+    assert {e.metric for e in ledger.backlog()} == {"付费率", "留存率"}
+    assert [e.metric for e in ledger.backlog(resolved={"付费率"})] == ["留存率"]
+
+
+def test_排行按被问次数排序(receiver, ledger):
+    for _ in range(3):
+        notify.notify_missing_metric("留存率", "留存")
+    notify.notify_missing_metric("付费率", "付费率")
+    receiver.wait(2)
+
+    assert [e.metric for e in ledger.backlog()] == ["留存率", "付费率"]
+
+
+def test_台账重启不丢(tmp_path):
+    """「被问过几次」是跨天累积的判断，进程重启就归零的话这个数字没有意义。"""
+    path = tmp_path / "gaps.db"
+    first = gaps.GapLedger(path)
+    first.record("付费率", "q1")
+    first.record("付费率", "q2")
+    first.close()
+
+    second = gaps.GapLedger(path)
+    assert second.entry("付费率").hits == 2
+    second.close()
+
+
+def test_指标名的空白和大小写算同一个(receiver, ledger):
+    """用户多打个空格不该变成两个缺口。"""
+    notify.notify_missing_metric("付费率", "q")
+    notify.notify_missing_metric(" 付费率 ", "q")
+    notify.notify_missing_metric("付费率", "q")
+    assert len(ledger.backlog()) == 1
+    assert ledger.backlog()[0].hits == 3
+
+
+# ---------------------------------------------------------------------------
+# 机器人应用主动推送（区别于 webhook）
+# ---------------------------------------------------------------------------
+
+
+def test_只配应用凭证也算通道可用(lark):
+    """webhook 和应用是两种方式，配了任一种就能推。"""
+    lark(lark_app_id="cli_test", lark_app_secret="secret")
+    assert not notify.enabled(), "只有凭证、没给收件人，还是推不出去"
+
+    lark(lark_app_id="cli_test", lark_app_secret="secret", lark_notify_to="ou_test")
+    assert notify.enabled(), "有凭证 + 有收件人就能推"
+
+
+def test_配了_webhook_就走_webhook(receiver, lark):
+    """两个都配时优先 webhook——少一次换 token 的往返。"""
+    lark(
+        lark_webhook=receiver.url,
+        lark_app_id="cli_test",
+        lark_app_secret="secret",
+        lark_notify_to="ou_test",
+    )
+    notify.notify_missing_metric("付费率", "昨天的付费率")
+    receiver.wait(1)
+    assert len(receiver.received) == 1
+
+
+def test_应用推送的报文格式(lark, monkeypatch):
+    """应用接口和 webhook 的报文不一样，搞混了两边都发不出去。
+
+    应用：POST /im/v1/messages?receive_id_type=X，带 Authorization，
+          卡片 JSON **序列化成字符串**放进 content（不是套 {"card": ...} 信封）。
+    """
+    lark(
+        lark_app_id="cli_test",
+        lark_app_secret="secret",
+        lark_notify_to="ou_recipient",
+        lark_notify_id_type="open_id",
+    )
+
+    sent: list[tuple] = []
+    monkeypatch.setattr(notify, "_tenant_token", lambda: "t-test-token")
+    monkeypatch.setattr(
+        notify,
+        "_post_json",
+        lambda url, payload, headers=None: sent.append((url, payload, headers)) or {"code": 0},
+    )
+
+    notify.notify_missing_metric("付费率", "昨天的付费率")
+    _wait(lambda: len(sent) == 1)
+
+    url, payload, headers = sent[0]
+    assert url.endswith("/im/v1/messages?receive_id_type=open_id")
+    assert headers["Authorization"] == "Bearer t-test-token"
+    assert payload["receive_id"] == "ou_recipient"
+    assert payload["msg_type"] == "interactive"
+    card = json.loads(payload["content"])
+    assert "header" in card and "elements" in card, "content 里是卡片本身，没有信封"
+    assert "付费率" in json.dumps(card, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# 端到端
+# ---------------------------------------------------------------------------
+
+
+def test_pipeline_pushes_when_metric_unknown(receiver, tmp_path):
+    """端到端：走一遍取数链路，问到没录入的指标要真的推出去。"""
+    from src import pipeline
+    from src.datasource import FixtureDataSource
+    from src.kb import KnowledgeBase
+    from tests.test_pipeline import StubLLM
+
+    llm = StubLLM(
+        intent={"metric": "付费率", "entity": None, "time": {"expr": "昨天"},
+                "dimensions": [], "explain": False}
+    )
+    result = pipeline.run(
+        "昨天的付费率",
+        llm=llm,
+        kb=KnowledgeBase(),
+        datasource=FixtureDataSource(),
+        output_dir=tmp_path,
+    )
+
+    assert not result.ok
+    assert "还没有录入知识库" in result.message
+    receiver.wait(1)
+    assert len(receiver.received) == 1, "没录入的指标要推给维护者"
+    assert "付费率" in receiver.text()
+
+
+def test_清空台账(tmp_path):
+    led = gaps.GapLedger(tmp_path / "gaps.db")
+    led.record("付费率", "q1")
+    led.record("留存率", "q2")
+    assert led.reset() == 2
+    assert led.backlog() == []
+    assert led.entry("付费率") is None
+    led.close()
+
+
+# ---------------------------------------------------------------------------
+# 退出前把通知发完
+# ---------------------------------------------------------------------------
+
+
+def test_退出前会把没发完的通知等完(lark, monkeypatch):
+    """进程一退，守护线程就被杀——不等的话通知静默丢失。
+
+    网页和服务端是长驻进程，无所谓；命令行跑完一条就退出，
+    不显式等一等就会出现"怎么没收到通知"，而且不报错。
+    """
+    lark(lark_webhook="http://127.0.0.1:1/hook")  # 地址无所谓，POST 已经被替换掉
+    sent: list[dict] = []
+
+    def slow_post(url, payload, headers=None):
+        time.sleep(0.3)  # 假装网络很慢，慢到进程如果立刻退出就发不完
+        sent.append(payload)
+        return {"code": 0}
+
+    monkeypatch.setattr(notify, "_post_json", slow_post)
+    notify.notify_missing_metric("付费率", "昨天的付费率")
+
+    notify.flush(timeout=5)
+    assert len(sent) == 1, "flush 要把还在线程里的那条等完"
+
+
+def test_没有待发通知时_flush_立刻返回():
+    """没东西可等时不能卡住——每条命令都白等 15 秒就没人用了。"""
+    start = time.time()
+    notify.flush()
+    assert time.time() - start < 0.5
+
+
+def test_发送失败不消耗节流窗口(lark, ledger, monkeypatch):
+    """发失败还标记"已推"，一次网络抖动就白吃掉整整一小时的通知。
+
+    维护者收不到"该补这张卡片"，而这恰恰是这个模块存在的理由。
+    失败时不该标记，下次有人再问还得能推出去。
+    """
+    lark(lark_webhook="http://127.0.0.1:1/hook")  # 打不通的地址，必然失败
+
+    def boom(*args, **kwargs):
+        raise TimeoutError("连接超时")
+
+    monkeypatch.setattr(notify, "_post_json", boom)
+    notify.notify_missing_metric("付费率", "昨天的付费率")
+    notify.flush(timeout=3)
+
+    assert ledger.should_notify("付费率"), "没发出去就不该标记成已推"
+
+    # 下一次问它还得能推——把发送换成真的接收端
+    received: list[dict] = []
+    monkeypatch.setattr(
+        notify, "_post_json", lambda url, payload, headers=None: received.append(payload) or {"code": 0}
+    )
+    notify.notify_missing_metric("付费率", "昨天的付费率")
+    notify.flush(timeout=3)
+
+    assert received, "上次失败过，这次必须重新尝试推送"
+    assert not ledger.should_notify("付费率"), "真发出去了才标记已推"
+
+
+def test_推送还在路上时不重复推(lark, ledger, monkeypatch):
+    """节流判断是同步的、标记已推是异步的——中间那段空档不能让它重复推。
+
+    不挡住的话，一个人连问 5 次就收到 5 条（正好是节流要防的刷屏）。
+    """
+    received: list[dict] = []
+
+    def slow_send(url, payload, headers=None):
+        time.sleep(0.3)  # 模拟慢网络：让"在路上"这个状态真实存在
+        received.append(payload)
+        return {"code": 0}
+
+    lark(lark_webhook="http://127.0.0.1:1/hook")
+    monkeypatch.setattr(notify, "_post_json", slow_send)
+
+    for _ in range(5):
+        notify.notify_missing_metric("付费率", "昨天的付费率")
+    notify.flush(timeout=5)
+
+    assert len(received) == 1, "同一指标在路上时不该重复推"

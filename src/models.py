@@ -1,0 +1,284 @@
+"""全链路的数据契约。
+
+这些模型就是"每一步都可验证"的载体——每一步的产物都是一个能被 pydantic 校验、
+能被打印、能被测试断言的显式对象，而不是一段自由文本。
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+# ---------------------------------------------------------------------------
+# 知识库：表结构（sync_schema.py 生成）
+# ---------------------------------------------------------------------------
+
+
+class ColumnSchema(BaseModel):
+    name: str
+    type: str
+    comment: str = ""
+
+
+class PartitionSchema(BaseModel):
+    name: str
+    type: str = "string"
+    comment: str = ""
+
+
+class TableSchema(BaseModel):
+    name: str
+    comment: str = ""
+    columns: list[ColumnSchema] = Field(default_factory=list)
+    partitions: list[PartitionSchema] = Field(default_factory=list)
+
+    @property
+    def bare_name(self) -> str:
+        """去掉 project/schema 前缀的表名，用于白名单比对。"""
+        return self.name.split(".")[-1]
+
+    @property
+    def partition_key(self) -> str:
+        return self.partitions[0].name if self.partitions else "pt"
+
+    def render_columns(self, only: list[str] | None = None) -> str:
+        """把字段清单渲染成注入 prompt 的文本。
+
+        字段中文注释直接决定模型写得对不对，所以这里不做任何裁剪或省略。
+        """
+        cols = self.columns
+        if only:
+            wanted = {c.lower() for c in only}
+            cols = [c for c in cols if c.name.lower() in wanted]
+        return "\n".join(f"  {c.name:<24} {c.type:<12} -- {c.comment}" for c in cols)
+
+
+# ---------------------------------------------------------------------------
+# 知识库：指标卡片（手工维护，最有价值的一层）
+# ---------------------------------------------------------------------------
+
+
+class PartitionSpec(BaseModel):
+    key: str = "pt"
+    format: str = "yyyymmdd"
+    # 分区按哪个时区切。**默认美东**——sitindw 里除了投放表（北京时间），其余都是美东。
+    # 写错会在日期边界上整体偏一天，而且查出来的数看着很正常，很难发现。
+    # 新建卡片时如果表属于投放域，显式改成 Asia/Shanghai。
+    timezone: str = "America/New_York"
+
+
+class ComputeSpec(BaseModel):
+    expression: str
+    note: str = ""
+    # 这个指标是不是比率（分子/分母）？比率**不能跨行相加**——
+    # 「近 7 天 ROAS」把每天的 ROAS 加起来是个没有含义的数，而它看着很正常。
+    # 留空就按表达式里有没有除号自动判断；判断不了或判断错了，在这里显式写死。
+    is_ratio: bool | None = None
+
+
+class EntityColumn(BaseModel):
+    name: str
+    desc: str = ""
+
+
+class MetricComponent(BaseModel):
+    """多表指标的一个分量：在哪张表上、按什么条件、算出什么值。
+
+    对应指标 wiki 里「分子 / 分母分别怎么算」。每个分量有自己的来源表和过滤条件——
+    同一张表可以出两个分量（角色CTR 的曝光和进入页面都来自埋点表，靠 filter 区分事件）。
+    """
+
+    key: str  # 分量标识，供 compute.expression 引用，如 refund / payment
+    table: str
+    value: str  # 聚合表达式，如 sum(amount)、count(distinct uid)
+    filters: list[str] = Field(default_factory=list)
+
+    @field_validator("key")
+    @classmethod
+    def _key_is_identifier(cls, value: str) -> str:
+        """key 要被写进 SQL 当列别名，必须是合法标识符。"""
+        import re
+
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", value or ""):
+            raise ValueError(f"分量 key「{value}」必须是 snake_case 英文标识")
+        return value
+
+
+class JoinSpec(BaseModel):
+    """分量之间怎么关联。
+
+    关联规则是**口径的一部分，不是实现细节**。角色CTR 必须以曝光为左表、
+    关联键 dt + agent_id + uid 一个都不能少——漏一个就退化成多对多匹配，
+    人数虚高几倍，而结果看起来完全正常。所以这块由代码执行，不交给模型。
+    """
+
+    type: Literal["left", "inner", "full"] = "full"
+    # True：每个分量先在自己的表上聚合，再按 keys 关联。
+    #   求和类必须这样——明细关联会把金额按匹配行数放大（一笔支付对三笔退款，金额翻三倍）。
+    # False：分量出明细，按 keys + extra_keys 对齐后再聚合。
+    #   去重计数类必须这样——count(distinct uid) 不能先聚合再关联，否则丢失用户级对齐。
+    pre_aggregate: bool = True
+    keys: list[str] = Field(default_factory=lambda: ["pt"])  # 关联键；pre_aggregate=True 时即产出维度
+    extra_keys: list[str] = Field(default_factory=list)  # 仅明细关联：只用于对齐、不出现在结果里
+
+
+class MetricCard(BaseModel):
+    metric: str
+    aliases: list[str] = Field(default_factory=list)
+    domain: str = ""
+    definition: str
+    # 单表指标走 source_table；多表指标留空，改用 components + join
+    source_table: str = ""
+    components: list[MetricComponent] = Field(default_factory=list)
+    join: JoinSpec | None = None
+    layer: Literal["DWD", "DWS"]
+    partition: PartitionSpec = Field(default_factory=PartitionSpec)
+    compute: ComputeSpec
+    entity_columns: list[EntityColumn] = Field(default_factory=list)
+    # 口径要求的固定过滤（如 status=5）。模型不得添加此处未声明的过滤条件。
+    required_filters: list[str] = Field(default_factory=list)
+    # 已验证过的 SQL 写法，会作为例子进 prompt（单表指标）。
+    # 用 {partition} 占位分区条件——**不能写死日期**，否则模型会照着抄一个过期日期，
+    # 而那个日期恰好能跑通、恰好返回空结果，看起来像"那天没数据"。
+    reference_sql: str = ""
+    upstream: str = ""
+    refresh: str = ""
+    owner: str = ""
+    caveats: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_shape(self) -> MetricCard:
+        """单表和多表是互斥的两种形态，写混了要当场报错而不是运行时才发现。"""
+        if self.components and self.source_table:
+            raise ValueError(
+                f"{self.metric}：source_table 和 components 只能有一个——"
+                f"多表指标不要写 source_table"
+            )
+        if not self.components and not self.source_table:
+            raise ValueError(f"{self.metric}：要么写 source_table（单表），要么写 components（多表）")
+        if self.components and self.join is None:
+            raise ValueError(
+                f"{self.metric}：多表指标必须声明 join——关联规则是口径的一部分，"
+                f"不写就等于让模型自由发挥，而关联错的表现是数字虚高、界面看不出来"
+            )
+        if not self.components and self.join is not None:
+            raise ValueError(f"{self.metric}：单表指标不需要 join")
+        return self
+
+    @property
+    def is_multi_table(self) -> bool:
+        return bool(self.components)
+
+    @property
+    def tables(self) -> list[str]:
+        """卡片涉及的所有表，去重保序。单表指标一张，多表指标是各分量表去重后的列表。"""
+        if self.components:
+            seen: list[str] = []
+            for component in self.components:
+                if component.table not in seen:
+                    seen.append(component.table)
+            return seen
+        return [self.source_table] if self.source_table else []
+
+    @property
+    def qualified(self) -> str:
+        """domain.metric，解决同名不同源（omigo.dau vs sugo.dau）。"""
+        return f"{self.domain}.{self.metric}" if self.domain else self.metric
+
+    @property
+    def entity_column_names(self) -> list[str]:
+        return [c.name for c in self.entity_columns]
+
+    def render_entity_columns(self) -> str:
+        return "\n".join(f"  {c.name:<20} -- {c.desc}" for c in self.entity_columns)
+
+    def render_required_filters(self) -> str:
+        if not self.required_filters:
+            return "  （无）"
+        return "\n".join(f"  {f}" for f in self.required_filters)
+
+
+# ---------------------------------------------------------------------------
+# 业务字典（entities/*.yaml）
+# ---------------------------------------------------------------------------
+
+
+class EntityEntry(BaseModel):
+    """一条实体映射：用户怎么说 → 库里哪一列等于什么值。"""
+
+    key: str  # 用户可能的说法，如 haven
+    column: str = ""  # 落到 SQL 里的列名，如 app_name
+    value: str = ""  # 该列的取值；留空表示与 key 相同
+    pkg_name: str = ""  # 兼容按包名过滤的表
+    platform: str = ""
+    note: str = ""
+
+    def as_filter(self, default_column: str) -> dict[str, str]:
+        column = self.column or ("pkg_name" if self.pkg_name else default_column)
+        value = self.pkg_name if (column == "pkg_name" and self.pkg_name) else (self.value or self.key)
+        return {column: value}
+
+
+# ---------------------------------------------------------------------------
+# 链路中间产物
+# ---------------------------------------------------------------------------
+
+
+class TimeSlot(BaseModel):
+    expr: str = ""
+    resolved: str = ""  # yyyy-MM-dd
+    is_range: bool = False
+    range_start: str = ""
+    range_end: str = ""
+
+
+class EntitySlot(BaseModel):
+    type: str = ""  # app / channel / country ...
+    value: str = ""
+
+
+class Intent(BaseModel):
+    """[1] 意图解析的产物。字段缺失即槽位缺失，交给代码反问用户。"""
+
+    metric: str = ""
+    entity: EntitySlot | None = None
+    time: TimeSlot = Field(default_factory=TimeSlot)
+    dimensions: list[str] = Field(default_factory=list)
+    explain: bool = False  # "拆一下…是怎么实现的" 这类要口径的意图信号
+    missing: list[str] = Field(default_factory=list)
+
+    @field_validator("dimensions", mode="before")
+    @classmethod
+    def _coerce_dimensions(cls, v: object) -> list[str]:
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [v] if v.strip() else []
+        return list(v)  # type: ignore[arg-type]
+
+
+class GuardResult(BaseModel):
+    """[6] 护栏校验结果。reason 会原样回灌给模型重试。"""
+
+    ok: bool
+    reason: str = ""
+
+
+class QueryResult(BaseModel):
+    """[7] 执行产物。rows 是给图表和解读用的完整数据。"""
+
+    sql: str
+    table: str
+    partition: str
+    columns: list[str]
+    rows: list[list[object]]
+    row_count: int
+    truncated: bool = False
+
+
+class ChartSpec(BaseModel):
+    """[8a] 图表契约。LLM 只产出 ECharts option，HTML 骨架由代码套模板。"""
+
+    option: dict
+    title: str = ""

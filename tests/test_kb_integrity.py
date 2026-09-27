@@ -1,0 +1,296 @@
+"""知识库自身的完整性检查。
+
+指标卡片是**手写**的，而手写的东西会错：别名撞车、引用的表不存在、维度写了表里没有的字段、
+口径过滤条件写得永远匹配不上。这些错误不会让程序崩，只会让某张卡片**静默失效**——
+用户问它的时候查不出来，或者更糟：查出来了但数字不对。
+
+所以卡片要像代码一样有测试。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections import defaultdict
+from pathlib import Path
+
+import pytest
+
+from src import multitable
+from src.guard import check_sql, required_filter_fragments
+from src.kb import KnowledgeBase, load_entities
+
+
+@pytest.fixture(scope="module")
+def kb() -> KnowledgeBase:
+    return KnowledgeBase()
+
+
+def test_每个指标卡片都能加载(kb):
+    assert kb.cards, "一张卡片都没有？"
+
+
+def test_别名不冲突(kb):
+    """两个指标共用一个别名，用户问那个词时命中的是谁就说不清了。"""
+    owner: dict[str, list[str]] = defaultdict(list)
+    for card in kb.cards:
+        for alias in [card.metric, *card.aliases]:
+            owner[alias.lower()].append(card.metric)
+    dup = {k: v for k, v in owner.items() if len(v) > 1}
+    assert not dup, f"这些别名被多个指标占用：{dup}"
+
+
+def test_指标名是合法的英文标识(kb):
+    for card in kb.cards:
+        assert re.fullmatch(r"[a-z][a-z0-9_]*", card.metric), f"{card.metric} 不是 snake_case"
+
+
+def test_来源表在知识库里(kb):
+    """卡片引用的表必须真的同步进来了，否则取数时才发现。
+
+    多表卡片要检查**每一张**分量表——漏一张的症状是关联的那一侧查不到数，
+    报错信息指向的表名还跟你以为的那张不一样。
+    """
+    for card in kb.cards:
+        for table in card.tables:
+            assert table.split(".")[-1] in kb.schema, (
+                f"{card.metric} 引用的表 {table} 不在 schema 缓存里，先跑 sync_schema 同步"
+            )
+
+
+def test_多表卡片关联规则自洽(kb):
+    """分量引用、关联键、表名、口径区分——都交给 multitable 的校验器判定。"""
+    for card in kb.cards:
+        problems = multitable.validate_card(card, kb)
+        assert not problems, f"{card.metric} 的关联规则有问题：\n" + "\n".join(problems)
+
+
+def test_可拆维度在表里真实存在(kb):
+    """卡片写了一个表里没有的字段，模型会照着写进 GROUP BY，然后执行报错。
+
+    多表卡片的维度要在**每一张**分量表里都有——只在一张表里有的字段没法当
+    产出维度，关联时另一边根本没这个列。
+    """
+    for card in kb.cards:
+        for table in card.tables:
+            schema = kb.table(table)
+            columns = {c.name.lower() for c in schema.columns}
+            for column in card.entity_columns:
+                assert column.name.lower() in columns, (
+                    f"{card.metric} 的维度 {column.name} 在 {schema.bare_name} 里不存在"
+                )
+
+
+def test_口径过滤条件是可满足的(kb):
+    """required_filters 写的必须是一段**合法 SQL 片段**。
+
+    踩过的坑：一个 YAML 处理脚本把过滤条件里的单引号删了，
+    `status = 'PAID'` 变成 `status = PAID`——护栏于是永远匹配不上，
+    所有带过滤条件的指标全部查不出结果。这条测试就是钉住这个。
+    """
+    allowed = kb.allowed_table_names()
+    broken: list[str] = []
+    for card in kb.cards:
+        fragments = required_filter_fragments(card.required_filters)
+        if not fragments:
+            continue
+        sql = (
+            f"SELECT 1 FROM {card.source_table} "
+            f"WHERE pt = '20260925' AND " + " AND ".join(fragments)
+        )
+        verdict = check_sql(
+            sql,
+            allowed,
+            partition_key="pt",
+            required_filters=card.required_filters,
+            partition_range=("20260925", "20260925"),
+        )
+        if not verdict.ok:
+            broken.append(f"{card.metric}: {verdict.reason}")
+    assert not broken, "这些卡片的过滤条件永远匹配不上：\n" + "\n".join(broken)
+
+
+def test_过滤条件里不能用只会渲染在参考_sql_里的占位符(kb):
+    """`required_filters` / 分量的 `filters` 只认 `{date}` 和 `{date_compact}`。
+
+    `{pt}` / `{partition}` 是**参考 SQL 专用**的占位符，只有 `render_reference_sql`
+    会替换它们。写进过滤条件里的话永远不会被渲染，护栏每次都会判"缺少口径过滤"，
+    那张卡片从此查不出任何数——而错误信息指向口径，看不出是占位符的事。
+    """
+    bad: list[str] = []
+    for card in kb.cards:
+        items = list(card.required_filters)
+        for component in card.components:
+            items.extend(component.filters)
+        for item in items:
+            if "{pt}" in item or "{partition}" in item:
+                bad.append(f"{card.metric}: {item}")
+    assert not bad, (
+        "这些过滤条件用了参考 SQL 专用的占位符，永远不会被渲染（换成 {date} 或写死日期）：\n"
+        + "\n".join(bad)
+    )
+
+
+def test_多表卡片生成的_sql_能过护栏(kb):
+    """多表 SQL 是代码拼的，但一样要过护栏。
+
+    护栏除了拦截（ADS 层、敏感字段、非只读语句），还是**成本防线**——
+    分区字面量检查在上面。代码拼的 SQL 漏了分区一样是全表扫描，
+    一样按扫描量计费，不能因为「反正不会写错」就免检。
+    """
+    checked = 0
+    for card in kb.cards:
+        if not card.is_multi_table:
+            continue
+        sql = multitable.build_sql(card, "pt = '20260925'", kb)
+        verdict = check_sql(
+            sql,
+            kb.allowed_table_names(),
+            partition_key=card.partition.key,
+            required_filters=multitable.declared_filters(card),
+            partition_range=("20260925", "20260925"),
+        )
+        assert verdict.ok, f"{card.metric} 生成的 SQL 没过护栏：{verdict.reason}\n{sql}"
+        checked += 1
+    assert checked, "一张多表卡片都没有？那这条测试没在保护任何东西"
+
+
+def test_每张卡片有口径和注意事项(kb):
+    """口径是卡片存在的意义；注意事项是踩过的坑，写卡片时顺手记下来。"""
+    for card in kb.cards:
+        assert card.definition.strip(), f"{card.metric} 没有定义"
+        assert card.compute.expression.strip(), f"{card.metric} 没有计算表达式"
+        assert card.owner.strip(), f"{card.metric} 没有写 owner"
+        assert card.caveats, f"{card.metric} 没有注意事项——哪怕写一条也好"
+
+
+def test_分区字段和时区是显式写死的(kb):
+    """sitindw 全是 pt；时区逐表不同（投放北京、其余美东），不能靠默认值蒙。"""
+    for card in kb.cards:
+        assert card.partition.key == "pt", f"{card.metric} 的分区字段应为 pt"
+        assert card.partition.timezone in ("Asia/Shanghai", "America/New_York"), (
+            f"{card.metric} 的时区写成了 {card.partition.timezone}"
+        )
+
+
+def test_指标名能被别名唯一命中(kb):
+    """抽查：用户常说的那些词，都要能落到一张确定的卡片上。"""
+    for word, expected in [
+        ("支付金额", "payment_amount"),
+        ("退款", "refund_amount"),
+        ("收入", "payment_amount"),
+        ("通话收入", "call_revenue"),
+        ("通话订单数", "call_orders"),
+        # 不带「通话」的付费用户数是支付口径；通话口径要带限定词，别混
+        ("付费用户数", "pay_uv"),
+        ("通话付费用户数", "call_payers"),
+        ("投放花费", "ug_spend"),
+        ("付费笔数", "pay_count"),
+        ("退款笔数", "refund_count"),
+        ("净营收", "net_revenue"),
+        ("日活", "dau"),
+        ("恋爱铃CTR", "video_ring_ctr"),
+        ("视频接通率", "video_connect_rate"),
+        ("ROAS", "ug_roas"),
+    ]:
+        assert kb.match_metric(word).metric == expected
+
+
+# ---------------------------------------------------------------------------
+# 热更新：改了文件不用重启服务
+#
+# 这几条盯的是一类"文档承诺 vs 实际行为"的落差：README 和 knowledge/README 都写着
+# "加完指标不用重启"，而网页持有的是导入时的那一份 KnowledgeBase；业务字典的缓存
+# 更是永远不失效（注释里写着 mtime 判断，代码里并没有）。承诺不成立的时候
+# 用户会以为"我加的东西没生效"，然后去查一个根本不存在的问题。
+# ---------------------------------------------------------------------------
+
+
+def _write_card(path: Path, metric: str) -> None:
+    path.write_text(
+        f"""### {metric}
+
+```yaml
+metric: {metric}
+aliases: [别名{metric}]
+domain: sitin
+definition: 测试用口径
+source_table: sitindw.dwd_social_call_di
+layer: DWD
+partition: {{key: pt, format: yyyymmdd, timezone: America/New_York}}
+compute: {{expression: "sum(amount) AS {metric}"}}
+required_filters: [status = 'PAID']
+```
+
+#### 口径
+
+测试用。
+""",
+        encoding="utf-8",
+    )
+
+
+def _stamp(path: Path, when: float) -> None:
+    """把 mtime 设成一个确定的值。
+
+    不靠 sleep：文件系统的时间戳精度不一定够，靠"写两次"来制造 mtime 差异
+    在快的机器上会偶发失败。
+    """
+    os.utime(path, (when, when))
+
+
+def test_改了卡片文件不用重启就能生效(tmp_path):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    card = metrics / "sitin.md"
+    _write_card(card, "call_revenue")
+    _stamp(card, 1_000)
+
+    kb = KnowledgeBase(schema={}, metrics_dir=metrics)
+    assert [c.metric for c in kb.cards] == ["call_revenue"]
+    assert kb.refresh_if_changed() is False, "文件没变就不该重载"
+
+    _write_card(card, "payment_amount")
+    _stamp(card, 2_000)
+    assert kb.refresh_if_changed() is True
+    assert [c.metric for c in kb.cards] == ["payment_amount"]
+    assert kb.match_metric("别名payment_amount").metric == "payment_amount"
+
+
+def test_半截卡片不会让知识库变得不可用(tmp_path):
+    """正在编辑（YAML 只写了一半）时继续用上一版，而不是让所有取数开始报错。"""
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    card = metrics / "sitin.md"
+    _write_card(card, "call_revenue")
+    _stamp(card, 1_000)
+    kb = KnowledgeBase(schema={}, metrics_dir=metrics)
+
+    card.write_text("### 写了一半\n\n```yaml\nmetric: x\n", encoding="utf-8")
+    _stamp(card, 2_000)
+    assert kb.refresh_if_changed() is False
+    assert [c.metric for c in kb.cards] == ["call_revenue"], "坏文件不该把好的那份顶掉"
+
+    _write_card(card, "payment_amount")
+    _stamp(card, 3_000)
+    assert kb.refresh_if_changed() is True, "改好之后应当能恢复刷新"
+    assert [c.metric for c in kb.cards] == ["payment_amount"]
+
+
+def _write_entities(path: Path, keys: list[str]) -> None:
+    body = "\n".join(f"  - key: {key}\n    value: {key}" for key in keys)
+    path.write_text(f"column: app_name\nentries:\n{body}\n", encoding="utf-8")
+
+
+def test_改了业务字典立即生效(tmp_path):
+    """业务字典的缓存以前永远不失效——改完必须重启，而注释里写着会看 mtime。"""
+    path = tmp_path / "apps.yaml"
+    _write_entities(path, ["haven"])
+    _stamp(path, 1_000)
+    _, entries = load_entities("app", entities_dir=tmp_path)
+    assert [e.key for e in entries] == ["haven"]
+
+    _write_entities(path, ["haven", "omigo"])
+    _stamp(path, 2_000)
+    _, entries = load_entities("app", entities_dir=tmp_path)
+    assert [e.key for e in entries] == ["haven", "omigo"], "改了文件就该看到新条目"

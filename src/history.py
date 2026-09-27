@@ -1,0 +1,316 @@
+"""历史对话：存下来、列出来、能接着聊。
+
+存在本地 SQLite 里（`data/history.db`）。理由：零部署、跨平台、重启不丢，
+而且用户能直接拿 SQL 去看——取数工具的历史本身就是数据。
+
+**要能"接着聊"，光存问答文本不够**：多轮追问靠的是上一轮的意图槽位
+（`Conversation.last_intent()`）。所以每一轮都把 intent 一起存下来，
+重新打开旧对话时能原样恢复，而不是退化成"新会话"。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from src.conversation import Conversation, Turn
+from src.models import Intent
+
+logger = logging.getLogger(__name__)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS conversation (
+    id          TEXT PRIMARY KEY,
+    title       TEXT NOT NULL DEFAULT '',
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS turn (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL,
+    seq             INTEGER NOT NULL,
+    question        TEXT NOT NULL DEFAULT '',
+    message         TEXT NOT NULL DEFAULT '',
+    sql             TEXT NOT NULL DEFAULT '',
+    metric          TEXT NOT NULL DEFAULT '',
+    metric_name     TEXT NOT NULL DEFAULT '',
+    partition_clause TEXT NOT NULL DEFAULT '',
+    resolved_time   TEXT NOT NULL DEFAULT '',
+    chart_json      TEXT NOT NULL DEFAULT '',
+    ok              INTEGER NOT NULL DEFAULT 0,
+    is_followup     INTEGER NOT NULL DEFAULT 0,
+    intent_json     TEXT NOT NULL DEFAULT '{}',
+    created_at      REAL NOT NULL,
+    UNIQUE (conversation_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_turn_conv ON turn (conversation_id, seq);
+"""
+
+TITLE_MAX = 40
+
+
+@dataclass
+class ConversationMeta:
+    """侧边栏要显示的东西——不带正文，列表才轻。"""
+
+    id: str
+    title: str
+    created_at: float
+    updated_at: float
+    turn_count: int = 0
+
+    @property
+    def updated_at_text(self) -> str:
+        return time.strftime("%m-%d %H:%M", time.localtime(self.updated_at))
+
+
+def make_title(question: str) -> str:
+    text = " ".join((question or "").split())
+    return text[:TITLE_MAX] + ("…" if len(text) > TITLE_MAX else "") or "（空对话）"
+
+
+def _loads_or_none(text: str) -> Any:
+    """坏 JSON 退化成 None，而不是让整个接口 500。"""
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        logger.warning("会话里的图表配置不是合法 JSON，本次按无图处理")
+        return None
+
+
+class SqliteConversationStore:
+    """会话的持久化。按 id 取回时会连着历史轮次一起恢复。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # 网页入口在工作线程里跑取数，连接是主线程建的——关掉线程检查并加锁
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        # 每个会话一把锁，防止同一个会话的并发请求互相覆盖（见 lock_for）
+        # 按最近使用排序的会话锁表，超过 _max_locks 就淘汰最久没用过的那把
+        self._conv_locks: OrderedDict[str, threading.Lock] = OrderedDict()
+        self._max_locks = 1024
+        self._locks_guard = threading.Lock()
+        with self._lock:
+            self._conn.executescript(SCHEMA)
+            self._conn.commit()
+
+    def lock_for(self, conversation_id: str) -> threading.Lock:
+        """取该会话的互斥锁。
+
+        同一个会话的两个请求会各自从库里读出一份 `Conversation`，改完再整轮写回——
+        后写的把先写的盖掉，用户看到的是"我上一句白问了"。锁按会话分，不按全局：
+        不同会话之间没有理由互相等（一次取数要几十秒）。
+
+        字典有上限：会话 id 是**客户端可控的任意字符串**（带 `conversation_id` 就能起
+        一个新会话），无上限的字典就是一个外部可控的内存增长点。
+        淘汰只挑**当前没被持有**的锁——丢掉别人正持有的锁，会让两个请求同时改同一会话。
+        """
+        with self._locks_guard:
+            lock = self._conv_locks.get(conversation_id)
+            if lock is not None:
+                self._conv_locks.move_to_end(conversation_id)
+                return lock
+            if len(self._conv_locks) >= self._max_locks:
+                for key in list(self._conv_locks):
+                    if key != conversation_id and not self._conv_locks[key].locked():
+                        del self._conv_locks[key]
+                        if len(self._conv_locks) < self._max_locks:
+                            break
+            lock = self._conv_locks[conversation_id] = threading.Lock()
+            return lock
+
+    # ---- 读 ----
+
+    def get_or_create(self, conversation_id: str | None) -> Conversation:
+        if conversation_id:
+            loaded = self.load(conversation_id)
+            if loaded is not None:
+                return loaded
+        return Conversation(id=conversation_id or Conversation().id)
+
+    def load(self, conversation_id: str) -> Conversation | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, created_at, updated_at FROM conversation WHERE id = ?",
+                (conversation_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            turns = self._conn.execute(
+                "SELECT * FROM turn WHERE conversation_id = ? ORDER BY seq",
+                (conversation_id,),
+            ).fetchall()
+
+        conversation = Conversation(id=row["id"])
+        for item in turns:
+            conversation.add(self._row_to_turn(item))
+        conversation.updated_at = row["updated_at"]
+        return conversation
+
+    def _row_to_turn(self, row: sqlite3.Row) -> Turn:
+        intent = Intent()
+        raw = row["intent_json"] or "{}"
+        try:
+            intent = Intent.model_validate(json.loads(raw))
+        except Exception:  # noqa: BLE001 — 老数据格式变了不该让整个会话打不开
+            logger.warning("会话 %s 第 %s 轮的 intent 解析失败，按空槽位处理", row["conversation_id"], row["seq"])
+        return Turn(
+            question=row["question"],
+            intent=intent,
+            # 序号从库里读回来，不能重新编号——重新编号会让"重新加载再保存"
+            # 把轮次写到错的行上（这正是以前长对话丢前几句的原因）
+            seq=int(row["seq"]),
+            metric=row["metric"],
+            metric_name=row["metric_name"] or row["metric"],
+            partition_clause=row["partition_clause"],
+            resolved_time=row["resolved_time"],
+            sql=row["sql"],
+            chart_json=row["chart_json"],
+            answer=row["message"],
+            ok=bool(row["ok"]),
+            is_followup=bool(row["is_followup"]),
+        )
+
+    def list_recent(self, limit: int = 50) -> list[ConversationMeta]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT c.id, c.title, c.created_at, c.updated_at,
+                       (SELECT COUNT(1) FROM turn t WHERE t.conversation_id = c.id) AS turn_count
+                FROM conversation c
+                ORDER BY c.updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            ConversationMeta(
+                id=r["id"],
+                title=r["title"] or "（空对话）",
+                created_at=r["created_at"],
+                updated_at=r["updated_at"],
+                turn_count=r["turn_count"],
+            )
+            for r in rows
+        ]
+
+    def meta(self, conversation_id: str) -> ConversationMeta | None:
+        """单个会话的元信息。
+
+        **别用 `list_recent(N)` 去找一个会话**：那是"最近 N 条"，第 N+1 条以前的
+        会话会被判成"没有这个会话"，而它的数据还在库里——前端点了旧会话什么都不发生，
+        用户以为数据丢了。
+        """
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT c.id, c.title, c.created_at, c.updated_at,
+                       (SELECT COUNT(1) FROM turn t WHERE t.conversation_id = c.id) AS turn_count
+                FROM conversation c
+                WHERE c.id = ?
+                """,
+                (conversation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return ConversationMeta(
+            id=row["id"],
+            title=row["title"] or "（空对话）",
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            turn_count=row["turn_count"],
+        )
+
+    def messages(self, conversation_id: str) -> list[dict[str, Any]]:
+        """给前端渲染历史用的扁平结构。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM turn WHERE conversation_id = ? ORDER BY seq",
+                (conversation_id,),
+            ).fetchall()
+        return [
+            {
+                "seq": r["seq"],
+                "question": r["question"],
+                "message": r["message"],
+                "sql": r["sql"],
+                # 一行坏数据（写了一半、手工改过）不该让整个会话打不开
+                "chart": _loads_or_none(r["chart_json"]),
+                "metric": r["metric_name"] or r["metric"],
+                "ok": bool(r["ok"]),
+                "is_followup": bool(r["is_followup"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    # ---- 写 ----
+
+    def save(self, conversation: Conversation) -> None:
+        """整轮 upsert。按 `turn.seq` 写，所以重复保存同一轮是幂等的，
+        也不会因为列表下标变了而把某一轮的正文写到别的行上。"""
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO conversation (id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at
+                """,
+                (conversation.id, make_title(conversation.turns[0].question if conversation.turns else ""),
+                 now, now),
+            )
+            for index, turn in enumerate(conversation.turns):
+                # 正常情况下 add() 已经分配过序号；这个兜底是防调用方手工拼 Turn
+                seq = turn.seq if turn.seq >= 0 else index
+                self._conn.execute(
+                    """
+                    INSERT INTO turn (conversation_id, seq, question, message, sql, metric,
+                                      metric_name, partition_clause, resolved_time, chart_json,
+                                      ok, is_followup, intent_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(conversation_id, seq) DO UPDATE SET
+                        question = excluded.question, message = excluded.message, sql = excluded.sql,
+                        metric = excluded.metric, metric_name = excluded.metric_name,
+                        partition_clause = excluded.partition_clause,
+                        resolved_time = excluded.resolved_time,
+                        chart_json = excluded.chart_json,
+                        ok = excluded.ok, is_followup = excluded.is_followup,
+                        intent_json = excluded.intent_json
+                    """,
+                    (
+                        conversation.id,
+                        seq,
+                        turn.question,
+                        turn.answer,
+                        turn.sql,
+                        turn.metric,
+                        turn.metric_name or turn.metric,
+                        turn.partition_clause,
+                        turn.resolved_time,
+                        turn.chart_json,
+                        int(turn.ok),
+                        int(turn.is_followup),
+                        turn.intent.model_dump_json(),
+                        now,
+                    ),
+                )
+            self._conn.commit()
+
+    def delete(self, conversation_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM turn WHERE conversation_id = ?", (conversation_id,))
+            self._conn.execute("DELETE FROM conversation WHERE id = ?", (conversation_id,))
+            self._conn.commit()

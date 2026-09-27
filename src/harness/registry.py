@@ -1,0 +1,85 @@
+"""工具注册表：声明式，不加 if-elif 链。
+
+参考 siyu_analyst 的 `tool_registry.py`（299 行）——它把散在两份 loop 里的
+工具分发 if-elif 收敛成一张声明式表。这里照抄那个设计思路：
+
+    加一个能力 = 加一个模块 + 注册一行，主干一行不改
+
+每个条目除了"名字 + 怎么跑"，还声明三件策略：
+  counts_in_cap   是否计入单工具调用上限（有些工具是内部动作，不该占额度）
+  silent          是否不推 tool_call / tool_result 事件（模型内部动作不该给用户看）
+  emits_record    是否写进 metrics
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from src.harness.base import BaseTool
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ToolEntry:
+    name: str
+    tool: BaseTool
+    counts_in_cap: bool = True
+    silent: bool = False
+    emits_record: bool = True
+
+    def spec(self) -> dict[str, Any]:
+        return self.tool.spec()
+
+
+class ToolRegistry:
+    """一次装配、多次查询。多实例各自持有自己的注册表即可（无全局状态）。"""
+
+    def __init__(self, entries: list[ToolEntry] | None = None) -> None:
+        self._entries: dict[str, ToolEntry] = {}
+        for entry in entries or []:
+            self.register(entry)
+
+    def register(self, entry: ToolEntry) -> None:
+        if entry.name in self._entries:
+            raise ValueError(f"工具名重复：{entry.name}")
+        self._entries[entry.name] = entry
+
+    def get(self, name: str) -> ToolEntry | None:
+        return self._entries.get(name)
+
+    def names(self) -> list[str]:
+        return list(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._entries
+
+    def build_specs(self, enabled: set[str] | None = None) -> list[dict[str, Any]]:
+        """组装给模型的工具清单。enabled 为空表示全给。"""
+        specs = []
+        for name, entry in self._entries.items():
+            if enabled is not None and name not in enabled:
+                continue
+            specs.append(entry.spec())
+        return specs
+
+
+def default_registry() -> ToolRegistry:
+    """装配默认工具集。
+
+    这里是唯一的装配点——加新工具只改这一个函数。工具本身在 src/tools/ 下各自成模块。
+    """
+    from src.tools.query_knowledge import QueryKnowledgeTool
+    from src.tools.query_metric import QueryMetricTool
+
+    return ToolRegistry(
+        [
+            ToolEntry(name=QueryMetricTool.name, tool=QueryMetricTool()),
+            ToolEntry(name=QueryKnowledgeTool.name, tool=QueryKnowledgeTool()),
+        ]
+    )

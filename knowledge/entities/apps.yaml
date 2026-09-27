@@ -1,0 +1,211 @@
+# 业务字典：用户怎么说 → 库里哪一列等于什么值。
+# 由 src.sync_schema.py --entities 从维表自动生成，**不要手工编辑**。
+# 实体解析只查这里，查不到就报错让用户确认——绝不允许模型推测名称，
+# 猜错的后果是查出别人的数据，比报错危险得多。
+kind: app
+column: app_name
+entries:
+  - key: af
+    value: af
+    platform: ios
+  - key: aura
+    value: aura
+    platform: ios
+  - key: balafriends
+    value: balafriends
+    platform: ios
+  - key: beth
+    value: beth
+    platform: ios
+  - key: beth_android
+    value: beth_android
+    platform: android
+  - key: buzzme
+    value: buzzme
+    platform: ios
+  - key: buzzme_android
+    value: buzzme_android
+    platform: android
+  - key: calai_usa
+    value: calai_usa
+    platform: ios
+  - key: doni_android
+    value: doni_android
+    platform: android
+  - key: doni_ios
+    value: doni_ios
+    platform: ios
+  - key: dora
+    value: dora
+    platform: ios
+  - key: dora_android
+    value: dora_android
+    platform: android
+  - key: dudu
+    value: dudu
+    platform: ios
+  - key: elara
+    value: elara
+    platform: ios
+  - key: gcv2
+    value: gcv2
+    platform: ios
+  - key: gracechat
+    value: gracechat
+    platform: ios
+  - key: haven
+    value: haven
+    platform: ios
+  - key: haven_pwa
+    value: haven_pwa
+    platform: ios
+  - key: intro
+    value: intro
+    platform: ios
+  - key: intro_android
+    value: intro_android
+    platform: android
+  - key: iris
+    value: iris
+    platform: ios
+  - key: iris_android
+    value: iris_android
+    platform: android
+  - key: jovia_android
+    value: jovia_android
+    platform: android
+  - key: kairo
+    value: kairo
+    platform: ios
+  - key: kira
+    value: kira
+    platform: ios
+  - key: kira_android
+    value: kira_android
+    platform: android
+  - key: koda
+    value: koda
+    platform: ios
+  - key: koda_android
+    value: koda_android
+    platform: android
+  - key: kuma
+    value: kuma
+    platform: ios
+  - key: lira
+    value: lira
+    platform: ios
+  - key: lira_android
+    value: lira_android
+    platform: android
+  - key: lovia
+    value: lovia
+    platform: ios
+  - key: luka
+    value: luka
+    platform: ios
+  - key: luma
+    value: luma
+    platform: ios
+  - key: lumi
+    value: lumi
+    platform: ios
+  - key: lumi_android
+    value: lumi_android
+    platform: android
+  - key: mila
+    value: mila
+    platform: ios
+  - key: mila_android
+    value: mila_android
+    platform: android
+  - key: mora
+    value: mora
+    platform: ios
+  - key: nalo
+    value: nalo
+    platform: ios
+  - key: nalo_android
+    value: nalo_android
+    platform: android
+  - key: naya
+    value: naya
+    platform: ios
+  - key: naya_android
+    value: naya_android
+    platform: android
+  - key: nugget
+    value: nugget
+    platform: ios
+  - key: nugget_android
+    value: nugget_android
+    platform: android
+  - key: pitch
+    value: pitch
+    platform: ios
+  - key: pitch_android
+    value: pitch_android
+    platform: android
+  - key: pogo
+    value: pogo
+    platform: ios
+  - key: poka
+    value: poka
+    platform: ios
+  - key: riva
+    value: riva
+    platform: ios
+  - key: rocco
+    value: rocco
+    platform: ios
+  - key: rocco_android
+    value: rocco_android
+    platform: android
+  - key: romi
+    value: romi
+    platform: ios
+  - key: romi_android
+    value: romi_android
+    platform: android
+  - key: ruby
+    value: ruby
+    platform: ios
+  - key: ruby_android
+    value: ruby_android
+    platform: android
+  - key: savvy
+    value: savvy
+    platform: ios
+  - key: savvy_android
+    value: savvy_android
+    platform: android
+  - key: sitin
+    value: sitin
+    platform: ios
+  - key: sitin_android
+    value: sitin_android
+    platform: android
+  - key: soria
+    value: soria
+    platform: ios
+  - key: vera
+    value: vera
+    platform: ios
+  - key: vika
+    value: vika
+    platform: ios
+  - key: vika_android
+    value: vika_android
+    platform: android
+  - key: waffle
+    value: waffle
+    platform: ios
+  - key: wave
+    value: wave
+    platform: ios
+  - key: yoki
+    value: yoki
+    platform: ios
+  - key: yula
+    value: yula
+    platform: ios

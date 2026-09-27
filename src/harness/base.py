@@ -1,0 +1,97 @@
+"""harness 的契约：工具长什么样、能拿到什么、返回什么。
+
+设计上最要紧的一条：**工具是"能力"，不是"约束"。**
+
+护栏、分区存在性检查、口径强制注入这些是约束——它们必须在工具内部强制执行，
+不能做成模型可以选择的工具。把安全检查做成工具，等于把它降级成建议；
+而取数系统最危险的失败不是报错，是**跑通了但数不对**（口径漂移、范围漂移），
+那种错用户看不出来。
+
+所以这里的工具全是**粗粒度能力**（取数、查知识库），每个工具内部有自己的确定性路径。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Any, Protocol
+
+Emitter = Callable[[str, str], None]  # (step_key, 给人看的一句话)
+
+
+def _noop(step: str, message: str) -> None:
+    return None
+
+
+@dataclass
+class ToolContext:
+    """工具运行期能拿到的一切。
+
+    工具**不应该自己 new 依赖**——数据源、LLM 都在这里，测试时可以换成桩。
+    传 None 表示"用默认的"，由工具内部构造（这样构造时机和原来一致，
+    构造函数抛的异常也落在原来的位置上）。
+    """
+
+    kb: Any = None  # KnowledgeBase，用 Any 避免 harness 依赖具体实现
+    datasource: Any = None
+    llm: Any = None
+    emit: Emitter | None = None
+    conversation: Any = None
+    metrics: dict[str, Any] = field(default_factory=dict)
+    today: date | None = None
+    output_dir: Path | None = None
+    # 人工确认钩子：命令行的"先看 SQL 再执行"。返回 False 表示取消。
+    approve: Callable[[str], bool] | None = None
+    # 客户端断开时置位的 `threading.Event`（网页关了标签页 / SSE 断了）。
+    # 取数要花钱——LLM 调用和 MaxCompute 扫描量都是真金白银，用户走了就不该接着烧。
+    cancel: Any = None
+
+    def note(self, step: str, message: str) -> None:
+        (self.emit or _noop)(step, message)
+
+    def cancelled(self) -> bool:
+        """客户端是不是已经走了。没接取消通道时永远是 False。"""
+        event = self.cancel
+        return bool(event is not None and event.is_set())
+
+
+@dataclass
+class ToolResult:
+    """工具的统一返回。
+
+    `message` 就是**给用户看的完整回答**——循环会直接把它当最终回答，
+    不让模型复述。原因：模型看到 37424.34 转述成"约 3.7 万"是常见行为，
+    而取数系统里每个数字都要经得起对账，不能有改写。
+
+    `is_final` 表示"这个结果已经是可以交付的答案"，循环会优先采用它。
+    工具失败时不要设这个字段——让模型有机会换个工具或如实转告。
+
+    `raw` 放工具特有的结构化产物（取数工具放的是 PipelineResult），
+    好让调用方拿到完整信息而不必再解析文本。
+    `error_type` 用于错误分桶——排障时要能一眼看到"哪类错在哪个工具上"。
+    """
+
+    ok: bool
+    message: str = ""
+    data: dict[str, Any] = field(default_factory=dict)
+    raw: Any = None
+    error_type: str = ""
+    is_final: bool = False
+
+
+class BaseTool(Protocol):
+    """每个工具实现这两样：说清自己是什么，以及怎么做。"""
+
+    name: str
+
+    def spec(self) -> dict[str, Any]:
+        """给模型看的工具描述（name / description / inputSchema）。
+
+        description 是要和别的工具划清界限的地方——模型选错工具多半是因为
+        两个工具的说明没写清区别。
+        """
+        ...
+
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult: ...
