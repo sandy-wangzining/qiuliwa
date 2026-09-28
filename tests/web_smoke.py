@@ -15,9 +15,11 @@
   2. 连着问第二句：按钮还能点（曾经 `gotResult` 作用域写错，聊一句就永久卡死）
   3. 多表指标按月：能出数（曾经一律拒绝，后来做成外层聚合）
   4. 「2026年每个月的总收入」：不会被路由成净营收（别名契约复核）
-  5. 失败路径（指标未录入）：卡片报错之后**仍然能继续提问**
-  6. 「新会话」取消在途请求：按钮恢复、能继续提问
-  7. 全程零 JS 报错
+  5. 归因（问「为什么跌」）：模型写的 markdown **渲染成真表格**（不是整段等宽文本）、
+     有综合结论、没有裸的 markdown 分隔行
+  6. 失败路径（指标未录入）：卡片报错之后**仍然能继续提问**
+  7. 「新会话」取消在途请求：按钮恢复、能继续提问
+  8. 全程零 JS 报错
 """
 
 from __future__ import annotations
@@ -40,7 +42,10 @@ STATE_JS = """() => {
   const g = document.getElementById('go');
   let busyVal = null;
   try { busyVal = eval('busy'); } catch (e) { busyVal = 'n/a'; }
-  const answers = document.querySelectorAll('.content p.answer, .content pre.plain');
+  // `.report` 是 markdown 报告（归因那种）；`.md-table` 是它渲染出来的表格。
+  // 普通回答仍然是 `p.answer`，所以三个都要算进来。
+  const answers = document.querySelectorAll(
+    '.content p.answer, .content pre.plain, .content .report');
   const errs = document.querySelectorAll('.msg.err');
   return {
     go_disabled: g.disabled,
@@ -49,6 +54,8 @@ STATE_JS = """() => {
     errors_on_page: errs.length,
     tables: document.querySelectorAll('div.datatable table').length,
     rows: document.querySelectorAll('div.datatable table tbody tr').length,
+    report_tables: document.querySelectorAll('.content .md-table table').length,
+    report_rows: document.querySelectorAll('.content .md-table table tbody tr').length,
     canvases: document.querySelectorAll('.chart-pane canvas').length,
   };
 }"""
@@ -76,7 +83,8 @@ class Smoke:
         self.page.fill("#q", question)
         self.page.click("#go", timeout=15_000)
         self.page.wait_for_function(
-            f"document.querySelectorAll('.content p.answer, .content pre.plain').length >= {expect_answers}",
+            "document.querySelectorAll('.content p.answer, .content pre.plain,"
+            f" .content .report').length >= {expect_answers}",
             timeout=timeout,
         )
         self.page.wait_for_timeout(1200)
@@ -135,7 +143,23 @@ def main(argv: list[str] | None = None) -> int:
         # 支付金额的口径写的是"支付成功"，净营收写的是"减去退款"——用它区分有没有被误路由
         smoke.check("支付成功" in text, "命中的是支付金额（不是净营收）", text[-300:])
 
-        print("5) 失败路径之后还能继续提问")
+        print("5) 归因：问「为什么跌」，报告要渲染成真表格")
+        before = st["answers"]
+        st = smoke.ask("2026-09-20到2026-09-25的通话订单为什么跌", expect_answers=before + 1)
+        smoke.check(st["answers"] == before + 1, "出结果了", str(st))
+        # **这条是这次改动的主目的**：模型写的 markdown 必须渲染成真表格。
+        # 以前是把整段塞进 <pre>，表格线是竖线、列对不齐，而思语那边是真表格。
+        smoke.check(st["report_tables"] >= 1, "报告里的表格渲染成了真表格", str(st))
+        smoke.check(st["report_rows"] >= 2, "报告表格里有数据行", str(st))
+        report = page.inner_text(".content .report")
+        smoke.check("综合结论" in report, "有综合结论那一段", report[-200:])
+        # 报告里不该再有裸的 markdown 表头（渲染没生效时它会原样显示）
+        smoke.check("| --- |" not in report and "| --- |" not in page.inner_text("body"),
+                    "没有裸的 markdown 分隔行")
+        smoke.check(not re.search(r"\d\.\d{6,}", report), "报告里没有浮点尾巴", report[:200])
+        smoke.check(not st["go_disabled"] and st["busy"] is False, "按钮可用、busy 已复位", str(st))
+
+        print("6) 失败路径之后还能继续提问")
         before = st["answers"]
         st = smoke.ask("昨天的测试用不存在指标是多少", expect_answers=before + 1)
         smoke.check(st["errors_on_page"] >= 1, "未录入指标时页面按错误样式显示", str(st))
@@ -144,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         st = smoke.ask("有哪些指标可以用", expect_answers=before + 1)
         smoke.check(st["answers"] == before + 1, "失败之后还能继续提问", str(st))
 
-        print("6) 「新会话」取消在途请求")
+        print("7) 「新会话」取消在途请求")
         page.fill("#q", "2026年每个月的总收入，不分app，按月汇总就行")
         page.click("#go", timeout=15_000)
         page.wait_for_timeout(600)
@@ -155,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
         st = smoke.ask("有哪些表", expect_answers=1)
         smoke.check(st["answers"] >= 1 and not st["go_disabled"], "取消之后还能继续提问", str(st))
 
-        print("7) JS 报错")
+        print("8) JS 报错")
         smoke.check(not smoke.js_errors, "全程零 JS 报错", str(smoke.js_errors[:3]))
         browser.close()
 

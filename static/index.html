@@ -211,15 +211,29 @@
 
   .answer { font-size: 15px; line-height: 1.75; white-space: pre-wrap; margin: 0 0 10px; }
   .answer:last-child { margin-bottom: 0; }
-  .md-h { font-size: 15px; font-weight: 650; margin: 16px 0 6px; }
+  /* 报告正文：模型写的 markdown 渲染出来的那部分。行高和段距比普通回答松一点，
+     因为里面有表格和分节，挤在一起读不出结构。 */
+  .report { margin: 0 0 10px; }
+  .report > :first-child { margin-top: 0; }
+  .report p.answer { white-space: normal; margin: 0 0 10px; }
+  .report hr { border: 0; border-top: 1px solid var(--bd); margin: 14px 0; }
+  .md-h { font-weight: 650; margin: 18px 0 8px; }
+  .md-h[data-lv="3"] { font-size: 16.5px; }
+  .md-h[data-lv="4"] { font-size: 15px; }
+  .md-h[data-lv="5"] { font-size: 14px; color: var(--fg-2); }
   .md-list { margin: 6px 0 10px; padding-left: 22px; }
   .md-list li { font-size: 14.5px; line-height: 1.7; margin: 3px 0; }
   .md-table { overflow-x: auto; margin: 10px 0 4px; border: 1px solid var(--bd); border-radius: var(--r); }
   .md-table table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  /* 单元格**必须允许换行**：报告里「工具调用明细」那种表的最后一列是长句子
+     （「haven 本期 1,040.68，为减少最大的产品项」），nowrap 会把它截成一两个字，
+     而横向滚动条在页面上不显眼——用户看到的是"这一列只有 28、29"。
+     数字列不会因此断开，表格宽度本来就按内容分配。 */
   .md-table th, .md-table td {
     padding: 8px 13px; text-align: left; border-bottom: 1px solid var(--bd);
-    white-space: nowrap;
+    word-break: break-word;
   }
+  .md-table th { white-space: nowrap; }
   .md-table th {
     background: var(--bg-sub); color: var(--fg-2); font-weight: 600; font-size: 12.5px;
   }
@@ -285,8 +299,16 @@
   .datatable { margin-top: 14px; }
   .datatable h4 { font-size: 13px; margin: 0 0 6px; color: var(--fg-2); }
   .more { color: var(--fg-3); font-size: 12px; margin: 6px 0 0; }
-  /* 归因里某条查询没成功时，明细表里要说清原因——不能让那一行看着像查到了空值 */
+  /* 归因里某条查询没成功时，明细里要说清原因——不能让那一行看着像查到了空值 */
   .attr-fail { color: var(--warn, #b7791f); font-size: 12.5px; margin: 0 0 6px; }
+  /* 口径被改窄 / 结果被截断 / 某条查询失败——**露在折叠外面**，
+     因为它是"跑通了但数不对"的唯一信号，埋起来等于没有 */
+  .query-alarm {
+    margin-top: 12px; padding: 9px 12px; border-radius: var(--r);
+    background: var(--warn-bg, #fff8e6); color: var(--warn, #b7791f);
+    font-size: 12.5px; line-height: 1.7;
+  }
+  .queries { margin-top: 12px; }
   table { border-collapse: collapse; font-size: 12.8px; width: 100%; }
   th, td { padding: 7px 12px; text-align: left; border-bottom: 1px solid var(--bd); white-space: nowrap; }
   th { color: var(--fg-3); font-weight: 600; font-size: 12px; background: var(--bg-sub); }
@@ -515,10 +537,14 @@ function addAssistant() {
 function renderResult(body, r) {
   const d = r.data || {}, m = r.metric || {};
 
-  const isTable = /\n\s*\|/.test(r.message || '');
-  body.insertAdjacentHTML('beforeend', isTable
-    ? '<pre class="plain">' + esc(r.message) + '</pre>'
-    : '<p class="answer">' + esc(r.message) + '</p>');
+  // 有标题/表格的文字按 markdown 渲染成真表格（归因报告、思语那种报告形态）；
+  // 一段散文还是走 <p class="answer">。
+  body.insertAdjacentHTML(
+    'beforeend',
+    looksLikeMarkdown(r.message)
+      ? '<div class="report">' + mdToHtml(r.message) + '</div>'
+      : '<p class="answer">' + esc(r.message) + '</p>'
+  );
 
   if (m.definition) {
     const cal = document.createElement('div');
@@ -636,29 +662,135 @@ function dataTableHtml(d, limit) {
 
 function chipText(text) { const s = document.createElement('span'); s.textContent = text; return s; }
 
-// 归因的「工具调用明细」：类型 | 内容 | 影响，外加每次查询的 SQL 原文（可折叠）。
+// 模型写的 markdown → HTML。**只支持报告真正用到的那几种**：标题、表格、
+// 有序/无序列表、分隔线、加粗、行内代码、段落。
 //
-// 这是归因报告的**凭据**——数值由模型写在正文里，用户要能自己核对：
-// 每条查的是什么、有没有哪条的 SQL 多加了卡片没声明的过滤（那会让口径悄悄变窄，
-// 而数字看着完全正常）。所以这一块不是装饰，是让人能对账的地方。
+// 为什么要有它：归因报告（和思语的报告）本来就是 markdown——表格是其中的主要信息载体。
+// 以前这里只判断"有没有表格行"，有就整段塞进 <pre> 当等宽文本显示，表格线是竖线、
+// 列对不齐；而思语那边渲染成真表格。样式 .md-h / .md-list / .md-table 一直留在 CSS 里，
+// 缺的只是这个渲染器。
+//
+// **安全**：不引入任何 markdown 库、不解析内联 HTML——先把整段文本 esc()，
+// 再往上面加这里生成的标签。所以模型写什么都进不了标签位置。
+function inlineMd(s) {
+  return esc(s)
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+}
+
+function mdToHtml(text) {
+  const lines = String(text || '').split('\n');
+  const out = [];
+  const isSep = (t) => /^-{3,}$/.test(t);
+  const isHead = (t) => /^#{2,4}\s+\S/.test(t);
+  const isTableSep = (t) => /^\|[\s:|-]+\|$/.test(t);
+  const isList = (t) => /^[-*]\s+\S/.test(t) || /^\d+[.、)]\s*\S/.test(t);
+  const cells = (row) =>
+    row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+
+  let i = 0;
+  while (i < lines.length) {
+    const t = lines[i].trim();
+    if (!t) { i++; continue; }
+    if (isSep(t)) { out.push('<hr>'); i++; continue; }
+
+    const head = t.match(/^(#{2,4})\s+(.*)$/);
+    if (head) {
+      // ## 是报告标题（页面里已有卡片头，降到 h3 免得抢层级），### / #### 依次往下
+      const level = Math.min(head[1].length + 1, 5);
+      out.push('<div class="md-h" data-lv="' + level + '">' + inlineMd(head[2]) + '</div>');
+      i++;
+      continue;
+    }
+
+    if (t.startsWith('|') && i + 1 < lines.length && isTableSep(lines[i + 1].trim())) {
+      const cols = cells(t);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        rows.push(cells(lines[i]));
+        i++;
+      }
+      out.push(
+        '<div class="md-table"><table><thead><tr>' +
+          cols.map((c) => '<th>' + inlineMd(c) + '</th>').join('') +
+          '</tr></thead><tbody>' +
+          rows
+            .map((r) => '<tr>' + r.map((c) => '<td>' + inlineMd(c) + '</td>').join('') + '</tr>')
+            .join('') +
+          '</tbody></table></div>'
+      );
+      continue;
+    }
+
+    if (isList(t)) {
+      const ordered = /^\d+[.、)]\s*\S/.test(t);
+      const items = [];
+      while (i < lines.length) {
+        const item = lines[i].trim();
+        const m = ordered
+          ? item.match(/^\d+[.、)]\s*(.*)$/)
+          : item.match(/^[-*]\s+(.*)$/);
+        if (!m) break;
+        items.push('<li>' + inlineMd(m[1]) + '</li>');
+        i++;
+      }
+      out.push(
+        '<ul class="md-list">' + items.join('') + '</ul>'
+      );
+      continue;
+    }
+
+    const para = [];
+    while (i < lines.length) {
+      const line = lines[i].trim();
+      if (!line || isSep(line) || isHead(line) || isList(line) || line.startsWith('|')) break;
+      para.push(line);
+      i++;
+    }
+    if (para.length) out.push('<p class="answer">' + inlineMd(para.join(' ')) + '</p>');
+    else { out.push('<p class="answer">' + inlineMd(t) + '</p>'); i++; }
+  }
+  return out.join('');
+}
+
+// 这段文字值不值得按 markdown 解析：有标题或表格行才走渲染器。
+// 普通取数的解读是一段散文，走 <p class="answer"> 就够了（也保住冒烟测试的选择器）。
+function looksLikeMarkdown(text) {
+  return /(^|\n)\s*(#{2,4}\s+\S|\|.*\|)/.test(String(text || ''));
+}
+
+// 归因查询的核对区。
+//
+// 报告正文里那张「工具调用明细」是**模型写的**（照思语的形态）；这一块是**代码给的**，
+// 两者分工不同：正文那张是给人读的，这一块是给人**核对**的——每条查询的真实 SQL、
+// 有没有哪条口径被悄悄改窄。
+//
+// 口径警告**露在折叠外面**：它是"跑通了但数不对"的唯一信号，埋起来等于没有。
+// 「SQL 多加了卡片没声明的过滤」会让口径悄悄变窄，而数字看着完全正常。
 function renderQueries(body, queries) {
   const box = document.createElement('div');
-  box.className = 'datatable queries';
-  let html = '<h4>归因查询明细（' + queries.length + ' 次）</h4>' + dataTableHtml({
-    columns: ['类型', '内容', '影响'],
-    rows: queries.map(q => [q.kind, q.content, q.impact || '—']),
-    row_count: queries.length,
-  }, 50);
+  box.className = 'queries';
+  const alarms = queries.filter(q => /口径比卡片声明的窄|行数上限|LIMIT/i.test(q.impact || ''));
+  const failed = queries.filter(q => !q.ok);
+  let html = '';
+  if (alarms.length || failed.length) {
+    html += '<div class="query-alarm">' +
+      alarms.map(q => '⚠ ' + esc(q.kind) + '：' + esc(q.impact)).join('<br>') +
+      (alarms.length && failed.length ? '<br>' : '') +
+      failed.map(q => '⚠ ' + esc(q.kind) + ' 没成功：' + esc(q.error || '原因不明')).join('<br>') +
+      '</div>';
+  }
   const withSql = queries.filter(q => q.sql);
   if (withSql.length) {
-    html += '<details class="meta"><summary>每次查询的 SQL</summary>' +
+    html += '<details class="meta"><summary>归因查询的 SQL（' + withSql.length +
+      ' 次，点开核对）</summary>' +
       withSql.map(q => '<h4>' + esc(q.kind) + ' · ' + esc(q.content) + '</h4>' +
         (q.ok ? '' : '<p class="attr-fail">未成功：' + esc(q.error || '原因不明') + '</p>') +
         '<pre>' + esc(q.sql) + '</pre>').join('') +
       '</details>';
   }
-  box.innerHTML = html;
-  body.appendChild(box);
+  if (html) { box.innerHTML = html; body.appendChild(box); }
 }
 
 // ---------------- 提问 ----------------

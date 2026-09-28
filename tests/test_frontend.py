@@ -39,10 +39,91 @@ def test_内联脚本能过_node_语法检查(tmp_path):
     script.write_text(_inline_script(), encoding="utf-8")
 
     result = subprocess.run(
-        [node, "--check", str(script)], capture_output=True, text=True, timeout=60, check=False
+        [node, "--check", str(script)],
+        capture_output=True,
+        text=True,
+        # 必须显式 utf-8：Windows 上默认按 GBK 解码子进程输出，而 node 的报错里
+        # 常常带中文（脚本里就有中文标识符和文案）——解码一失败，stderr 变成 None，
+        # 断言里的 `result.stderr[:500]` 自己抛 TypeError，真正的原因反而看不到了
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
     )
 
-    assert result.returncode == 0, f"index.html 内联脚本有语法错误：{result.stderr[:500]}"
+    assert result.returncode == 0, f"index.html 内联脚本有语法错误：result={result.stderr}"
+
+
+_MD_PROBE = r"""
+// 把 index.html 里的纯函数抽出来真跑一遍，验证 markdown 渲染的结构与转义。
+function grab(name) {
+  const re = new RegExp(`(^|\\n)function ${name}\\([\\s\\S]*?\\n\\}`, 'm');
+  const m = script.match(re);
+  if (!m) throw new Error('抓不到函数: ' + name);
+  return m[0];
+}
+const mod = {};
+new Function('exports',
+  ['esc', 'inlineMd', 'mdToHtml', 'looksLikeMarkdown'].map(grab).join('\n') +
+  '\nexports.mdToHtml=mdToHtml;exports.looksLikeMarkdown=looksLikeMarkdown;')(mod);
+
+const SAMPLE = [
+  '## 标题 **加粗**',
+  '',
+  '| 维度值 | 本期 | 对照期 |',
+  '| --- | --- | --- |',
+  '| haven | 113.00 | 132.00 |',
+  '',
+  '### 一、haven 是主要拖累',
+  '',
+  '- 要点',
+  '',
+  '1. 编号项',
+].join('\n');
+const out = mod.mdToHtml(SAMPLE);
+const evil = mod.mdToHtml('## <img src=x onerror=alert(1)>');
+const problems = [];
+if (!/<div class="md-table"><table><thead><tr><th>维度值<\/th>/.test(out)) problems.push('表格没渲染出来');
+if (!out.includes('<td>haven</td>')) problems.push('数据行丢了');
+if (out.includes('<td>---</td>')) problems.push('分隔行被当成数据行');
+if (!/<div class="md-h" data-lv="4">一、haven/.test(out)) problems.push('小节标题层级不对');
+if (!/<ul class="md-list"><li>要点<\/li><\/ul>/.test(out)) problems.push('列表没渲染');
+if (!out.includes('<b>加粗</b>')) problems.push('加粗没渲染');
+if (evil.includes('<img')) problems.push('未转义：模型写 HTML 会注入');
+if (mod.looksLikeMarkdown('这个指标昨天是 103。')) problems.push('普通散文被误判成 markdown');
+if (!mod.looksLikeMarkdown('| a |\n| --- |')) problems.push('有表格却没识别');
+console.log(problems.length ? 'PROBLEMS:' + problems.join(' / ') : 'OK');
+"""
+
+
+def test_markdown_渲染器(tmp_path):
+    """模型写的报告要渲染成**真表格**，而不是整段等宽文本。
+
+    为什么值得一条真跑的测试：这段逻辑在网页里，后端测试看不到；而它出错的形态
+    正好是"看着有内容、其实结构全丢了"——表格散成一行行竖线，用户读不出数据。
+
+    顺带钉住注入面：模型写的内容先 esc() 再加标签，`<img onerror=...>` 必须原样转义。
+    """
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("这台机器没装 node，跳过（它不是运行时依赖）")
+
+    script = tmp_path / "probe.js"
+    script.write_text(
+        "const script = " + repr(_inline_script()) + ";\n" + _MD_PROBE, encoding="utf-8"
+    )
+    result = subprocess.run(
+        [node, str(script)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+
+    assert result.returncode == 0, f"渲染器探针跑不起来：{result.stderr[:500]}"
+    assert result.stdout.strip() == "OK", result.stdout[:500]
 
 
 def test_回答里有可见的数据表():
