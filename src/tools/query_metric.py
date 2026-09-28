@@ -188,6 +188,13 @@ class PipelineResult:
     # 归因时每次真实执行的查询一条记录（前端渲染成「类型 | 内容 | 影响」）。
     # 与 steps 平行而不是改 steps：`steps` 是 list[str]，既有测试按字符串断言它。
     queries: list[QueryRecord] = field(default_factory=list)
+    # **这一轮的产物是数据，不是回答**：归因轮次里工具只回数据，
+    # 报告由模型在循环末尾写（照思语）。工具据此把 is_final 置 False，
+    # 循环就不会拿这堆表当最终回答。
+    data_only: bool = False
+    # 这一次查询的口径影响（"口径过滤完整" / "SQL 多加了 X，口径比卡片声明的窄"）。
+    # 归因轮次会把它累积成「归因查询的 SQL」那块对账区。
+    impact: str = ""
 
 
 def _noop(step: str, message: str) -> None:
@@ -236,9 +243,15 @@ class QueryMetricTool:
         # 走 pipeline / 飞书时绕过了 agent 那层，这里自己对齐一次磁盘上的知识库
         if ctx.kb is not None:
             ctx.kb.refresh_if_changed()
+        # 归因轮次里模型会调好几次这个工具（每次问一个切片）。
+        # "报告怎么写"只在第一次附——那几百字每轮都附一遍纯属浪费上下文。
+        attribution_calls = int(ctx.metrics.get("attribution_queries", 0))
+        ctx.metrics["attribution_queries"] = attribution_calls + 1
         try:
             result = self._run(
                 question,
+                include_instructions=attribution_calls == 0,
+                attribution_mode=bool(ctx.attribution_mode),
                 llm=ctx.llm,
                 kb=ctx.kb,
                 datasource=ctx.datasource,
@@ -264,14 +277,31 @@ class QueryMetricTool:
                 message=f"取数过程中出错：{public_error_text(e)}",
                 steps=[f"未捕获异常：{type(e).__name__}"],
             )
+        # 归因轮次会调好几次（每次一个切片），而循环只把**最后一次**的产物留在 payload 里。
+        # 所以把每次的查询记录**累积**在这个轮次级的桶里——「归因查询的 SQL」那块
+        # 对账区要看到整轮的每一条，只看到最后一条等于没有。
+        if result.data_only and result.sql:
+            bucket = ctx.metrics.setdefault("attribution_records", [])
+            bucket.append(
+                QueryRecord(
+                    kind="维度拆解" if result.result and len(result.result.columns) > 2 else "按期序列",
+                    content=question,
+                    impact=result.impact,
+                    sql=result.sql,
+                    ok=result.ok,
+                )
+            )
+            result.queries = list(bucket)
         return ToolResult(
             ok=result.ok,
             message=result.message,
             data={"sql": result.sql, "row_count": result.result.row_count if result.result else 0},
             raw=result,
             error_type="" if result.ok else ERR_TOOL_FAILED,
-            # 成功时这个 message 就是完整回答（数字 + 口径），直接交付，不让模型复述
-            is_final=result.ok,
+            # 成功时这个 message 就是完整回答（数字 + 口径），直接交付，不让模型复述。
+            # 例外是归因轮次（`data_only`）：那时 message 是**数据**，
+            # 报告由模型写，所以不能当终局。
+            is_final=result.ok and not result.data_only,
         )
 
     def _run(
@@ -287,6 +317,8 @@ class QueryMetricTool:
         output_dir: Path | None = None,
         conversation: Conversation | None = None,
         is_cancelled: Callable[[], bool] | None = None,
+        include_instructions: bool = True,
+        attribution_mode: bool = False,
     ) -> PipelineResult:
         """跑一轮取数，并把这一轮记进会话。
 
@@ -304,6 +336,8 @@ class QueryMetricTool:
             output_dir=output_dir,
             conversation=conversation,
             is_cancelled=is_cancelled,
+            include_instructions=include_instructions,
+            attribution_mode=attribution_mode,
         )
         if conversation is not None:
             result.conversation_id = conversation.id
@@ -588,6 +622,17 @@ def _widen_for_series(slot, grain: str):
     )
 
 
+def _dimension_menu(card: MetricCard, entity_filters: dict[str, str]) -> str:
+    """这张卡片还能按什么拆（照思语先给看板列表、再让模型挑着取数）。
+
+    被实体钉住的那一维要排掉：用户已经限定了 app_name=haven，再按它拆只有一行。
+    """
+    usable = [c for c in card.entity_columns if c.name not in entity_filters]
+    if not usable:
+        return "（这张卡片没有声明可拆的维度）"
+    return "、".join(f"{c.name}（{c.desc}）" if c.desc else c.name for c in usable)
+
+
 def _run_attribution(
     *,
     question: str,
@@ -604,24 +649,26 @@ def _run_attribution(
     note: Callable[[str, str], None],
     approve: Approver | None,
     cancelled: Callable[[], bool],
+    include_instructions: bool,
 ) -> PipelineResult:
-    """归因分支：把**序列**交给模型，由它写报告。
+    """归因轮次里跑**一条**查询，把数据交给模型。
 
-    **不替模型挑"比哪两期"**——思语的代码里没有基期这个概念
-    （`对照组/基期/贡献度` 在它六个仓里 0 命中），它把整段数据给模型，模型在那一串里
-    自己找拐点、自己决定跟谁比。这里照做：一条总计序列 + 每个维度一张"维度 × 期"矩阵。
+    **照思语的做法**：工具回数据，**模型自己决定还查什么、最后写报告**。
+    所以这里不预设"要拆哪些维度"——只跑模型这次问的那一个切片（问句里说"按产品拆"
+    就按产品拆，没说就是一条总计序列），再把三样东西一并交回去：
 
-    每一次查询都过 `_generate_guard_execute`（同一段护栏链，十二类检查一个不少）——
-    归因不是"让模型自由探索数仓"，它只是把同样的取数多跑几次、换分组维度。
+    - 这次的数（含每期的天数）
+    - **这张卡片还能按什么拆**（照思语先给看板列表、再让你挑着取数）
+    - 报告模板与过滤透明度提醒（只在第一次调用时附，免得每轮重复几千字）
 
-    **只接单表卡片**：调用方已经把多表卡片挡在外面（它们没有 `entity_columns`，
-    而且"区间总计"对比率类不是一个能直接查出来的数）。
+    每一次查询都过 `_generate_guard_execute`（十二类护栏一个不少）——
+    模型决定的是"查哪个切片"，不是"怎么写 SQL"。
+
+    **只接单表卡片**：多表卡片没有 `entity_columns`，调用方已经挡住了。
     """
-    # `{date}` 锚定单日的卡片（dau 这类"末次活跃日期 = 当天"的快照）**不能做多天归因**：
-    # 它的口径要求 `last_visit_date = '{date}'`，而 `{date}` 只能取一个日期（区间的第一个
-    # 字面量）。按分区列分组时，每一期都会拿同一天的值去比——序列是同一个数的 N 份拷贝，
-    # 模型看到"很平稳"，于是答"无明显变化"，而用户问的是为什么跌。
-    # 普通取数那条路也错（会把 N 期加成一个 N 倍的数），但那不是这次要改的。
+    # `{date}` 锚定单日的卡片（dau 这类"末次活跃日期 = 当天"的快照）不能做多天归因：
+    # 口径要求 `last_visit_date = '{date}'`，而 `{date}` 只能锚一天——跨多天分组时每一期
+    # 都拿同一天的值去比，序列是同一个数的 N 份拷贝，模型看到"很平稳"于是答"无明显变化"。
     if any("{date" in f for f in card.required_filters) and _slot_days(time_slot) > 1:
         return PipelineResult(
             ok=False,
@@ -629,7 +676,7 @@ def _run_attribution(
             message=(
                 f"「{card.qualified}」的口径是**按某一天**锚定的（过滤条件里有 `{{date}}`），"
                 f"跨多天分组时每一期都会拿同一个日期去算，序列没有意义——"
-                f"所以这个指标只能一天一天地问，做不了跨期归因。"
+                f"这个指标只能一天一天地问，做不了跨期归因。"
             ),
             card=card,
             intent=intent,
@@ -664,149 +711,162 @@ def _run_attribution(
     if widen_note:
         note("attribution", widen_note)
 
-    allowed = kb.allowed_table_names()
-    row_limit = settings.row_limit
-    # 粒度表达式由代码算好交给模型照抄（它自己发挥容易在 WHERE 里也套一层函数，
-    # 把分区裁剪弄没——那就是全表扫描）
+    # 模型这次要的切片：问句里明确说"按 X 拆"才分组，否则给一条总计序列。
+    # 维度仍受卡片声明的白名单约束（`resolve_dimensions` 会拒掉没声明的维度）。
+    menu = _dimension_menu(card, entity_filters)
+    try:
+        dimensions = retrieve.resolve_dimensions(card, intent.dimensions, kb).columns
+        ctx = retrieve.build_context(card, dimensions, kb, time_grains=[grain])
+    except KnowledgeBaseError as e:
+        # 维度没声明过：如实说，并把它**能**按什么拆告诉模型，让它换一个再问
+        return PipelineResult(
+            ok=False,
+            question=question,
+            message=f"{e}\n\n这张卡片可以按这些维度拆：{menu}",
+            card=card,
+            intent=intent,
+            steps=steps,
+        )
     time_expr, grain_alias = time_grain_sql(grain, partition_key)
 
-    def run_query(request: attribution.QueryRequest) -> attribution.PeriodQuery:
-        """一次归因查询。**任何异常都收敛成一条失败的记录**，不往上抛。
-
-        provider 限流 / 超时、卡片写错、数据源驱动异常都可能发生，而它们都只该
-        影响这一条：其余维度照常出结论，报告里如实写明哪一项没取到。
-        """
-        try:
-            return _one_query(request)
-        except Exception as e:  # noqa: BLE001
-            logger.warning(
-                "归因查询失败 kind=%s dim=%s err=%s",
-                request.kind,
-                request.dimension,
-                str(e)[:300],
+    sql = ""
+    error_feedback = ""
+    result = None
+    allowed = kb.allowed_table_names()
+    for attempt in range(1, settings.max_sql_retry + 1):
+        if cancelled():
+            return PipelineResult(
+                ok=False,
+                question=question,
+                message="已取消（客户端断开连接）。",
+                card=card,
+                intent=intent,
+                steps=steps,
             )
-            return attribution.PeriodQuery(ok=False, error=f"查询失败：{str(e)[:200]}")
-
-    def _one_query(request: attribution.QueryRequest) -> attribution.PeriodQuery:
-        dims = [request.dimension] if request.dimension else []
-        try:
-            ctx = retrieve.build_context(card, dims, kb, time_grains=[grain])
-        except Exception as e:  # noqa: BLE001 卡片写错时如实报错，别把整个归因炸掉
-            return attribution.PeriodQuery(ok=False, error=str(e))
-        sql = ""
-        error_feedback = ""
-        for attempt in range(1, settings.max_sql_retry + 1):
-            if cancelled():
-                return attribution.PeriodQuery(ok=False, error="客户端已断开", sql=sql)
-            outcome = _generate_guard_execute(
-                _QuerySpec(
-                    question=question,
-                    ctx=ctx,
-                    intent=intent,
-                    card=card,
-                    kb=kb,
-                    llm=llm,
-                    datasource=datasource,
-                    partition_clause=clause,
-                    partition_key=partition_key,
-                    p_start=p_start,
-                    p_end=p_end,
-                    entity_filters=entity_filters,
-                    dimensions=dims,
-                    time_expressions=[time_expr],
-                    grain_aliases=[grain_alias],
-                    allowed=allowed,
-                    row_limit=row_limit,
-                    attempt=attempt,
-                    error_feedback=error_feedback,
-                    approve=approve,
-                    note=note,
-                )
-            )
-            sql = outcome.sql
-            if outcome.fatal:
-                return attribution.PeriodQuery(ok=False, error=outcome.fatal, sql=sql)
-            if outcome.df is None:
-                error_feedback = outcome.error_feedback
-                continue
-            result = to_query_result(outcome.df, sql, ctx.table, clause)
-            # 分组对不对：按列名认。序列要有粒度列，维度拆解还要有那一列。
-            # **先按列名认、不靠"非数值列"那条启发式**——`is_new_user` 这类维度的值是
-            # 0/1，靠启发式会把它们全判死（知识库里 pay_uv / pay_count 都声明了它）。
-            columns = [str(c).lower() for c in result.columns]
-            missing = []
-            if grain_alias.lower() not in columns:
-                missing.append(
-                    f"时间粒度列 {grain_alias}（SELECT 里写 `{time_expr} AS {grain_alias}`）"
-                )
-            if request.dimension and request.dimension.lower() not in columns:
-                missing.append(f"维度列 {request.dimension}")
-            if missing:
-                error_feedback = (
-                    "结果里少了分组列：" + "；".join(missing) + "。请按【分组要求】重写。"
-                )
-                note("guard", "分组列缺失，要求重写")
-                continue
-            extra = extra_filters(
-                sql,
+        outcome = _generate_guard_execute(
+            _QuerySpec(
+                question=question,
+                ctx=ctx,
+                intent=intent,
+                card=card,
+                kb=kb,
+                llm=llm,
+                datasource=datasource,
+                partition_clause=clause,
                 partition_key=partition_key,
-                required_filters=multitable.declared_filters(card, clause),
-                entity_filters=entity_filter_fragments(entity_filters),
+                p_start=p_start,
+                p_end=p_end,
+                entity_filters=entity_filters,
+                dimensions=dimensions,
+                time_expressions=[time_expr],
+                grain_aliases=[grain_alias],
+                allowed=allowed,
+                row_limit=settings.row_limit,
+                attempt=attempt,
+                error_feedback=error_feedback,
+                approve=approve,
+                note=note,
             )
-            impact = (
-                "口径过滤完整"
-                if not extra
-                else f"注：SQL 多加了 {'、'.join(extra)}，口径比卡片声明的窄"
+        )
+        sql = outcome.sql
+        if outcome.fatal:
+            return PipelineResult(
+                ok=False, question=question, message=outcome.fatal,
+                card=card, intent=intent, steps=steps,
             )
-            model_limit = re.search(r"\blimit\s+(\d+)", sql, re.IGNORECASE)
-            truncated = result.row_count >= row_limit or bool(model_limit)
-            if model_limit:
-                impact += f"；注：SQL 自己带了 LIMIT {model_limit.group(1)}，序列可能不全"
-            if result.row_count >= row_limit:
-                impact += f"；注：结果顶到行数上限 {row_limit}，序列可能不全"
-            return attribution.PeriodQuery(
-                ok=True,
-                sql=sql,
-                impact=impact,
-                columns=result.columns,
-                rows=result.rows,
-                row_count=result.row_count,
-                truncated=truncated,
+        if outcome.df is None:
+            error_feedback = outcome.error_feedback
+            continue
+        candidate = to_query_result(outcome.df, sql, ctx.table, clause)
+        # 分组列按列名认（不靠"非数值列"那条启发式——is_new_user 这类维度的值是 0/1）
+        columns = [str(c).lower() for c in candidate.columns]
+        missing = [
+            name for name in [grain_alias, *dimensions] if name.lower() not in columns
+        ]
+        if missing:
+            error_feedback = (
+                "结果里少了分组列：" + "、".join(missing) + "。请按【分组要求】重写。"
             )
-        return attribution.PeriodQuery(
+            note("guard", "分组列缺失，要求重写")
+            continue
+        result = candidate
+        break
+
+    if result is None:
+        return PipelineResult(
             ok=False,
-            error=f"重试 {settings.max_sql_retry} 次仍未成功：{error_feedback}",
+            question=question,
+            message=(
+                f"重试 {settings.max_sql_retry} 次仍未成功，交给人工看一下。\n\n"
+                f"最后一版 SQL：\n{sql}\n\n最后一次的错误：{error_feedback}"
+            ),
             sql=sql,
+            card=card,
+            intent=intent,
+            steps=steps,
+        )
+    if result.row_count == 0:
+        return PipelineResult(
+            ok=False,
+            question=question,
+            message=(
+                f"分区 {clause} 里查不到符合条件的数据。这可能是过滤条件太严，"
+                f"也可能是该区间确实没有数据——请确认一下再问，我不会把它当成 0 汇报。"
+            ),
+            sql=sql,
+            result=result,
+            card=card,
+            intent=intent,
+            steps=steps,
         )
 
-    outcome = attribution.run(
-        question=question,
+    extra = extra_filters(
+        sql,
+        partition_key=partition_key,
+        required_filters=multitable.declared_filters(card, clause),
+        entity_filters=entity_filter_fragments(entity_filters),
+    )
+    impact = (
+        "口径过滤完整"
+        if not extra
+        else f"注：SQL 多加了 {'、'.join(extra)}，口径比卡片声明的窄"
+    )
+    model_limit = re.search(r"\blimit\s+(\d+)", sql, re.IGNORECASE)
+    truncated = result.row_count >= settings.row_limit or bool(model_limit)
+    if model_limit:
+        impact += f"；注：SQL 自己带了 LIMIT {model_limit.group(1)}，序列可能不全"
+    if result.row_count >= settings.row_limit:
+        impact += f"；注：结果顶到行数上限 {settings.row_limit}，序列可能不全"
+
+    message = attribution.build_material(
         card=card,
-        entity_filters=entity_filters,
+        question=question,
         window_label=window_label,
         grain=grain,
         grain_label=grain_label,
         grain_column=grain_alias,
         p_start=p_start,
         p_end=p_end,
-        run_query=run_query,
-        llm=llm,
-        model=settings.model_interpret or settings.model_sql,
-        max_queries=settings.attribution_max_queries,
-        deadline_seconds=settings.attribution_deadline_seconds,
-        note=note,
-        cancelled=cancelled,
-        # 窗口被扩过的说明要进正文（只进步骤日志不够——用户看不到）
-        extra_notices=[widen_note] if widen_note else [],
+        result=result,
+        dimensions=dimensions,
+        truncated=truncated,
+        sql=sql,
+        impact=impact,
+        dimension_menu=menu,
+        include_instructions=include_instructions,
+        widen_note=widen_note,
     )
     return PipelineResult(
-        ok=outcome.ok,
+        ok=True,
         question=question,
-        message=outcome.message,
+        message=message,
+        sql=sql,
+        result=result,
         card=card,
         intent=intent,
-        queries=outcome.records,
         steps=steps,
+        data_only=True,
+        impact=impact,
     )
 
 
@@ -822,6 +882,8 @@ def _run_impl(
     output_dir: Path | None = None,
     conversation: Conversation | None = None,
     is_cancelled: Callable[[], bool] | None = None,
+    include_instructions: bool = True,
+    attribution_mode: bool = False,
 ) -> PipelineResult:
     settings = get_settings()
     emit = emit or _noop
@@ -975,13 +1037,16 @@ def _run_impl(
         resolved_time = time_slot.resolved
         partition_key = card.partition.key
 
-        # ---- [4.5] 归因：问"为什么变"时，按卡片声明的维度逐期拆 ----
+        # ---- [4.5] 归因：问"为什么变"时，工具回数据、报告由模型写 ----
+        # **判据是"这一轮是不是归因轮"**（`attribution_mode`），不只是这一句问话：
+        # 归因轮里模型会拆好几个切片（「各产品的订单数」），那些问句本身不含"为什么"，
+        # 按问句判会把它们当普通取数、把数据当成品回答交出去。
+        #
         # 只有声明了可拆维度的卡片能做。`entity_columns` 为空的多表卡片做不了——
-        # 它的 SQL 本来就是每天一行、指标是比率，"区间总计"不是一个能直接查出来的数；
-        # 而"退回按天拆"会让两期的天对不齐（本期 9/24 对对照期 8/24 没有可比性）。
+        # 它的 SQL 本来就是每天一行、指标是比率，"区间总计"不是一个能直接查出来的数。
         # **做不了的时候不能装作做了**：如实说明，然后照常把趋势给出来。
         attribution_notice = ""
-        if intent.attribution:
+        if intent.attribution or attribution_mode:
             splittable = [
                 c for c in card.entity_columns if c.name not in entity_filters
             ]
@@ -1007,15 +1072,15 @@ def _run_impl(
                     datasource=datasource,
                     entity_filters=entity_filters,
                     time_slot=time_slot,
-                    # 上一轮是**按什么粒度看的**（「按月汇总」→ month）。
-                    # 归因的对照期跟着它走：用户看了「2026年每个月」再问"为什么"，
-                    # 要比的是 9月比8月，不是 2026 年比 2025 年（那是同比，另一件事）。
+                    # 上一轮是**按什么粒度看的**（「按月汇总」→ month）：粒度跟着它走，
+                    # 但只在区间确实装得下两期时才用（`_attribution_grain` 判）。
                     grain_hint=_grain_hint(previous, intent),
                     settings=settings,
                     steps=steps,
                     note=note,
                     approve=approve,
                     cancelled=cancelled,
+                    include_instructions=include_instructions,
                 )
                 outcome.is_followup = is_followup
                 outcome.resolved_time = resolved_time

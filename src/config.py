@@ -55,12 +55,11 @@ class Settings(BaseSettings):
     max_agent_seconds: float = 300.0  # 整轮的墙钟上限（秒）
     max_dialogue_tokens: int = 60_000  # 整轮的上下文估算上限（按字符数估，见 budget.py）
     max_chart_retry: int = 3  # option JSON 解析失败重试
-    # 归因（"为什么跌"）的两个上限。**必须显式设**：agent 循环的墙钟预算只在两次
-    # think 之间检查，而归因是在**一次工具调用内部**跑完的，那层拦不住它。
-    # 条数上限对应"一次归因最多查几条 SQL"（正常卡片是 2 + 2×可拆维度数）；
-    # 墙钟上限对应 MaxCompute 按扫描量计费——客户端放弃了它照样跑照样计费。
-    attribution_max_queries: int = 20
-    attribution_deadline_seconds: float = 180.0
+    # 归因那一轮「同一个工具最多调几次」：模型要自己决定查哪些切片，
+    # 默认的 4 次连「按卡片声明的每个维度各看一次」都不够（思语那边是 50 次）。
+    # 整轮的墙钟仍由 max_agent_seconds 管——归因现在是循环里多次调用，
+    # 不再是「一次工具调用内部跑完整套」，所以不需要另设墙钟。
+    attribution_tool_calls: int = 12
     row_limit: int = 10000  # 结果集行数上限
     # 单次 MaxCompute 查询的墙钟上限。超时会**主动停掉 MC 侧实例**——按扫描量计费，
     # 客户端放弃了它照样跑照样计费，而且挂着的查询一直占着工作线程。

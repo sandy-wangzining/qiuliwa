@@ -47,6 +47,13 @@ class ToolContext:
     # 客户端断开时置位的 `threading.Event`（网页关了标签页 / SSE 断了）。
     # 取数要花钱——LLM 调用和 MaxCompute 扫描量都是真金白银，用户走了就不该接着烧。
     cancel: Any = None
+    # **这一轮是不是归因轮**（用户问的是"为什么"）。由循环在开跑时置位。
+    #
+    # 为什么放在**轮次**上而不是从每次调用的问句里判：归因轮里模型会自己拆好几个切片
+    # （「各产品的订单数」「各通话类型的订单数」），那些问句本身不含"为什么"——
+    # 按问句判的话它们会被当成普通取数，工具就把数据当成品回答交出去（`is_final`），
+    # 用户拿到的是最后一张表而不是报告。实测踩到过。
+    attribution_mode: bool = False
 
     def note(self, step: str, message: str) -> None:
         (self.emit or _noop)(step, message)

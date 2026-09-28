@@ -89,6 +89,7 @@ def ask(
         or Budget(
             max_steps=settings.max_agent_steps,
             max_tool_calls_per_tool=settings.max_tool_calls_per_tool,
+            attribution_tool_calls=settings.attribution_tool_calls,
             max_seconds=settings.max_agent_seconds,
             max_dialogue_tokens=settings.max_dialogue_tokens,
         ),

@@ -31,6 +31,9 @@ class Budget:
 
     max_steps: int = 8
     max_tool_calls_per_tool: int = 4
+    # 归因那一轮的上限比普通取数宽得多：模型要自己决定"再查哪个切片"，
+    # 而默认的 4 次连"按卡片声明的每个维度各看一次"都不够（思语那边是 50 次）。
+    attribution_tool_calls: int = 12
     max_seconds: float = 300.0
     max_dialogue_tokens: int = 60_000
 
@@ -65,8 +68,10 @@ class Budget:
             return TR_TOKEN_BUDGET_REACHED
         return ""
 
-    def tool_exceeded(self, tool_name: str) -> str:
-        if self.tool_calls.get(tool_name, 0) >= self.max_tool_calls_per_tool:
+    def tool_exceeded(self, tool_name: str, limit: int | None = None) -> str:
+        """这个工具还能不能调。`limit` 为空时用默认上限（归因那一轮给得更宽）。"""
+        cap = self.max_tool_calls_per_tool if limit is None else limit
+        if self.tool_calls.get(tool_name, 0) >= cap:
             return TR_TOOL_CAP_REACHED
         return ""
 

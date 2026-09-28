@@ -76,6 +76,20 @@ _NO_ANSWER_REASONS = frozenset(
     }
 )
 
+SYSTEM_ATTRIBUTION = """你是 qiuliwa 取数助手。这一轮用户在问**某个指标为什么变**，
+分析报告**由你写**——工具只给你数据。
+
+规则：
+1. **不要回复"已完成"。** 工具返回的是数据，不是成品回答；报告要你来写。
+2. **先看数据，不够就继续调工具要别的切片。** 想拆哪个维度就直接问
+   （「2026年9月各产品的通话订单数」），想换一段时间也一样。工具会告诉你
+   这张卡片**还能按哪些维度拆**，以及本轮还能调几次。
+3. 数据够了，就**按工具第一次给你的那份模板写报告**，把报告作为你的最终回复。
+4. **任何时候都不要自己编数字。** 数字只能来自工具返回的结果。
+5. 报告里要写清：你比的是哪两期、每期各覆盖几天、以及结论的依据是哪个维度。
+6. 数据确实答不了用户的问题时，如实说清答不了、还缺什么——但**先把它答得了的那部分
+   答完**（比如"总量这 6 天是这样，按产品拆是这几个"，再说明因果还需要什么数据）。"""
+
 SYSTEM = """你是 qiuliwa 取数助手。你可以调用工具来完成任务。
 
 规则：
@@ -115,6 +129,17 @@ def run(
     """跑一轮 agent。"""
     budget = budget or Budget()
     specs = registry.build_specs()
+    # 归因那一轮的契约**不一样**：工具只回数据，报告由**模型写**（照思语的做法）。
+    # 所以两件事要跟着变：①放宽"同一工具最多调几次"——思语把"查哪些切片"交给模型，
+    # 它的上限是 50 次，而默认的 4 次连"按每个维度各看一次"都不够；
+    # ②最终回答优先用模型写的那段，而不是最后一条工具消息（见本函数末尾）。
+    attribution_turn = _looks_like_attribution(question)
+    tool_cap = (
+        budget.attribution_tool_calls if attribution_turn else budget.max_tool_calls_per_tool
+    )
+    # 告诉工具"这一轮是归因轮"：模型随后拆的每个切片都算归因的一部分，
+    # 都要回数据而不是成品回答（`ctx` 是这一轮的对象，run() 每轮调一次）
+    ctx.attribution_mode = attribution_turn
     if not specs:
         return AgentResult(ok=False, message="没有可用的工具", metrics=seal(budget_metrics(budget), TR_TOOL_EXECUTION_DISABLED))
 
@@ -173,7 +198,10 @@ def run(
             round_specs = narrowed or specs
         try:
             reply = llm.complete_with_tools(
-                SYSTEM,
+                # 归因那一轮的契约是反的：工具回数据、模型写回答。
+                # 用通用提示词里的「工具会自己完成全部工作…直接回复已完成」会把模型教坏——
+                # 实测它查一次就收尾，报告写成"数据不足以下结论"。
+                SYSTEM_ATTRIBUTION if attribution_turn else SYSTEM,
                 messages,
                 round_specs,
                 model=model,
@@ -258,7 +286,7 @@ def run(
                     _tool_message(call.id, call.name, f"没有名为 {call.name} 的工具")
                 )
                 continue
-            cap = budget.tool_exceeded(call.name)
+            cap = budget.tool_exceeded(call.name, limit=tool_cap)
             if cap and entry.counts_in_cap:
                 record_tool_error(ctx.metrics, TR_TOOL_CAP_REACHED, call.name)
                 messages.append(
@@ -317,12 +345,26 @@ def run(
     #   最后一次调用失败 → 那就是刚刚发生的事，照实说（否则用户在拿到数之前
     #     先看到一个更早的知识库列表，会以为数已经给了）
     #   否则 → 用最后一个终局工具的产物；没有就用最后一条工具原话；再没有才用模型的话
+    # 归因那一轮：工具只回数据，报告由模型写 → 模型那段话就是答案，
+    # 不能用最后一条工具消息盖掉它（那样用户拿到的是一堆表，没有结论）。
+    #
+    # **但终局工具优先**：卡片不支持归因时工具会走普通路径、给出 `is_final` 的回答
+    # （比如"多表卡片没有可拆维度，先给你趋势"），那时模型后面那句收尾话不是答案；
+    # 少了 `not final_message` 这个条件，用户会看到一句"（剧本空了）"式的废话。
+    model_wrote_answer = bool(
+        attribution_turn and called and not final_message and reply_text.strip()
+    )
+
     if called and last_failed:
         message = last_tool_message
         ok = False
         # 最后一次工具没有产物（失败通常就没有），但**前面成功取到的数据集不该跟着消失**：
         # raw 为 None 会让网页那条路丢掉图表/数据表/SQL，用户连"之前查到的数"都看不到。
         raw = last_tool_raw if last_tool_raw is not None else best_raw
+    elif model_wrote_answer:
+        message = reply_text
+        ok = termination not in _NO_ANSWER_REASONS
+        raw = final_raw if final_raw is not None else best_raw
     else:
         message = final_message or last_tool_message or reply_text or "没有拿到结果。"
         # ok 的含义是「用户要的东西拿到了吗」，不是「有没有话可说」。
