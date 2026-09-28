@@ -48,9 +48,9 @@ MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张�
   ├─[2] 指标定位   src/retrieve.py    代码，按 name + aliases 精确匹配卡片
   ├─[3] 实体解析   src/entity.py      代码，只查字典，查不到就报错
   │
-  │   ┌── 问「为什么」时在这里分岔（见下面「还能问『为什么』」）──┐
-  │   └→ src/attribution.py  按卡片声明的维度逐期各跑一遍 [4]~[7]，
-  │                          把序列交给 LLM，由它写报告
+  │   ┌── 问「为什么」时在这里分岔（见下面「还能问『为什么』」）────────┐
+  │   └→ 仍是 [4]~[7]，但**工具只回数据**（src/attribution.py 把这一片的
+  │      数 + 报告模板交给模型）；模型可以再要几个切片，最后自己写报告
   │
   ├─[4] 时间换算   src/partition.py   代码，日期运算 + 分区存在性检查
   ├─[5] SQL 生成   src/generate.py    LLM，prompt 由卡片 + 字段清单填出
@@ -79,6 +79,7 @@ MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张�
 | 多表指标（例："昨天的退款率"） | **5** | 少掉"生成 SQL"——SQL 由代码拼（`src/multitable.py`） |
 | 问结构（"这张表有哪些字段""有哪些指标"） | **2** | 路由 + 收尾；**零 SQL、零扫描** |
 | 闲聊（"你好"） | **1** | 不强制调工具 |
+| **归因（"9月为什么跌"）** | **由模型定** | 路由 1 + **每查一个切片 2 次**（意图解析 + 生成 SQL）+ 写报告 1 + 收尾 1。模型自己决定拆几个切片（上限 `QIULIWA_ATTRIBUTION_TOOL_CALLS`，默认 12），实测一句话通常拆 1~3 个 |
 
 多出来的次数只在失败时发生：护栏拦下或执行报错会带着错误回灌再生成一次 SQL（上限
 `QIULIWA_MAX_SQL_RETRY`，默认 3）；图表数据点数和结果行数对不上会再要一次 option（默认 3 次）。
@@ -864,14 +865,14 @@ LIMIT 10000
 
 | 文件 | 职责 | 行数 |
 |---|---|---|
-| `src/harness/base.py` | 工具契约（ToolContext / ToolResult） | 97 |
+| `src/harness/base.py` | 工具契约（ToolContext / ToolResult） | 104 |
 | `src/harness/registry.py` | 声明式工具注册表 | 85 |
-| `src/harness/loop.py` | think → act → observe 主循环 | 417 |
-| `src/harness/budget.py` | 四层预算：步数 / 单工具次数 / 时间 / token | 93 |
+| `src/harness/loop.py` | think → act → observe 主循环 | 463 |
+| `src/harness/budget.py` | 四层预算：步数 / 单工具次数 / 时间 / token | 98 |
 | `src/harness/metrics.py` | 终止原因 / 错误分桶 / 治理摘要 | 108 |
-| `src/tools/query_metric.py` | 取数工具（单表模型写 SQL，多表代码拼）+ 归因分支 | 1382 |
+| `src/tools/query_metric.py` | 取数工具（单表模型写 SQL，多表代码拼）+ 归因分支 | 1449 |
 | `src/tools/query_knowledge.py` | 查知识库（表结构 / 指标清单，零 SQL） | 251 |
-| `src/attribution.py` | 归因：给序列 + 思语的报告模板，由模型写 | 509 |
+| `src/attribution.py` | 归因：把这一片数据 + 报告模板交给模型 | 246 |
 | `src/multitable.py` | 多表指标的 SQL 拼装、时间粒度外层聚合、关联规则校验 | 371 |
 | `src/agent.py` | agent 入口（网页 / 命令行走它） | 116 |
 | `src/pipeline.py` | 取数入口的薄兼容层 | 60 |
@@ -903,7 +904,7 @@ LIMIT 10000
 ## 测试怎么组织的
 
 ```
-pytest                          # 476 个（2026-09-28），不依赖网络和 LLM
+pytest                          # 482 个（2026-09-28），不依赖网络和 LLM
 python tests/acceptance_sql.py  # 10 个典型问题，用真实 LLM，验 SQL 正确率
 python tests/probe_retrieval.py # 10 个口语问法，验指标定位命中率
 python tests/web_smoke.py       # 网页端冒烟：真浏览器点一遍（需要起服务，见下）
