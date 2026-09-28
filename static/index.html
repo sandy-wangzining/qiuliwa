@@ -215,7 +215,7 @@
      因为里面有表格和分节，挤在一起读不出结构。 */
   .report { margin: 0 0 10px; }
   .report > :first-child { margin-top: 0; }
-  .report p.answer { white-space: normal; margin: 0 0 10px; }
+  .report p { font-size: 15px; line-height: 1.75; margin: 0 0 10px; }
   .report hr { border: 0; border-top: 1px solid var(--bd); margin: 14px 0; }
   .md-h { font-weight: 650; margin: 18px 0 8px; }
   .md-h[data-lv="3"] { font-size: 16.5px; }
@@ -748,8 +748,10 @@ function mdToHtml(text) {
       para.push(line);
       i++;
     }
-    if (para.length) out.push('<p class="answer">' + inlineMd(para.join(' ')) + '</p>');
-    else { out.push('<p class="answer">' + inlineMd(t) + '</p>'); i++; }
+    // 报告里的段落**不带 .answer 类**：那个类是「一条回答」的标记，前端靠它数条数
+    // （冒烟测试的等待条件与断言都用它）——段落也挂上的话，一份报告会被数成十几条。
+    if (para.length) out.push('<p>' + inlineMd(para.join(' ')) + '</p>');
+    else { out.push('<p>' + inlineMd(t) + '</p>'); i++; }
   }
   return out.join('');
 }
@@ -762,9 +764,8 @@ function looksLikeMarkdown(text) {
 
 // 归因查询的核对区。
 //
-// 报告正文里那张「工具调用明细」是**模型写的**（照思语的形态）；这一块是**代码给的**，
-// 两者分工不同：正文那张是给人读的，这一块是给人**核对**的——每条查询的真实 SQL、
-// 有没有哪条口径被悄悄改窄。
+// 报告正文（模型按思语模板写的）里也可能有一张明细表，但那是模型写的、不是凭据；
+// 这一块是**代码给的**：每条查询的真实 SQL、有没有哪条口径被悄悄改窄。
 //
 // 口径警告**露在折叠外面**：它是"跑通了但数不对"的唯一信号，埋起来等于没有。
 // 「SQL 多加了卡片没声明的过滤」会让口径悄悄变窄，而数字看着完全正常。

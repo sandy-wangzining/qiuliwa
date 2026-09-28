@@ -152,7 +152,13 @@ def main(argv: list[str] | None = None) -> int:
         smoke.check(st["report_tables"] >= 1, "报告里的表格渲染成了真表格", str(st))
         smoke.check(st["report_rows"] >= 2, "报告表格里有数据行", str(st))
         report = page.inner_text(".content .report")
-        smoke.check("综合结论" in report, "有综合结论那一段", report[-200:])
+        # 报告走的是思语 data-insight 那份五段模板（它的「必须严格遵守」写在
+        # SKILL.md 里）——后两段是「洞察发现」与「建议措施」。
+        # 注意别照某一张截图的措辞写断言（「✅ 综合结论」是模型临场加的小标题，
+        # 不是模板的一部分），那样模板一换测试就会误报。
+        smoke.check(
+            "建议措施" in report or "洞察发现" in report, "有模板要求的后半段", report[-200:]
+        )
         # 报告里不该再有裸的 markdown 表头（渲染没生效时它会原样显示）
         smoke.check("| --- |" not in report and "| --- |" not in page.inner_text("body"),
                     "没有裸的 markdown 分隔行")

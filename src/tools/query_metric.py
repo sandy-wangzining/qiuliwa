@@ -31,7 +31,7 @@ import re
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -47,13 +47,11 @@ from src.harness.base import ToolContext, ToolResult
 from src.harness.metrics import ERR_INVALID_CALL, ERR_TOOL_FAILED
 from src.kb import KnowledgeBase, KnowledgeBaseError, MetricNotRecorded
 from src.llm import LLMClient, build_llm, public_error_text
-from src.models import Intent, MetricCard, QueryRecord, QueryResult
+from src.models import Intent, MetricCard, QueryRecord, QueryResult, TimeSlot
 from src.partition import (
     GRAIN_LABELS,
     PartitionCheckUnavailable,
     PartitionNotReady,
-    last_sub_period,
-    previous_period,
     resolve_partition_multi,
     resolve_partition_or_raise,
     time_grain_sql,
@@ -504,15 +502,6 @@ def _grain_hint(previous: Intent | None, current: Intent) -> str:
     return ""
 
 
-def _slot_label(slot) -> str:
-    """给人看的期间标签（意图解析出来的那一段）。"""
-    if slot.is_range and slot.range_start and slot.range_end:
-        if slot.range_start == slot.range_end:
-            return slot.range_start
-        return f"{slot.range_start} ~ {slot.range_end}"
-    return slot.resolved
-
-
 def _partition_label(p_start: str, p_end: str) -> tuple[str, int]:
     """**实际查的那几天**的可读区间 + 天数。
 
@@ -528,6 +517,75 @@ def _partition_label(p_start: str, p_end: str) -> tuple[str, int]:
     days = (end - start).days + 1
     shown = start.isoformat() if start == end else f"{start.isoformat()} ~ {end.isoformat()}"
     return f"{shown}（{days} 天）", days
+
+
+def _slot_days(slot) -> int:
+    if slot.is_range and slot.range_start and slot.range_end:
+        return (
+            date.fromisoformat(slot.range_end) - date.fromisoformat(slot.range_start)
+        ).days + 1
+    return 1
+
+
+#: 每种粒度大约多少天，用来判"这个区间装得下两期吗"
+_GRAIN_DAYS = {"day": 1, "week": 7, "month": 28, "quarter": 91, "year": 365}
+
+
+def _attribution_grain(slot, grain_hint: str) -> str:
+    """归因按什么粒度看序列。
+
+    **上一轮的粒度只在区间确实装得下两期以上时才用**：上一轮「按月汇总」看的是
+    2026 全年（装得下 9 个月）✓；这一问换成 6 天，再按月分组就只有一行——
+    序列退化成单点，模型什么也比不了，而且**不会报错**（它只是没东西可比）。
+    实测踩到过：6 天的区间顶着「按月」，报告只能写"无法比较"。
+
+    没给粒度、或粒度不合适时按区间长度推荐——这条规则照思语的粒度 agent
+    （`dashboard_data_analysis_granularity_agent.py:65-70`）：范围越大、粒度越粗。
+    """
+    days = _slot_days(slot)
+    if grain_hint and days >= 2 * _GRAIN_DAYS.get(grain_hint, 10**9):
+        return grain_hint
+    if days <= 31:
+        return "day"
+    if days <= 90:
+        return "week"
+    return "month"
+
+
+#: 序列至少给这么多期，模型才有东西可比
+_MIN_SERIES_BUCKETS = 7
+
+
+def _widen_for_series(slot, grain: str):
+    """窗口在该粒度下不足两期时，往前扩到至少有 `_MIN_SERIES_BUCKETS` 期。
+
+    「昨天订单为什么跌」——最常见的归因问法——按天分桶只有**一行**：序列退化成
+    单点，模型什么也比不了，而且**不会报错**（它只会写"数据不足以判断"）。
+    思语那条路上模型会自己多取几天，这里一次性把窗口给够。
+
+    只往前扩，不动末端：用户问的那一期必须完整地留在窗口里。
+    """
+    days = _slot_days(slot)
+    per_bucket = _GRAIN_DAYS.get(grain, 1)
+    buckets = max(1, days // per_bucket)
+    if buckets >= 2:
+        return slot, ""
+    if not (slot.is_range and slot.range_end):
+        end = date.fromisoformat(slot.resolved)
+    else:
+        end = date.fromisoformat(slot.range_end)
+    start = end - timedelta(days=_MIN_SERIES_BUCKETS * per_bucket - 1)
+    widened = TimeSlot(
+        expr=slot.expr,
+        resolved=end.isoformat(),
+        is_range=True,
+        range_start=start.isoformat(),
+        range_end=end.isoformat(),
+    )
+    return widened, (
+        f"你问的这一段在按{GRAIN_LABELS.get(grain, grain)}看时只有一期，没有可比对象——"
+        f"序列往前取到了 {start.isoformat()}，让这几期能互相比较"
+    )
 
 
 def _run_attribution(
@@ -547,109 +605,99 @@ def _run_attribution(
     approve: Approver | None,
     cancelled: Callable[[], bool],
 ) -> PipelineResult:
-    """归因分支：按卡片声明的维度，逐期各查一次，由模型写报告。
+    """归因分支：把**序列**交给模型，由它写报告。
+
+    **不替模型挑"比哪两期"**——思语的代码里没有基期这个概念
+    （`对照组/基期/贡献度` 在它六个仓里 0 命中），它把整段数据给模型，模型在那一串里
+    自己找拐点、自己决定跟谁比。这里照做：一条总计序列 + 每个维度一张"维度 × 期"矩阵。
 
     每一次查询都过 `_generate_guard_execute`（同一段护栏链，十二类检查一个不少）——
-    归因不是"让模型自由探索数仓"，它只是把普通取数多做几遍、换个拆解维度。
+    归因不是"让模型自由探索数仓"，它只是把同样的取数多跑几次、换分组维度。
 
     **只接单表卡片**：调用方已经把多表卡片挡在外面（它们没有 `entity_columns`，
-    而且"区间总计"对比率类不是一个能直接查出来的数）。这里不再重复判断，
-    免得留一段永远走不到、也永远测不到的分支。
+    而且"区间总计"对比率类不是一个能直接查出来的数）。
     """
-    partition_key = card.partition.key
-    # 对照期怎么定：区间本身跨多个子期（「2026年」+ 按月）时，比的是**区间内最后两期**
-    # （9月比8月）——那才是"就分析今年这几个月"；否则才拿整段比前一段。
-    sub = last_sub_period(time_slot, grain_hint)
-    current_slot = sub if sub is not None else time_slot
-    if sub is not None:
-        note(
-            "attribution",
-            f"按上一轮看的粒度（{GRAIN_LABELS.get(grain_hint, grain_hint)}）对比区间内最后两期",
-        )
-
-    # ---- 两期的分区：各解一次（每次分区检查都是一次真查询，不能放在循环里）----
-    periods: dict[str, tuple[str, str, str]] = {}
-    errors: dict[str, str] = {}
-    labels = {"current": "本期", "baseline": "对照期"}
-    for name, slot in (
-        ("current", current_slot),
-        ("baseline", previous_period(current_slot)),
-    ):
-        if slot is None:
-            errors[name] = "算不出等长的对照区间"
-            continue
-        try:
-            p_start, p_end, pnote = resolve_partition_or_raise(
-                slot,
-                card.source_table,
-                datasource,
-                partition_key=partition_key,
-                fallback_days=settings.partition_fallback_days,
-            )
-        except (PartitionNotReady, PartitionCheckUnavailable) as e:
-            errors[name] = str(e)
-            continue
-        clause = (
-            f"{partition_key} = '{p_start}'"
-            if p_start == p_end
-            else f"{partition_key} >= '{p_start}' AND {partition_key} <= '{p_end}'"
-        )
-        periods[name] = (p_start, p_end, clause)
-        if pnote:
-            note("partition", f"{labels[name]}分区回退：{pnote}")
-
-    if "current" not in periods:
+    # `{date}` 锚定单日的卡片（dau 这类"末次活跃日期 = 当天"的快照）**不能做多天归因**：
+    # 它的口径要求 `last_visit_date = '{date}'`，而 `{date}` 只能取一个日期（区间的第一个
+    # 字面量）。按分区列分组时，每一期都会拿同一天的值去比——序列是同一个数的 N 份拷贝，
+    # 模型看到"很平稳"，于是答"无明显变化"，而用户问的是为什么跌。
+    # 普通取数那条路也错（会把 N 期加成一个 N 倍的数），但那不是这次要改的。
+    if any("{date" in f for f in card.required_filters) and _slot_days(time_slot) > 1:
         return PipelineResult(
             ok=False,
             question=question,
-            message=errors.get("current", "本期数据不可用，归因做不了"),
+            message=(
+                f"「{card.qualified}」的口径是**按某一天**锚定的（过滤条件里有 `{{date}}`），"
+                f"跨多天分组时每一期都会拿同一个日期去算，序列没有意义——"
+                f"所以这个指标只能一天一天地问，做不了跨期归因。"
+            ),
             card=card,
             intent=intent,
             steps=steps,
         )
 
+    partition_key = card.partition.key
+    grain = _attribution_grain(time_slot, grain_hint)
+    grain_label = GRAIN_LABELS.get(grain, grain)
+    time_slot, widen_note = _widen_for_series(time_slot, grain)
+
+    try:
+        p_start, p_end, pnote = resolve_partition_or_raise(
+            time_slot,
+            card.source_table,
+            datasource,
+            partition_key=partition_key,
+            fallback_days=settings.partition_fallback_days,
+        )
+    except (PartitionNotReady, PartitionCheckUnavailable) as e:
+        return PipelineResult(
+            ok=False, question=question, message=str(e), card=card, intent=intent, steps=steps
+        )
+    clause = (
+        f"{partition_key} = '{p_start}'"
+        if p_start == p_end
+        else f"{partition_key} >= '{p_start}' AND {partition_key} <= '{p_end}'"
+    )
+    window_label, _ = _partition_label(p_start, p_end)
+    if pnote:
+        note("partition", f"分区回退：{pnote}")
+    if widen_note:
+        note("attribution", widen_note)
+
     allowed = kb.allowed_table_names()
     row_limit = settings.row_limit
+    # 粒度表达式由代码算好交给模型照抄（它自己发挥容易在 WHERE 里也套一层函数，
+    # 把分区裁剪弄没——那就是全表扫描）
+    time_expr, grain_alias = time_grain_sql(grain, partition_key)
 
     def run_query(request: attribution.QueryRequest) -> attribution.PeriodQuery:
         """一次归因查询。**任何异常都收敛成一条失败的记录**，不往上抛。
 
         provider 限流 / 超时、卡片写错、数据源驱动异常都可能发生，而它们都只该
         影响这一条：其余维度照常出结论，报告里如实写明哪一项没取到。
-        让异常穿透的话，用户拿到的是"取数过程中出错"——已经查到的那几条也跟着没了。
         """
         try:
             return _one_query(request)
         except Exception as e:  # noqa: BLE001
             logger.warning(
-                "归因查询失败 kind=%s period=%s err=%s",
+                "归因查询失败 kind=%s dim=%s err=%s",
                 request.kind,
-                request.period,
+                request.dimension,
                 str(e)[:300],
             )
             return attribution.PeriodQuery(ok=False, error=f"查询失败：{str(e)[:200]}")
 
     def _one_query(request: attribution.QueryRequest) -> attribution.PeriodQuery:
-        period = periods.get(request.period)
-        if period is None:
-            return attribution.PeriodQuery(
-                ok=False, error=errors.get(request.period, "该期数据不可用")
-            )
-        _p_start, _p_end, clause = period
+        dims = [request.dimension] if request.dimension else []
         try:
-            # 归因不按时间粒度分组（粒度由"哪一期"承担），所以 time_grains 恒为空；
-            # 维度就是这一次要拆的那一个（总计那次是空列表，不带 GROUP BY）。
-            dims = [request.dimension] if request.dimension else []
-            ctx = retrieve.build_context(card, dims, kb)
+            ctx = retrieve.build_context(card, dims, kb, time_grains=[grain])
         except Exception as e:  # noqa: BLE001 卡片写错时如实报错，别把整个归因炸掉
             return attribution.PeriodQuery(ok=False, error=str(e))
         sql = ""
         error_feedback = ""
         for attempt in range(1, settings.max_sql_retry + 1):
             if cancelled():
-                return attribution.PeriodQuery(
-                    ok=False, error="客户端已断开", sql=sql
-                )
+                return attribution.PeriodQuery(ok=False, error="客户端已断开", sql=sql)
             outcome = _generate_guard_execute(
                 _QuerySpec(
                     question=question,
@@ -661,12 +709,12 @@ def _run_attribution(
                     datasource=datasource,
                     partition_clause=clause,
                     partition_key=partition_key,
-                    p_start=_p_start,
-                    p_end=_p_end,
+                    p_start=p_start,
+                    p_end=p_end,
                     entity_filters=entity_filters,
                     dimensions=dims,
-                    time_expressions=[],
-                    grain_aliases=[],
+                    time_expressions=[time_expr],
+                    grain_aliases=[grain_alias],
                     allowed=allowed,
                     row_limit=row_limit,
                     attempt=attempt,
@@ -678,98 +726,69 @@ def _run_attribution(
             sql = outcome.sql
             if outcome.fatal:
                 return attribution.PeriodQuery(ok=False, error=outcome.fatal, sql=sql)
-            if outcome.df is not None:
-                result = to_query_result(outcome.df, sql, ctx.table, clause)
-                # 分组对不对，是归因特有的两种失败（模型会自作主张）：
-                #   汇总查询多加了 GROUP BY → 拿到一堆行，两期对不齐
-                #   拆分查询漏了 GROUP BY  → 拿不到"每个维度值各是多少"
-                # 两种都**喂回去让它重写**，不在代码里硬凑：把多行加起来正是
-                # 去重计数指标会算错的地方（各维度去重相加 ≠ 整体去重）。
-                # 判据用"有没有标签列"而不是"行数>1"——某个维度只有一个取值时，
-                # 合法的分组结果本来就只有一行。
-                if request.dimension is None and result.row_count > 1:
-                    error_feedback = (
-                        f"这是一次**汇总**查询，要的是一个数，但结果有 {result.row_count} 行。"
-                        f"去掉 GROUP BY，只留那一个聚合列。"
-                        f"按维度拆解由代码另发查询，不要在这里分组。"
-                    )
-                    note("guard", f"汇总查询返回了 {result.row_count} 行，要求去掉分组")
-                    continue
-                if request.dimension is not None:
-                    # **先按列名认**：`is_new_user` 这类维度的值是 0/1，
-                    # 而"非数值列才是维度"那条启发式（`measure_and_label_columns`）
-                    # 是给解读用的，拿它当"有没有分组"的判据会把数值型维度全判死。
-                    # 知识库里 pay_uv / pay_count / refund_amount 都声明了 is_new_user，
-                    # 那恰恰是"为什么跌"最该看的一维。
-                    columns = [str(column).lower() for column in result.columns]
-                    if (
-                        request.dimension.lower() not in columns
-                        and not interpret.measure_and_label_columns(result, card.metric)[1]
-                    ):
-                        error_feedback = (
-                            f"这次要按 {request.dimension} 拆开，结果里却没有这一列。"
-                            f"加上 GROUP BY {request.dimension}，并把它 SELECT 出来。"
-                        )
-                        note("guard", "拆分查询没有按维度分组，要求补上")
-                        continue
-                # 「影响」列：这次 SQL 有没有多出卡片没声明的过滤。
-                # 归因的结论建立在跨期对比上，一次口径漂移会让"谁贡献最大"整体失效，
-                # 而用户完全看不出来——所以这里必须逐条记下来。
-                extra = extra_filters(
-                    sql,
-                    partition_key=partition_key,
-                    required_filters=multitable.declared_filters(card, clause),
-                    entity_filters=entity_filter_fragments(entity_filters),
+            if outcome.df is None:
+                error_feedback = outcome.error_feedback
+                continue
+            result = to_query_result(outcome.df, sql, ctx.table, clause)
+            # 分组对不对：按列名认。序列要有粒度列，维度拆解还要有那一列。
+            # **先按列名认、不靠"非数值列"那条启发式**——`is_new_user` 这类维度的值是
+            # 0/1，靠启发式会把它们全判死（知识库里 pay_uv / pay_count 都声明了它）。
+            columns = [str(c).lower() for c in result.columns]
+            missing = []
+            if grain_alias.lower() not in columns:
+                missing.append(
+                    f"时间粒度列 {grain_alias}（SELECT 里写 `{time_expr} AS {grain_alias}`）"
                 )
-                impact = (
-                    "口径过滤完整"
-                    if not extra
-                    else f"注：SQL 多加了 {'、'.join(extra)}，口径比卡片声明的窄"
+            if request.dimension and request.dimension.lower() not in columns:
+                missing.append(f"维度列 {request.dimension}")
+            if missing:
+                error_feedback = (
+                    "结果里少了分组列：" + "；".join(missing) + "。请按【分组要求】重写。"
                 )
-                # 截断：维度拆解被截断最危险——少了几个维度值，分项就加不到总数，
-                # 而模型很可能把差额写成"其余可忽略"。模型自己写的 LIMIT 也算
-                # （`ensure_limit` 还没生效，所以这里看到的就是它写的那一个）。
-                model_limit = re.search(r"\blimit\s+(\d+)", sql, re.IGNORECASE)
-                truncated = result.row_count >= row_limit or bool(model_limit)
-                if model_limit:
-                    impact += f"；注：SQL 自己带了 LIMIT {model_limit.group(1)}，结果可能不全"
-                if result.row_count >= row_limit:
-                    impact += f"；注：结果顶到行数上限 {row_limit}，可能不全"
-                return attribution.PeriodQuery(
-                    ok=True,
-                    sql=sql,
-                    impact=impact,
-                    columns=result.columns,
-                    rows=result.rows,
-                    row_count=result.row_count,
-                    truncated=truncated,
-                )
-            error_feedback = outcome.error_feedback
+                note("guard", "分组列缺失，要求重写")
+                continue
+            extra = extra_filters(
+                sql,
+                partition_key=partition_key,
+                required_filters=multitable.declared_filters(card, clause),
+                entity_filters=entity_filter_fragments(entity_filters),
+            )
+            impact = (
+                "口径过滤完整"
+                if not extra
+                else f"注：SQL 多加了 {'、'.join(extra)}，口径比卡片声明的窄"
+            )
+            model_limit = re.search(r"\blimit\s+(\d+)", sql, re.IGNORECASE)
+            truncated = result.row_count >= row_limit or bool(model_limit)
+            if model_limit:
+                impact += f"；注：SQL 自己带了 LIMIT {model_limit.group(1)}，序列可能不全"
+            if result.row_count >= row_limit:
+                impact += f"；注：结果顶到行数上限 {row_limit}，序列可能不全"
+            return attribution.PeriodQuery(
+                ok=True,
+                sql=sql,
+                impact=impact,
+                columns=result.columns,
+                rows=result.rows,
+                row_count=result.row_count,
+                truncated=truncated,
+            )
         return attribution.PeriodQuery(
             ok=False,
             error=f"重试 {settings.max_sql_retry} 次仍未成功：{error_feedback}",
             sql=sql,
         )
 
-    # 标签一律从**实际解析出来的分区**生成（回退之后的值），不从意图生成——
-    # 否则报告自述的区间和真正查的区间会对不上，而正文里看不出任何痕迹。
-    spans = {name: _partition_label(p_start, p_end) for name, (p_start, p_end, _c) in periods.items()}
-    baseline_slot = previous_period(current_slot)
-    current_label = spans["current"][0]
-    baseline_label = (
-        spans["baseline"][0]
-        if "baseline" in spans
-        else (_slot_label(baseline_slot) if baseline_slot else "（算不出对照区间）")
-    )
     outcome = attribution.run(
         question=question,
         card=card,
-        premise=intent.premise,
         entity_filters=entity_filters,
-        current_label=current_label,
-        baseline_label=baseline_label,
-        current_days=spans["current"][1],
-        baseline_days=spans.get("baseline", ("", None))[1],
+        window_label=window_label,
+        grain=grain,
+        grain_label=grain_label,
+        grain_column=grain_alias,
+        p_start=p_start,
+        p_end=p_end,
         run_query=run_query,
         llm=llm,
         model=settings.model_interpret or settings.model_sql,
@@ -777,6 +796,8 @@ def _run_attribution(
         deadline_seconds=settings.attribution_deadline_seconds,
         note=note,
         cancelled=cancelled,
+        # 窗口被扩过的说明要进正文（只进步骤日志不够——用户看不到）
+        extra_notices=[widen_note] if widen_note else [],
     )
     return PipelineResult(
         ok=outcome.ok,
@@ -857,7 +878,7 @@ def _run_impl(
             # 一组数，问"什么原因"，引导他还得说一遍指标名是多余的。
             message = (
                 "你想分析哪个指标的变化？可以说「9月通话收入为什么跌」这样，"
-                "我会按这张卡片声明的维度逐期拆开、和对照期比一比。"
+                "我会按这张卡片声明的维度拆开，把这一段的走势拉出来看。"
                 if intent.attribution
                 else "没听出你要查哪个指标。可以说「查一下 sitin 昨天的通话收入」这样。"
             )

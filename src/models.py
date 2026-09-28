@@ -249,9 +249,6 @@ class Intent(BaseModel):
     # "为什么跌/涨""什么原因" 这类要归因的信号。和 explain 是两件事：
     # explain 问的是"这个数怎么算出来的"（要口径），attribution 问的是"这个数为什么变"（要拆解）。
     attribution: bool = False
-    # 用户话里**假定**的变化方向：down / up / ""。
-    # 这是用户的假设、不是事实——代码会拿真实数据核对它（"你说涨，实际是跌"本身就是要告诉他的一条结论）。
-    premise: str = ""
     missing: list[str] = Field(default_factory=list)
 
     @field_validator("dimensions", mode="before")
@@ -299,7 +296,7 @@ class QueryRecord(BaseModel):
     口径有没有被改动过——这是"数字为什么可信"的凭据，不是装饰。
     """
 
-    kind: str  # 本期总计 / 对照总计 / 维度拆解 / 对照拆解
+    kind: str  # 总计（序列）/ 维度拆解（维度 × 期矩阵）
     content: str  # 人话：指标 · 按什么维度 · 哪一段分区
     impact: str = ""  # 口径相关的影响说明（额外过滤、口径过滤完整…）
     sql: str = ""

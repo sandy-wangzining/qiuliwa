@@ -115,6 +115,36 @@ def time_grain_sql(grain: str, partition_key: str = "pt") -> tuple[str, str]:
         return f"substr({key}, 1, 4)", "stat_year"
     raise ValueError(f"不认识的时间粒度：{grain}（可选 day / week / month / quarter / year）")
 
+
+def bucket_bounds(grain: str, label: object) -> tuple[date, date] | None:
+    """粒度分桶的值（`time_grain_sql` 产出的那种字符串）→ 这一桶的 (首日, 末日)。
+
+    反过来算它是为了**给每一期标天数**：按期分组时首尾两桶常常不完整——
+    60 天窗口按周分，第一桶可能只有 3 天、最后一桶 5 天；拿 5 天比 7 天得出的
+    "跌了三成"全是日历造成的，而材料里不写天数的话，模型无从知道。
+    """
+    text = str(label or "").strip()
+    try:
+        if grain == "day":
+            day = date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+            return day, day
+        if grain == "week":
+            year, _, week = text.partition("-W")
+            first = date.fromisocalendar(int(year), int(week), 1)
+            return first, first + timedelta(days=6)
+        if grain == "month":
+            return _month_bounds(date(int(text[:4]), int(text[4:6]), 1))
+        if grain == "quarter":
+            year, _, quarter = text.partition("-Q")
+            first = date(int(year), 3 * (int(quarter) - 1) + 1, 1)
+            return _quarter_start(first), _quarter_end(first)
+        if grain == "year":
+            return date(int(text), 1, 1), date(int(text), 12, 31)
+    except (ValueError, TypeError):
+        return None
+    return None
+
+
 # 数仓按 UTC+8 产出。服务器时区可能是 UTC，直接用 date.today() 会在临近午夜时
 # 把"昨天"算错一天，而这种错很难被发现——查出来的数看着正常，只是早了一天。
 # sitindw 的分区时区：除了投放表按北京时间，其余都是美东。
@@ -475,180 +505,6 @@ def to_partition_literals(slot: TimeSlot, fmt: str = DEFAULT_PARTITION_FORMAT) -
     day = date.fromisoformat(slot.resolved)
     value = format_partition(day, fmt)
     return value, value
-
-
-# ---------------------------------------------------------------------------
-# 对照组：归因要找"紧邻的等长前一期"
-# ---------------------------------------------------------------------------
-
-_PERIOD_WORDS: tuple[tuple[str, str], ...] = (
-    (("周", "星期", "礼拜"), "week"),
-    (("季",), "quarter"),
-    (("月",), "month"),
-    (("年",), "year"),
-)
-
-
-def _period_kind(slot: TimeSlot, start: date, end: date) -> str:
-    """这个区间是哪种"期"？认不出来返回空串（当成显式区间处理）。
-
-    **先认用户的原话**——「本月」和「本周」在"1 号恰好是周一"那天起点相同，
-    光看日期分不出来，而 `TimeSlot.expr` 逐字保留了用户说的词。
-
-    认不出来时才看日期形状，而且**只认恰好是完整一期的**：
-    「2026-09-14到2026-09-16」的起点 9/14 恰好是周一，光看起点会被当成"本周被截断"，
-    对照就算成了 9/7~9/9（上一周的头三天）——而用户要的是紧邻的等长三天 9/11~9/13。
-    显式写出来的区间不该被日期形状劫持；反过来，用户真写了「8月1日到8月31日」，
-    那就是一整个月，按上月比才是他要的。
-    """
-    expr = slot.expr or ""
-    for words, kind in _PERIOD_WORDS:
-        if any(word in expr for word in words):
-            return kind
-    period_start, period_end = _period_bounds(start, "year")
-    if start == period_start and end == period_end:
-        return "year"
-    for kind in ("quarter", "month", "week"):
-        candidate_start, candidate_end = _period_bounds(start, kind)
-        if start == candidate_start and end == candidate_end:
-            return kind
-    return ""
-
-
-def _period_bounds(day: date, kind: str) -> tuple[date, date]:
-    """`kind` 这一类周期里，`day` 所在那一期的 (首日, 末日)。"""
-    if kind == "year":
-        return date(day.year, 1, 1), date(day.year, 12, 31)
-    if kind == "quarter":
-        return _quarter_start(day), _quarter_end(day)
-    if kind == "month":
-        return _month_bounds(day)
-    return day - timedelta(days=day.weekday()), day + timedelta(days=6 - day.weekday())
-
-
-#: 粒度的粗细排序，用来判"粒度是不是比区间本身更细"
-_GRAIN_RANK = {"day": 0, "week": 1, "month": 2, "quarter": 3, "year": 4}
-
-
-def last_sub_period(slot: TimeSlot, grain: str) -> TimeSlot | None:
-    """区间里的**最后一个子期**（末端就取区间的末端，所以可能是截断的）。
-
-    问「2026年为什么跌」时，用户要的是**这一年里的走势**（9月比8月怎么样），
-    不是「2026 年前三季度 vs 2025 年前三季度」——后者是同比，另一件事。
-    思语也是这么做的：它把整段数据交给模型，模型在**这一串里**找拐点、拿相邻期对比
-    （看板那个例子里是 09-12 / 09-13 / 09-14 相邻三天）。
-
-    `grain` 是上一轮看数据的粒度（「按月汇总」→ "month"）。
-
-    **只在粒度比区间本身更细时才拆**：
-    - 「2026年」+ 按月 → 拆（年里面按月看）✓
-    - 「9月」+ 按月   → 不拆（它本身就是一期，对照就是上月）
-    - 「近7天」      → 不拆（这是滚动窗口，窗口本身就是用户要的那一期；
-                        拆成"最后一天 vs 前一天"会把用户问的 7 天丢掉）
-
-    给不出粒度、或区间不是日历周期 → 返回 None，由调用方退回"整段 vs 前一段"。
-    """
-    if not grain or not (slot.is_range and slot.range_start and slot.range_end):
-        return None
-    try:
-        start = date.fromisoformat(slot.range_start)
-        end = date.fromisoformat(slot.range_end)
-    except ValueError:
-        return None
-    # **只认原话里的周期词，不认日期形状**：「近7天」在"今天是周一"那天的起点
-    # 恰好也是周一，形状判据会把它认成"本周"，于是把它拆成"最后一天 vs 前一天"——
-    # 而用户问的是那 7 天。
-    own = ""
-    for words, kind in _PERIOD_WORDS:
-        if any(word in (slot.expr or "") for word in words):
-            own = kind
-            break
-    if not own or _GRAIN_RANK.get(grain, -1) >= _GRAIN_RANK.get(own, 99):
-        return None
-    # **expr 要描述它自己的粒度**，不能把外层的周期词带下来：
-    # `previous_period` 是按原话认周期的，写成「（2026年 内最后一期）」的话
-    # 它含「年」字，于是这一期又被当成"一年"，对照算成 8/7~8/31 而不是 8/1~8/25。
-    label = GRAIN_LABELS.get(grain, grain)
-    if grain == "day":
-        return TimeSlot(expr=label, resolved=_iso(end))
-    sub_start, _sub_end = _period_bounds(end, grain)
-    sub_start = max(sub_start, start)
-    if sub_start > end:
-        return None
-    return TimeSlot(
-        expr=label,
-        resolved=_iso(end),
-        is_range=True,
-        range_start=_iso(sub_start),
-        range_end=_iso(end),
-    )
-
-
-def previous_period(slot: TimeSlot) -> TimeSlot | None:
-    """紧邻的前一期——归因的对照组。认不出来（日期残缺）返回 None。
-
-    **尽量等长，但月份长度本身就不同**：`_period_slot` 对未结束的周期会把末端截到
-    昨天（数仓 T-1），所以今天（9/28）问「9月为什么跌」，当期是 9/1–9/27（27 天）。
-    要是拿完整的 8 月（31 天）当对照，比出来的"跌幅"里有 4 天是日历造成的、
-    不是业务造成的——所以对照也裁到 27 天。
-
-    但**这是单向的**：当期比对照期长时（3 月 31 天对 2 月 28 天、Q2 91 天对 Q1 90 天），
-    对照期不可能凭空多出几天，只能短着。这是日历事实，不是 bug——所以调用方
-    **必须把两期的天数写进标签并说明**（`_partition_label` + `attribution.run` 的
-    "两期长度不同"提示），让读的人和模型都知道差值里有一部分不是业务造成的。
-    悄悄地把两期当成等长来比，才是这里真正危险的做法。
-
-    三种形态：
-    - 单日（只有 resolved）  → 前一天
-    - 周期（月/季/年/周）    → 前推一期，再按当期已过天数裁剪
-    - 显式区间（含「近7天」）→ 按长度等长位移（这种区间本就不对齐日历，见 resolve_time 注释）
-    """
-    if not slot.is_range:
-        try:
-            day = date.fromisoformat(slot.resolved)
-        except ValueError:
-            return None
-        return TimeSlot(
-            expr=f"（对照）{slot.expr}", resolved=_iso(day - timedelta(days=1))
-        )
-
-    try:
-        start = date.fromisoformat(slot.range_start)
-        end = date.fromisoformat(slot.range_end)
-    except ValueError:
-        return None
-    if end < start:
-        return None
-    days = (end - start).days + 1
-
-    kind = _period_kind(slot, start, end)
-    if kind:
-        period_start, period_end = _period_bounds(start, kind)
-        # 「确实就是一期」才按期推。跨度校验不能少：「2026年1月到3月」的起点是 1 号、
-        # 话里也有「月」，但那三个月不是"一个月"——按一期推会把对照算成 2025 年 12 月
-        # 单月（31 天对 90 天），比出来的差值全是假的。
-        if start == period_start and days <= (period_end - period_start).days + 1:
-            prev_start, prev_end = _period_bounds(start - timedelta(days=1), kind)
-            # 等长裁剪：当期过了几天，对照期就取几天（对照期比当期短时以它自己的末日为界，
-            # 比如 3 月 31 天对 2 月，只能到 2/28）
-            prev_end = min(prev_end, prev_start + timedelta(days=days - 1))
-            return TimeSlot(
-                expr=f"（对照）{slot.expr}",
-                resolved=_iso(prev_end),
-                is_range=True,
-                range_start=_iso(prev_start),
-                range_end=_iso(prev_end),
-            )
-
-    prev_end = start - timedelta(days=1)
-    prev_start = prev_end - timedelta(days=days - 1)
-    return TimeSlot(
-        expr=f"（对照）{slot.expr}",
-        resolved=_iso(prev_end),
-        is_range=True,
-        range_start=_iso(prev_start),
-        range_end=_iso(prev_end),
-    )
 
 
 def resolve_partition_or_raise(

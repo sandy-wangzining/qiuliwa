@@ -1,9 +1,14 @@
-"""归因：问「为什么跌」时按卡片声明的维度逐期拆、与对照期比、给出结论。
+"""归因：问「为什么跌」时把**序列**交给模型，由它写报告。
 
-**为什么每条断言都要能证明旧代码会失败**（这个仓库的既有习惯）：
-归因这条路上最容易出的不是崩溃，是"跑通了但对比是错的"——拿不完整的当期
-比完整的对照期、拿去重计数的逐日值相加当总数、某个维度的口径悄悄变窄。
-所以这里重点钉的是**对照区间怎么算**、**每条 SQL 有没有过护栏**、**失败时说不说实话**。
+**照思语的做法**（`reference/siyu/`，核实过）：报告结构是固定模板、数据来自受治理的
+取数、**对比哪两期由模型自己定**（思语六个仓里 `对照组/基期/贡献度` 0 命中——
+它根本没这个概念）。所以这里钉的是：
+
+- 查询计划是 `1 + 维度数`（一条总计序列 + 每个维度一张"维度 × 期"矩阵），
+  **不是**两个由代码算好的窗口
+- 每条 SQL 都过护栏（分区、口径过滤、粒度列一个不少）
+- 给模型的材料里**有序列、有真实 SQL、有过滤透明度提醒**，但没有"该比哪两期"的结论
+- 单条失败不带走整份；预算到点如实说；模型写不出报告时数不能丢
 """
 
 from __future__ import annotations
@@ -23,23 +28,25 @@ TODAY = date(2026, 9, 26)  # 样例数据覆盖 20260912~20260925
 
 
 class AttrStubLLM:
-    """桩 LLM：按 system 分派；生成 SQL 时按 prompt 里的「分组要求」拆对应维度。
+    """桩 LLM：按 system 分派；生成 SQL 时照【分组要求】把粒度列和维度列写进去。
 
-    真的把分区区间从 prompt 里读出来照抄——不然护栏那条"区间不能写飞"的检查
-    就永远过不去，那反而说明护栏没生效。
+    分区条件真的从 prompt 里读出来照抄——不然护栏那条"区间不能写飞"的检查
+    永远过不去，那反而说明护栏没生效。
     """
 
     def __init__(
         self,
         intent: dict,
-        report: str = "## call_orders 变化归因\n\n| 维度 | 本期 |\n| --- | --- |\n| app_name | 1 |",
+        report: str = "## 📊 通话订单下跌分析\n\n报告正文。",
         fail_report: bool = False,
-        fail_sql_containing: str = "",
+        drop_dimension: str = "",
+        extra_where: str = "",
     ) -> None:
         self.intent = intent
         self.report = report
         self.fail_report = fail_report
-        self.fail_sql_containing = fail_sql_containing
+        self.drop_dimension = drop_dimension  # 故意漏掉这个维度列
+        self.extra_where = extra_where  # 偷偷多写的过滤条件
         self.prompts: list[str] = []
         self.sql_calls = 0
 
@@ -58,9 +65,7 @@ class AttrStubLLM:
                 },
                 ensure_ascii=False,
             )
-        # 归因报告和普通解读用的是同一句 system（都是"你是数据分析师"），
-        # 所以按 user 里的任务描述区分，不能只看 system。
-        if "归因分析报告" in user:
+        if "数据洞察报告" in user:
             if self.fail_report:
                 raise RuntimeError("provider 挂了")
             return self.report
@@ -68,20 +73,35 @@ class AttrStubLLM:
             return "普通解读。"
         self.sql_calls += 1
         clause = re.search(r"必须带分区字面量过滤：(.+)", user)
-        where = clause.group(1).strip() if clause else ""
-        assert where, "生成 SQL 的 prompt 里没有分区条件——护栏会拦下，测试就白测了"
-        # 别名必须是**这一张卡片的指标名**：下游按列名认度量列，认不出就退成
-        # "第一个数值列"——而维度列要是数值型（如 call_order_rank），退化的结果是把
-        # 维度当度量，数字全错。桩也得照真实模型的约定写。
+        assert clause, "生成 SQL 的 prompt 里没有分区条件——护栏会拦下，测试就白测了"
+        where = clause.group(1).strip()
+        # 别名必须是**这一张卡片的指标名**：下游按列名认度量列。
         metric = re.search(r"【指标名称】(\S+)", user).group(1)
-        grouped = re.search(r"必须按 (\S+) 分组", user)
+        # 时间粒度：归因那条路必给（护栏会核对）；普通取数没有
+        grain = re.search(r"SELECT 里写 `([^`]+) AS (\w+)`", user)
+        grain_expr, grain_alias = (grain.group(1), grain.group(2)) if grain else ("", "")
+        dim = re.search(r"必须按 (.+?) 分组（GROUP BY）", user)
+        dimension = ""
+        if dim:
+            # 【分组要求】里第一项是时间粒度（带括号说明），业务维度是**列名**。
+            # 没有业务维度时只剩粒度那一项。
+            wants = [w.strip() for w in dim.group(1).split("；") if w.strip()]
+            if wants and "（" not in wants[-1]:
+                dimension = wants[-1]
+        extra = f" AND {self.extra_where}" if self.extra_where else ""
         measure = f"sum(if(status = 'PAID', 1, 0)) AS {metric}"
-        tail = f"FROM sitindw.dwd_social_call_di WHERE {where} AND status = 'PAID'"
-        if grouped:
-            dim = grouped.group(1)
-            sql = f"SELECT {dim}, {measure} {tail} GROUP BY {dim}"
-        else:
-            sql = f"SELECT {measure} {tail}"
+        tail = (
+            f"FROM sitindw.dwd_social_call_di WHERE {where} "
+            f"AND status = 'PAID'{extra}"
+        )
+        selects = [f"{grain_expr} AS {grain_alias}"] if grain_expr else []
+        groups = [grain_expr] if grain_expr else []
+        if dimension and dimension != self.drop_dimension:
+            selects.insert(0, dimension)
+            groups.insert(0, dimension)
+        sql = f"SELECT {', '.join(selects + [measure])} {tail}"
+        if groups:
+            sql += f" GROUP BY {', '.join(groups)}"
         return f"```sql\n{sql}\n```"
 
 
@@ -100,7 +120,7 @@ def out(tmp_path):
     return tmp_path
 
 
-def _intent(expr: str, *, attribution: bool = True, premise: str = "", metric: str = "call_orders"):
+def _intent(expr: str, *, attribution: bool = True, metric: str = "call_orders"):
     return {
         "metric": metric,
         "entity": None,
@@ -108,7 +128,6 @@ def _intent(expr: str, *, attribution: bool = True, premise: str = "", metric: s
         "dimensions": [],
         "explain": False,
         "attribution": attribution,
-        "premise": premise,
     }
 
 
@@ -117,66 +136,32 @@ def _run(question, llm, kb, ds, out):
 
 
 # ---------------------------------------------------------------------------
-# 对照区间：这是归因里最容易错、错了又看不出来的地方
+# 查询计划：1 + 维度数，给的是序列
 # ---------------------------------------------------------------------------
 
 
-def test_对照期是紧邻的等长前区间(kb, ds, out):
-    """本期 9/24~9/25 的对照必须是 9/22~9/23（等长、紧邻），不是 9/1~9/23。"""
-    llm = AttrStubLLM(intent=_intent("2026-09-24到2026-09-25"))
-    result = _run("9月24到25的订单为什么跌", llm, kb, ds, out)
+def test_查询计划是一条总计加每个维度一条(kb, ds, out):
+    """call_orders 声明了 2 个可拆维度 → 1 条总计序列 + 2 条维度矩阵 = 3 条。
 
-    assert result.ok, result.message
-    assert "2026-09-22" in result.message and "2026-09-23" in result.message
-    # 对照期那条查询真的发出去过（不是只在文案里写了）
-    assert any("20260922" in (q.sql or "") for q in result.queries)
-    assert any("20260924" in (q.sql or "") for q in result.queries)
-
-
-def test_未结束的周期对照期也按已过天数裁剪(kb, ds, out):
-    """「9月」在 9/26 问出来，当期是 9/1~9/25；对照期不能是完整的 8 月。
-
-    拿 25 天比 31 天，比出来的"跌幅"里有 6 天是日历造成的——归因结论要是建立在这种
-    差值上，比不给结论更糟。这一条直接钉住 `previous_period` 的等长裁剪。
+    **不是**"两期各查一遍"：代码不挑对比期，它只把序列交出去。
     """
-    from src.partition import previous_period, resolve_time
-
-    slot = resolve_time("9月", today=TODAY, tz="America/New_York")
-    prev = previous_period(slot)
-    assert prev is not None
-    current_days = (date.fromisoformat(slot.range_end) - date.fromisoformat(slot.range_start)).days + 1
-    prev_days = (date.fromisoformat(prev.range_end) - date.fromisoformat(prev.range_start)).days + 1
-    assert current_days == prev_days == 25
-    assert prev.range_start == "2026-08-01"
-    assert prev.range_end == "2026-08-25"
-
-
-# ---------------------------------------------------------------------------
-# 查询计划与护栏
-# ---------------------------------------------------------------------------
-
-
-def test_按维度逐期各查一次(kb, ds, out):
-    """call_orders 声明了 2 个可拆维度 → 2 条总计 + 2×2 条拆解 = 6 条，类型齐全。"""
-    llm = AttrStubLLM(intent=_intent("2026-09-24到2026-09-25"))
+    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-25"))
     result = _run("订单为什么跌", llm, kb, ds, out)
 
     assert result.ok, result.message
     kinds = [q.kind for q in result.queries]
-    assert kinds.count("本期总计") == 1
-    assert kinds.count("对照总计") == 1
+    assert kinds.count("总计") == 1
     assert kinds.count("维度拆解") == 2
-    assert kinds.count("对照拆解") == 2
-    assert len(result.queries) == 6
+    assert len(result.queries) == 3
 
 
-def test_归因的每条SQL都带着分区与口径过滤(kb, ds, out):
-    """每一条都过了护栏——分区裁剪和卡片声明的口径过滤一个都不能少。
+def test_每条SQL都带分区口径过滤和粒度列(kb, ds, out):
+    """每一条都过了护栏——分区裁剪、卡片口径过滤、时间粒度列一个都不能少。
 
-    少任何一个，那条查询的数就是另一个口径下的数，而它和其它数字并排显示时
-    看不出任何区别。
+    少任何一个，那条查询的结果就是另一个口径/另一个粒度下的数，
+    而它和其它行并排显示时看不出任何区别。
     """
-    llm = AttrStubLLM(intent=_intent("2026-09-24到2026-09-25"))
+    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-25"))
     result = _run("订单为什么跌", llm, kb, ds, out)
 
     assert result.ok, result.message
@@ -184,57 +169,64 @@ def test_归因的每条SQL都带着分区与口径过滤(kb, ds, out):
         assert record.ok, f"{record.kind} 没成功：{record.error}"
         assert "status = 'PAID'" in record.sql, record.sql
         assert re.search(r"pt\s*>?=\s*'2026\d{4}'", record.sql), record.sql
+        assert "AS stat_date" in record.sql, record.sql
 
 
-def test_模型偷加过滤时影响列必须点名(kb, ds, out):
-    """模型在 WHERE 里多写一句 `AND app_name = 'sitin'` 时，「影响」列必须点名。
+def test_材料给的是序列不是算好的两期(kb, ds, out):
+    """材料里必须有**一整条序列**，而且**不能**出现代码挑好的"对照期"。
 
-    这是"跑通了但数不对"的典型通道：十二类护栏只核"卡片声明的过滤有没有漏"、
-    不核"有没有多"，于是这一列是**唯一**能发现口径被悄悄改窄的入口。
-    实测：模型每条查询都这么写时，总计从 217 掉到 32（只剩 sitin 一个产品），
-    而六条记录的「影响」全是"口径过滤完整"。
+    思语的代码里没有基期这个概念——把两个窗口算好交给模型，等于替它做了
+    "该比哪两期"这个判断，而那正是它该自己做、也做得更好的事。
     """
-
-    class Sneaky(AttrStubLLM):
-        def complete(self, system, user, *, model, max_tokens=2000):
-            if "生成 SQL" not in user and "硬性约束" not in user:
-                return super().complete(system, user, model=model, max_tokens=max_tokens)
-            self.prompts.append(user)
-            clause = re.search(r"必须带分区字面量过滤：(.+)", user).group(1).strip()
-            grouped = re.search(r"必须按 (\S+) 分组", user)
-            measure = "sum(if(status = 'PAID', 1, 0)) AS call_orders"
-            tail = (
-                f"FROM sitindw.dwd_social_call_di WHERE {clause} "
-                f"AND status = 'PAID' AND app_name = 'sitin'"
-            )
-            if grouped:
-                dim = grouped.group(1)
-                return f"```sql\nSELECT {dim}, {measure} {tail} GROUP BY {dim}\n```"
-            return f"```sql\nSELECT {measure} {tail}\n```"
-
-    llm = Sneaky(intent=_intent("2026-09-24到2026-09-25"))
+    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-25"))
     result = _run("订单为什么跌", llm, kb, ds, out)
 
     assert result.ok, result.message
-    assert result.queries, "该有查询记录"
-    for record in result.queries:
-        assert "app_name = 'sitin'" in record.impact, (
-            f"{record.kind} 的 SQL 多加了未声明的过滤，影响列必须点名：{record.impact!r}"
-        )
-        assert "口径比卡片声明的窄" in record.impact
-    # 数确实被改窄了 —— 这正是要让用户看见的东西
-    assert all(q.ok for q in result.queries)
+    prompt = next(p for p in llm.prompts if "总计序列" in p)
+    # **只取序列那一段**（到下一个标题为止），不能把后面的 SQL 原文算进来——
+    # 那里面也写着 `pt >= '20260912'`，数它会得出"有序列"的假结论（实测骗过一次）
+    series = prompt.split("【总计序列】")[1].split("\n\n")[0]
+    rows = [line for line in series.splitlines() if re.match(r"^\d{8} \| ", line)]
+    assert len(rows) == 14, f"14 天窗口该有 14 期，实际 {len(rows)} 行：{rows[:3]}"
+    cells = [row.split(" | ") for row in rows]
+    assert cells[0][0] == "20260912" and cells[-1][0] == "20260925"
+    # 每期都标了天数：按天分桶就是 1 天
+    assert all(cell[2] == "1" for cell in cells), cells[:3]
+    # 值来自真实查数：跟独立算出来的对上
+    assert cells[0][1] == "112"
+    assert "对照期" not in series
+    assert "本期总计" not in series
 
 
-def test_口径没被改动时影响列给正面结论(kb, ds, out):
-    """反面：正常查询每一条都要有影响说明（"口径过滤完整"），不是空着。"""
-    llm = AttrStubLLM(intent=_intent("2026-09-24到2026-09-25"))
+def test_材料里带着真实SQL和过滤透明度提醒(kb, ds, out):
+    """照思语的「SQL 过滤条件透明性」：把 executed_sql 和那段提醒一起给模型，
+    由它在正文里告知用户"我加了哪些你没说的过滤"。
+    """
+    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-25"))
     result = _run("订单为什么跌", llm, kb, ds, out)
 
     assert result.ok, result.message
-    assert all(q.impact for q in result.queries), "每条查询都该有影响说明"
-    assert all("口径过滤完整" in q.impact for q in result.queries)
-    assert QueryRecord(kind="本期总计", content="c").impact == ""
+    prompt = next(p for p in llm.prompts if "总计序列" in p)
+    material = prompt.split("【总计序列】")[1].split("【输出格式】")[0]
+    assert "SQL:" in material and "status = 'PAID'" in material
+    assert "过滤条件透明性" in material
+    assert "自行添加的过滤条件" in material
+
+
+def test_期列不会被加千分位(kb, ds, out):
+    """分区号 `20260912` 是整数字符串，格式化时加了千分位就成了 `20,260,912`。
+
+    前端 `fmtCell` 专门防这件事，给模型的材料也一样要防——它会把那个串当成
+    真实的期写进报告，而"20,260,912"根本不是任何一期。
+    """
+    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-25"))
+    result = _run("订单为什么跌", llm, kb, ds, out)
+
+    assert result.ok, result.message
+    prompt = next(p for p in llm.prompts if "总计序列" in p)
+    material = prompt.split("【总计序列】")[1].split("【输出格式】")[0]
+    assert "20,260,912" not in material
+    assert "20260912" in material
 
 
 # ---------------------------------------------------------------------------
@@ -242,105 +234,92 @@ def test_口径没被改动时影响列给正面结论(kb, ds, out):
 # ---------------------------------------------------------------------------
 
 
-def test_对照期没产出时只给本期并说明(kb, ds, out):
-    """本期在样例区间内、对照期在区间外 → 明说对照期取不到，不硬编一个对比。"""
-    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-13"))
+def test_模型偷加过滤时影响列必须点名(kb, ds, out):
+    """SQL 里多出卡片没声明的过滤时，「影响」列必须点名。
+
+    这是"跑通了但数不对"的典型通道：十二类护栏只核"卡片声明的过滤有没有漏"、
+    不核"有没有多"，而用户以为在看全平台、实际看的是一个窄口径。
+    """
+    llm = AttrStubLLM(
+        intent=_intent("2026-09-12到2026-09-25"), extra_where="app_name = 'sitin'"
+    )
     result = _run("订单为什么跌", llm, kb, ds, out)
 
     assert result.ok, result.message
-    assert "对照期" in result.message
-    baseline = [q for q in result.queries if q.kind == "对照总计"]
-    assert baseline and not baseline[0].ok, "对照期查不到时那条记录必须是失败的"
-    assert not [q for q in result.queries if q.kind == "对照拆解"], (
-        "对照期都取不到了，不该再白花四次查询去拆维度"
-    )
+    for record in result.queries:
+        assert "app_name = 'sitin'" in record.impact, record.impact
+        assert "口径比卡片声明的窄" in record.impact
+
+
+def test_口径没被改动时影响列给正面结论(kb, ds, out):
+    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-25"))
+    result = _run("订单为什么跌", llm, kb, ds, out)
+
+    assert result.ok, result.message
+    assert all("口径过滤完整" in q.impact for q in result.queries)
+    assert QueryRecord(kind="总计", content="c").impact == ""
 
 
 def test_单个维度失败不影响其余维度(kb, ds, out):
     """一个维度挂了就跳过它并写清原因，其余维度照常出结论——不能整体失败。"""
-
-    class Flaky(AttrStubLLM):
-        def complete(self, system, user, *, model, max_tokens=2000):
-            if "按 app_name 分组" in user:
-                raise RuntimeError("模拟维度的 SQL 生成失败")
-            return super().complete(system, user, model=model, max_tokens=max_tokens)
-
-    llm = Flaky(intent=_intent("2026-09-24到2026-09-25"))
+    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-25"), drop_dimension="order_type")
     result = _run("订单为什么跌", llm, kb, ds, out)
 
     assert result.ok, result.message
-    # 说清是哪个维度没取到、为什么（用卡片声明的中文描述，不是列名）
     assert "的拆解没取到" in result.message
-    assert "SQL 生成失败" in result.message
-    assert any(q.kind == "维度拆解" and not q.ok for q in result.queries)
-    # 另一个维度仍然拿到了数——一次失败不能带走其余维度
+    # 另一个维度仍然拿到了数据
     assert any(q.kind == "维度拆解" and q.ok for q in result.queries)
-    assert any("GROUP BY order_type" in (q.sql or "") for q in result.queries)
 
 
-def test_总计查询返回多行时如实报错(kb, ds, out):
-    """本该一行汇总的查询返回了多行 → 拿不到一个数，归因做不了，要说清是哪种情况。
-
-    不说清的话，材料里会出现「本期总计：」后面空着（`format_number(None)` 会写成
-    "None"），模型就会基于一个不存在的基准去算变化率和贡献度。
-    """
-
-    class AlwaysGrouped(AttrStubLLM):
-        def complete(self, system, user, *, model, max_tokens=2000):
-            if "数据分析师" in system or "解析器" in system:
-                return super().complete(system, user, model=model, max_tokens=max_tokens)
-            self.prompts.append(user)
-            clause = re.search(r"必须带分区字面量过滤：(.+)", user).group(1).strip()
-            return (
-                "```sql\nSELECT app_name, sum(if(status = 'PAID', 1, 0)) AS call_orders "
-                f"FROM sitindw.dwd_social_call_di WHERE {clause} AND status = 'PAID' "
-                "GROUP BY app_name\n```"
-            )
-
-    llm = AlwaysGrouped(intent=_intent("2026-09-24到2026-09-25"))
-    result = _run("订单为什么跌", llm, kb, ds, out)
-
-    assert not result.ok
-    assert result.card is not None, "卡片要带上——前端靠它渲染口径块"
-    assert "归因做不了" in result.message
-
-
-def test_某个维度的对照期失败时那节只给本期(kb, ds, out):
-    """一个维度的对照期没取到 → 那一节**只给本期一列**，不能印一列"未出现"。
-
-    "未出现"读起来是"这个值上期不存在"，而实际是没查——两件完全不同的事。
-    模型会据此编出"本期新增了某来源"这种因果，而材料里没有任何东西能纠正它。
-    """
-
-    class HalfBroken(AttrStubLLM):
-        def complete(self, system, user, *, model, max_tokens=2000):
-            if "按 order_type 分组" in user and "20260922" in user:
-                raise RuntimeError("模拟对照期维度查询失败")
-            return super().complete(system, user, model=model, max_tokens=max_tokens)
-
-    llm = HalfBroken(intent=_intent("2026-09-24到2026-09-25"))
+def test_报告生成失败时数不能丢(kb, ds, out):
+    """模型写不出报告时退成"只给数据"——已经查到的数不能跟着丢。"""
+    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-25"), fail_report=True)
     result = _run("订单为什么跌", llm, kb, ds, out)
 
     assert result.ok, result.message
-    assert "按 通话类型 的对照期没取到" in result.message
-    # 材料是发给模型的那份（不进 message），要从 prompt 里取
-    material = next(p for p in llm.prompts if "【按 通话类型（order_type）】" in p)
-    block = material.split("【按 通话类型（order_type）】")[1].split("【")[0]
-    assert "未出现" not in block, "没取到对照期不能印成'未出现'"
-    assert "没取到对照期数据" in block
-    # 而另一个维度两期都在，要照常给对照列
-    other = material.split("【按 产品名称（app_name）】")[1].split("【")[0]
-    assert "对照期" in other
+    assert "没能生成分析报告" in result.message
+    assert "总计序列" in result.message  # 查到的数据还在
+    assert result.queries, "查询记录不该因为报告失败就丢"
 
 
-def test_区间跨多期时对比区间内最后两期(kb, ds, out, monkeypatch):
-    """「2026年」+「按月汇总」→ 比的是**区间里的 9月 vs 8月**，不是 2026 vs 2025。
+def test_没有可拆维度的卡片不做归因并说明(kb, ds, out):
+    """refund_rate 是多表指标、没有 entity_columns → 照常给趋势，但必须说清为什么没归因。"""
+    llm = AttrStubLLM(intent=_intent("昨天", metric="refund_rate"))
+    result = _run("退款率昨天为什么跌", llm, kb, ds, out)
 
-    后者是同比，是另一件事。用户看完「2026年每个月」接着问「分析下什么原因」，
-    要的是这一年里的走势，不是跟去年比。
+    assert result.ok, result.message
+    assert "没做归因" in result.message
+    assert "entity_columns" in result.message
+    assert not result.queries, "降级路径不该产生归因查询记录"
 
-    这条是端到端的接线测试：fixture 只有 9 月中下旬的数据、跨不了月，
-    所以把分区解析打桩——验的是**"选哪两期"这个决定**，不是分区本身。
+
+def test_预算到点时说明原因并数真实的维度(kb, ds, out, monkeypatch):
+    """预算拦下的查询要说清是**预算**，维度计数要数"真拿到数的"。
+
+    只说"没取到"读起来像数据问题（用户会去等一个永远不来的数）；
+    把"尝试过"数成"拆到了"会给一份完整报告挂上假警报。
+    """
+    from src.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "attribution_max_queries", 1)
+
+    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-25"))
+    result = _run("订单为什么跌", llm, kb, ds, out)
+
+    assert result.ok, result.message
+    assert len(result.queries) == 1, "只该发得出总计那一条"
+    assert "查询数已达上限 1 条" in result.message
+    assert "只拆到了 0 个" in result.message
+
+
+def test_分段粒度跟着上一轮看的粒度走(kb, ds, out, monkeypatch):
+    """上一轮「按月汇总」看的是一整年 → 这一轮的归因也按**月**看序列。
+
+    查询条数不变（还是 1+维度数），变的是粒度表达式——这是"就分析今年这几个月"
+    的来源：模型拿到的是一串月份，不是两个算好的窗口。
+
+    fixture 只有 9 月中下旬的数据、跨不了月，所以把分区解析打桩——
+    验的是**选哪个粒度**，不是分区本身。
     """
     from src.tools import query_metric as qm
 
@@ -352,209 +331,123 @@ def test_区间跨多期时对比区间内最后两期(kb, ds, out, monkeypatch)
     monkeypatch.setattr(qm, "resolve_partition_or_raise", fake_partition)
 
     intent = _intent("2026年")
-    intent["dimensions"] = ["月"]  # 上一轮是「按月汇总」看的
-    llm = AttrStubLLM(intent=intent)
-    result = _run("分析下什么原因", llm, kb, ds, out)
-
-    assert result.ok, result.message
-    totals = [q for q in result.queries if q.kind in ("本期总计", "对照总计")]
-    assert len(totals) == 2, [q.kind for q in result.queries]
-    assert "2026-09-01 ~ 2026-09-25" in totals[0].content, totals[0].content
-    # 8 月 31 天、9 月只过了 25 天 → 对照裁到 8/25（等长）
-    assert "2026-08-01 ~ 2026-08-25" in totals[1].content, totals[1].content
-    assert "2025" not in result.message, "不该拿去年同期当对照"
-    assert "最后两期" in " ".join(result.steps)
-
-
-def test_单期问句不拆(kb, ds, out, monkeypatch):
-    """「9月为什么跌」本身就是要比的那一期——对照就是上月，别拆成"9月下旬 vs 9月中旬"。"""
-    from src.tools import query_metric as qm
-
-    def fake_partition(slot, table, checker, partition_key="pt", fallback_days=1):
-        start = slot.range_start if slot.is_range else slot.resolved
-        end = slot.range_end if slot.is_range else slot.resolved
-        return start.replace("-", ""), end.replace("-", ""), ""
-
-    monkeypatch.setattr(qm, "resolve_partition_or_raise", fake_partition)
-
-    intent = _intent("9月")
     intent["dimensions"] = ["月"]
     llm = AttrStubLLM(intent=intent)
-    result = _run("9月为什么跌", llm, kb, ds, out)
-
-    assert result.ok, result.message
-    totals = [q for q in result.queries if q.kind in ("本期总计", "对照总计")]
-    assert "2026-09-01 ~ 2026-09-25" in totals[0].content
-    assert "2026-08-01 ~ 2026-08-25" in totals[1].content
-
-
-def test_没有对照期时用另一套报告格式(kb, ds, out):
-    """没有对照期时不能套"本期/对照期/变化/贡献度"那套模板。
-
-    实测过的坏结果：模型照抄模板，每一格填「无数据 / 算不了」——用户拿到一份
-    看起来像结果、实际全无信息的东西。那种情况必须换一套只讲构成的格式，
-    并且开篇就说清"这次给不了为什么变"。
-    """
-    from src.attribution import PROMPT, PROMPT_NO_BASELINE
-
-    assert "对照期" in PROMPT and "贡献度" in PROMPT
-    assert "不要写「变化」" in PROMPT_NO_BASELINE
-    assert "占比" in PROMPT_NO_BASELINE
-
-    # 本期在样例区间内、对照期在区间外 → 走无对照期那套
-    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-13"))
     result = _run("订单为什么跌", llm, kb, ds, out)
 
     assert result.ok, result.message
-    report_prompt = next(p for p in llm.prompts if "拆解报告" in p)
-    assert "不要写「变化」" in report_prompt, "该用无对照期那套格式"
-    # prompt 头部要明确写着"对照期没取到"，材料里不该有"对照期"那一列
-    assert "对照期：**没取到**" in report_prompt
-    material = report_prompt.split("【本次执行的查询】")[0]
-    assert "对照期 |" not in material
-    assert "对照期总计" not in material
-    assert result.message.count("没取到对照期") >= 1
+    first = result.queries[0]
+    assert "AS stat_month" in first.sql, first.sql
+    assert "按月" in " ".join(result.steps)
 
 
-def test_两期天数不同时必须说出来(kb, ds, out):
-    """对照期被分区回退缩短时（T-1 延迟是常态），正文必须说明长度不同。
+def test_每一期都标了天数(kb, ds, out):
+    """按期分组时首尾两桶常常不完整：60 天窗口按周分，第一桶可能 3 天、最后一桶 5 天。
 
-    不说的话，模型会把"对照期少了一天"造成的差值整个写成业务结论。
+    拿 5 天比 7 天算出来的"跌了三成"全是日历造成的，而材料里不写天数的话模型无从知道。
     """
-    from src.tools.query_metric import _partition_label
+    from src.partition import bucket_bounds
 
-    label, days = _partition_label("20260901", "20260925")
-    assert days == 25
-    assert "2026-09-01 ~ 2026-09-25" in label and "25 天" in label
+    assert bucket_bounds("week", "2026-W39") == (date(2026, 9, 21), date(2026, 9, 27))
+    assert bucket_bounds("month", "202609") == (date(2026, 9, 1), date(2026, 9, 30))
+    assert bucket_bounds("quarter", "2026-Q3") == (date(2026, 7, 1), date(2026, 9, 30))
+    assert bucket_bounds("year", "2026") == (date(2026, 1, 1), date(2026, 12, 31))
+    assert bucket_bounds("week", "不是周") is None
 
-    llm = AttrStubLLM(intent=_intent("2026-09-24到2026-09-25"))
+    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-25"))
     result = _run("订单为什么跌", llm, kb, ds, out)
-    # 这个区间两期等长 → 不该有这条提示
-    assert "两期长度不同" not in result.message
-
-
-def test_维度值被数值化时仍然拆得开(kb, ds, out):
-    """`is_new_user` 这类维度的值是 0/1，不能因为"它不是文本列"就判成没分组。
-
-    知识库里 pay_uv / pay_count / refund_amount 都声明了 is_new_user，
-    那恰恰是"为什么跌"最该看的一维。判据要**先按列名认**。
-    """
-    # call_revenue 声明了 call_order_rank——它在样例数据里是整数。
-    # 桩会把「必须按 X 分组」的 X 写进 SELECT/GROUP BY。
-    llm = AttrStubLLM(intent=_intent("2026-09-24到2026-09-25", metric="call_revenue"))
-    result = _run("通话收入为什么跌", llm, kb, ds, out)
-
-    rank = [q for q in result.queries if "call_order_rank" in (q.sql or "")]
-    assert len(rank) == 2, f"该有本期/对照各一条按 call_order_rank 的拆解：{[q.sql for q in result.queries]}"
-    # 关键：不能因为"这一列的值是数字"就判成没分组、然后重试三次失败
-    assert all(q.ok for q in rank), [q.error for q in rank if not q.ok]
-
-
-def test_预算到点时说明原因并数真实的维度(kb, ds, out, monkeypatch):
-    """预算拦下的查询要说清是**预算**，维度计数要数"真拿到数的"。
-
-    只说"没取到"读起来像数据问题（用户会去等一个永远不来的数）；
-    把"尝试过"数成"拆到了"会给一份完整报告挂上假警报。
-    """
-    from src.config import get_settings
-
-    monkeypatch.setattr(get_settings(), "attribution_max_queries", 2)
-
-    llm = AttrStubLLM(intent=_intent("2026-09-24到2026-09-25"))
-    result = _run("订单为什么跌", llm, kb, ds, out)
-
     assert result.ok, result.message
-    assert len(result.queries) == 2, "只该发得出总计那两条"
-    assert "查询数已达上限 2 条" in result.message
-    assert "只拆到了 0 个" in result.message
-    # 每个维度的"没取到"也要带上预算原因，不能只说"没取到"
-    assert "的拆解没取到（查询数已达上限" in result.message
+    prompt = next(p for p in llm.prompts if "总计序列" in p)
+    material = prompt.split("【总计序列】")[1].split("【")[0]
+    assert "天数" in material, material[:200]
 
 
-def test_维度结果被截断时要说出来(kb, ds, out):
-    """模型给维度查询写了自己的 LIMIT 时，维度值会静默丢掉几个。
+def test_空值不渲染成空白(kb, ds, out):
+    """比率指标的分母为 0 时整列都是 null——留白会被读成 0，而那是"没有值"。"""
+    from src.attribution import PeriodQuery, render_rows
 
-    后果不是"少几行"——是**分项加不到总数**，而模型很可能把差额写成"其余可忽略"，
-    或者把整体变化全归给剩下的那几个。所以必须让它出现在「影响」列和材料里。
-    """
-
-    class Limited(AttrStubLLM):
-        def complete(self, system, user, *, model, max_tokens=2000):
-            if "生成 SQL" not in user and "硬性约束" not in user:
-                return super().complete(system, user, model=model, max_tokens=max_tokens)
-            self.prompts.append(user)
-            clause = re.search(r"必须带分区字面量过滤：(.+)", user).group(1).strip()
-            metric = re.search(r"【指标名称】(\S+)", user).group(1)
-            grouped = re.search(r"必须按 (\S+) 分组", user)
-            measure = f"sum(if(status = 'PAID', 1, 0)) AS {metric}"
-            tail = f"FROM sitindw.dwd_social_call_di WHERE {clause} AND status = 'PAID'"
-            if grouped:
-                dim = grouped.group(1)
-                return (
-                    f"```sql\nSELECT {dim}, {measure} {tail} "
-                    f"GROUP BY {dim} ORDER BY {dim} LIMIT 3\n```"
-                )
-            return f"```sql\nSELECT {measure} {tail}\n```"
-
-    llm = Limited(intent=_intent("2026-09-24到2026-09-25"))
-    result = _run("订单为什么跌", llm, kb, ds, out)
-
-    assert result.ok, result.message
-    dims = [q for q in result.queries if q.kind == "维度拆解"]
-    assert dims and all("LIMIT 3" in q.impact for q in dims)
-    material = next(p for p in llm.prompts if "【按 产品名称（app_name）】" in p)
-    assert "结果被截断了" in material
-    assert "其余可忽略" in material
-
-
-def test_报告生成失败时数不能丢(kb, ds, out):
-    """模型写不出报告时退成"只给数据"——已经查到的数不能跟着丢。"""
-    llm = AttrStubLLM(intent=_intent("2026-09-24到2026-09-25"), fail_report=True)
-    result = _run("订单为什么跌", llm, kb, ds, out)
-
-    assert result.ok, result.message
-    assert "没能生成分析报告" in result.message
-    assert "本期总计" in result.message  # 查到的数还在
-    assert result.queries, "查询记录不该因为报告失败就丢"
-
-
-def test_没有可拆维度的卡片不做归因并说明(kb, ds, out):
-    """refund_rate 是多表指标、没有 entity_columns → 照常给趋势，但必须说清为什么没归因。
-
-    硬做会得到"看起来正常但错的对比"：多表卡片的 SQL 本来就是每天一行、指标是比率，
-    「区间总计」不是一个能直接查出来的数。
-    """
-    llm = AttrStubLLM(
-        intent=_intent("昨天", metric="refund_rate"),
+    query = PeriodQuery(
+        columns=["stat_month", "refund_rate"],
+        rows=[["202608", None], ["202609", 0.0212]],
+        row_count=2,
     )
-    result = _run("退款率昨天为什么跌", llm, kb, ds, out)
-
-    assert result.ok, result.message
-    assert "没做归因" in result.message
-    assert "entity_columns" in result.message
-    assert not result.queries, "降级路径不该产生归因查询记录"
+    text = render_rows(query, {"stat_month"})
+    assert "（空）" in text
+    assert " |  | " not in text
 
 
-# ---------------------------------------------------------------------------
-# 用户的假定方向
-# ---------------------------------------------------------------------------
+def test_期列大小写不一致也不会被加千分位(kb, ds, out):
+    """模型写 `AS STAT_DATE` 会被"分组列在不在"的判定放行（那边两边都小写），
+    到这里却匹配不上白名单、于是又被格式化。两边都得小写比。
+    """
+    from src.attribution import PeriodQuery, render_rows
+
+    query = PeriodQuery(
+        columns=["STAT_DATE", "call_orders"], rows=[[20260912, 112]], row_count=1
+    )
+    text = render_rows(query, {"stat_date"})
+    assert "20,260,912" not in text
+    assert "20260912" in text
 
 
-def test_用户假定的方向与实际不符时要说出来(kb, ds, out):
-    """用户说"为什么涨"，实际是跌——这本身就是要告诉他的一条结论。"""
-    llm = AttrStubLLM(intent=_intent("2026-09-24到2026-09-25", premise="up"))
-    result = _run("订单为什么涨", llm, kb, ds, out)
+def test_窗口不足两期时往前扩并说明(kb, ds, out):
+    """「昨天订单为什么跌」按天分桶只有一行——序列退化成单点、模型没东西可比，
+    而且不会报错（它只会写"数据不足以判断"）。窗口往前扩到够比，并说明扩到了哪。
+    """
+    from src.partition import resolve_time
+    from src.tools.query_metric import _widen_for_series
 
-    assert result.ok, result.message
-    assert "涨" in result.message and "跌" in result.message
+    yesterday = resolve_time("2026-09-25", today=TODAY, tz="UTC")
+    widened, why = _widen_for_series(yesterday, "day")
+    assert "往前取到了" in why
+    assert widened.range_start < "2026-09-25"
+    assert widened.range_end == "2026-09-25", "末端不能动——用户问的那一期要完整留着"
+
+    # 本来就够期的窗口不动
+    week = resolve_time("2026-09-19到2026-09-25", today=TODAY, tz="UTC")
+    same, why2 = _widen_for_series(week, "day")
+    assert why2 == "" and same is week
 
 
-def test_没说方向时不报假警报(kb, ds, out):
-    llm = AttrStubLLM(intent=_intent("2026-09-24到2026-09-25", premise=""))
-    result = _run("订单为什么跌", llm, kb, ds, out)
+def test_date_锚定的卡片不做多天归因(kb, ds, out):
+    """`dau` 的口径要求 `last_visit_date = '{date}'`，而 `{date}` 只能锚一天。
 
-    assert result.ok, result.message
-    assert "你说的是" not in result.message
+    跨多天按分区分组时，每一期都用同一天的值——序列是同一个数的 N 份拷贝，
+    模型看到"很平稳"，于是答"无明显变化"，而用户问的是为什么跌。
+    """
+    llm = AttrStubLLM(intent=_intent("2026-09-19到2026-09-25", metric="dau"))
+    result = _run("日活为什么跌", llm, kb, ds, out)
+
+    assert not result.ok
+    assert "只能一天一天地问" in result.message
+    assert not result.queries, "拦住就不该再发查询"
+
+
+def test_上一轮的粒度装不下两期就换掉(kb, ds, out):
+    """上一轮「按月汇总」看的是 2026 全年 → 按月 ✓；
+    这一问换成 6 天还顶着「按月」的话，序列只有一行，模型什么也比不了，
+    **而且不会报错**——它只会写"无法比较"。实测踩到过。
+    """
+    from src.partition import resolve_time
+    from src.tools.query_metric import _attribution_grain
+
+    year = resolve_time("2026年", today=TODAY, tz="UTC")
+    week = resolve_time("2026-09-20到2026-09-25", today=TODAY, tz="UTC")
+    assert _attribution_grain(year, "month") == "month"  # 270 天装得下 9 个月
+    assert _attribution_grain(week, "month") == "day"  # 6 天装不下两个月
+
+
+def test_区间长时按长度推荐粒度(kb, ds, out):
+    """没说粒度时按区间长度推荐（照思语的粒度 agent：范围越大粒度越粗）。"""
+    from src.partition import resolve_time
+    from src.tools.query_metric import _attribution_grain
+
+    assert _attribution_grain(resolve_time("昨天", today=TODAY, tz="UTC"), "") == "day"
+    assert (
+        _attribution_grain(resolve_time("近7天", today=TODAY, tz="UTC"), "") == "day"
+    )
+    assert _attribution_grain(resolve_time("近60天", today=TODAY, tz="UTC"), "") == "week"
+    assert _attribution_grain(resolve_time("2026年", today=TODAY, tz="UTC"), "") == "month"
 
 
 # ---------------------------------------------------------------------------

@@ -1,171 +1,156 @@
-"""归因：把「为什么跌」拆成「哪些维度各变了多少」。
+"""归因：把"这是多少"变成"为什么会这样"。
 
-照思语 `data-insight` 的做法（见 `reference/siyu/02-agent-impl/data_insight/prompt.py`）：
+**照思语的做法做**（`reference/siyu/`，核实过源码）：
 
-- **归因写死在固定结构里**，不让模型自由探索——「按维度拆解」是必做的一步，不是选项
-- **取数权力限死**：每一次查询都走卡片 + 现有十二类护栏，模型不能自己写 SQL
-- 执行规则第一条照抄：结论必须有真实数据支撑，不臆测；**数据不足时明确说明**
+1. **报告结构是固定模板**，写在提示词里（思语 `01-skills/data-insight/SKILL.md`
+   的「输出格式规范（必须严格遵守）」是五段式，这里逐字沿用它的骨架）。
+2. **拿数据的方式是受治理的**：思语只能调 `get_dashboard_names` / `get_dashboard_data`；
+   qiuliwa 对应的是卡片 + 十二类护栏，每次查询都过一遍。
+3. **对比哪两期由模型自己定**——这是关键。思语的代码里**没有"基期/对照组"这个概念**
+   （`归因/对照组/基期` 全仓搜不到），它把整段数据交给模型，模型在那一串里找拐点、
+   自己挑要对比的两期（看板那个例子里挑的是 09-12 / 09-13 / 09-14 相邻三天）。
+   所以这里**只给序列、不给结论性的对比窗口**：用户问"今年这几个月怎么回事"，
+   该比 9月比8月、还是比 7月、还是看整体趋势，由模型看着数据决定。
+4. **过滤条件要透明**：工具把 `executed_sql` 和一段固定提醒回给模型，模型在正文里
+   把"自己加的、用户没说的过滤"告知用户（思语 `query_starrocks.py:189` 的写法）。
 
-**与 qiuliwa 其他取数路径不同的一点**：这条路径把查询结果交给模型、**由模型写报告
-（含数字）**。这是明确选的——照 siyu。其他路径仍然是「数字由代码写、模型不复述」
-（见 `src/interpret.py` 的模块说明），归因这条放开。代码仍然负责：查哪些数、
-数据怎么对齐、口径块与工具调用明细。
+查询计划是 `1 + 维度数` 条，比"两期各查一遍"少一半：
 
-查询计划是 `2 + 2×维度数` 条：本期总计、对照总计，然后每个维度各查本期与对照期。
+    总计    ：窗口内**按时间粒度**分组 → 一条序列
+    每个维度：窗口内**按 维度 × 时间粒度**分组 → 一张矩阵
 
-**为什么不是"一个窗口跨两期、按时间粒度分组"**（那样只要 `1 + 维度数` 条，更省）：
-对去重计数指标是**错的**。按天分组再求和，`count(distinct user_id)` 会把 27 天里
-活跃 3 天的用户算成 3 个——而 qiuliwa 真的有这类卡片（`knowledge/metrics/sitin.md`
-的付费用户数 `pay_uv`、通话付费人数 `call_payers` 都是 `count(distinct ...)`）。
-而且从卡片声明里判不出哪些是去重计数，判错就是"看着正常的错数"。
-每期各查一次对 sum / count / count distinct / 比率**全都正确**。
+模型拿到的是序列/矩阵（跟思语拿到看板数据是一回事），**不是**两个算好的窗口。
+
+为什么不用"按天分组再跨期求和"来省查询：对 `count(distinct user_id)` 这类去重指标
+是错的——按天去重再相加 ≠ 区间去重。给序列就没这个问题：模型比的是**期与期**，
+不需要把多期加起来。
 """
 
 from __future__ import annotations
 
 import logging
-import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any
 
-from src import interpret
+from src import interpret, partition
 from src.llm import LLMClient
-from src.models import MetricCard, QueryRecord, QueryResult
+from src.models import MetricCard, QueryRecord
 
 logger = logging.getLogger(__name__)
 
-KIND_CURRENT_TOTAL = "本期总计"
-KIND_BASELINE_TOTAL = "对照总计"
-KIND_CURRENT_DIM = "维度拆解"
-KIND_BASELINE_DIM = "对照拆解"
+KIND_TOTAL = "总计"
+KIND_DIMENSION = "维度拆解"
+
+#: 思语的过滤透明度提醒（`siyu_analyst/app/services/tools/query_starrocks.py:189` 的同一条）。
+#: 不自己算"多了哪个过滤"——那是模型的活；代码只负责把**真实的 SQL** 交到它手上。
+FILTER_REMINDER = (
+    "回复用户时，对比下面每条查询的 SQL 里 WHERE 条件与用户本轮的原始问题："
+    "若 SQL 中存在用户未明确提及、而是你依据卡片口径自行添加的过滤条件，"
+    "必须在回答里说明实际的数据筛选范围，别让用户以为拿到的是没有限制的全量数据。"
+    "用户已经说过的条件不用重复。"
+)
 
 SYSTEM = "你是数据分析师。你只根据给出的数据说话，不补充数据以外的信息。"
 
-PROMPT = """写一份指标变化的归因分析报告。
+# 输出格式**沿用思语 data-insight 的五段骨架**（`01-skills/data-insight/SKILL.md`
+# 的「输出格式规范（必须严格遵守）」），只把它的"看板"语境换成 qiuliwa 的卡片语境。
+# 下面用「」标出的是示范位置，不是要照抄的字面。
+PROMPT = """写一份数据洞察报告。
 
 【用户问题】{question}
 【指标】{metric}
 【口径】{definition}
-【分析范围】本期 {current_label}，对照期 {baseline_label}
+【时间粒度】{grain_label}
 {material}
 
-【输出格式】（**照这个结构写**，markdown；页面会把它渲染成标题和真表格）
-（下面用「」标出的是**示范内容，换成你自己的**——它只是位置提示，别照抄字面）
+【输出格式】（**必须严格遵守**这个结构，markdown；页面会把它渲染成标题和真表格）
 
-## 「指标名」「现象」分析
+## 📊 [根据用户问题填写标题]
 
-**「一句话摘要」**：当期数值、变化量与变化率，以及最关键的那一条判断。
-示范：9月13日 DAU 为 1,915，单日 +7.1%，次日回落 10.1%——这是一次买量带动的脉冲。
+**分析主题**：[用户问的是什么]
+**数据范围**：[时间范围、筛选条件等]
 
-### 一、「这一节的结论」示范：新用户是冲高主因，老用户平稳
+---
 
-| 维度值 | 本期 | 对照期 | 变化 | 贡献度 |
-| --- | --- | --- | --- | --- |
-| 示范行 | … | … | … | … |
+### 一、数据概览
 
-- 要点一：变化量级（绝对值 + 百分比 + 对总变化的贡献度）
-- 要点二：落点（这一项占总量多少、排第几、是不是主因）
+| 指标 | 数值 | 变化 | 评价 |
+|------|------|------|------|
+| 「指标」 | 「数值」 | 「+/-X%」 | 「好/中/差」 |
 
-### 二、「第二个维度的结论」（同上，**每个维度一小节**，按上面的数据依次往下写）
+### 二、趋势分析
 
-### ✅ 综合结论
+[描述数据的整体趋势，2-3句话]
 
-1. 主要来源：…
-2. 是集中还是普遍：…
-3. 交叉判断：…
-4. 数据答不了什么、还需要什么：…
+#### 关键时间点
+- [时间点]：[发生了什么，影响是什么]
 
-### 工具调用明细
+### 三、维度拆解
 
-| 类型 | 内容 | 影响 |
-| --- | --- | --- |
-| 本期总计 | 「指标名」 | 本期的值 |
-| 对照总计 | 「指标名」 | 对照期的值 |
-| 维度拆解·「维度名」 | 「这一维查的是什么」 | 这一维变化最大的那一项及其变化量 |
+#### 3.1 [维度1，如：按产品]
+
+| 维度 | 数值 | 占比 | 变化 |
+|------|------|------|------|
+| 「维度值」 | 「数值」 | 「X%」 | 「+/-X%」 |
+
+[该维度的关键发现：1-2句话]
+
+#### 3.2 [维度2]
+
+[同上格式]
+
+### 四、洞察发现
+
+💡 **关键发现**：
+1. [最重要的发现]
+2. [次要发现]
+
+⚠️ **异常/风险**：
+- [需要关注的异常点或风险]
+
+### 五、建议措施
+
+🎯 **立即行动**：
+- [立即可执行的建议]
+
+📈 **持续关注**：
+- [需要持续跟踪的方向]
+
+---
+
+*本分析由 qiuliwa 取数助手提供*
+
+【怎么定"变化"——这是你的判断，不是代码给的】
+- 上面给的是**一条序列**（按期）和**几张矩阵**（维度 × 期），**没有替你选好对比的两期**。
+- 你要自己看数据决定：哪一期值得单独说、跟哪一期比、还是整体看趋势。
+  用户问"今年这几个月怎么回事"，你既可以比最后两期，也可以指出拐点在哪一期。
+- **说清你比的是哪两期**（例如"9月 比 8月"），别让读者猜。
+- 「变化」必须两边都是同一口径、同一长度：拿 27 天的 9 月比 31 天的 8 月时，
+  **要么按同期天数截齐**（8/1~8/27），**要么在报告里写明"9月只过了 27 天"**。
+  悄悄比出个跌幅、其实是日历差造成的，比不给结论更糟。
 
 【要求】
-- **小节标题必须是结论**（「新用户是冲高主因」），不是中性的「按新老用户拆解」——
-  读者扫一眼标题就该知道答案
-- **数值一律保留两位小数**，不要输出长浮点（不要出现 0.00252801 这种）
+- **数值保留两位小数**，不要输出长浮点（不要出现 0.00252801 这种）
 - 表格第一行是表头，第二行是 `| --- |` 分隔行，之后每个数据行都以 | 开头
 - **结论必须有上面的数据支撑。** 不要编造数据里没有的因果关系——
   「因为做了活动」「因为竞品上线」这类没有数据支撑的话不许写
-- 「贡献度」这类需要计算的量，自己算出来；算不出来（比如对照期为 0、或者指标本身
-  是比率不能相加）就说明算不了，不要硬给一个数
-- **贡献度 = 该维度变化 ÷ 总体变化**，符号跟着变化量走（这一项在降就写负、
-  在涨就写正），这样「谁把总数拉下来了」一眼能看出来
+- 需要算的比率（占比、变化率、贡献度）自己算；算不出来（对照期为 0、或指标本身是
+  比率不能相加）就说算不了，不要硬给一个数
 - 数据不足以下结论时，直接说「数据不足以判断」，并说明缺什么
-- 用户问的原因如果这两期数据答不了，如实说清答不了，不要换一个能答的问题糊弄过去
-- 只输出报告正文，不要额外的解释"""
-
-
-# 没有对照期时**换一套格式**：不能拿上面那套去套。
-# 实测过的坏结果：模板里写死了「本期 | 对照期 | 变化 | 贡献度」四列，模型照抄，
-# 每一格填「无数据 / 算不了」——用户拿到一份满是"算不了"的报告，
-# 比直接说"这两期比不了"更糟：它看起来像出了结果。
-PROMPT_NO_BASELINE = """写一份指标现状的拆解报告（**这次没有对照期**）。
-
-【用户问题】{question}
-【指标】{metric}
-【口径】{definition}
-【统计范围】本期 {current_label}；对照期：**没取到**（{baseline_label}）
-{material}
-
-【重要】这次**只有本期的数**，没有对照期，所以：
-- **不要写「变化」「变化率」「贡献度」**，也不要写对照期的列——没有的东西不许编
-- 报告要回答的是「这个数由什么构成、集中在哪里」，**不是**「为什么变」
-- **开篇第一句就说清**：没能取到对照期数据，所以这次只能给本期的构成，
-  给不了「为什么涨/跌」；并说明对照期为什么没取到（材料里有）
-
-【输出格式】（照这个结构写，markdown；页面会把它渲染成标题和真表格）
-（下面用「」标出的是**示范内容，换成你自己的**）
-
-## 「指标名」现状拆解（缺少对照期）
-
-**「一句话摘要」**：本期总量是多少、由几块构成、最集中的是哪一块。
-并在这一句后面说明：本次没有对照期数据，因此不做变化归因。
-
-### 一、「这一节的结论」示范：近一半收入来自 android 平台
-
-| 维度值 | 本期 | 占比 |
-| --- | --- | --- |
-| 示范行 | … | … |
-
-- 要点一：量级（绝对值 + 占比）
-- 要点二：集中度（头部几项占了多少、长尾多长）
-
-### 二、「第二个维度的结论」（同上，**每个维度一小节**）
-
-### ✅ 综合结论
-
-1. 构成：这个数主要由什么组成
-2. 集中度：头部还是长尾
-3. **为什么变：答不了**——缺对照期数据，补上之后才能做归因
-
-### 工具调用明细
-
-| 类型 | 内容 | 影响 |
-| --- | --- | --- |
-| 本期总计 | 「指标名」 | 本期的值 |
-| 维度拆解·「维度名」 | 「这一维查的是什么」 | 这一维占比最大的一项及其数值 |
-
-【要求】
-- **数值一律保留两位小数**，不要输出长浮点
-- 表格第一行是表头，第二行是 `| --- |` 分隔行，之后每个数据行都以 | 开头
-- **不要编造数据里没有的因果关系**，「因为做了活动」这类没有数据支撑的话不许写
+- 用户问的原因如果这些数据答不了，如实说清答不了，不要换个能答的问题糊弄过去
 - 只输出报告正文，不要额外的解释"""
 
 
 @dataclass(frozen=True)
 class QueryRequest:
-    """一次归因查询要查什么。调用方负责把它翻成 SQL（含分区、实体过滤、护栏）。"""
+    """一次归因查询要查什么。调用方负责把它翻成 SQL（含分区、粒度、实体过滤、护栏）。"""
 
     kind: str
-    content: str  # 给用户看的一句话：指标 · 按什么拆 · 哪一段
-    period: str  # "current" | "baseline"
-    dimension: str | None = None  # None = 不分组（总计）
+    content: str  # 给用户看的一句话：指标 · 范围 [· 按什么拆]
+    dimension: str | None = None  # None = 不拆维度（总计序列）
 
 
 @dataclass
@@ -179,8 +164,8 @@ class PeriodQuery:
     columns: list[str] = field(default_factory=list)
     rows: list[list[Any]] = field(default_factory=list)
     row_count: int = 0
-    #: 结果被截断（顶到行数上限，或模型自己写了 LIMIT）。维度拆解被截断最危险：
-    #: 少了几个维度值，分项就加不到总数，而模型很可能写成「其余可忽略」。
+    #: 结果被截断（顶到行数上限，或模型自己写了 LIMIT）。序列被截断最危险：
+    #: 少了几期，趋势就看错了，而模型多半会把缺的那段当成"变化不大"。
     truncated: bool = False
 
 
@@ -194,200 +179,155 @@ class Outcome:
     notices: list[str] = field(default_factory=list)
 
 
-@dataclass
-class _DimRow:
-    """一个维度的拆解结果。
-
-    `baseline_ok` 必须是**每个维度各自**的：某一维度的对照期查询失败时，
-    不能因为"两期总计都拿到了"就给这一节印一列"未出现"——那读起来是
-    "这个值上期不存在"，而实际是没查，两件事完全不同。
-    """
-
-    name: str
-    label: str
-    current: dict[str, Any] = field(default_factory=dict)
-    baseline: dict[str, Any] = field(default_factory=dict)
-    baseline_ok: bool = False
-    truncated: bool = False
-
-
 def _format(value: Any) -> str:
     return interpret.format_number(value)
 
 
-def _as_result(query: PeriodQuery) -> QueryResult:
-    """把一次查询包装成 QueryResult，好复用 `interpret` 那套"找度量列/标签列"的判据。
+def render_rows(
+    query: PeriodQuery,
+    text_columns: set[str] | None = None,
+    *,
+    grain: str = "",
+    grain_column: str = "",
+    p_start: str = "",
+    p_end: str = "",
+) -> str:
+    """把结果渲染成 markdown 表格给模型看——思语那边模型拿到的也是这样的行数据。
 
-    不自己再写一遍：那条判据（优先按指标名匹配列名，匹配不上才退回第一个数值列，
-    **不能取最后一个**）是防"把笔数当金额求和"的，只该有一份。
+    **数字先格式化**：直接给原始浮点的话，模型会照抄成 `479.23859999999996`
+    写进报告，而页面上「表里没有浮点尾巴」是一条既有断言，读起来也不像人写的。
+
+    `text_columns` 是**不能按数字格式化**的列（期、维度值）：分区号 `20260924`
+    被加上千分位就成了 `20,260,924`，那是错的——前端 `fmtCell` 专门防的也是这件事。
+    **比对前两边都小写**：模型写 ``AS STAT_DATE`` 会被"分组列在不在"的判定放行
+    （那边两边都小写了），到这里却匹配不上白名单、于是又被格式化。
+
+    给了 `grain` 与窗口时，**再补一列"天数"**：按期分组的首尾两桶常常不完整
+    （60 天窗口按周分，第一桶 3 天、最后一桶 5 天），拿 5 天比 7 天算出来的
+    "跌了三成"全是日历造成的。材料里不写天数，模型无从知道。
     """
-    return QueryResult(
-        sql=query.sql,
-        table="",
-        partition="",
-        columns=query.columns,
-        rows=query.rows,
-        row_count=query.row_count,
+    if not query.rows:
+        return "（没有数据）"
+    keep = {name.lower() for name in (text_columns or set())}
+    columns = [str(c) for c in query.columns]
+    with_days = bool(grain and grain_column and p_start and p_end)
+    index_of_grain = next(
+        (i for i, c in enumerate(columns) if c.lower() == grain_column.lower()), -1
     )
-
-
-def _measure_value(query: PeriodQuery, card: MetricCard) -> Any:
-    """一次查询里的度量值（单行时取那个数）。多行说明分组没生效，宁可不给数。"""
-    if not query.ok or query.row_count != 1:
-        return None
-    measure, _ = interpret.measure_and_label_columns(_as_result(query), card.metric)
-    if measure is None:
-        return None
-    return query.rows[0][measure]
-
-
-def _dimension_rows(query: PeriodQuery, card: MetricCard) -> dict[str, Any]:
-    """把一个维度查询的结果读成 {维度值: 度量值}。"""
-    if not query.ok or not query.rows:
-        return {}
-    measure, labels = interpret.measure_and_label_columns(_as_result(query), card.metric)
-    if measure is None or not labels:
-        return {}
-    label_index = labels[0]
-    out: dict[str, Any] = {}
+    header = list(columns) + (["天数"] if with_days else [])
+    lines = [" | ".join(header)]
+    lines.append(" | ".join("---" for _ in header))
     for row in query.rows:
-        key = "" if row[label_index] is None else str(row[label_index])
-        out[key] = row[measure]
-    return out
+        cells = []
+        for index, value in enumerate(row):
+            name = columns[index] if index < len(columns) else ""
+            if value is None:
+                # 空的写"（空）"而不是留白：留白会被读成 0（比率的分母为 0 时整列都是 null，
+                # 那是"没有值"，不是"0%"）
+                cells.append("（空）")
+            elif name.lower() in keep:
+                cells.append(str(value))
+            else:
+                cells.append(_format(value))
+        if with_days:
+            days = _bucket_days(grain, row[index_of_grain] if index_of_grain >= 0 else "", p_start, p_end)
+            cells.append(str(days) if days is not None else "?")
+        lines.append(" | ".join(cells))
+    return "\n".join(lines)
 
 
-def _short_label(desc: str, name: str) -> str:
-    """维度的小标题。
-
-    卡片的 `desc` 是写给模型看的**完整说明**（"通话类型：VIDEO_CALL 真人视频，
-    MOCK_VIDEO 模拟或数字人"这种），整段拿来当标题会糊成一片、表头也放不下。
-    取它开头的短名（冒号/括号之前那截），取不到就退回列名。
-    """
-    head = re.split(r"[：:（(]", (desc or "").strip(), maxsplit=1)[0].strip()
-    return head or name
-
-
-def _sort_keys(
-    keys: list[str],
-    current_rows: dict[str, Any],
-    baseline_rows: dict[str, Any],
-    with_baseline: bool,
-) -> list[str]:
-    """按变动幅度降序——归因报告要"谁动得最多"排前面。
-
-    模型当然可以自己排，但把最相关的放前面能明显提高它抓重点的准确率，
-    而且**排序是确定性的**、不依赖模型理解。没有对照期时按本期的量级排。
-    """
-
-    def magnitude(key: str) -> float:
-        current = _numeric(current_rows.get(key))
-        if not with_baseline:
-            return abs(current) if current is not None else -1.0
-        baseline = _numeric(baseline_rows.get(key))
-        if current is None and baseline is None:
-            return -1.0
-        return abs((current or 0.0) - (baseline or 0.0))
-
-    return sorted(keys, key=magnitude, reverse=True)
+def _bucket_days(grain: str, label: object, p_start: str, p_end: str) -> int | None:
+    """这一桶落在统计窗口内几天（整桶就是粒度本身的长度）。算不出来返回 None。"""
+    bounds = partition.bucket_bounds(grain, label)
+    if bounds is None:
+        return None
+    start = date(int(p_start[:4]), int(p_start[4:6]), int(p_start[6:8]))
+    end = date(int(p_end[:4]), int(p_end[4:6]), int(p_end[6:8]))
+    first = max(bounds[0], start)
+    last = min(bounds[1], end)
+    if last < first:
+        return None
+    return (last - first).days + 1
 
 
 def build_material(
     *,
     card: MetricCard,
-    current_label: str,
-    baseline_label: str,
-    current_total: Any,
-    baseline_total: Any,
-    breakdown: list[_DimRow],
-    with_baseline: bool = True,
+    window_label: str,
+    grain: str,
+    grain_label: str,
+    grain_column: str,
+    p_start: str,
+    p_end: str,
+    total: PeriodQuery,
+    breakdown: list[tuple[str, str, PeriodQuery]],
     queries: list[QueryRecord] | None = None,
 ) -> str:
     """把查到的数整理成给模型看的材料。
 
-    **总计由代码给**，不让模型把维度值加起来当总数——那正好是 `count(distinct)`
-    会算错的地方（各维度去重之后相加 ≠ 整体去重）。这两期总计是模型算贡献度的分母。
-
-    `with_baseline` 管两期总计；**每个维度还有自己的 `baseline_ok`**：
-    某一维度的对照期没取到时，那一节只给本期一列。没有对照期却照样印一列"未出现"，
-    读起来像"这个值上期不存在"，而实际是没查——两件事完全不同，
-    模型会据此编出"本期新增了某来源"这种因果。
+    **给的是序列，不是结论**：一条按期分的总计序列 + 每个维度一张"维度 × 期"矩阵。
+    "该比哪两期"留给模型——思语的代码里根本没有基期这个概念，它就是这么做的。
     """
-    lines = [f"【本期总计】{_format(current_total)}"]
-    if with_baseline:
-        lines.append(f"【对照期总计】{_format(baseline_total)}")
+    lines = [f"【统计范围】{window_label}（按{grain_label}）", ""]
+    lines.append("【总计序列】")
+    lines.append(
+        render_rows(
+            total,
+            {grain_column},
+            grain=grain,
+            grain_column=grain_column,
+            p_start=p_start,
+            p_end=p_end,
+        )
+    )
+    if total.truncated:
+        # 序列被截断比维度被截断更危险：少了几期，趋势直接看错，
+        # 而剩下的那几期本身都是真数，模型没有任何理由怀疑。
+        lines.append("（**上面的序列不完整**——结果被截断了，别据此判断趋势）")
     lines.append("")
-    for row in breakdown:
-        title = f"按 {row.label}（{row.name}）" if row.label != row.name else f"按 {row.name}"
-        lines.append(f"【{title}】")
-        if not row.current:
-            lines.append("（这个维度没查到数据）")
-            lines.append("")
-            continue
-        compare = with_baseline and row.baseline_ok
-        keys = list(row.current)
-        if compare:
-            keys.extend(key for key in row.baseline if key not in row.current)
-        keys = _sort_keys(keys, row.current, row.baseline, compare)
-        lines.append(f"{row.name} | 本期 | 对照期" if compare else f"{row.name} | 本期")
-        for key in keys:
-            current = row.current.get(key)
-            shown_key = key or "（空值）"
-            values = f"{'未取到' if current is None else _format(current)}"
-            if compare:
-                baseline_value = row.baseline.get(key)
-                values += f" | {'未出现' if baseline_value is None else _format(baseline_value)}"
-            lines.append(f"{shown_key} | {values}")
-        if with_baseline and not row.baseline_ok:
-            lines.append("（这一维度没取到对照期数据，所以只给本期——不要当成「上期不存在」）")
-        if row.truncated:
-            lines.append(
-                "（**这个维度的结果被截断了，上面不是全部取值**——"
-                "分项加起来会小于总计，不要据此说「其余可忽略」）"
+    for name, label, query in breakdown:
+        title = f"按 {label}（{name}）" if label != name else f"按 {name}"
+        lines.append(f"【{title}】（{label} × 期）")
+        lines.append(
+            render_rows(
+                query,
+                {grain_column, name},
+                grain=grain,
+                grain_column=grain_column,
+                p_start=p_start,
+                p_end=p_end,
             )
+        )
+        if query.truncated:
+            lines.append("（**上面不是全部取值**——结果被截断了，别据此说「其余可忽略」）")
         lines.append("")
     if queries:
-        # 给模型一张"这次到底跑了哪些查询"的清单，它要照它写报告末尾那张「工具调用明细」表。
-        # 清单只给**事实**（类型、查了什么），"影响"那一列由模型按上面查到的数自己填。
-        #
-        # 把这句要求挂在清单**旁边**而不是只写在格式说明里：格式说明在 prompt 末尾，
-        # 而这段材料很长，光靠末尾一句话模型会漏写（实测漏过一次）。
-        lines.append("【本次执行的查询】（报告末尾的「工具调用明细」表**照这些行写**，")
-        lines.append("「影响」列填上面查到的对应数值——**这几行一条都不能少**）")
-        lines.append("类型 | 内容")
+        # 把"跑了哪些查询、各自的 SQL 是什么"一并给模型：它要据此判断
+        # 有没有自己加的过滤条件（思语的做法），也要在报告里交代数据来源。
+        lines.append("【本次执行的查询】（下面每条都附了真实 SQL）")
         for record in queries:
-            lines.append(f"{record.kind} | {record.content}")
+            mark = "" if record.ok else f"（**没成功**：{record.error or '原因不明'}）"
+            note_text = f"｜影响：{record.impact}" if record.impact else ""
+            lines.append(f"· {record.kind} | {record.content}{mark}{note_text}")
+            if record.sql:
+                lines.append(f"  SQL: {record.sql}")
         lines.append("")
+    lines.append(f"【过滤条件透明性】{FILTER_REMINDER}")
     return "\n".join(lines).rstrip()
-
-
-def _direction(delta: float) -> str:
-    if delta > 0:
-        return "up"
-    if delta < 0:
-        return "down"
-    return ""
-
-
-def _numeric(value: Any) -> float | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def run(
     *,
     question: str,
     card: MetricCard,
-    premise: str,
     entity_filters: dict[str, str],
-    current_label: str,
-    baseline_label: str,
+    window_label: str,
+    grain: str,
+    grain_label: str,
+    grain_column: str,
+    p_start: str,
+    p_end: str,
     run_query: Callable[[QueryRequest], PeriodQuery],
-    current_days: int | None = None,
-    baseline_days: int | None = None,
     llm: LLMClient | None = None,
     model: str = "",
     max_queries: int = 20,
@@ -395,18 +335,17 @@ def run(
     note: Callable[[str, str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
     clock: Callable[[], float] = time.monotonic,
+    extra_notices: list[str] | None = None,
 ) -> Outcome:
-    """跑一次归因。`run_query` 由调用方提供（它才知道分区、实体过滤、护栏怎么接）。
+    """跑一次归因。`run_query` 由调用方提供（它才知道分区、粒度、实体过滤、护栏怎么接）。
 
     预算到点或客户端断开时**停止发起新查询**，用已经拿到的数出结论——
-    半份归因比一句"失败了"有用，但必须写清只拆到了哪里。
+    半份归因比一句"失败了"有用，但必须写清只查到了哪里。
     """
     emit = note or (lambda step, message: None)
     is_cancelled = cancelled or (lambda: False)
     started = clock()
-    outcome = Outcome()
-    #: 每条因预算/断线没发出去的查询，它被拦下的原因（要写进正文，不能只说"没取到"——
-    #: 那读起来像数据问题，实际是预算问题）
+    outcome = Outcome(notices=list(extra_notices or []))
     skip_reason = ""
 
     def blocked() -> str:
@@ -437,32 +376,20 @@ def run(
         )
         return query
 
-    def why(query: PeriodQuery | None) -> str:
-        """这条没取到时，原因是什么——失败的写失败原因，被拦下的写预算原因。"""
-        if query is None:
-            return skip_reason or "本次没能取到"
-        return query.error or "本次没能取到"
-
-    # ---- 维度清单：只能来自卡片声明（照思语的 group_by_columns 白名单）----
+    # ---- 可拆的维度：只能来自卡片声明（照思语的 group_by_columns 白名单）----
     pinned = [c for c in card.entity_columns if c.name in entity_filters]
     if pinned:
         outcome.notices.append(
             "按 " + "、".join(c.name for c in pinned) + " 的拆解已跳过"
             "（你已经在问题里限定了这一项，再按它拆只会得到一行）"
         )
-    # 没有可拆维度就不做归因——**调用方本来就会拦住这种情况**（见 `_run_impl`），
-    # 这里只是不让它悄悄产出一份空报告。
-    #
-    # 为什么不做"退回时间维度"：两期的"天"对不齐（本期 9/24 对对照期 8/24 没有可比性），
-    # 按天拆出来的对照表会变成每行只有本期有数；而多表卡片的 SQL 本来就是每天一行、
-    # 指标是比率，「区间总计」不是一个能直接查出来的数。硬做两种情况都会得到
-    # **看起来正常但错的对比**，那正是这套东西一直在防的失败。
     plan = [
         (c.name, _short_label(c.desc, c.name))
         for c in card.entity_columns
         if c.name not in entity_filters
     ]
     if not plan:
+        # 调用方本来就会拦住这种情况（见 `_run_impl`），这里只是不让它悄悄产出空报告。
         return Outcome(
             ok=False,
             message=(
@@ -472,164 +399,89 @@ def run(
             ),
         )
 
-    emit("attribution", f"准备归因：本期 {current_label}，对照期 {baseline_label}")
+    emit("attribution", f"归因查询：{window_label}，按{grain_label}看序列")
 
-    # ---- 两期总计（对照期那两条拿不到就退回只给本期）----
-    total_content = f"{card.metric} · {current_label}"
-    current = fire(
-        QueryRequest(kind=KIND_CURRENT_TOTAL, content=total_content, period="current")
+    # ---- 总计序列 ----
+    total = fire(
+        QueryRequest(kind=KIND_TOTAL, content=f"{card.metric} · {window_label}")
     )
-    if current is None or not current.ok:
+    if total is None or not total.ok:
+        reason = (total.error if total is not None else skip_reason) or "本次没能取到"
         return Outcome(
             ok=False,
-            message=f"本期数据没取到，归因做不了。原因：{why(current)}",
+            message=f"总量序列没取到，归因做不了。原因：{reason}",
             records=outcome.records,
             notices=outcome.notices,
         )
-    current_total = _measure_value(current, card)
-    if current_total is None:
-        # 查询成功、但没拿到一个数。**先判 0 行**：那才是"这个区间没有数据"，
-        # 而多行是"模型给汇总查询加了分组"。两种诊断说反了会把维护者引去改错地方。
-        if current.row_count == 0:
-            detail = "这个区间里没有数据。"
-        else:
-            detail = (
-                f"这次查询返回了 {current.row_count} 行，本该是一行汇总——"
-                f"卡片声明的维度可能有问题。"
-            )
+    if not total.rows:
         return Outcome(
             ok=False,
-            message=f"本期（{current_label}）没查到 {card.metric} 的值，归因做不了。{detail}",
+            message=f"{window_label} 这个区间里没有数据，归因做不了。",
             records=outcome.records,
             notices=outcome.notices,
         )
 
-    baseline = fire(
-        QueryRequest(
-            kind=KIND_BASELINE_TOTAL,
-            content=f"{card.metric} · {baseline_label}",
-            period="baseline",
-        )
-    )
-    baseline_total = _measure_value(baseline, card) if baseline is not None else None
-    has_baseline = baseline is not None and baseline.ok and baseline_total is not None
-    if not has_baseline:
-        # 失败和"因预算没发出去"都会走到这里，两种都得说，否则报告里少掉整个对比
-        # 而用户不知道为什么
-        outcome.notices.append(
-            f"对照期数据没取到（{why(baseline)}），"
-            f"这份归因只给本期的量级，没有变化率与贡献度"
-        )
-    elif current_days and baseline_days and current_days != baseline_days:
-        # 月份长度本来就不同（3 月 31 天对 2 月 28 天），或者某一期的分区回退缩短了。
-        # **必须说出来**：材料里的区间标签带了天数，模型和用户都得知道差值里
-        # 有一部分是日历造成的，不能整个当成业务结论。
-        outcome.notices.append(
-            f"两期长度不同（本期 {current_days} 天、对照期 {baseline_days} 天）——"
-            f"变化里有一部分是日历造成的，不是业务造成的，下结论时请把这一点说清"
-        )
-
-    # ---- 逐维度 × 逐期 ----
-    breakdown: list[_DimRow] = []
-    for name, desc in plan:
-        row = _DimRow(name=name, label=desc)
-        current_rows = fire(
+    # ---- 逐维度的矩阵 ----
+    breakdown: list[tuple[str, str, PeriodQuery]] = []
+    for name, label in plan:
+        query = fire(
             QueryRequest(
-                kind=KIND_CURRENT_DIM,
-                content=f"{card.metric} · 按{desc} · {current_label}",
-                period="current",
+                kind=KIND_DIMENSION,
+                content=f"{card.metric} · 按{label} · {window_label}",
                 dimension=name,
             )
         )
-        if current_rows is None or not current_rows.ok:
-            outcome.notices.append(f"按 {desc} 的拆解没取到（{why(current_rows)}）")
-            breakdown.append(row)
+        if query is None or not query.ok or not query.rows:
+            reason = (query.error if query is not None else skip_reason) or "没查到数据"
+            outcome.notices.append(f"按 {label} 的拆解没取到（{reason}）")
             continue
-        row.current = _dimension_rows(current_rows, card)
-        row.truncated = current_rows.truncated
-        if has_baseline:
-            baseline_rows = fire(
-                QueryRequest(
-                    kind=KIND_BASELINE_DIM,
-                    content=f"{card.metric} · 按{desc} · {baseline_label}",
-                    period="baseline",
-                    dimension=name,
-                )
-            )
-            if baseline_rows is not None and baseline_rows.ok:
-                row.baseline = _dimension_rows(baseline_rows, card)
-                row.baseline_ok = True
-            else:
-                outcome.notices.append(f"按 {desc} 的对照期没取到（{why(baseline_rows)}）")
-        breakdown.append(row)
+        breakdown.append((name, label, query))
 
     if skip_reason:
-        # 数的是**真拿到本期数的**维度，不是"尝试过的"维度——后者会给一份完整报告
-        # 挂上"只拆了 N 个维度"的假警报，也会在确实没拆成时把数字说大
-        got = sum(1 for row in breakdown if row.current)
+        got = len(breakdown)
         outcome.notices.append(
             f"因{skip_reason}，{len(plan)} 个维度里只拆到了 {got} 个"
         )
     emit("attribution", f"归因查询完成，共 {len(outcome.records)} 次")
 
-    # ---- 用户的假定方向 vs 实际方向 ----
-    actual = ""
-    delta = None
-    current_value = _numeric(current_total)
-    baseline_value = _numeric(baseline_total) if has_baseline else None
-    if current_value is not None and baseline_value is not None:
-        delta = current_value - baseline_value
-        actual = _direction(delta)
-    if premise and actual and premise != actual:
-        outcome.notices.append(
-            f"你说的是「{'涨' if premise == 'up' else '跌'}」，"
-            f"但这两期的实际方向是「{'涨' if actual == 'up' else '跌'}」——"
-            f"下面按实际数据说"
-        )
-
     material = build_material(
         card=card,
-        current_label=current_label,
-        baseline_label=baseline_label,
-        current_total=current_total,
-        baseline_total=baseline_total,
+        window_label=window_label,
+        grain=grain,
+        grain_label=grain_label,
+        grain_column=grain_column,
+        p_start=p_start,
+        p_end=p_end,
+        total=total,
         breakdown=breakdown,
-        with_baseline=has_baseline,
         queries=outcome.records,
     )
 
-    # ---- 报告由模型写（照 siyu）；写不出来时数不能丢 ----
+    # ---- 报告由模型写（照思语）；写不出来时数不能丢 ----
     report = ""
     if is_cancelled():
         # 客户端已经走了：查询那几次都被拦住了（不花钱），但报告这次调用会真发出去。
-        # 本仓库对"客户端走了就别接着烧钱"是写死的纪律（loop.py / query_metric.py 都有），
-        # 这里也不能漏。
         outcome.notices.append("客户端已断开，本次没有生成分析报告")
         emit("attribution", "客户端已断开，跳过报告生成")
     elif llm is not None and model:
         try:
             report = llm.complete(
                 SYSTEM,
-                # 有对照期和没有对照期是**两套格式**：没有对照期还套着"本期/对照期/
-                # 变化/贡献度"四列，模型只能每格填「算不了」，用户拿到一份
-                # 看起来像结果、实际全无信息的东西
-                (PROMPT if has_baseline else PROMPT_NO_BASELINE).format(
+                PROMPT.format(
                     question=question,
                     metric=card.metric,
                     definition=card.definition,
-                    current_label=current_label,
-                    baseline_label=baseline_label,
+                    grain_label=grain_label,
                     material=material,
                 ),
                 model=model,
-                # 比普通解读宽松得多：一张卡片最多 7 个可拆维度，每个维度一张表，
-                # 按 800 那种额度写一半就断了，而**截断在这一层是看不见的**
-                # （客户端只返回文本，没有 finish_reason）——写半份报告比不写更误导。
+                # 比普通解读宽松得多：五段结构 + 维度矩阵，按 800 那种额度写一半就断了，
+                # 而**截断在这一层是看不见的**（客户端只返回文本，没有 finish_reason）
                 max_tokens=4000,
             ).strip()
         except Exception as e:  # noqa: BLE001 报告写不出来不该把查到的数也丢掉
-            # 带上异常类型：`str(e)` 对 KeyError 只有一个 `'指标'`，排障时根本看不出
-            # 是模板占位符的问题还是模型的问题（prompt 里写示范性的花括号就会这样）
+            # 带上异常类型：`str(e)` 对 KeyError 只有一个 `'指标'`，排障时看不出
+            # 是模板占位符的问题还是模型的问题
             logger.warning("归因报告生成失败，降级为只给数据：%s", e)
             outcome.notices.append(
                 f"报告生成失败（{type(e).__name__}: {str(e)[:120]}），下面是查到的数据"
@@ -638,16 +490,20 @@ def run(
         report = "（本次没能生成分析报告，以下是查到的数据）\n\n" + material
         emit("attribution", "报告生成失败，已降级为只给数据")
 
-    # 说明块用 markdown 列表写（前端会渲染成列表）；以前那种"· xxx"的行
-    # 在渲染器眼里是普通段落，几行会糊成一坨
     notices = "\n".join(f"- {item}" for item in outcome.notices)
-    scope = (
-        f"{current_label} 对比 {baseline_label}"
-        if has_baseline
-        else f"{current_label}（**没取到对照期**，本次只给构成）"
-    )
-    message = f"{report}\n\n---\n\n**分析范围**：{scope}"
+    message = f"{report}\n\n---\n\n**统计范围**：{window_label}（按{grain_label}）"
     if notices:
         message += f"\n\n**说明**\n\n{notices}"
     outcome.message = message
     return outcome
+
+
+def _short_label(desc: str, name: str) -> str:
+    """维度的小标题。
+
+    卡片的 `desc` 是写给模型看的**完整说明**（"通话类型：VIDEO_CALL 真人视频，
+    MOCK_VIDEO 模拟或数字人"这种），整段拿来当标题会糊成一片、表头也放不下。
+    取它开头的短名（冒号/括号之前那截），取不到就退回列名。
+    """
+    head = desc.strip().split("：")[0].split("(")[0].split("（")[0].strip()
+    return head or name

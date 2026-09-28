@@ -24,8 +24,7 @@ SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆�
   "time": {"expr": "时间表达原样抄下来，如 昨天 / 近7天 / 上周 / 2026-09-20"},
   "dimensions": ["要拆解的维度，按用户原话填，如 产品 / 国家 / 操作系统"],
   "explain": false,
-  "attribution": false,
-  "premise": ""
+  "attribution": false
 }
 
 规则：
@@ -47,10 +46,7 @@ SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆�
 8. attribution 填 true 当用户问的是**某个指标为什么变**："为什么跌/涨""是什么原因"
    "怎么回事""是谁导致的""分析一下为什么"。只是要一个数（"9月收入多少"）不填。
    注意：问"有哪些表""某个字段是什么意思"是**查结构**，不是归因，不填。
-9. premise 填用户话里**假定**的变化方向："down"（跌/降/下滑/减少）、
-   "up"（涨/增/上升/增长）、""（没说方向、或只问"为什么"）。
-   **这是用户的假设、不是事实**——代码会拿真实数据去核对它（说涨而实际在跌，
-   那本身就是要告诉他的一条结论）。所以照实填，不要因为"感觉应该是跌"就改。
+
 
 只输出 JSON，不要解释文字，不要 markdown 代码块。"""
 
@@ -66,8 +62,7 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
   "time": {"expr": "..."},
   "dimensions": [...],
   "explain": false,
-  "attribution": false,
-  "premise": ""
+  "attribution": false
 }
 
 规则：
@@ -99,8 +94,7 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
 10. **attribution 接着上一轮**：上一轮在归因、这一句只是换了时间或实体
     （「那8月呢」「只看 haven」），attribution 继续填 true；
     这一句换了指标或换了话题，填 false。
-11. **premise 只看这一句，不要继承上一轮**：用户这一句没说方向（「那8月呢」）就填空字符串——
-    上一轮的"跌"是上一轮的前提，不是这一句的。"""
+"""
 
 
 def parse_followup(
@@ -133,9 +127,6 @@ def parse_followup(
     intent.attribution = bool(
         data.get("attribution", previous.attribution if is_followup else False)
     )
-    # premise 不继承：上一轮说"跌"是上一轮的前提，这一句「那8月呢」没有方向。
-    # 拿上一轮的方向去核对这一句，会平白报一个"你说跌、实际涨"的假警报。
-    intent.premise = _normalize_premise(data.get("premise"))
     return intent, is_followup
 
 
@@ -149,50 +140,50 @@ def _metric_hint(cards) -> str:
     return "\n\n【已录入的指标】\n" + "\n".join(lines)
 
 
+def _clean_slot(value: object) -> str:
+    """槽位值的归一化：`None` / 空串 / "null" 都算没填。
+
+    **`str(None)` 是 `"None"`**——直接对它 `.strip()` 判断真值的话，"没填实体"会变成
+    一个名叫「None」的实体，下游拿去查字典，用户收到的是
+    「业务字典里没有「None」（none）」。模型在追问里把没有的字段写成 `"value": null`
+    是很自然的写法，所以这条必须挡住。
+    """
+    if value is None:
+        return ""
+    text = str(value).strip()
+    return "" if text.lower() in ("none", "null") else text
+
+
 def _to_intent(data: dict, fallback_metric: str = "") -> Intent:
     entity_raw = data.get("entity") or {}
     entity = None
-    if isinstance(entity_raw, dict) and str(entity_raw.get("value", "")).strip():
-        entity = EntitySlot(
-            type=str(entity_raw.get("type") or "app").strip(),
-            value=str(entity_raw["value"]).strip(),
-        )
-    elif isinstance(entity_raw, str) and entity_raw.strip():
-        entity = EntitySlot(type="app", value=entity_raw.strip())
+    if isinstance(entity_raw, dict):
+        value = _clean_slot(entity_raw.get("value"))
+        if value:
+            entity = EntitySlot(
+                type=_clean_slot(entity_raw.get("type")) or "app", value=value
+            )
+    else:
+        value = _clean_slot(entity_raw)
+        if value:
+            entity = EntitySlot(type="app", value=value)
 
     time_raw = data.get("time") or {}
     time_slot = TimeSlot(
-        expr=str(time_raw.get("expr", "") if isinstance(time_raw, dict) else time_raw)
+        expr=_clean_slot(time_raw.get("expr") if isinstance(time_raw, dict) else time_raw)
     )
 
     intent = Intent(
-        metric=str(data.get("metric") or fallback_metric).strip(),
+        metric=_clean_slot(data.get("metric")) or fallback_metric,
         entity=entity,
         time=time_slot,
         dimensions=data.get("dimensions") or [],
         explain=bool(data.get("explain")),
         attribution=bool(data.get("attribution")),
-        premise=_normalize_premise(data.get("premise")),
     )
     if not intent.metric:
         intent.missing.append("metric")
     return intent
-
-
-def _normalize_premise(value: object) -> str:
-    """把模型填的"变化方向"归一化到 down / up / ""。
-
-    模型有时不照 schema 填（写「下跌」「上涨」而不是 down/up），这里兜一层——
-    但**不猜**：认不出来就返回空，宁可当成"用户没说方向"，也不要替用户安一个前提。
-    """
-    text = str(value or "").strip().lower()
-    if text in {"down", "up"}:
-        return text
-    if any(word in text for word in ("跌", "降", "下滑", "减少")):
-        return "down"
-    if any(word in text for word in ("涨", "增", "上升", "增长")):
-        return "up"
-    return ""
 
 
 def parse_intent(question: str, llm: LLMClient, model: str, cards) -> Intent:

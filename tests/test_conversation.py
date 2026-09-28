@@ -348,10 +348,43 @@ def _parse_only_stub(payload: dict):
     return _Stub()
 
 
-def test_归因意图被解析出来(kb):
-    """「9月为什么跌」→ attribution=True、premise="down"。
+@pytest.mark.parametrize(
+    "payload,expect_entity",
+    [
+        # 模型把"没有实体"写成 JSON null 是很自然的——`str(None)` 是 "None"，
+        # 不挡住的话会造出一个名叫「None」的实体，用户收到的是
+        # 「业务字典里没有「None」（none）」这种莫名其妙的报错。实测踩到过。
+        ({"entity": {"type": "app", "value": None}}, None),
+        ({"entity": {"type": "app", "value": ""}}, None),
+        ({"entity": {"type": "app", "value": "null"}}, None),
+        ({"entity": None}, None),
+        ({"entity": {"type": "app", "value": "haven"}}, "haven"),
+    ],
+)
+def test_没填的实体会被当成没填(payload, expect_entity):
+    from src.parse import _to_intent
 
-    没有这两个字段时，工具层根本不知道用户问的是"为什么"——它会当成又一次
+    data = {"metric": "call_revenue", "time": {"expr": "9月"}, "dimensions": []}
+    data.update(payload)
+    intent = _to_intent(data)
+    assert (intent.entity.value if intent.entity else None) == expect_entity
+
+
+def test_没填的时间表达式不会被当成_None_这个时间(kb):
+    """同一个坑：`time.expr` 是 null 时，`str(None)` 变成 "None"，
+    下游 `resolve_time("None")` 会报「没看懂时间「None」」。"""
+    from src.parse import _to_intent
+
+    intent = _to_intent(
+        {"metric": "call_revenue", "entity": None, "time": {"expr": None}, "dimensions": []}
+    )
+    assert intent.time.expr == ""
+
+
+def test_归因意图被解析出来(kb):
+    """「9月为什么跌」→ attribution=True。
+
+    没有这个字段时，工具层根本不知道用户问的是"为什么"——它会当成又一次
     普通取数，把同一个数再给一遍。
     """
     from src.parse import parse_intent
@@ -364,12 +397,10 @@ def test_归因意图被解析出来(kb):
             "dimensions": [],
             "explain": False,
             "attribution": True,
-            "premise": "down",
         }
     )
     intent = parse_intent("9月通话收入为什么跌", llm, "stub", kb.cards)
     assert intent.attribution is True
-    assert intent.premise == "down"
     assert intent.metric == "call_revenue"
 
 
@@ -384,35 +415,10 @@ def test_只问数不带归因意图(kb):
             "dimensions": [],
             "explain": False,
             "attribution": False,
-            "premise": "",
         }
     )
     intent = parse_intent("9月通话收入是多少", llm, "stub", kb.cards)
     assert intent.attribution is False
-    assert intent.premise == ""
-
-
-@pytest.mark.parametrize(
-    "raw,expected",
-    [
-        ("down", "down"),
-        ("up", "up"),
-        ("下跌", "down"),
-        ("上涨", "up"),
-        ("降了", "down"),
-        ("增长", "up"),
-        ("", ""),
-        ("不确定", ""),
-        (None, ""),
-    ],
-)
-def test_变化方向归一化(raw, expected):
-    """模型有时不照 schema 填。认不出来就返回空——**不猜**：
-    宁可当成"用户没说方向"，也不要替用户安一个前提，那会平白报一个假警报。
-    """
-    from src.parse import _normalize_premise
-
-    assert _normalize_premise(raw) == expected
 
 
 def test_别名复核纠正的指标要写回意图_否则下一轮继承到错的(kb, ds, tmp_path):
@@ -462,11 +468,8 @@ def test_别名复核纠正的指标要写回意图_否则下一轮继承到错�
     assert '"metric": "payment_amount"' in followup_prompt, followup_prompt[:300]
 
 
-def test_追问时归因意图跟着上一轮走但方向不继承(kb):
-    """「那8月呢」接着上一轮的归因；但上一轮说的"跌"是上一轮的前提，不该带过来。
-
-    带过来的话，这一句会被拿去核对一个用户根本没说的方向。
-    """
+def test_追问时归因意图跟着上一轮走(kb):
+    """「那8月呢」接着上一轮的归因——用户只是换了时间，问的还是"为什么"。"""
     from src.parse import parse_followup
 
     llm = _parse_only_stub(
@@ -480,13 +483,7 @@ def test_追问时归因意图跟着上一轮走但方向不继承(kb):
             "attribution": True,
         }
     )
-    previous = Intent(
-        metric="call_revenue",
-        time={"expr": "9月"},
-        attribution=True,
-        premise="down",
-    )
+    previous = Intent(metric="call_revenue", time={"expr": "9月"}, attribution=True)
     intent, is_followup = parse_followup("那8月呢", previous, llm, "stub", kb.cards)
     assert is_followup is True
     assert intent.attribution is True
-    assert intent.premise == "", "上一轮的方向不能被继承下来"
