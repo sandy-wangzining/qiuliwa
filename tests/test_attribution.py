@@ -333,6 +333,34 @@ def test_某个维度的对照期失败时那节只给本期(kb, ds, out):
     assert "对照期" in other
 
 
+def test_没有对照期时用另一套报告格式(kb, ds, out):
+    """没有对照期时不能套"本期/对照期/变化/贡献度"那套模板。
+
+    实测过的坏结果：模型照抄模板，每一格填「无数据 / 算不了」——用户拿到一份
+    看起来像结果、实际全无信息的东西。那种情况必须换一套只讲构成的格式，
+    并且开篇就说清"这次给不了为什么变"。
+    """
+    from src.attribution import PROMPT, PROMPT_NO_BASELINE
+
+    assert "对照期" in PROMPT and "贡献度" in PROMPT
+    assert "不要写「变化」" in PROMPT_NO_BASELINE
+    assert "占比" in PROMPT_NO_BASELINE
+
+    # 本期在样例区间内、对照期在区间外 → 走无对照期那套
+    llm = AttrStubLLM(intent=_intent("2026-09-12到2026-09-13"))
+    result = _run("订单为什么跌", llm, kb, ds, out)
+
+    assert result.ok, result.message
+    report_prompt = next(p for p in llm.prompts if "拆解报告" in p)
+    assert "不要写「变化」" in report_prompt, "该用无对照期那套格式"
+    # prompt 头部要明确写着"对照期没取到"，材料里不该有"对照期"那一列
+    assert "对照期：**没取到**" in report_prompt
+    material = report_prompt.split("【本次执行的查询】")[0]
+    assert "对照期 |" not in material
+    assert "对照期总计" not in material
+    assert result.message.count("没取到对照期") >= 1
+
+
 def test_两期天数不同时必须说出来(kb, ds, out):
     """对照期被分区回退缩短时（T-1 延迟是常态），正文必须说明长度不同。
 

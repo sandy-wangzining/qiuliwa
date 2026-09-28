@@ -415,6 +415,53 @@ def test_变化方向归一化(raw, expected):
     assert _normalize_premise(raw) == expected
 
 
+def test_别名复核纠正的指标要写回意图_否则下一轮继承到错的(kb, ds, tmp_path):
+    """第一轮把「总收入」选成 net_revenue、被别名复核纠正成 payment_amount 之后，
+    **下一轮追问继承的必须是纠正后的那个**。
+
+    这是一个真实踩到的 bug：`Conversation.last_intent()` 返回的是 `Turn.intent`，
+    而 `Turn.metric` 用的是复核后的 `card.metric`——只改卡片不改意图，两者就不一致。
+    症状：用户查完「2026年每个月的总收入」再问「分析下什么原因」，第二轮继承了
+    net_revenue——而它是**多表卡片、没有可拆维度**，归因直接被拒，
+    用户看到的是一句「这次没做归因」，而不是报告。
+    """
+    llm = FollowupStubLLM(
+        # 模型选错：把「总收入」选成净营收
+        first_intent={
+            "metric": "net_revenue",
+            "entity": None,
+            "time": {"expr": "近7天"},
+            "dimensions": ["月"],
+            "explain": False,
+        },
+        followups=[
+            {
+                "is_followup": True,
+                "metric": "net_revenue",
+                "entity": None,
+                "time": {"expr": "近7天"},
+                "dimensions": [],
+                "explain": False,
+                "attribution": True,
+            }
+        ],
+        sqls=[CALL_SQL],
+    )
+    conversation = Conversation()
+    first = _run("查一下近7天的总收入，按月汇总就行", llm, kb, ds, tmp_path, conversation)
+    assert first.card is not None and first.card.metric == "payment_amount", (
+        "别名复核该把 net_revenue 纠正成 payment_amount"
+    )
+    # 上一轮的槽位必须已经是纠正后的
+    assert conversation.last_intent().metric == "payment_amount", (
+        "纠正必须写回意图，否则下一轮继承到的是错的指标"
+    )
+
+    _run("分析下什么原因", llm, kb, ds, tmp_path, conversation)
+    followup_prompt = next(p for p in llm.prompts if "上一轮的槽位" in p)
+    assert '"metric": "payment_amount"' in followup_prompt, followup_prompt[:300]
+
+
 def test_追问时归因意图跟着上一轮走但方向不继承(kb):
     """「那8月呢」接着上一轮的归因；但上一轮说的"跌"是上一轮的前提，不该带过来。
 

@@ -101,6 +101,63 @@ PROMPT = """写一份指标变化的归因分析报告。
 - 只输出报告正文，不要额外的解释"""
 
 
+# 没有对照期时**换一套格式**：不能拿上面那套去套。
+# 实测过的坏结果：模板里写死了「本期 | 对照期 | 变化 | 贡献度」四列，模型照抄，
+# 每一格填「无数据 / 算不了」——用户拿到一份满是"算不了"的报告，
+# 比直接说"这两期比不了"更糟：它看起来像出了结果。
+PROMPT_NO_BASELINE = """写一份指标现状的拆解报告（**这次没有对照期**）。
+
+【用户问题】{question}
+【指标】{metric}
+【口径】{definition}
+【统计范围】本期 {current_label}；对照期：**没取到**（{baseline_label}）
+{material}
+
+【重要】这次**只有本期的数**，没有对照期，所以：
+- **不要写「变化」「变化率」「贡献度」**，也不要写对照期的列——没有的东西不许编
+- 报告要回答的是「这个数由什么构成、集中在哪里」，**不是**「为什么变」
+- **开篇第一句就说清**：没能取到对照期数据，所以这次只能给本期的构成，
+  给不了「为什么涨/跌」；并说明对照期为什么没取到（材料里有）
+
+【输出格式】（照这个结构写，markdown；页面会把它渲染成标题和真表格）
+（下面用「」标出的是**示范内容，换成你自己的**）
+
+## 「指标名」现状拆解（缺少对照期）
+
+**「一句话摘要」**：本期总量是多少、由几块构成、最集中的是哪一块。
+并在这一句后面说明：本次没有对照期数据，因此不做变化归因。
+
+### 一、「这一节的结论」示范：近一半收入来自 android 平台
+
+| 维度值 | 本期 | 占比 |
+| --- | --- | --- |
+| 示范行 | … | … |
+
+- 要点一：量级（绝对值 + 占比）
+- 要点二：集中度（头部几项占了多少、长尾多长）
+
+### 二、「第二个维度的结论」（同上，**每个维度一小节**）
+
+### ✅ 综合结论
+
+1. 构成：这个数主要由什么组成
+2. 集中度：头部还是长尾
+3. **为什么变：答不了**——缺对照期数据，补上之后才能做归因
+
+### 工具调用明细
+
+| 类型 | 内容 | 影响 |
+| --- | --- | --- |
+| 本期总计 | 「指标名」 | 本期的值 |
+| 维度拆解·「维度名」 | 「这一维查的是什么」 | 这一维占比最大的一项及其数值 |
+
+【要求】
+- **数值一律保留两位小数**，不要输出长浮点
+- 表格第一行是表头，第二行是 `| --- |` 分隔行，之后每个数据行都以 | 开头
+- **不要编造数据里没有的因果关系**，「因为做了活动」这类没有数据支撑的话不许写
+- 只输出报告正文，不要额外的解释"""
+
+
 @dataclass(frozen=True)
 class QueryRequest:
     """一次归因查询要查什么。调用方负责把它翻成 SQL（含分区、实体过滤、护栏）。"""
@@ -553,12 +610,15 @@ def run(
         try:
             report = llm.complete(
                 SYSTEM,
-                PROMPT.format(
+                # 有对照期和没有对照期是**两套格式**：没有对照期还套着"本期/对照期/
+                # 变化/贡献度"四列，模型只能每格填「算不了」，用户拿到一份
+                # 看起来像结果、实际全无信息的东西
+                (PROMPT if has_baseline else PROMPT_NO_BASELINE).format(
                     question=question,
                     metric=card.metric,
                     definition=card.definition,
                     current_label=current_label,
-                    baseline_label=baseline_label if has_baseline else "（未取到）",
+                    baseline_label=baseline_label,
                     material=material,
                 ),
                 model=model,
@@ -581,7 +641,12 @@ def run(
     # 说明块用 markdown 列表写（前端会渲染成列表）；以前那种"· xxx"的行
     # 在渲染器眼里是普通段落，几行会糊成一坨
     notices = "\n".join(f"- {item}" for item in outcome.notices)
-    message = f"{report}\n\n---\n\n**分析范围**：{current_label} 对比 {baseline_label}"
+    scope = (
+        f"{current_label} 对比 {baseline_label}"
+        if has_baseline
+        else f"{current_label}（**没取到对照期**，本次只给构成）"
+    )
+    message = f"{report}\n\n---\n\n**分析范围**：{scope}"
     if notices:
         message += f"\n\n**说明**\n\n{notices}"
     outcome.message = message

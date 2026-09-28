@@ -847,6 +847,14 @@ def _run_impl(
         # 别名契约复核：模型偶尔会把「总收入」选成「净营收」——那个数看着完全正常，
         # 用户分不出来。证据一边倒时才纠正，并写进过程里（可审计）
         card = _recheck_metric_by_alias(card, question, kb, note)
+        # **纠正要写回意图**：下一轮追问继承的是 `Turn.intent`，而 `Turn.metric`
+        # 用的是 `card.metric`——只改卡片不改意图的话，两者会不一致，用户接着问
+        # 「分析下什么原因」时继承到的是**没纠正的那个指标**。
+        # 实测症状：第一轮把「总收入」选成 net_revenue 又被纠正成 payment_amount，
+        # 第二轮继承了 net_revenue——而它是多表卡片、没有可拆维度，归因直接被拒，
+        # 用户看到的是一句"这次没做归因"。
+        if card.metric and card.metric != intent.metric:
+            intent.metric = card.metric
         if card.is_multi_table:
             # 多表指标的产出维度由关联规则决定，不接用户指定的维度——
             # 关联必须按 keys 对齐，凭空少一个维度就跟另一边对不上了。
