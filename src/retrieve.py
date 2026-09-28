@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 
 from src import multitable
@@ -112,6 +113,22 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     for column in card.entity_columns:
         desc = column.desc.strip().lower()
         if desc and (desc in needle or needle in desc):
+            return column.name
+    # 模型是个会说话的 LLM，它写出来的维度名常带三层"人话壳子"（实测）：
+    #   「各平台」/「按平台拆」  —— 前缀「各/按/分/依/每」+ 后缀「拆/拆分」
+    #                              （思语那边也专门写了一张「"按平台" → ["os"]」
+    #                               的识别表来对付这个）
+    #   「新老用户（is_new_user）」—— 括号里其实就写着字段名
+    # 剥掉这几层再匹配一轮；再匹配不上才交给白名单去拒（"模型不能自己发明维度"那条
+    # 白名单仍然守着，这里只是把"说得不一样"和"真没这个维度"分开）。
+    stripped = re.sub(r"^[各按分依每]+", "", needle)
+    stripped = re.sub(r"(拆|拆分)$", "", stripped.strip()).strip()
+    for column in card.entity_columns:
+        name = column.name.lower()
+        if name in needle or name in stripped:
+            return column.name
+        desc = column.desc.strip().lower()
+        if desc and (desc in stripped or stripped in desc):
             return column.name
     return dim
 

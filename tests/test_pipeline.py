@@ -103,6 +103,35 @@ def test_happy_path_end_to_end(kb, ds, out):
     assert "pt = '20260925'" in result.sql
 
 
+def test_单发调用不会把内部材料当回答发出去(kb, ds, out):
+    """飞书那条通道直接调 `pipeline.run`：**没有循环**，所以没人读材料、也没人写报告。
+
+    归因的契约是"工具回材料 → 模型读完写报告"，这条路上后半截不存在。要是照走，
+    返回的 `data_only` 结果会被 `lark.answer_card()` 原样当卡片正文发出去——
+    用户收到的是一份带 `[根据用户问题填写标题]` 的模板。所以这里退回普通路径：
+    照给趋势 + 说清这条通道做不了原因分析。
+    """
+    llm = StubLLM(
+        intent={
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "昨天"},
+            "dimensions": [],
+            "explain": False,
+            "attribution": True,
+        }
+    )
+    result = pipeline.run("昨天通话收入为什么跌", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
+
+    assert result.ok, result.message
+    assert not result.data_only, "没有循环驱动时不能回材料"
+    assert "【统计范围】" not in result.message
+    assert "输出格式规范" not in result.message, "报告模板属于系统提示词，不该跟着数据发给用户"
+    assert "根据用户问题填写标题" not in result.message
+    assert "这条通道里没有「模型读完数据写报告」那一环" in result.message, "要如实说清做不了归因"
+    assert result.result is not None, "该给的数还是要给"
+
+
 def test_dimension_split_produces_multiple_rows(kb, ds, out):
     llm = StubLLM(
         sql=CALL_BY_APP_SQL,

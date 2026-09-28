@@ -20,6 +20,7 @@ from datetime import date
 import pytest
 
 from src import agent
+from src.conversation import Conversation
 from src.datasource import FixtureDataSource
 from src.harness.budget import Budget
 from src.kb import KnowledgeBase
@@ -59,11 +60,13 @@ class AttrLLM:
         self.grain_expr = grain_expr  # 覆盖粒度表达式（测大小写等边界）
         self.tool_choices: list[str] = []
         self.tool_sets: list[list] = []
+        self.max_tokens: list[int] = []
         self.prompts: list[str] = []
 
     def complete_with_tools(self, system, messages, tools, *, model, max_tokens=2000, tool_choice="auto"):
         self.tool_choices.append(tool_choice)
         self.tool_sets.append(tools)
+        self.max_tokens.append(max_tokens)
         if not self.script:
             return LLMReply(text="（剧本空了）")
         return self.script.pop(0)
@@ -176,9 +179,48 @@ def test_工具回的是数据不是成品回答(kb, ds, out):
     raw = result.raw
     assert raw.data_only is True, "归因轮次的产物是数据，不该当成终局回答"
     assert "【本次数据】" in raw.message
-    assert "【怎么写这份报告】" in raw.message, "第一次调用要附报告模板"
     assert "【这张卡片还能按这些维度拆】" in raw.message
     assert "app_name" in raw.message
+    # **报告格式不在这份材料里**——照思语，它在这一轮的系统提示词里。
+    # 挂在工具结果上的副作用是：这份材料看着就像一份写好的报告，
+    # 一旦被当成回答交出去（真出过），用户看到的是满屏 `[根据用户问题填写标题]`。
+    assert "根据用户问题填写标题" not in raw.message, "模板占位符不许出现在工具材料里"
+    assert "输出格式规范" not in raw.message, "报告格式属于系统提示词，不属于工具材料"
+
+
+def test_归因轮给报告留的输出空间更大(kb, ds, out):
+    """报告要写五段、还可能带好几张维度表，2000 token 会在半句话上截断。
+
+    实测（7 个切片的一轮）：报告写到「四、洞察发现」就被切了，末尾停在
+    "且降幅由 09-19"——用户拿到一份没有结论的残稿。普通取数那句解读一两行，
+    2000 够用，所以这个加大只该作用在归因轮。
+    """
+    attr = AttrLLM([_call("订单为什么跌"), LLMReply(text=REPORT)], _intent("2026-09-12到2026-09-25"))
+    _ask("订单为什么跌", attr, kb, ds, out)
+    assert attr.max_tokens and all(mt >= 4000 for mt in attr.max_tokens), attr.max_tokens
+
+    plain = AttrLLM(
+        [_call("2026-09-25 的通话订单数")],
+        _intent("2026-09-25", attribution=False),
+    )
+    _ask("2026-09-25 的通话订单数", plain, kb, ds, out)
+    assert plain.max_tokens and all(mt == 2000 for mt in plain.max_tokens), plain.max_tokens
+
+
+def test_报告格式在这一轮的系统提示词里(kb, ds, out):
+    """照思语：报告格式在**这一轮开头**给模型，不在某次取数的返回值后面。
+
+    思语两条路都这样——`data_insight/prompt.py:33` 的「## 输出格式（Markdown）」、
+    `SKILL.md:53` 的「输出格式规范（必须严格遵守）」，都是这一轮的开场白。
+    抄错位置不只是风格问题：材料挂在工具结果上，它就会长得像一份报告。
+    """
+    from src.harness.loop import SYSTEM_ATTRIBUTION
+
+    assert "输出格式规范（必须严格遵守）" in SYSTEM_ATTRIBUTION
+    assert "### 三、维度拆解" in SYSTEM_ATTRIBUTION
+    # 五段一节不少
+    for section in ("一、数据概览", "二、趋势分析", "三、维度拆解", "四、洞察发现", "五、建议措施"):
+        assert section in SYSTEM_ATTRIBUTION, section
 
 
 def test_模型写的报告就是最终回答(kb, ds, out):
@@ -240,7 +282,7 @@ def test_归因轮里模型拆切片的那些问句也回数据(kb, ds, out):
     result = _ask("订单为什么跌", llm, kb, ds, out)
 
     assert result.raw is not None and result.raw.sql
-    assert "GROUP BY app_name" in result.raw.sql, "第二次调用要真的按维度拆"
+    assert "GROUP BY pt, app_name" in result.raw.sql, "第二次调用要真的按维度拆"
     assert result.raw.data_only is True, "轮次级的模式：拆切片也回数据，不是成品回答"
     assert "【本次数据】（按 app_name × 期）" in result.raw.message
 
@@ -254,6 +296,30 @@ def test_归因轮次的额度比普通取数宽():
         budget.count_tool_call("query_metric")
     assert budget.tool_exceeded("query_metric") != "", "普通额度照旧生效"
     assert budget.tool_exceeded("query_metric", limit=budget.attribution_tool_calls) == ""
+
+
+def test_归因轮的步数上限装得下工具额度(kb, ds, out):
+    """**步数才是真天花板**：每调一次工具占一步，而 `exceeded()` 在计数之后判。
+
+    默认 `max_steps=8` 只够查 7 片——额度写着 12 却永远用不到，模型会在
+    "还有维度没查"的地方被拉去收尾，报告于是少一节（实测过）。
+    归因轮要把步数抬到 `attribution_tool_calls + 1`（+1 留给写报告那一回合）；
+    普通取数那条路一点不用变。
+    """
+    # 剧本故意给足 14 次工具调用，看它到底能走到第几轮
+    script = [_call("2026-09-12到2026-09-25的支付金额")] * 14
+    intent = _intent("2026-09-12到2026-09-25")
+    tight = Budget(max_steps=8, attribution_tool_calls=12, max_seconds=300)
+
+    attr = AttrLLM(list(script), intent)
+    r = _ask("支付金额为什么跌", attr, kb, ds, out, budget=tight)
+    assert r.metrics["rounds"] > 8, f"归因轮不该卡在普通的 8 步上：{r.metrics}"
+
+    # 普通取数：同样的预算，仍然停在 8 步以内
+    plain_budget = Budget(max_steps=8, max_tool_calls_per_tool=99, max_seconds=300)
+    plain = AttrLLM(list(script), _intent("2026-09-12到2026-09-25", attribution=False))
+    r2 = _ask("2026-09-12到2026-09-25的支付金额", plain, kb, ds, out, budget=plain_budget)
+    assert r2.metrics["rounds"] <= 8, r2.metrics
 
 
 # ---------------------------------------------------------------------------
@@ -290,16 +356,25 @@ def test_期列标了天数且不会被加千分位(kb, ds, out):
     assert "20,260,912" not in message
 
 
-def test_模型偷加过滤时口径提示点名(kb, ds, out):
-    """SQL 多出卡片没声明的过滤时要点名——十二类护栏只核"声明的过滤有没有漏"、
-    不核"有没有多"，而用户以为在看全平台、实际看的是窄口径。
+def test_切片SQL由代码拼_模型没机会加过滤(kb, ds, out):
+    """切片的 SQL 由代码按卡片声明拼（`_build_slice_sql`），**模型一个字都插不进去**。
+
+    以前是让模型写：`WHERE` 里多一句 `AND app_name = 'sitin'`，护栏只核"声明的过滤
+    有没有漏"、不核"有没有多"，于是用户以为在看全平台、实际看的是窄口径——
+    而且那个"偷加的过滤"是模型自己写进 prompt 的，代码只能事后报警。
+
+    现在改由代码拼，这条通道整个关掉了：谓词只有三个来源（代码算的分区区间、
+    卡片声明的口径、用户指定的实体），模型加不进来。护栏照跑，是第二道。
     """
-    llm = _attr_llm(extra_where="app_name = 'sitin'")
+    llm = _attr_llm(extra_where="app_name = 'sitin'")  # 桩模型还想偷加，但没人用它写的 SQL
     result = _ask("订单为什么跌", llm, kb, ds, out)
 
-    assert "【口径提示】" in result.raw.message
-    assert "app_name = 'sitin'" in result.raw.message
-    assert "口径比卡片声明的窄" in result.raw.queries[0].impact
+    sql = result.raw.sql
+    assert "app_name = 'sitin'" not in sql, "模型偷加的过滤进不了切片 SQL"
+    assert sql.count("app_name") == 0 or "GROUP BY" in sql
+    assert "status = 'PAID'" in sql, "卡片声明的口径过滤要在"
+    assert "口径过滤完整" in result.raw.queries[0].impact
+    assert "【口径提示】" not in result.raw.message
 
 
 def test_口径没被改动时不给假警报(kb, ds, out):
@@ -313,6 +388,9 @@ def test_口径没被改动时不给假警报(kb, ds, out):
 def test_问句里说要拆哪个维度就按它拆(kb, ds, out):
     """模型决定"查哪个切片"——它问"各产品名称的订单数"就按 app_name 分组。
 
+    **分组键是「期 × 维度」，不是只有维度**：材料上写着「按 app_name × 期」，
+    只 `GROUP BY app_name` 的话整个窗口被压成一行，模型拿不到"每一期各产品多少"，
+    说好的对比就没了——而旧版模型自己写的 SQL 正是这么写的。
     维度仍受卡片声明的白名单约束（问一个没声明的维度会被拒，并告诉它能按什么拆）。
     """
     llm = AttrLLM(
@@ -322,8 +400,63 @@ def test_问句里说要拆哪个维度就按它拆(kb, ds, out):
     result = _ask("订单为什么跌", llm, kb, ds, out)
 
     assert result.ok, result.message
-    assert "GROUP BY app_name" in result.raw.sql, result.raw.sql
+    assert "GROUP BY pt, app_name" in result.raw.sql, result.raw.sql
     assert "【本次数据】（按 app_name × 期）" in result.raw.message
+
+
+def test_切片SQL的每个谓词都来自卡片或代码(kb, ds, out):
+    """拼出来的切片 SQL：口径来自卡片、区间来自代码、维度来自白名单——没有一处是模型写的。
+
+    这条钉的是**形状**：改了拼装方式（少一个谓词、把维度从 GROUP BY 里漏掉），
+    数字就会静默变样。
+    """
+    llm = AttrLLM(
+        [_call("2026-09-12到2026-09-25各产品名称的通话订单数"), LLMReply(text=REPORT)],
+        _intent("2026-09-12到2026-09-25", dimensions=["产品名称"]),
+    )
+    sql = _ask("订单为什么跌", llm, kb, ds, out).raw.sql
+
+    assert "sum(if(status = 'PAID', 1, 0)) AS call_orders" in sql, "用的是卡片声明的口径表达式"
+    assert "FROM sitindw.dwd_social_call_di" in sql
+    assert "pt >= '20260912' AND pt <= '20260925'" in sql, "区间是代码算的"
+    assert "status = 'PAID'" in sql, "卡片声明的口径过滤要拼进去"
+    assert "GROUP BY pt, app_name" in sql, sql
+    # 模型写 SQL 的那次 LLM 调用根本没发生
+    assert not any("必须带分区字面量过滤" in p for p in llm.prompts), "不该再让模型写 SQL"
+
+
+def test_卡片拼不出切片SQL时退回让模型写(kb, ds, out, monkeypatch):
+    """拼不出来（口径表达式缺失等）就退回让模型生成——**能力不降级**。
+
+    拼装器覆盖不到的卡片形状不能变成"答不了"。
+    """
+    from src.tools import query_metric as qm
+
+    monkeypatch.setattr(qm, "_build_slice_sql", lambda **kw: "")
+    llm = _attr_llm(extra_where="app_name = 'sitin'")
+    result = _ask("订单为什么跌", llm, kb, ds, out)
+
+    assert result.ok, result.message
+    assert "app_name = 'sitin'" in result.raw.sql, "这一条用的是模型写的那份"
+    # 模型写的 SQL 照样过护栏 → 偷加的过滤被点名（护栏仍然是第二道）
+    assert "口径比卡片声明的窄" in result.raw.queries[0].impact
+
+
+def test_拼出来的没过护栏时也退回让模型写(kb, ds, out, monkeypatch):
+    """拼装器在这张卡片上支持不全 → 第一次没成，第二次改由模型写。
+
+    宁可慢一个回合，也不能因为拼装器覆盖不到就把这一轮答废。
+    """
+    from src.tools import query_metric as qm
+
+    monkeypatch.setattr(qm, "_build_slice_sql", lambda **kw: "SELECT 1 FROM 不许查的表")
+    llm = _attr_llm()
+    result = _ask("订单为什么跌", llm, kb, ds, out)
+
+    assert result.ok, result.message
+    assert "FROM sitindw.dwd_social_call_di" in result.raw.sql
+    # 工具自己的步骤里要留下"退回"这一笔（不然卡片形状支持不全这件事查不出来）
+    assert any("改由模型生成" in s for s in result.raw.steps), result.raw.steps
 
 
 def test_没声明的维度会被拒并告诉它能按什么拆(kb, ds, out):
@@ -355,6 +488,270 @@ def test_没有可拆维度的卡片不做归因并说明(kb, ds, out):
 
     assert "没做归因" in result.message
     assert "entity_columns" in result.message
+
+
+# ---------------------------------------------------------------------------
+# 会话历史：存下去的必须是**模型写的报告**，不是工具给模型的材料
+# ---------------------------------------------------------------------------
+
+
+def test_归因轮次只往历史写一条_且写的是模型的报告(kb, ds, out):
+    """材料是**内部产物**：`## 📊 [根据用户问题填写标题]` 这类模板占位符、
+    维度菜单、内部 SQL——它只该进模型的上下文，不该进用户的历史。
+
+    以前工具执行完就无条件把 `result.message` 写进会话，于是：①模型每查一个切片
+    写一条；②`agent.ask` 的兜底是"工具没记过我才记"，那句真报告**永远进不了历史**。
+    用户重开会话时，前端把材料当 markdown 渲染，占位符原样铺满屏幕。
+    """
+    conversation = Conversation()
+    result = _ask("订单为什么跌", _attr_llm(), kb, ds, out, conversation=conversation)
+
+    assert result.ok, result.message
+    assert len(conversation.turns) == 1, "一轮问答应恰好记一次"
+    turn = conversation.turns[0]
+    assert turn.answer == REPORT, "存下去的应该是模型写的那份"
+    assert "【统计范围】" not in turn.answer, "别把给模型的材料当答案存下来"
+
+
+def test_归因轮次查了几个切片也只记一条(kb, ds, out):
+    """模型在归因轮里会连着调好几次工具（每次一个切片），
+    但**一轮问答只该在历史里占一行**——每调一次写一条的话，重开会话就是一串垃圾。
+    """
+    llm = AttrLLM(
+        [
+            _call("订单为什么跌"),
+            _call("2026-09-12到2026-09-25各产品名称的通话订单数"),
+            LLMReply(text=REPORT),
+        ],
+        [
+            _intent("2026-09-12到2026-09-25"),
+            _intent("2026-09-12到2026-09-25", dimensions=["产品名称"]),
+        ],
+    )
+    conversation = Conversation()
+    result = _ask("订单为什么跌", llm, kb, ds, out, conversation=conversation)
+
+    # 先确认这一轮**真的**查了两片（不然"查了几个切片也只记一条"就名不副实）
+    assert [q.kind for q in result.raw.queries] == ["按期序列", "维度拆解"]
+    assert len(conversation.turns) == 1
+    assert conversation.turns[0].answer == REPORT
+
+
+def test_归因轮里失败的切片也不写历史(kb, ds, out):
+    """**最容易漏的形状**：第一次切片被拒（问了卡片没声明的维度，工具回一句失败话术、
+    后面还跟着"这张卡片可以按这些维度拆…"），第二次成功，然后模型写报告。
+
+    失败那次不设 `data_only`——如果只按 `data_only` 跳过写轮次，它照样会往历史里
+    写一条把 `agent.ask` 的兜底顶掉，报告**又一次**进不了历史（同一个 bug 换个形状）。
+    """
+    conversation = Conversation()
+    llm = AttrLLM(
+        [
+            _call("按用户等级拆"),
+            _call("2026-09-12到2026-09-25各产品名称的通话订单数"),
+            LLMReply(text=REPORT),
+        ],
+        [
+            _intent("2026-09-12到2026-09-25", dimensions=["用户等级"]),
+            _intent("2026-09-12到2026-09-25", dimensions=["产品名称"]),
+        ],
+    )
+    result = _ask("订单为什么跌", llm, kb, ds, out, conversation=conversation)
+
+    # 先确认「第一次确实被拒了」——不然这条测试可能在"第一次其实成功了"的情况下
+    # 也全绿（那它就没在测它声称要测的东西）
+    assert [q.kind for q in result.raw.queries] == ["维度拆解", "维度拆解"]
+    assert result.raw.queries[0].ok is False, "第一次确实被拒"
+    assert len(conversation.turns) == 1, "被拒的那次也是一轮内部的尝试，不该单独占一行"
+    assert conversation.turns[0].answer == REPORT
+    assert "不支持按" not in conversation.turns[0].answer
+
+
+def test_卡片没维度改给趋势时_图要跟着进历史(kb, ds, out):
+    """归因轮次里「卡片没有可拆维度 → 改给趋势」那条回答也走 `agent.ask` 的兜底，
+    图必须一起带上——不带的话重开会话就只剩一段文字了。
+    """
+    conversation = Conversation()
+    llm = AttrLLM([_call("退款率为什么跌")], _intent("昨天", metric="refund_rate"))
+    _ask("退款率为什么跌", llm, kb, ds, out, conversation=conversation)
+
+    assert len(conversation.turns) == 1
+    turn = conversation.turns[0]
+    assert "没做归因" in turn.answer
+    assert turn.chart_json, "这条回答本来有图，历史里不能丢"
+
+
+def test_模型没写报告时不拿材料当回答(kb, ds, out):
+    """模型只调了工具、没写收尾文本（预算耗尽、provider 空回复）时，
+    **绝不能把材料兜底成答案**——用户会把它当成一份报告去读，
+    而这个"报告"里全是占位符和没查的维度清单。
+    """
+    llm = AttrLLM([_call("订单为什么跌"), LLMReply(text="")], _intent("2026-09-12到2026-09-25"))
+    result = _ask("订单为什么跌", llm, kb, ds, out)
+
+    assert "【统计范围】" not in result.message
+    assert not result.ok, "没拿到报告就是没拿到，别记成成功"
+    assert "没有写出结论" in result.message
+
+
+def test_工具失败时错误信息仍然给用户(kb, ds, out):
+    """兜底那条改动**只**挡住归因轮次的材料，不能顺手把失败原因也挡掉——
+    指标没录入、分区没产出、护栏拦下时，工具原话是用户唯一能看到的东西。
+    """
+    llm = AttrLLM([_call("订单为什么跌")], _intent("2026-09-12到2026-09-25", metric="not_a_metric"))
+    result = _ask("订单为什么跌", llm, kb, ds, out)
+
+    assert not result.ok
+    assert "not_a_metric" in result.message or "没有录入" in result.message
+
+
+def test_归因轮最后一次切片失败时_报告不能被失败话术顶掉(kb, ds, out):
+    """模型试探一个没声明的维度**发生在最后**、然后照常写报告——这是很自然的顺序。
+
+    这时那句"不支持按 X 拆"只是**轮次内部**的一次尝试，前面几条已经真金白银扫过、
+    有数据有结论，报告里也把"有一片没查成"交代过了。拿那句失败话术把整份报告盖掉，
+    用户既看不到报告、也看不到前面查出来的东西。
+    """
+    conversation = Conversation()
+    llm = AttrLLM(
+        [
+            _call("订单为什么跌"),
+            _call("2026-09-12到2026-09-25各产品名称的通话订单数"),
+            _call("再按用户等级拆一下"),
+            LLMReply(text=REPORT),
+        ],
+        [
+            _intent("2026-09-12到2026-09-25"),
+            _intent("2026-09-12到2026-09-25", dimensions=["产品名称"]),
+            _intent("2026-09-12到2026-09-25", dimensions=["用户等级"]),
+        ],
+    )
+    result = _ask("订单为什么跌", llm, kb, ds, out, conversation=conversation)
+
+    assert result.message == REPORT, "有数据时的报告不该被最后一次失败顶掉"
+    assert result.ok, result.message
+
+    # 前面两条的凭据不能跟着消失——「有一条没成」也要看得见
+    kinds = [q.kind for q in result.raw.queries]
+    assert kinds.count("维度拆解") >= 1, kinds
+    assert result.raw.queries[-1].ok is False, "失败的那条要在对账区里标出来"
+    assert "用户等级" in result.raw.queries[-1].error
+
+    # 落库那一轮也要带着整轮的凭据
+    assert len(conversation.turns) == 1
+    assert conversation.turns[0].answer == REPORT
+    assert len(conversation.turns[0].queries) == len(result.raw.queries)
+
+
+def test_一次都没取到数时_失败原因仍然是答案(kb, ds, out):
+    """第一次切片就被拒 → 报告是从零写出来的、没有依据。
+
+    这时那句"不支持按 X 拆，可拆维度是…"才是用户唯一有用的东西（它指明了该怎么问）。
+    """
+    llm = AttrLLM(
+        [_call("按用户等级拆"), LLMReply(text="（没有数据，但我还是写了点什么）")],
+        _intent("2026-09-12到2026-09-25", dimensions=["用户等级"]),
+    )
+    result = _ask("订单为什么跌", llm, kb, ds, out)
+
+    assert not result.ok
+    assert "用户等级" in result.message and "app_name" in result.message, result.message
+    assert "但我还是写了点什么" not in result.message
+
+
+def test_追问里没有归因词也不会被打回普通取数(kb, ds, out):
+    """「那9月12到9月20呢」这种追问一个归因词都没有，但 `parse_followup` 会让它
+    继承上一轮的归因意图（`intent.attribution=True`）。
+
+    **循环和工具的判据必须对齐**：循环看问句里有没有归因词，工具有意图（含继承）。
+    两边不一致的后果很重——工具按归因回**数据**，循环却在等成品回答，`is_final`
+    全为假，最后那份给模型的材料就被当答案交出去了（和截图里同一个病，换条路）。
+    """
+    # 问句本身**不含**任何归因词——`_looks_like_attribution` 对它为假
+    question = "那2026-09-12到2026-09-20呢"
+    llm = AttrLLM(
+        [_call(question), LLMReply(text=REPORT)],
+        # 继承来的归因意图：解析层会这么给（`parse_followup` 的传播规则）
+        [_intent("2026-09-12到2026-09-20")],
+    )
+    result = _ask(question, llm, kb, ds, out)
+
+    assert result.raw is not None and result.raw.data_only, "工具仍走归因那条路"
+    assert result.message == REPORT, "模型写的报告要当答案，不能把材料交出去"
+    assert "【统计范围】" not in result.message
+    assert "这一环" not in result.message, "别在网页上说这条通道做不了归因"
+    # 这一轮确实被识别成归因轮了（下一轮起系统提示词也会跟着换）
+    assert any("工具回的是数据" in s for s in result.steps), result.steps
+
+
+# ---------------------------------------------------------------------------
+# 材料里的「已查 / 还没查」：把事实摆出来，别指望模型自己记得
+# ---------------------------------------------------------------------------
+
+
+def test_材料里列出还没查的维度(kb, ds, out):
+    llm = AttrLLM([_call("订单为什么跌"), LLMReply(text=REPORT)], _intent("2026-09-12到2026-09-25"))
+    result = _ask("订单为什么跌", llm, kb, ds, out)
+
+    material = result.raw.message
+    # 这一次查的是总计序列，卡片声明的两个维度一个都还没查
+    assert "【本轮已查】总计序列" in material
+    todo = material.split("【还没查】")[1].split("\n")[0]
+    assert "app_name" in todo and "order_type" in todo
+
+
+def test_查过的维度会从还没查里划掉(kb, ds, out):
+    """实测模型会一条维度都不查就写「当前数据无法完成维度拆解」，还在报告里
+    列出"卡片支持、但本轮尚未查询"的维度——它知道该查，就是没查。
+    所以每一轮的材料都要把账本摆出来：查过哪些、还剩哪些。
+
+    **只查一个维度**（call_orders 一共两个）：两个都查完的话「还没查」恒等于
+    「（都查过了）」，那条断言就只能在一个方向上失败——查了个寂寞。
+    """
+    llm = AttrLLM(
+        [
+            _call("订单为什么跌"),
+            _call("2026-09-12到2026-09-25各产品名称的通话订单数"),
+            LLMReply(text=REPORT),
+        ],
+        [
+            _intent("2026-09-12到2026-09-25"),
+            _intent("2026-09-12到2026-09-25", dimensions=["产品名称"]),
+        ],
+    )
+    result = _ask("订单为什么跌", llm, kb, ds, out)
+
+    material = result.raw.message  # 最后一次（按 app_name 拆）的材料
+    assert "【本轮已查】总计序列、app_name" in material
+    todo = material.split("【还没查】")[1].split("\n")[0]
+    assert "app_name" not in todo, "查过的就该划掉"
+    assert "order_type" in todo, "没查的必须还在"
+    # 提示词里那条硬要求也得在
+    assert "那是没查，不是查不到" in material
+
+
+def test_本轮已查算上这一次的切片(kb, ds, out):
+    """材料是**本次成功之后**才拼的，本次这一片必须算进「已查」。
+
+    少算这一次的话，材料会一边显示 app_name × 期的表、一边把 app_name 列进
+    「还没查」——模型据此再查一遍，真扫一次分区（白花钱），而且材料自相矛盾。
+    """
+    llm = AttrLLM(
+        [
+            _call("订单为什么跌"),
+            _call("2026-09-12到2026-09-25各产品名称的通话订单数"),
+            LLMReply(text=REPORT),
+        ],
+        [
+            _intent("2026-09-12到2026-09-25"),
+            _intent("2026-09-12到2026-09-25", dimensions=["产品名称"]),
+        ],
+    )
+    result = _ask("订单为什么跌", llm, kb, ds, out)
+
+    material = result.raw.message
+    assert "app_name" in material.split("【本轮已查】")[1].split("\n")[0], "这一次的切片要算已查"
+    assert "【本次数据】（按 app_name × 期）" in material
 
 
 # ---------------------------------------------------------------------------

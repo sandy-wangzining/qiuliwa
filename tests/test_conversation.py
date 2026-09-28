@@ -220,6 +220,47 @@ def test_failed_turn_is_not_inherited(kb, ds, tmp_path):
     assert not second.is_followup
 
 
+@pytest.mark.parametrize(
+    "spoken,expected",
+    [
+        # 字段名、描述原文
+        ("app_name", ["app_name"]),
+        ("产品名称（由 dim_pub_app_df 按 userinfo.app_name 映射，无匹配为 unknown）", ["app_name"]),
+        # **模型是个会说话的 LLM**：它把维度抄成人话壳子，实测见过这几种。
+        # 思语那边专门写了一张「"按平台" → ["os"]」的识别表来对付同一件事。
+        ("各平台", ["platform"]),
+        ("按平台拆分", ["platform"]),
+        ("按支付来源拆", ["pay_source"]),
+        ("新老用户（is_new_user）", ["is_new_user"]),
+        ("平台", ["platform"]),
+        ("支付渠道", ["channel"]),
+    ],
+)
+def test_维度名的人话壳子要能对上字段(kb, spoken, expected):
+    """「各平台」这种说法必须落到 `platform` 上。
+
+    对不上的后果实测过：归因轮里模型问「各平台的支付金额」，被白名单拒掉——
+    白花一轮调用、报告少一节，而且页面上弹一条 ⚠「不支持按 各平台 拆分」的告警，
+    看着像系统坏了。剥掉前缀（各/按/分/依/每）后缀（拆/拆分）与括号里的字段名
+    再匹配一轮就够了。
+    """
+    from src import retrieve
+
+    card = kb.match_metric("payment_amount")
+    assert retrieve.resolve_dimensions(card, [spoken], kb).columns == expected
+
+
+@pytest.mark.parametrize("spoken", ["用户等级", "不存在的维度", "各用户等级"])
+def test_真的没声明的维度仍然被拒(kb, spoken):
+    """放宽的只是"说得不一样"，不是"可以瞎编"——白名单那条必须还守得住。"""
+    from src import retrieve
+    from src.kb import KnowledgeBaseError
+
+    card = kb.match_metric("payment_amount")
+    with pytest.raises(KnowledgeBaseError):
+        retrieve.resolve_dimensions(card, [spoken], kb)
+
+
 def test_inherited_dimension_dropped_when_metric_changes(kb, ds, tmp_path):
     """换成投放表后，通话表才有的「产品」维度必须被丢掉，而不是报错挡住用户。"""
     llm = FollowupStubLLM(
