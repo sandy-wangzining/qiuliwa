@@ -341,6 +341,69 @@ def test_对照期比当期短时如实短着_不假装等长():
     assert prev.range_start == "2026-02-01" and prev.range_end == "2026-02-28"
 
 
+@pytest.mark.parametrize(
+    "expr,grain,today,expected",
+    [
+        # 区间是"周期的容器"、粒度比它更细 → 拆出最后一期
+        ("2026年", "month", date(2026, 9, 28), ("2026-09-01", "2026-09-27")),
+        ("今年", "month", date(2026, 9, 28), ("2026-09-01", "2026-09-27")),
+        ("本季度", "month", date(2026, 9, 28), ("2026-09-01", "2026-09-27")),
+        # 粒度不比区间细 → 不拆
+        ("9月", "month", date(2026, 9, 28), None),
+        ("上月", "month", date(2026, 9, 28), None),
+        ("昨天", "day", date(2026, 9, 28), None),
+        # 没给粒度 → 不拆
+        ("2026年", "", date(2026, 9, 28), None),
+        # **滚动窗口不拆**：用户问的就是那 7 天，拆成"最后一天 vs 前一天"是换了问题。
+        # 注意这里 today 是周四 → 起点 9/17 也是周四，形状判据不会误判成"本周"；
+        # 下面那条专门测"起点恰好是周一"的情况。
+        ("近7天", "day", date(2026, 9, 24), None),
+        ("近7天", "day", date(2026, 9, 28), None),
+    ],
+)
+def test_last_sub_period(expr, grain, today, expected):
+    """「2026年为什么跌」要比的是**这一年里的 9月比8月**，不是 2026 比 2025（同比）。"""
+    from src.partition import last_sub_period
+
+    slot = resolve_time(expr, today=today, tz="UTC")
+    sub = last_sub_period(slot, grain)
+    assert (_bounds(sub) if sub is not None else None) == expected
+
+
+def test_last_sub_period_只看原话不认日期形状():
+    """「近7天」在"今天恰好是周一"那天，起点也是周一——形状判据会把它认成"本周"，
+    于是拆成"最后一天 vs 前一天"。只认原话里的周期词才躲得过这一条。
+    """
+    from src.partition import last_sub_period
+
+    slot = resolve_time("近7天", today=date(2026, 9, 28), tz="UTC")  # 9/28 是周一
+    assert _bounds(slot) == ("2026-09-21", "2026-09-27")
+    assert last_sub_period(slot, "day") is None
+
+
+def test_拆出来的最后一期能和前一期配上对照():
+    from src.partition import last_sub_period, previous_period
+
+    slot = resolve_time("2026年", today=date(2026, 9, 28), tz="UTC")
+    sub = last_sub_period(slot, "month")
+    assert sub is not None
+    assert _bounds(sub) == ("2026-09-01", "2026-09-27")
+    baseline = previous_period(sub)
+    assert baseline is not None
+    # 9 月只过了 27 天 → 对照是**上月同期** 8/1~8/27（27 天对 27 天）。
+    # 注意不能是 8/5~8/31：那是"按长度往前位移"的结果，跟 9 月的日序对不上，
+    # 而且会漏掉月初那几天——这一条正是靠"合成槽位的 expr 只描述自己的粒度"
+    # 才成立的（写成「（2026年 内最后一期）」会让它又被当成一年）。
+    assert _bounds(baseline) == ("2026-08-01", "2026-08-27")
+    current_days = (
+        date.fromisoformat("2026-09-27") - date.fromisoformat("2026-09-01")
+    ).days + 1
+    prev_days = (
+        date.fromisoformat("2026-08-27") - date.fromisoformat("2026-08-01")
+    ).days + 1
+    assert current_days == prev_days == 27
+
+
 def test_previous_period_handles_single_day():
     from src.partition import previous_period
 

@@ -52,6 +52,7 @@ from src.partition import (
     GRAIN_LABELS,
     PartitionCheckUnavailable,
     PartitionNotReady,
+    last_sub_period,
     previous_period,
     resolve_partition_multi,
     resolve_partition_or_raise,
@@ -487,6 +488,22 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         return _Outcome(sql=sql, error_feedback=feedback)
 
 
+def _grain_hint(previous: Intent | None, current: Intent) -> str:
+    """上一轮（没有就看这一轮）看数据用的时间粒度，如 "month"。
+
+    只在追问里继承：用户上一轮说「按月汇总」，这一轮问「分析下什么原因」时
+    粒度就是月——归因据此把区间切成"最后一期 vs 前一期"。
+    """
+    for source in (previous, current):
+        if source is None:
+            continue
+        for dimension in source.dimensions:
+            grain = retrieve.normalize_time_grain(dimension)
+            if grain:
+                return grain
+    return ""
+
+
 def _slot_label(slot) -> str:
     """给人看的期间标签（意图解析出来的那一段）。"""
     if slot.is_range and slot.range_start and slot.range_end:
@@ -523,6 +540,7 @@ def _run_attribution(
     datasource: DataSource,
     entity_filters: dict[str, str],
     time_slot,
+    grain_hint: str,
     settings,
     steps: list[str],
     note: Callable[[str, str], None],
@@ -539,12 +557,24 @@ def _run_attribution(
     免得留一段永远走不到、也永远测不到的分支。
     """
     partition_key = card.partition.key
+    # 对照期怎么定：区间本身跨多个子期（「2026年」+ 按月）时，比的是**区间内最后两期**
+    # （9月比8月）——那才是"就分析今年这几个月"；否则才拿整段比前一段。
+    sub = last_sub_period(time_slot, grain_hint)
+    current_slot = sub if sub is not None else time_slot
+    if sub is not None:
+        note(
+            "attribution",
+            f"按上一轮看的粒度（{GRAIN_LABELS.get(grain_hint, grain_hint)}）对比区间内最后两期",
+        )
 
     # ---- 两期的分区：各解一次（每次分区检查都是一次真查询，不能放在循环里）----
     periods: dict[str, tuple[str, str, str]] = {}
     errors: dict[str, str] = {}
     labels = {"current": "本期", "baseline": "对照期"}
-    for name, slot in (("current", time_slot), ("baseline", previous_period(time_slot))):
+    for name, slot in (
+        ("current", current_slot),
+        ("baseline", previous_period(current_slot)),
+    ):
         if slot is None:
             errors[name] = "算不出等长的对照区间"
             continue
@@ -724,7 +754,7 @@ def _run_attribution(
     # 标签一律从**实际解析出来的分区**生成（回退之后的值），不从意图生成——
     # 否则报告自述的区间和真正查的区间会对不上，而正文里看不出任何痕迹。
     spans = {name: _partition_label(p_start, p_end) for name, (p_start, p_end, _c) in periods.items()}
-    baseline_slot = previous_period(time_slot)
+    baseline_slot = previous_period(current_slot)
     current_label = spans["current"][0]
     baseline_label = (
         spans["baseline"][0]
@@ -956,6 +986,10 @@ def _run_impl(
                     datasource=datasource,
                     entity_filters=entity_filters,
                     time_slot=time_slot,
+                    # 上一轮是**按什么粒度看的**（「按月汇总」→ month）。
+                    # 归因的对照期跟着它走：用户看了「2026年每个月」再问"为什么"，
+                    # 要比的是 9月比8月，不是 2026 年比 2025 年（那是同比，另一件事）。
+                    grain_hint=_grain_hint(previous, intent),
                     settings=settings,
                     steps=steps,
                     note=note,

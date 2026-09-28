@@ -526,6 +526,64 @@ def _period_bounds(day: date, kind: str) -> tuple[date, date]:
     return day - timedelta(days=day.weekday()), day + timedelta(days=6 - day.weekday())
 
 
+#: 粒度的粗细排序，用来判"粒度是不是比区间本身更细"
+_GRAIN_RANK = {"day": 0, "week": 1, "month": 2, "quarter": 3, "year": 4}
+
+
+def last_sub_period(slot: TimeSlot, grain: str) -> TimeSlot | None:
+    """区间里的**最后一个子期**（末端就取区间的末端，所以可能是截断的）。
+
+    问「2026年为什么跌」时，用户要的是**这一年里的走势**（9月比8月怎么样），
+    不是「2026 年前三季度 vs 2025 年前三季度」——后者是同比，另一件事。
+    思语也是这么做的：它把整段数据交给模型，模型在**这一串里**找拐点、拿相邻期对比
+    （看板那个例子里是 09-12 / 09-13 / 09-14 相邻三天）。
+
+    `grain` 是上一轮看数据的粒度（「按月汇总」→ "month"）。
+
+    **只在粒度比区间本身更细时才拆**：
+    - 「2026年」+ 按月 → 拆（年里面按月看）✓
+    - 「9月」+ 按月   → 不拆（它本身就是一期，对照就是上月）
+    - 「近7天」      → 不拆（这是滚动窗口，窗口本身就是用户要的那一期；
+                        拆成"最后一天 vs 前一天"会把用户问的 7 天丢掉）
+
+    给不出粒度、或区间不是日历周期 → 返回 None，由调用方退回"整段 vs 前一段"。
+    """
+    if not grain or not (slot.is_range and slot.range_start and slot.range_end):
+        return None
+    try:
+        start = date.fromisoformat(slot.range_start)
+        end = date.fromisoformat(slot.range_end)
+    except ValueError:
+        return None
+    # **只认原话里的周期词，不认日期形状**：「近7天」在"今天是周一"那天的起点
+    # 恰好也是周一，形状判据会把它认成"本周"，于是把它拆成"最后一天 vs 前一天"——
+    # 而用户问的是那 7 天。
+    own = ""
+    for words, kind in _PERIOD_WORDS:
+        if any(word in (slot.expr or "") for word in words):
+            own = kind
+            break
+    if not own or _GRAIN_RANK.get(grain, -1) >= _GRAIN_RANK.get(own, 99):
+        return None
+    # **expr 要描述它自己的粒度**，不能把外层的周期词带下来：
+    # `previous_period` 是按原话认周期的，写成「（2026年 内最后一期）」的话
+    # 它含「年」字，于是这一期又被当成"一年"，对照算成 8/7~8/31 而不是 8/1~8/25。
+    label = GRAIN_LABELS.get(grain, grain)
+    if grain == "day":
+        return TimeSlot(expr=label, resolved=_iso(end))
+    sub_start, _sub_end = _period_bounds(end, grain)
+    sub_start = max(sub_start, start)
+    if sub_start > end:
+        return None
+    return TimeSlot(
+        expr=label,
+        resolved=_iso(end),
+        is_range=True,
+        range_start=_iso(sub_start),
+        range_end=_iso(end),
+    )
+
+
 def previous_period(slot: TimeSlot) -> TimeSlot | None:
     """紧邻的前一期——归因的对照组。认不出来（日期残缺）返回 None。
 

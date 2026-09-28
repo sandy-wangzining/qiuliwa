@@ -333,6 +333,61 @@ def test_某个维度的对照期失败时那节只给本期(kb, ds, out):
     assert "对照期" in other
 
 
+def test_区间跨多期时对比区间内最后两期(kb, ds, out, monkeypatch):
+    """「2026年」+「按月汇总」→ 比的是**区间里的 9月 vs 8月**，不是 2026 vs 2025。
+
+    后者是同比，是另一件事。用户看完「2026年每个月」接着问「分析下什么原因」，
+    要的是这一年里的走势，不是跟去年比。
+
+    这条是端到端的接线测试：fixture 只有 9 月中下旬的数据、跨不了月，
+    所以把分区解析打桩——验的是**"选哪两期"这个决定**，不是分区本身。
+    """
+    from src.tools import query_metric as qm
+
+    def fake_partition(slot, table, checker, partition_key="pt", fallback_days=1):
+        start = slot.range_start if slot.is_range else slot.resolved
+        end = slot.range_end if slot.is_range else slot.resolved
+        return start.replace("-", ""), end.replace("-", ""), ""
+
+    monkeypatch.setattr(qm, "resolve_partition_or_raise", fake_partition)
+
+    intent = _intent("2026年")
+    intent["dimensions"] = ["月"]  # 上一轮是「按月汇总」看的
+    llm = AttrStubLLM(intent=intent)
+    result = _run("分析下什么原因", llm, kb, ds, out)
+
+    assert result.ok, result.message
+    totals = [q for q in result.queries if q.kind in ("本期总计", "对照总计")]
+    assert len(totals) == 2, [q.kind for q in result.queries]
+    assert "2026-09-01 ~ 2026-09-25" in totals[0].content, totals[0].content
+    # 8 月 31 天、9 月只过了 25 天 → 对照裁到 8/25（等长）
+    assert "2026-08-01 ~ 2026-08-25" in totals[1].content, totals[1].content
+    assert "2025" not in result.message, "不该拿去年同期当对照"
+    assert "最后两期" in " ".join(result.steps)
+
+
+def test_单期问句不拆(kb, ds, out, monkeypatch):
+    """「9月为什么跌」本身就是要比的那一期——对照就是上月，别拆成"9月下旬 vs 9月中旬"。"""
+    from src.tools import query_metric as qm
+
+    def fake_partition(slot, table, checker, partition_key="pt", fallback_days=1):
+        start = slot.range_start if slot.is_range else slot.resolved
+        end = slot.range_end if slot.is_range else slot.resolved
+        return start.replace("-", ""), end.replace("-", ""), ""
+
+    monkeypatch.setattr(qm, "resolve_partition_or_raise", fake_partition)
+
+    intent = _intent("9月")
+    intent["dimensions"] = ["月"]
+    llm = AttrStubLLM(intent=intent)
+    result = _run("9月为什么跌", llm, kb, ds, out)
+
+    assert result.ok, result.message
+    totals = [q for q in result.queries if q.kind in ("本期总计", "对照总计")]
+    assert "2026-09-01 ~ 2026-09-25" in totals[0].content
+    assert "2026-08-01 ~ 2026-08-25" in totals[1].content
+
+
 def test_没有对照期时用另一套报告格式(kb, ds, out):
     """没有对照期时不能套"本期/对照期/变化/贡献度"那套模板。
 
