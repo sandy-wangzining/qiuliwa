@@ -53,6 +53,12 @@ class Turn:
     sql: str = ""
     # 图表配置（ECharts option 的 JSON）。存下来，重开历史对话时图还在
     chart_json: str = ""
+    # 归因那一轮的查询记录（`QueryRecord.model_dump()` 出来的 dict 列表）。
+    # 存下来是因为「每次查了什么、口径有没有被悄悄改窄」是用户**唯一的对账凭据**：
+    # 只留在当场那一屏、重开会话就没了，等于没有。
+    # 保持 dict（和 `chart_json` 一样是这个类型的"线上形状"），不在这一层引入
+    # pydantic 校验——历史里读到坏数据时按空列表处理就够了。
+    queries: list[dict] = field(default_factory=list)
     answer: str = ""
     ok: bool = False
     is_followup: bool = False

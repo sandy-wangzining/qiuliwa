@@ -43,11 +43,12 @@ from src.datasource import DataSource, build_datasource, to_query_result
 from src.entity import filter_fragments as entity_filter_fragments
 from src.entity import resolve_entity
 from src.guard import check_sql, ensure_limit, extra_filters, qualify_tables
+from src.guard import required_filter_fragments as card_filter_fragments
 from src.harness.base import ToolContext, ToolResult
 from src.harness.metrics import ERR_INVALID_CALL, ERR_TOOL_FAILED
 from src.kb import KnowledgeBase, KnowledgeBaseError, MetricNotRecorded
 from src.llm import LLMClient, build_llm, public_error_text
-from src.models import Intent, MetricCard, QueryRecord, QueryResult, TimeSlot
+from src.models import EntityColumn, Intent, MetricCard, QueryRecord, QueryResult, TimeSlot
 from src.partition import (
     GRAIN_LABELS,
     PartitionCheckUnavailable,
@@ -195,6 +196,15 @@ class PipelineResult:
     # 这一次查询的口径影响（"口径过滤完整" / "SQL 多加了 X，口径比卡片声明的窄"）。
     # 归因轮次会把它累积成「归因查询的 SQL」那块对账区。
     impact: str = ""
+    # 这一次切片按哪些**列名**（`app_name` 这种，不是「产品名称」那种用户词）
+    # 拆的，空列表表示这是一条总计序列。归因轮次靠它算出"卡片声明的维度里
+    # 还有哪几个没查过"——那个事实要摆给模型看（见 `attribution.build_material`）。
+    dimensions: list[str] = field(default_factory=list)
+    # **这一条产物出自归因分支**（不管成没成）。`_run_impl` 在调用点统一置位。
+    # 和 `data_only` 的分工：那个说的是"成功、且 message 是给模型的数据"，
+    # 这个说的是"走了归因那条路"——失败时 `data_only` 是 False，但这一轮的
+    # 查询记录照样要进对账区。
+    attribution: bool = False
 
 
 def _noop(step: str, message: str) -> None:
@@ -245,15 +255,14 @@ class QueryMetricTool:
         # 走 pipeline / 飞书时绕过了 agent 那层，这里自己对齐一次磁盘上的知识库
         if ctx.kb is not None:
             ctx.kb.refresh_if_changed()
-        # 归因轮次里模型会调好几次这个工具（每次问一个切片）。
-        # "报告怎么写"只在第一次附——那几百字每轮都附一遍纯属浪费上下文。
-        attribution_calls = int(ctx.metrics.get("attribution_queries", 0))
-        ctx.metrics["attribution_queries"] = attribution_calls + 1
         try:
             result = self._run(
                 question,
-                include_instructions=attribution_calls == 0,
                 attribution_mode=bool(ctx.attribution_mode),
+                loop_driven=bool(ctx.loop_driven),
+                # 本轮已经查过哪些切片。跟 `attribution_mode` 一样从 `ctx` 里取出来
+                # 往下传——材料要据此算出"卡片声明的维度里还有哪几个没查过"。
+                attribution_slices=[list(s) for s in ctx.metrics.get("attribution_slices", [])],
                 llm=ctx.llm,
                 kb=ctx.kb,
                 datasource=ctx.datasource,
@@ -282,18 +291,30 @@ class QueryMetricTool:
         # 归因轮次会调好几次（每次一个切片），而循环只把**最后一次**的产物留在 payload 里。
         # 所以把每次的查询记录**累积**在这个轮次级的桶里——「归因查询的 SQL」那块
         # 对账区要看到整轮的每一条，只看到最后一条等于没有。
-        if result.data_only and result.sql:
+        #
+        # **失败的切片也要记**：前面两条真金白银扫过、最后一条被拒时，如果只把桶挂在
+        # 成功的结果上，`raw` 会落到那条失败产物上、桶是空的——用户重开会话会发现
+        # 整轮的凭据全没了。而"有一条没成"恰恰是最该被看见的那半。
+        if result.attribution and (result.sql or not result.ok):
             bucket = ctx.metrics.setdefault("attribution_records", [])
             bucket.append(
                 QueryRecord(
-                    kind="维度拆解" if result.result and len(result.result.columns) > 2 else "按期序列",
+                    kind=_slice_kind(result),
                     content=question,
                     impact=result.impact,
                     sql=result.sql,
                     ok=result.ok,
+                    error="" if result.ok else result.message[:300],
                 )
             )
-            result.queries = list(bucket)
+            # 桶是**轮次级**的，谁最后收尾谁把它挂上去（见 `agent.ask`）：
+            # 挂在这里的话，`raw` 落到某条更早的产物上就会漏掉后面那条失败记录。
+        # 归因轮次的切片账本：**成功**的那几次按什么拆了。
+        # 材料里要摆出"卡片声明的维度里还有哪几个没查过"这个事实——模型实测会
+        # 一个维度都不查就写「当前数据无法完成维度拆解」，光靠提示词叮嘱拦不住。
+        # 只记成功的：失败那次没拿到数，它必须继续留在"还没查"里。
+        if result.data_only and result.ok:
+            ctx.metrics.setdefault("attribution_slices", []).append(list(result.dimensions))
         return ToolResult(
             ok=result.ok,
             message=result.message,
@@ -319,8 +340,9 @@ class QueryMetricTool:
         output_dir: Path | None = None,
         conversation: Conversation | None = None,
         is_cancelled: Callable[[], bool] | None = None,
-        include_instructions: bool = True,
         attribution_mode: bool = False,
+        attribution_slices: list[list[str]] | None = None,
+        loop_driven: bool = False,
     ) -> PipelineResult:
         """跑一轮取数，并把这一轮记进会话。
 
@@ -338,28 +360,48 @@ class QueryMetricTool:
             output_dir=output_dir,
             conversation=conversation,
             is_cancelled=is_cancelled,
-            include_instructions=include_instructions,
             attribution_mode=attribution_mode,
+            attribution_slices=attribution_slices,
+            loop_driven=loop_driven,
         )
+        # **这一条产物是不是"归因轮里的查询"，由轮次定，在这里一处标完。**
+        # 标在 `_run_attribution` 的调用点上会漏：维度白名单那道校验在 [2] 指标定位
+        # 就跑了，比归因分支还早（实测漏过，那条"不支持按用户等级拆"的记录进不了
+        # 对账区）。`_run` 靠它决定"这条产物要不要进这一轮的对账区"——被拒的试探
+        # 也要进，"有一条没成"正是用户最该看见的。
+        result.attribution = attribution_mode
         if conversation is not None:
             result.conversation_id = conversation.id
-            conversation.add(
-                Turn(
-                    question=question,
-                    intent=result.intent or Intent(),
-                    metric=result.card.metric if result.card else "",
-                    metric_name=result.card.qualified if result.card else "",
-                    partition_clause=result.result.partition if result.result else "",
-                    resolved_time=result.resolved_time,
-                    sql=result.sql,
-                    chart_json=(
-                        json.dumps(result.option, ensure_ascii=False) if result.option else ""
-                    ),
-                    answer=result.message,
-                    ok=result.ok,
-                    is_followup=result.is_followup,
+            # **归因轮一次都不在这里记轮次**：这条路上 `result.message` 要么是给模型看的
+            # 材料（模板占位符、维度菜单、内部 SQL），要么是某一次切片的失败话术——
+            # 都不是这一轮的最终回答（报告由模型在循环末尾写）。在这里记的话：
+            # ①模型每查一个切片就记一条，查 N 次写 N 条；②`agent.ask` 的兜底是
+            # "工具没记过我才记"，于是那句真报告**永远进不了历史**，用户重开会话
+            # 看到的是材料被当报告渲染（截图里那一坨）。
+            #
+            # 判据用 `attribution_mode`（轮次级）而**不是 `data_only`**：失败的切片
+            # 不设 `data_only`（date 锚定、分区没产出、维度没声明被拒、护栏拦下、
+            # 重试耗尽…），只跳 `data_only` 的话，一次"问了没声明的维度被拒"照样写一条
+            # 把兜底顶掉——同一个 bug 换个形状再来一次。
+            if not attribution_mode:
+                conversation.add(
+                    Turn(
+                        question=question,
+                        intent=result.intent or Intent(),
+                        metric=result.card.metric if result.card else "",
+                        metric_name=result.card.qualified if result.card else "",
+                        partition_clause=result.result.partition if result.result else "",
+                        resolved_time=result.resolved_time,
+                        sql=result.sql,
+                        chart_json=(
+                            json.dumps(result.option, ensure_ascii=False) if result.option else ""
+                        ),
+                        queries=[q.model_dump() for q in result.queries],
+                        answer=result.message,
+                        ok=result.ok,
+                        is_followup=result.is_followup,
+                    )
                 )
-            )
         return result
 
 
@@ -389,6 +431,9 @@ class _QuerySpec:
     grain_aliases: list[str]
     allowed: list[str]
     row_limit: int
+    # 归因的切片：SQL 由代码按卡片声明拼好（见 `_build_slice_sql`），**不给模型写**。
+    # 空串表示"没拼出来"，退回让模型生成——能力不降级，只是多花一次 LLM 调用。
+    slice_sql: str = ""
     attempt: int = 1
     error_feedback: str = ""
     approve: Approver | None = None
@@ -426,6 +471,12 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         else:
             note("generate", "按指标卡片的关联规则拼装 SQL…")
         sql = multitable.build_sql(card, spec.partition_clause, spec.kb, time_grain=grain)
+    elif spec.slice_sql:
+        # 归因切片的形状是完全确定的（卡片声明的口径 × 时间粒度 × 维度），
+        # 由代码拼：模型少一次写 SQL 的机会，就少一处"WHERE 多一句、聚合换个写法"
+        # 的静默改口径；顺带省掉每个切片约一次 LLM 调用。
+        note("generate", "按卡片声明的口径拼装切片 SQL…")
+        sql = spec.slice_sql
     else:
         note("generate", f"生成 SQL（第 {spec.attempt} 次）…")
         sql = generate.generate_sql(
@@ -624,12 +675,80 @@ def _widen_for_series(slot, grain: str):
     )
 
 
-def _dimension_menu(card: MetricCard, entity_filters: dict[str, str]) -> str:
-    """这张卡片还能按什么拆（照思语先给看板列表、再让模型挑着取数）。
+def _build_slice_sql(
+    *,
+    card: MetricCard,
+    dimensions: list[str],
+    time_expr: str,
+    time_alias: str,
+    clause: str,
+    entity_filters: dict[str, str],
+) -> str:
+    """按卡片声明拼一条归因切片 SQL；拼不出来返回空串（调用方退回让模型生成）。
+
+    切片的形状是**完全确定**的：卡片写好的口径表达式，按「时间粒度 × 维度」分组。
+    让模型写这一段是白担一份风险——`WHERE` 里多一句、聚合换个写法，口径就悄悄变了
+    而界面上完全看不出来——顺带白花一次 LLM 调用（实测每个切片约 1 秒）。
+    这和多表卡片那条路（`multitable.build_sql`）是同一个理由：**能由代码确定的，
+    不交给模型**。
+
+    三个谓词全部来自卡片或代码，没有一个字是模型写的：
+      分区区间（代码算的）+ 卡片声明的口径过滤 + 用户指定的实体过滤
+    所以它比模型写的更容易过护栏，也更容易被核对。
+
+    拼不出来（多表卡片、口径表达式缺失、没有源表）就返回空串——**退回让模型生成，
+    能力不降级**。护栏仍然照跑：这条 SQL 和模型写的走同一段校验。
+    """
+    if card.is_multi_table or not card.source_table:
+        return ""
+    measure = (card.compute.expression or "").strip()
+    if not measure:
+        return ""
+    wheres = [clause]
+    # 卡片里写的是「SQL 片段（一句人话说明）」，剥掉说明才是能进 WHERE 的表达式
+    wheres.extend(card_filter_fragments(card.required_filters) or [])
+    wheres.extend(entity_filter_fragments(entity_filters))
+    selects = [f"{time_expr} AS {time_alias}", *dimensions, measure]
+    groups = [time_expr, *dimensions]
+    # 按（期，维度）排序：一个 14 天 × 7 维的切片是 98 行，按时序读才看得懂
+    order = ", ".join([time_alias, *dimensions])
+    return (
+        f"SELECT {', '.join(selects)}\n"
+        f"FROM {card.source_table}\n"
+        f"WHERE {' AND '.join(wheres)}\n"
+        f"GROUP BY {', '.join(groups)}\n"
+        f"ORDER BY {order}"
+    )
+
+
+def _slice_kind(result: PipelineResult) -> str:
+    """这条产物是「按期序列」还是「维度拆解」——对账区第一列，用户要靠它认。
+
+    成功的切片看结果列数最准（有维度值时列数 ≥ 3）。**失败的那条没有结果**，
+    只能退回问句里要的维度——不然"试着按用户等级拆、被拒了"会被标成「按期序列」，
+    而它明明是一次维度拆解的尝试。时间粒度（按月/按天）不算业务维度。
+    """
+    if result.data_only and result.result and len(result.result.columns) > 2:
+        return "维度拆解"
+    if not result.ok and result.intent:
+        asked = [d for d in result.intent.dimensions if not retrieve.normalize_time_grain(d)]
+        if asked:
+            return "维度拆解"
+    return "按期序列"
+
+
+def _usable_dimensions(card: MetricCard, entity_filters: dict[str, str]) -> list[EntityColumn]:
+    """这张卡片还能按哪些维度拆。
 
     被实体钉住的那一维要排掉：用户已经限定了 app_name=haven，再按它拆只有一行。
+    菜单文案和「还有哪几个没查过」都从这里出，免得两处口径漂移。
     """
-    usable = [c for c in card.entity_columns if c.name not in entity_filters]
+    return [c for c in card.entity_columns if c.name not in entity_filters]
+
+
+def _dimension_menu(card: MetricCard, entity_filters: dict[str, str]) -> str:
+    """这张卡片还能按什么拆（照思语先给看板列表、再让模型挑着取数）。"""
+    usable = _usable_dimensions(card, entity_filters)
     if not usable:
         return "（这张卡片没有声明可拆的维度）"
     return "、".join(f"{c.name}（{c.desc}）" if c.desc else c.name for c in usable)
@@ -651,7 +770,7 @@ def _run_attribution(
     note: Callable[[str, str], None],
     approve: Approver | None,
     cancelled: Callable[[], bool],
-    include_instructions: bool,
+    queried_slices: list[list[str]],
 ) -> PipelineResult:
     """归因轮次里跑**一条**查询，把数据交给模型。
 
@@ -735,6 +854,16 @@ def _run_attribution(
     error_feedback = ""
     result = None
     allowed = kb.allowed_table_names()
+    # 切片的 SQL 先由代码按卡片声明拼（见 `_build_slice_sql`）。拼不出来是空串，
+    # 那就和以前一样让模型写——能力不降级。
+    slice_sql = _build_slice_sql(
+        card=card,
+        dimensions=dimensions,
+        time_expr=time_expr,
+        time_alias=grain_alias,
+        clause=clause,
+        entity_filters=entity_filters,
+    )
     for attempt in range(1, settings.max_sql_retry + 1):
         if cancelled():
             return PipelineResult(
@@ -764,6 +893,7 @@ def _run_attribution(
                 grain_aliases=[grain_alias],
                 allowed=allowed,
                 row_limit=settings.row_limit,
+                slice_sql=slice_sql,
                 attempt=attempt,
                 error_feedback=error_feedback,
                 approve=approve,
@@ -778,6 +908,16 @@ def _run_attribution(
             )
         if outcome.df is None:
             error_feedback = outcome.error_feedback
+            # 拼出来的没成（没过护栏 / 跑不通）：拼装器在这张卡片的形状上支持不全。
+            # 退回让模型写一遍——宁可慢一点，也不能因为拼装器覆盖不到就答不了。
+            if slice_sql:
+                note("generate", "拼装的切片 SQL 没成，这一轮改由模型生成")
+                logger.warning(
+                    "切片拼装未通过，退回模型生成 card=%s reason=%s",
+                    card.metric,
+                    (outcome.error_feedback or outcome.fatal or "")[:200],
+                )
+                slice_sql = ""
             continue
         candidate = to_query_result(outcome.df, sql, ctx.table, clause)
         # 分组列按列名认（不靠"非数值列"那条启发式——is_new_user 这类维度的值是 0/1）
@@ -855,8 +995,12 @@ def _run_attribution(
         sql=sql,
         impact=impact,
         dimension_menu=menu,
-        include_instructions=include_instructions,
         widen_note=widen_note,
+        # 把**这一次**也算进已查：材料是给模型看完接着写报告的，
+        # 少算这一次的话它会以为这个维度还没查、再查一遍（白扫一个分区）。
+        # 能走到这里说明这次查询是成功的（失败的各条路径都提前 return 了）。
+        queried_slices=[*queried_slices, list(dimensions)],
+        menu_dims=[c.name for c in _usable_dimensions(card, entity_filters)],
     )
     return PipelineResult(
         ok=True,
@@ -869,6 +1013,7 @@ def _run_attribution(
         steps=steps,
         data_only=True,
         impact=impact,
+        dimensions=list(dimensions),
     )
 
 
@@ -884,8 +1029,9 @@ def _run_impl(
     output_dir: Path | None = None,
     conversation: Conversation | None = None,
     is_cancelled: Callable[[], bool] | None = None,
-    include_instructions: bool = True,
     attribution_mode: bool = False,
+    attribution_slices: list[list[str]] | None = None,
+    loop_driven: bool = False,
 ) -> PipelineResult:
     settings = get_settings()
     emit = emit or _noop
@@ -896,6 +1042,10 @@ def _run_impl(
     # 这两个字段有多条返回路径，统一在这里兜住，免得某条路径漏了
     is_followup = False
     resolved_time = ""
+    # 和上面两个一样先兜住：异常处理器要能安全地把它带上。
+    # 解析出来的槽位对**失败**的轮次同样有意义——对账区靠它认"这条是维度拆解
+    # 还是按期序列"（试了一片维度、被拒了，不该被标成按期序列）。
+    intent: Intent | None = None
 
     def _result(**kw) -> PipelineResult:
         return PipelineResult(is_followup=is_followup, resolved_time=resolved_time, **kw)
@@ -1049,10 +1199,25 @@ def _run_impl(
         # **做不了的时候不能装作做了**：如实说明，然后照常把趋势给出来。
         attribution_notice = ""
         if intent.attribution or attribution_mode:
-            splittable = [
-                c for c in card.entity_columns if c.name not in entity_filters
-            ]
-            if card.is_multi_table or not splittable:
+            # 走同一个 helper，别在这里再抄一遍"哪些维度能用"——菜单、
+            # "还没查"清单、可拆判定三处必须永远一致
+            splittable = _usable_dimensions(card, entity_filters)
+            if not loop_driven:
+                # **没有循环驱动**（飞书那条直接调 `pipeline.run`）：归因要"工具回材料、
+                # 模型读完写报告"，而这条路上没有人读材料、也没有人写报告——返回的
+                # `data_only` 结果会被 `lark.answer_card()` 原样当卡片正文发出去，
+                # 用户收到的是一份带 `[根据用户问题填写标题]` 的模板。
+                # 与其把内部提示词发给用户，不如照常给这一段数 + 说清这条通道做不了分析。
+                #
+                # 别用 `attribution_mode` 判这件事：它只说明"这句话里有没有归因词"，
+                # 而 `parse_followup` 会让追问继承归因意图（「那9月12到9月20呢」）
+                # ——那会把网页上正常的追问错误地打回普通取数。
+                attribution_notice = (
+                    "\n\n（这次没做原因分析：这条通道里没有「模型读完数据写报告」那一环。"
+                    "想看归因请在网页上问这一句——下面先给你这一段的数）"
+                )
+                note("attribution", "无循环驱动，改为给数据")
+            elif card.is_multi_table or not splittable:
                 reason = (
                     "它是多表指标，卡片没有声明可拆的业务维度"
                     if card.is_multi_table
@@ -1082,7 +1247,7 @@ def _run_impl(
                     note=note,
                     approve=approve,
                     cancelled=cancelled,
-                    include_instructions=include_instructions,
+                    queried_slices=attribution_slices or [],
                 )
                 outcome.is_followup = is_followup
                 outcome.resolved_time = resolved_time
@@ -1339,12 +1504,14 @@ def _run_impl(
         except Exception as err:  # noqa: BLE001 — 通知失败绝不能影响给用户回话
             logger.warning("推送未录入指标通知失败：%s", err)
         note("retrieve", f"「{e.metric}」未录入，已通知维护者补充")
-        return _result(ok=False, question=question, message=str(e), steps=steps)
+        return _result(ok=False, question=question, message=str(e), intent=intent, steps=steps)
     except KnowledgeBaseError as e:
-        # 其他知识库问题（表查不到等）：同样如实说
-        return _result(ok=False, question=question, message=str(e), steps=steps)
+        # 其他知识库问题（表查不到、**维度没声明**等）：同样如实说。
+        # 带上 `intent`：维度白名单那道校验跑在 [2]，比归因分支还早，
+        # 这条失败产物要能说清自己是一次"维度拆解"的尝试。
+        return _result(ok=False, question=question, message=str(e), intent=intent, steps=steps)
     except ValueError as e:
-        return _result(ok=False, question=question, message=str(e), steps=steps)
+        return _result(ok=False, question=question, message=str(e), intent=intent, steps=steps)
 
 
 def _entity_filter_error(filters: dict[str, str], card: MetricCard, kb: KnowledgeBase) -> str:

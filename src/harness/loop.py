@@ -16,9 +16,10 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
+from src import attribution
 from src.harness.base import ToolContext, ToolResult
 from src.harness.budget import Budget, budget_hint, count_tokens_approx
 from src.harness.metrics import (
@@ -76,15 +77,24 @@ _NO_ANSWER_REASONS = frozenset(
     }
 )
 
-SYSTEM_ATTRIBUTION = """你是 qiuliwa 取数助手。这一轮用户在问**某个指标为什么变**，
+#: 归因轮给了报告多少输出空间。普通取数那句解读是一两行，2000 绰绰有余；
+#: 但归因的报告要写五段、还可能带好几张维度表——2000 会在半句话上截断。
+#: 实测：拆了 7 个切片的一轮，报告写到「四、洞察发现」就被切了，末尾停在
+#: "且降幅由 09-19"——用户拿到一份没有结论的残稿。
+#: 中间那些只吐一个工具调用的轮次用不到这么多，但输出上限本来就是"最多给多少"。
+_ATTRIBUTION_MAX_TOKENS = 4000
+
+_ATTRIBUTION_RULES = """你是 qiuliwa 取数助手。这一轮用户在问**某个指标为什么变**，
 分析报告**由你写**——工具只给你数据。
 
 规则：
 1. **不要回复"已完成"。** 工具返回的是数据，不是成品回答；报告要你来写。
 2. **先看数据，不够就继续调工具要别的切片。** 想拆哪个维度就直接问
    （「2026年9月各产品的通话订单数」），想换一段时间也一样。工具会告诉你
-   这张卡片**还能按哪些维度拆**，以及本轮还能调几次。
-3. 数据够了，就**按工具第一次给你的那份模板写报告**，把报告作为你的最终回复。
+   这张卡片**还能按哪些维度拆**、**本轮已经查过哪些、还剩哪些没查**。
+   **写「维度拆解」那一节之前必须真的查过至少一个维度**——一个都没查就别写这一节，
+   更不许写「无法拆解」：那是没查，不是查不到。
+3. 数据够了，就**按下面那份格式写报告**，把报告作为你的最终回复。
 4. **任何时候都不要自己编数字。** 数字只能来自工具返回的结果。
 5. 报告里要写清：你比的是哪两期、每期各覆盖几天、以及结论的依据是哪个维度。
 6. 数据确实答不了用户的问题时，如实说清答不了、还缺什么——但**先把它答得了的那部分
@@ -93,6 +103,12 @@ SYSTEM_ATTRIBUTION = """你是 qiuliwa 取数助手。这一轮用户在问**某
    每次查询都要真扫一遍分区、是真金白银。
 8. **别拆分刷屏**：不要为了绕开行数上限，把一次查询拆成很多小查询去凑明细
    （照思语 `knowledge_chat/prompts.py` 的那条）。要的是结论，不是把明细搬回来。"""
+
+# **报告格式在这一轮的系统提示词里，不在工具结果里**——照思语：它的格式要么在
+# `data_insight/prompt.py:33`「## 输出格式（Markdown）」、要么在 `SKILL.md` 的
+# 「输出格式规范」里，两处都在这一轮的开头给模型，从不追加在取数结果后面。
+# （挂在工具结果上的副作用见 `attribution.REPORT_SPEC` 上面那段注释。）
+SYSTEM_ATTRIBUTION = _ATTRIBUTION_RULES + "\n\n" + attribution.REPORT_SPEC
 
 SYSTEM = """你是 qiuliwa 取数助手。你可以调用工具来完成任务。
 
@@ -141,6 +157,20 @@ def run(
     tool_cap = (
         budget.attribution_tool_calls if attribution_turn else budget.max_tool_calls_per_tool
     )
+    if attribution_turn:
+        # **步数才是真天花板**：每调一次工具占一步，而 `exceeded()` 在计数之后判，
+        # 所以 `max_steps=8` 只够查 7 片——额度写着 12 却永远用不到，模型会在
+        # "还有维度没查"的地方被拉去收尾，报告于是少一节（实测过）。
+        # `+1` 是留给"看完数写报告"那一回合。
+        #
+        # 时间上限同理：一次切片 = 一次生成 + 一次真扫分区，生产上单次扫描可能几十秒，
+        # 12 片排在 300 秒里必然被砍在半路。钱不是这里的约束（用户明确过），
+        # **被砍在半路拿到的半截结论才是**。
+        budget = replace(
+            budget,
+            max_steps=max(budget.max_steps, budget.attribution_tool_calls + 1),
+            max_seconds=max(budget.max_seconds, budget.max_seconds * 2),
+        )
     # 告诉工具"这一轮是归因轮"：模型随后拆的每个切片都算归因的一部分，
     # 都要回数据而不是成品回答（`ctx` 是这一轮的对象，run() 每轮调一次）
     ctx.attribution_mode = attribution_turn
@@ -185,7 +215,17 @@ def run(
         if reason:
             # 预算到了不是硬切——让模型基于已有信息收尾，体验比抛异常好
             note(f"预算已达上限（{reason}），要求基于已有信息收尾")
-            reply_text = _ask_final(llm, model, messages, budget_hint(reason), max_tokens)
+            reply_text = _ask_final(
+                llm,
+                model,
+                messages,
+                budget_hint(reason),
+                max_tokens,
+                # 归因轮要的是**报告**。用通用提示词收尾会被那句「工具会自己完成全部
+                # 工作…直接回复已完成」带跑：模型回一句「已完成」，而它非空、
+                # 于是 `model_wrote_answer` 成立、`ok` 也算 True——一句废话变成了答案。
+                attribution=attribution_turn,
+            )
             termination = reason
             break
 
@@ -209,7 +249,7 @@ def run(
                 messages,
                 round_specs,
                 model=model,
-                max_tokens=max_tokens,
+                max_tokens=_ATTRIBUTION_MAX_TOKENS if attribution_turn else max_tokens,
                 tool_choice="required" if force else "auto",
             )
         except Exception as e:  # noqa: BLE001 — provider 的异常类型各家 SDK 都不一样
@@ -303,6 +343,17 @@ def run(
             if entry.counts_in_cap:
                 budget.count_tool_call(call.name)
             result = _safe_run(entry.tool, call.arguments, ctx)
+            # **工具比循环更清楚"这一轮是不是归因"**：循环只看用户这句话里有没有
+            # 归因词，而工具看的是解析出来的意图——追问会继承上一轮的归因意图
+            # （「那9月12到9月20呢」一个归因词都没有，但 `intent.attribution` 是 True）。
+            # 两边判据不一致的后果很重：工具按归因回**数据**，循环却在等成品回答，
+            # `is_final` 全为假 → 最后把那份给模型的材料当答案交出去了。
+            # 所以工具一表态就跟着改：这一轮按归因走，后面的切片也一样。
+            if getattr(result.raw, "data_only", False) and not attribution_turn:
+                note("归因：工具回的是数据，本轮按归因处理")
+                attribution_turn = True
+                ctx.attribution_mode = True
+                tool_cap = budget.attribution_tool_calls
             if not result.ok and result.error_type:
                 record_tool_error(ctx.metrics, result.error_type, call.name)
             if entry.emits_record:
@@ -359,7 +410,17 @@ def run(
         attribution_turn and called and not final_message and reply_text.strip()
     )
 
-    if called and last_failed:
+    # **归因轮里，模型写的报告优先于"最后一次工具失败"**——但只在**这一轮真取到数**
+    # 的时候。判据是 `best_raw`（有工具成功过才有值）：
+    #
+    #   取到过数、最后一次切片被拒 → 模型是在看到那次失败之后写的报告（失败信息就在
+    #     对话里，报告里已交代过），再拿那句失败话术把整份报告盖掉，用户既看不到报告、
+    #     也看不到前面几条真金白银查出来的结论。一次被拒的试探不该否掉整轮。
+    #   一次都没成（第一次就是被拒的维度）→ 报告是从零写出来的，没有依据；
+    #     这时那句"不支持按 X 拆，可拆维度是…"才是用户唯一有用的东西。
+    #     （`best_raw` 也兜住了"卡片没可拆维度→走普通路径给趋势"那种正常的 is_final。）
+    has_data = best_raw is not None
+    if called and last_failed and not (model_wrote_answer and has_data):
         message = last_tool_message
         ok = False
         # 最后一次工具没有产物（失败通常就没有），但**前面成功取到的数据集不该跟着消失**：
@@ -370,7 +431,14 @@ def run(
         ok = termination not in _NO_ANSWER_REASONS
         raw = final_raw if final_raw is not None else best_raw
     else:
-        message = final_message or last_tool_message or reply_text or "没有拿到结果。"
+        # 归因轮次的工具消息是**给模型看的材料**（报告模板占位符、维度菜单、内部 SQL），
+        # 不是给用户的回答——绝不能像普通路径那样拿它兜底。走到这里就说明模型没写出
+        # 报告，如实说没成，而不是把材料糊上去（用户会把它当成一份报告来读）。
+        fallback = final_message or ("" if attribution_turn else last_tool_message)
+        message = fallback or reply_text or (
+            "这一轮没能生成分析报告（模型没有写出结论）。数据是查到了的，"
+            "重新问一次或换个问法试试。"
+        )
         # ok 的含义是「用户要的东西拿到了吗」，不是「有没有话可说」。
         # 工具失败时仍有可读的消息（工具原话），但那是失败——命令行该返回非零退出码，
         # 网页该按错误样式渲染。别把失败说成成功。
@@ -439,12 +507,29 @@ def _safe_run(tool, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
 
 
 def _ask_final(
-    llm: LLMClient, model: str, messages: list[dict[str, Any]], hint: str, max_tokens: int
+    llm: LLMClient,
+    model: str,
+    messages: list[dict[str, Any]],
+    hint: str,
+    max_tokens: int,
+    *,
+    attribution: bool = False,
 ) -> str:
-    """预算耗尽后不带工具再问一次，让模型基于已有信息收尾。"""
+    """预算耗尽后不带工具再问一次，让模型基于已有信息收尾。
+
+    `attribution` 决定用哪份系统提示：归因轮要的是**报告**，通用那份写着
+    「工具会自己完成全部工作…直接回复已完成」，会让模型交一句「已完成」当答案。
+    """
     try:
         payload = normalize_messages(messages) + [{"role": "user", "content": hint}]
-        reply = llm.complete_with_tools(SYSTEM, payload, [], model=model, max_tokens=max_tokens)
+        reply = llm.complete_with_tools(
+            SYSTEM_ATTRIBUTION if attribution else SYSTEM,
+            payload,
+            [],
+            model=model,
+            # 收尾这一轮就是写报告本身，同样要留够
+            max_tokens=_ATTRIBUTION_MAX_TOKENS if attribution else max_tokens,
+        )
         return reply.text
     except Exception as e:  # noqa: BLE001
         logger.warning("收尾调用失败：%s", e)

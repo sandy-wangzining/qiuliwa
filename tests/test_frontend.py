@@ -64,8 +64,9 @@ function grab(name) {
 }
 const mod = {};
 new Function('exports',
-  ['esc', 'inlineMd', 'mdToHtml', 'looksLikeMarkdown'].map(grab).join('\n') +
-  '\nexports.mdToHtml=mdToHtml;exports.looksLikeMarkdown=looksLikeMarkdown;')(mod);
+  ['esc', 'inlineMd', 'mdToHtml', 'looksLikeMarkdown', 'isToolMaterial'].map(grab).join('\n') +
+  '\nexports.mdToHtml=mdToHtml;exports.looksLikeMarkdown=looksLikeMarkdown;' +
+  'exports.isToolMaterial=isToolMaterial;')(mod);
 
 const SAMPLE = [
   '## 标题 **加粗**',
@@ -92,6 +93,24 @@ if (!out.includes('<b>加粗</b>')) problems.push('加粗没渲染');
 if (evil.includes('<img')) problems.push('未转义：模型写 HTML 会注入');
 if (mod.looksLikeMarkdown('这个指标昨天是 103。')) problems.push('普通散文被误判成 markdown');
 if (!mod.looksLikeMarkdown('| a |\n| --- |')) problems.push('有表格却没识别');
+
+// 工具给模型的**数据材料**不能当报告渲染：它里面有 `## 模板标题` 和表格行，
+// 会被 looksLikeMarkdown 认成报告，于是占位符（`[根据用户问题填写标题]`）原样铺屏。
+// 旧版本把材料当答案存进过历史，这一条是那条路上的兜底。
+const material = '【统计范围】2026-09-12 ~ 2026-09-25（14 天）\\n\\n【本次数据】\\n\\n'
+  + '## 📊 [根据用户问题填写标题]\\n\\n| 指标 | 数值 |\\n| --- | --- |\\n| 「指标」 | 「数值」 |';
+if (!mod.isToolMaterial(material)) problems.push('材料没被认出来');
+if (mod.looksLikeMarkdown(material)) problems.push('材料被当成报告渲染了');
+if (mod.isToolMaterial('## 📊 支付金额下滑分析\\n\\n报告正文')) problems.push('模型写的正常报告被误判成材料');
+// 只认「以【统计范围】开头」太宽：模型万一写出这样开头的正文，会被替换成
+// 一句"报告没保存下来"——那是把一份好报告主动删掉，比不处理更糟。
+// 所以要求第二个标记（【本次数据】）同时在场。
+if (mod.isToolMaterial('【统计范围】我写了个报告开头，但这就是正文')) {
+  problems.push('只凭开头一个标记就把正文判成材料');
+}
+if (!mod.isToolMaterial('【统计范围】x\\n\\n【本次数据】\\n| a |')) {
+  problems.push('真材料没被认出来');
+}
 console.log(problems.length ? 'PROBLEMS:' + problems.join(' / ') : 'OK');
 """
 

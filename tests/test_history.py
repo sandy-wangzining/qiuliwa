@@ -121,6 +121,159 @@ def test_corrupt_chart_json_does_not_break_the_conversation(store):
     assert messages[0]["question"] == "一轮"
 
 
+def test_归因查询记录跟着轮次存取(store):
+    """重开会话也要看得到「每次查了什么、口径有没有被改窄」。
+
+    那是归因那一轮**唯一**的对账凭据：数字是模型写的、代码不校验，用户能核的
+    就是这几条 SQL。只留在当场那一屏、重开就没了，等于没有。
+    """
+    queries = [
+        {"kind": "按期序列", "content": "订单为什么跌", "impact": "口径过滤完整", "sql": "SELECT 1", "ok": True, "error": ""},
+        {"kind": "维度拆解", "content": "各产品的通话订单数", "impact": "注：SQL 多加了 app_name = 'sitin'，口径比卡片声明的窄", "sql": "SELECT 2", "ok": True, "error": ""},
+    ]
+    conv = store.get_or_create(None)
+    conv.add(_turn("订单为什么跌", queries=queries))
+    store.save(conv)
+
+    messages = store.messages(conv.id)
+    assert [q["kind"] for q in messages[0]["queries"]] == ["按期序列", "维度拆解"]
+    assert "口径比卡片声明的窄" in messages[0]["queries"][1]["impact"]
+    # 读回会话本身（接着聊要走这条路）也要在
+    assert store.get_or_create(conv.id).turns[0].queries == queries
+
+
+def test_corrupt_queries_json_does_not_break_the_conversation(store):
+    """坏 JSON、或者 JSON 合法但**不是数组**，都退化成空列表——和 chart / intent 一个纪律。"""
+    conv = store.get_or_create(None)
+    conv.add(_turn("一轮"))
+    conv.add(_turn("二轮"))
+    store.save(conv)
+    with store._lock:
+        store._conn.execute("UPDATE turn SET queries_json = '{坏掉的' WHERE seq = 0")
+        store._conn.execute("UPDATE turn SET queries_json = '{\"不是\": \"数组\"}' WHERE seq = 1")
+        store._conn.commit()
+
+    messages = store.messages(conv.id)
+    assert [m["queries"] for m in messages] == [[], []]
+    assert [m["question"] for m in messages] == ["一轮", "二轮"]
+
+
+def test_老库自动补列且不丢数据(tmp_path):
+    """用户的库里已经有历史问答了：新列只能用 ALTER TABLE 补，不能要求删库重来。
+
+    这里手写一份**修复前的建表语句**（没有 queries_json）。它故意不同步 `SCHEMA`——
+    它的作用就是冻结"老库长什么样"这个事实。
+    """
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE conversation (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL, updated_at REAL NOT NULL);
+        CREATE TABLE turn (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL, seq INTEGER NOT NULL,
+            question TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
+            sql TEXT NOT NULL DEFAULT '', metric TEXT NOT NULL DEFAULT '',
+            metric_name TEXT NOT NULL DEFAULT '', partition_clause TEXT NOT NULL DEFAULT '',
+            resolved_time TEXT NOT NULL DEFAULT '', chart_json TEXT NOT NULL DEFAULT '',
+            ok INTEGER NOT NULL DEFAULT 0, is_followup INTEGER NOT NULL DEFAULT 0,
+            intent_json TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL,
+            UNIQUE (conversation_id, seq));
+        """
+    )
+    conn.execute(
+        "INSERT INTO conversation (id, title, created_at, updated_at) VALUES ('old', '老会话', 0, 0)"
+    )
+    conn.execute(
+        "INSERT INTO turn (conversation_id, seq, question, message, metric, metric_name,"
+        " intent_json, created_at) VALUES ('old', 0, '老问题', '老回答', 'ug_spend', 'sitin.ug_spend', '{}', 0)"
+    )
+    conn.commit()
+    conn.close()
+
+    store = SqliteConversationStore(path)  # 旧代码在这里就会因缺列而炸
+    messages = store.messages("old")
+    assert messages[0]["question"] == "老问题" and messages[0]["queries"] == []
+
+    # 补完列之后照样能接着写
+    conv = store.get_or_create("old")
+    conv.add(_turn("新问题", queries=[{"kind": "维度拆解", "content": "x", "sql": "SELECT 1"}]))
+    store.save(conv)
+    assert [m["question"] for m in store.messages("old")] == ["老问题", "新问题"]
+    assert store.messages("old")[1]["queries"][0]["kind"] == "维度拆解"
+
+
+def test_老库开第二次不再补列(tmp_path):
+    """迁移必须幂等，而且**补列失败不能拦住服务启动**。
+
+    store 是模块级构造的（`web.py` 的 `_conversations`），异常会一路穿出 import
+    ——历史读不了事小，整个服务起不来事大。真实会遇到两种：
+
+    - 两个实例同时首开一个老库：两边都看到缺列、都去 ALTER，后到的拿
+      `duplicate column name`——那说明列已经补上了，正是想要的结果；
+    - 库文件只读：补不了列，但读已有历史照样该能用。
+    """
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE conversation (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL, updated_at REAL NOT NULL);
+        CREATE TABLE turn (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL, seq INTEGER NOT NULL,
+            question TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
+            sql TEXT NOT NULL DEFAULT '', metric TEXT NOT NULL DEFAULT '',
+            metric_name TEXT NOT NULL DEFAULT '', partition_clause TEXT NOT NULL DEFAULT '',
+            resolved_time TEXT NOT NULL DEFAULT '', chart_json TEXT NOT NULL DEFAULT '',
+            ok INTEGER NOT NULL DEFAULT 0, is_followup INTEGER NOT NULL DEFAULT 0,
+            intent_json TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL,
+            UNIQUE (conversation_id, seq));
+        """
+    )
+    conn.execute(
+        "INSERT INTO conversation (id, title, created_at, updated_at) VALUES ('old', '老会话', 0, 0)"
+    )
+    conn.execute(
+        "INSERT INTO turn (conversation_id, seq, question, message, created_at)"
+        " VALUES ('old', 0, '老问题', '老回答', 0)"
+    )
+    conn.commit()
+    conn.close()
+
+    first = SqliteConversationStore(path)
+    assert first.messages("old")[0]["question"] == "老问题"
+    # 第二次开同一个库：列已经在了，不该再 ALTER、更不该抛
+    second = SqliteConversationStore(path)
+    assert second.messages("old")[0]["queries"] == []
+    first._conn.close()
+    second._conn.close()
+
+
+def test_补列失败也不拦住服务启动(tmp_path, monkeypatch):
+    """补列本身失败（库只读、被别人锁住、列名撞上别的类型）时**降级成警告**。
+
+    store 是模块级构造的（`web.py` 的 `_conversations`），异常会一路穿出 import
+    ——历史读不了事小，整个服务起不来事大。这里用一条注定失败的 DDL 钉住这个契约
+    （真去造一个只读库不可移植，Windows 上 chmod 挡不住写）。
+    """
+    from src import history as history_mod
+
+    monkeypatch.setattr(
+        history_mod,
+        "_ADDED_COLUMNS",
+        (("queries_json", "ALTER TABLE turn ADD COLUMN 这不是合法 SQL"),),
+    )
+    store = SqliteConversationStore(tmp_path / "x.db")  # 不该抛
+    conv = store.get_or_create(None)
+    conv.add(_turn("一轮"))
+    store.save(conv)
+    assert store.messages(conv.id)[0]["question"] == "一轮"
+
+
 def test_failed_turn_is_kept(store):
     """失败的轮次也存——用户回来要能看到"上次为什么没成"。"""
     conv = store.get_or_create(None)

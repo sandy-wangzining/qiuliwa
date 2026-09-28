@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import date
 from pathlib import Path
@@ -77,6 +78,9 @@ def ask(
         output_dir=output_dir or OUTPUT_DIR,
         approve=approve,
         cancel=cancel,
+        # 这条路上有循环：归因时工具回数据、模型在循环末尾写报告。
+        # 飞书那条直接调 `pipeline.run` 的没有这一环，所以那边保持 False。
+        loop_driven=True,
     )
     before = len(conversation.turns) if conversation is not None else 0
     result = loop.run(
@@ -98,17 +102,36 @@ def ask(
     # 取数工具会自己记轮次（它带着意图槽位和时间基准，最完整）。
     # 走别的工具（查知识库）时没人记——历史里就会多一条"空对话"，
     # 所以这里兜一下：**一轮问答应恰好记一次**。
+    metric = result.raw if isinstance(getattr(result, "raw", None), pipeline.PipelineResult) else None
+    # 归因的对账区是**整轮**的：每条切片自己带的那份快照会停在它完成的那一刻，
+    # 而 `raw` 可能落在某条更早的产物上（最后一片被拒时 `best_raw` 就是上一片成功的那条）
+    # ——后面那条失败记录就丢了。以轮次级的桶为准，在**收尾的地方**统一挂上去。
+    records = ctx.metrics.get("attribution_records")
+    if metric is not None and records:
+        metric.queries = list(records)
+
     if conversation is not None and len(conversation.turns) == before:
-        metric = result.raw if isinstance(getattr(result, "raw", None), pipeline.PipelineResult) else None
+        # 归因轮次没有"这一条回答的那条 SQL"——那几条都在 `queries` 对账区里。
+        # 留最后一条切片的 SQL 会被读成"整份报告的依据就是它"（现在它只是模型
+        # 最后随手问的那一片），所以宁可空着。口径链路同理。
+        data_only = bool(metric and metric.data_only)
         conversation.add(
             Turn(
                 question=question,
                 intent=metric.intent if metric and metric.intent else Intent(),
                 metric=metric.card.metric if metric and metric.card else "",
                 metric_name=metric.card.qualified if metric and metric.card else "",
-                partition_clause=metric.result.partition if metric and metric.result else "",
+                partition_clause="" if data_only else (metric.result.partition if metric and metric.result else ""),
                 resolved_time=metric.resolved_time if metric else "",
-                sql=metric.sql if metric else "",
+                sql="" if data_only else (metric.sql if metric else ""),
+                # 图也要带上：归因轮那条「卡片没有可拆维度 → 改给趋势」的回答是走
+                # 兜底记进来的，丢了它重开会话就没图了
+                chart_json=(
+                    json.dumps(metric.option, ensure_ascii=False)
+                    if metric and metric.option
+                    else ""
+                ),
+                queries=[q.model_dump() for q in metric.queries] if metric else [],
                 answer=result.message,
                 ok=result.ok,
                 is_followup=metric.is_followup if metric else False,

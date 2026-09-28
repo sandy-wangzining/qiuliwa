@@ -47,11 +47,18 @@ CREATE TABLE IF NOT EXISTS turn (
     ok              INTEGER NOT NULL DEFAULT 0,
     is_followup     INTEGER NOT NULL DEFAULT 0,
     intent_json     TEXT NOT NULL DEFAULT '{}',
+    queries_json    TEXT NOT NULL DEFAULT '[]',
     created_at      REAL NOT NULL,
     UNIQUE (conversation_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_turn_conv ON turn (conversation_id, seq);
 """
+
+# `CREATE TABLE IF NOT EXISTS` 对已存在的表是空操作，所以后加的列必须单独补。
+# 格式是 (列名, 建列语句)——加列时往这里追加一条即可，不用手写迁移。
+_ADDED_COLUMNS = (
+    ("queries_json", "ALTER TABLE turn ADD COLUMN queries_json TEXT NOT NULL DEFAULT '[]'"),
+)
 
 TITLE_MAX = 40
 
@@ -76,15 +83,24 @@ def make_title(question: str) -> str:
     return text[:TITLE_MAX] + ("…" if len(text) > TITLE_MAX else "") or "（空对话）"
 
 
-def _loads_or_none(text: str) -> Any:
+def _loads_or_none(text: str, what: str = "图表配置") -> Any:
     """坏 JSON 退化成 None，而不是让整个接口 500。"""
     if not text:
         return None
     try:
         return json.loads(text)
     except (TypeError, ValueError):
-        logger.warning("会话里的图表配置不是合法 JSON，本次按无图处理")
+        logger.warning("会话里的%s不是合法 JSON，本次按空处理", what)
         return None
+
+
+def _loads_list(text: str, what: str) -> list:
+    """坏 JSON、或者 JSON 合法但不是数组（手工改过），都退化成空列表。
+
+    一行脏数据不该让整个会话打不开——和 `chart` / `intent` 那两条同一个纪律。
+    """
+    data = _loads_or_none(text, what)
+    return data if isinstance(data, list) else []
 
 
 class SqliteConversationStore:
@@ -104,7 +120,38 @@ class SqliteConversationStore:
         self._locks_guard = threading.Lock()
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        """给老库补新列。调用方持锁。
+
+        必须是独立的 ALTER：`SCHEMA` 里那些是 `CREATE TABLE IF NOT EXISTS`，
+        对**已经存在**的 turn 表一点作用都没有。用户的库里已经有历史问答，
+        不能要求删库重来。
+
+        **补列失败不能拦住服务启动**。这个 store 是模块级构造的
+        （`web.py` 的 `_conversations`），异常会一路穿出 import——历史读不了事小，
+        整个服务起不来事大。两种真实会遇到的失败：
+
+        - 两个实例同时首开一个老库：两边都看到缺列、都去 ALTER，后到的
+          `duplicate column name`——那说明列已经补上了，正是想要的结果，吞掉；
+        - 库文件只读：补不了列，但读历史照样能用。降级成警告。
+        """
+        try:
+            have = {row["name"] for row in self._conn.execute("PRAGMA table_info(turn)")}
+            for name, ddl in _ADDED_COLUMNS:
+                if name in have:
+                    continue
+                try:
+                    self._conn.execute(ddl)
+                    logger.info("会话库补列：turn.%s", name)
+                except sqlite3.OperationalError as e:
+                    # `duplicate column name` = 别人抢先补好了，不是错
+                    if "duplicate column" not in str(e).lower():
+                        raise
+        except sqlite3.Error as e:
+            logger.warning("会话库补列失败（不影响读写已有历史）：%s", e)
 
     def lock_for(self, conversation_id: str) -> threading.Lock:
         """取该会话的互斥锁。
@@ -178,6 +225,7 @@ class SqliteConversationStore:
             resolved_time=row["resolved_time"],
             sql=row["sql"],
             chart_json=row["chart_json"],
+            queries=_loads_list(row["queries_json"], "归因查询记录"),
             answer=row["message"],
             ok=bool(row["ok"]),
             is_followup=bool(row["is_followup"]),
@@ -246,6 +294,9 @@ class SqliteConversationStore:
                 "question": r["question"],
                 "message": r["message"],
                 "sql": r["sql"],
+                # 归因那一轮每次查了什么、口径有没有被改窄——重开会话也要看得到，
+                # 那是用户唯一的对账凭据
+                "queries": _loads_list(r["queries_json"], "归因查询记录"),
                 # 一行坏数据（写了一半、手工改过）不该让整个会话打不开
                 "chart": _loads_or_none(r["chart_json"]),
                 "metric": r["metric_name"] or r["metric"],
@@ -279,8 +330,8 @@ class SqliteConversationStore:
                     """
                     INSERT INTO turn (conversation_id, seq, question, message, sql, metric,
                                       metric_name, partition_clause, resolved_time, chart_json,
-                                      ok, is_followup, intent_json, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      ok, is_followup, intent_json, queries_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(conversation_id, seq) DO UPDATE SET
                         question = excluded.question, message = excluded.message, sql = excluded.sql,
                         metric = excluded.metric, metric_name = excluded.metric_name,
@@ -288,7 +339,8 @@ class SqliteConversationStore:
                         resolved_time = excluded.resolved_time,
                         chart_json = excluded.chart_json,
                         ok = excluded.ok, is_followup = excluded.is_followup,
-                        intent_json = excluded.intent_json
+                        intent_json = excluded.intent_json,
+                        queries_json = excluded.queries_json
                     """,
                     (
                         conversation.id,
@@ -304,6 +356,7 @@ class SqliteConversationStore:
                         int(turn.ok),
                         int(turn.is_followup),
                         turn.intent.model_dump_json(),
+                        json.dumps(turn.queries, ensure_ascii=False),
                         now,
                     ),
                 )

@@ -54,6 +54,19 @@ class ToolContext:
     # 按问句判的话它们会被当成普通取数，工具就把数据当成品回答交出去（`is_final`），
     # 用户拿到的是最后一张表而不是报告。实测踩到过。
     attribution_mode: bool = False
+    # **这次调用背后有没有 agent 循环**。`agent.ask` 建 ctx 时置 True；
+    # 飞书那条直接调 `pipeline.run` 的路没有循环，保持 False。
+    #
+    # 为什么需要它：归因的契约是"工具回数据 → 模型读完写报告"，**后半截只有循环能做**。
+    # 没有循环时（飞书、命令行直调），工具回的那份材料会被 `lark.answer_card()`
+    # 原样当卡片正文发给用户——里面是报告模板占位符和内部 SQL。
+    #
+    # **不能用 `attribution_mode` 顶替这个判据**：它只说明"用户这句话里有没有归因词"，
+    # 而 `parse_followup` 会让追问继承上一轮的归因意图（「那9月12到9月20呢」里
+    # 一个归因词都没有，但 `intent.attribution` 是 True）。用它当"没有循环"的证据，
+    # 会把网页上正常的追问打回普通取数，还回一句"这条通道做不了分析"——
+    # 而用户就在能做的那个通道里。
+    loop_driven: bool = False
 
     def note(self, step: str, message: str) -> None:
         (self.emit or _noop)(step, message)

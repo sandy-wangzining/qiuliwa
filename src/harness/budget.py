@@ -76,17 +76,27 @@ class Budget:
         return ""
 
 
+#: 收尾那句的后半截，**逐字沿用思语**（`knowledge_chat/_loop_common.py:90-114` 的
+#: `cap_invocations_hint` / `budget_exceeded_hint` / `round_limit_exceeded_hint`
+#: 三条共用这一句）。想要的正是"如实说明哪些部分缺少数据"这半句——预算到点时
+#: 最常见的劣化是拿一句"数据不足以判断"糊过去，点明"缺什么"比"别编"更能拽回正轨。
+_RECAP = (
+    "请根据前面已查询到的数据，尽可能完整地回答用户问题；"
+    "若信息不足，请如实说明哪些部分缺少数据。"
+)
+
+
 def budget_hint(reason: str) -> str:
     """预算触发时回给模型的话——让它体面收尾，而不是硬切断。"""
     if reason == TR_STEP_BUDGET_REACHED:
-        return "[系统提示] 本轮对话的步数已达上限，无法继续调用工具。请基于已有信息给出最终回答。"
+        return f"[系统提示] 本轮对话的步数已达上限，无法继续调用工具。{_RECAP}"
     if reason == TR_TIME_BUDGET_REACHED:
-        return "[系统提示] 本轮对话处理时间已达上限，无法继续调用工具。请基于已有信息给出最终回答。"
+        return f"[系统提示] 本轮对话处理时间已达上限，无法继续调用工具。{_RECAP}"
     if reason == TR_TOOL_CAP_REACHED:
-        return "[系统提示] 该工具的调用次数已达上限，无法继续调用。请基于已有信息给出最终回答。"
+        return f"[系统提示] 该工具的调用次数已达上限，无法继续调用。{_RECAP}"
     if reason == TR_TOKEN_BUDGET_REACHED:
-        return "[系统提示] 本轮对话的上下文长度已达上限，无法继续调用工具。请基于已有信息给出最终回答。"
-    return "[系统提示] 本轮预算已达上限，请基于已有信息给出最终回答。"
+        return f"[系统提示] 本轮对话的上下文长度已达上限，无法继续调用工具。{_RECAP}"
+    return f"[系统提示] 本轮预算已达上限。{_RECAP}"
 
 
 def count_tokens_approx(text: str) -> int:

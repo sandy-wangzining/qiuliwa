@@ -481,8 +481,10 @@ async function openConversation(id) {
     addUser(m.question + (m.is_followup ? '（接着上一轮）' : ''));
     const card = addAssistant();
     if (!m.ok) { card.fail(m.message); continue; }
+    // `queries` 也一起还原：归因那一轮「每次查了什么、口径有没有被悄悄改窄」
+    // 是用户唯一的对账凭据，只活在当场那一屏等于没有。
     card.render({ok: true, message: m.message, sql: m.sql, option: m.chart,
-                 metric: {}, data: {}, tools_used: []});
+                 queries: m.queries || [], metric: {}, data: {}, tools_used: []});
   }
   scrollDown();
 }
@@ -539,12 +541,24 @@ function renderResult(body, r) {
 
   // 有标题/表格的文字按 markdown 渲染成真表格（归因报告、思语那种报告形态）；
   // 一段散文还是走 <p class="answer">。
-  body.insertAdjacentHTML(
-    'beforeend',
-    looksLikeMarkdown(r.message)
-      ? '<div class="report">' + mdToHtml(r.message) + '</div>'
-      : '<p class="answer">' + esc(r.message) + '</p>'
-  );
+  if (isToolMaterial(r.message)) {
+    // 材料冒充过报告（模板占位符原样铺满屏）。如实说明，数据原文收进折叠——
+    // 这样那一轮的数还看得到，但不会被当成一份"报告"来读。
+    body.insertAdjacentHTML(
+      'beforeend',
+      '<p class="answer">⚠️ 这一轮的分析报告没有保存下来（旧版本把模型的输入材料'
+        + '当成了回答）。重新问一次就能拿到完整报告。</p>'
+        + '<details class="tools"><summary>模型当时拿到的数据</summary>'
+        + '<pre class="plain">' + esc(r.message) + '</pre></details>'
+    );
+  } else {
+    body.insertAdjacentHTML(
+      'beforeend',
+      looksLikeMarkdown(r.message)
+        ? '<div class="report">' + mdToHtml(r.message) + '</div>'
+        : '<p class="answer">' + esc(r.message) + '</p>'
+    );
+  }
 
   if (m.definition) {
     const cal = document.createElement('div');
@@ -756,9 +770,24 @@ function mdToHtml(text) {
   return out.join('');
 }
 
+// **工具给模型看的数据材料**，不是给用户的回答（后端 `attribution.build_material()` 拼的：
+// 报告模板占位符 + 维度菜单 + 内部 SQL）。它恒以 `【统计范围】` 开头，是代码生成的标记。
+//
+// 正常情况下它根本到不了前端——历史里存的是模型写的报告。这是兜底：旧版本把材料
+// 当答案存过（归因轮次写轮次的时候存错了对象），而材料里有 `##` 和 `|`，会被
+// `looksLikeMarkdown` 当报告渲染，于是模板占位符原样铺满屏幕。宁可说"报告没存下来"。
+function isToolMaterial(text) {
+  const t = String(text || '');
+  // 两个标记**同时**要满足：只认开头那个的话，模型万一写出以「【统计范围】」开头的
+  // 正文就会被这条规则当成材料、替换成一句"报告没保存下来"——那是把一份好报告
+  // 主动删掉，比不处理更糟。
+  return t.trimStart().startsWith('【统计范围】') && t.includes('【本次数据】');
+}
+
 // 这段文字值不值得按 markdown 解析：有标题或表格行才走渲染器。
 // 普通取数的解读是一段散文，走 <p class="answer"> 就够了（也保住冒烟测试的选择器）。
 function looksLikeMarkdown(text) {
+  if (isToolMaterial(text)) return false;
   return /(^|\n)\s*(#{2,4}\s+\S|\|.*\|)/.test(String(text || ''));
 }
 
