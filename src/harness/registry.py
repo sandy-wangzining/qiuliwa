@@ -24,10 +24,17 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class ToolEntry:
+    """一个工具 + 它的三条策略。
+
+    `silent`（"这个工具是模型内部动作，不推 tool_call 事件"）**被删掉了**：
+    它声明得挺像回事，但全仓**没有任何读取点**——一个不生效的策略位比没有更贵，
+    它让后来者以为"按需静默"已经支持了，据此设计。要用它得先有对应的
+    tool_call/tool_result 事件通道，那时再加回来。
+    """
+
     name: str
     tool: BaseTool
     counts_in_cap: bool = True
-    silent: bool = False
     emits_record: bool = True
 
     def spec(self) -> dict[str, Any]:
