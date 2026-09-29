@@ -9,6 +9,7 @@ SSE 事件用到底，是为了让用户**看到系统在做什么**：解析中
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ import time
 from contextlib import asynccontextmanager
 from queue import Empty, Queue
 
-from fastapi import FastAPI, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -74,6 +75,46 @@ def start_lark_bot() -> threading.Thread | None:
     return thread
 
 
+def _prune_output() -> None:
+    """启动时清一次 `output/` 里的历史 HTML 产物，只保留最新的 `output_keep` 个。
+
+    为什么放在启动路径：`static/index.html` 里的 `html_url` 指向这些文件，而它们
+    每次取数都会新增一个、**从不过期**（49 个 / ~292KB 起，只增不减）。在服务启动
+    时扫一次，比在每次请求里判断更省事，也不会拖慢"正在等人看"的那次取数。
+
+    严格有界，绝不误删：
+      - 只 `OUTPUT_DIR.glob("*.html")`，**不做递归**——子目录一律不碰；
+      - 按 `mtime` 从新到旧排序，保留前 `output_keep` 个，其余 `unlink()`；
+      - `output_keep <= 0` 表示不清理，直接返回。
+
+    **清理后老的 `html_url` 会 404，这是预期**：这些产物是"当场那一屏"的留档，
+    不是长期资产。要长期留存请把文件挪到别处。
+
+    任何异常都只告警、绝不抛出：这是服务启动路径，抛出去整个服务就起不来，
+    而"清不掉垃圾"远没有"起不来"严重。
+    """
+    try:
+        keep = get_settings().output_keep
+        if keep <= 0:
+            return
+        files = sorted(
+            OUTPUT_DIR.glob("*.html"), key=lambda p: p.stat().st_mtime, reverse=True
+        )
+        if len(files) <= keep:
+            return
+        removed = 0
+        for path in files[keep:]:
+            try:
+                path.unlink()
+                removed += 1
+                logger.info("清理 output 产物 %s", path.name)
+            except OSError as e:  # 单个文件删不掉（被占用等）不该影响其余文件
+                logger.warning("清理 output 产物失败（跳过）%s：%s", path.name, e)
+        logger.info("清理 output 产物 %d 个（保留最新 %d 个）keyword=output_pruned", removed, keep)
+    except Exception as e:  # noqa: BLE001 - 启动路径绝不能因清理失败而起不来
+        logger.warning("清理 output 产物时出错（已忽略，不影响启动）：%s", e)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     """启动时把**能点开**的地址写进日志。
@@ -96,6 +137,8 @@ async def lifespan(_: FastAPI):
         len(_kb.cards),
         len(_kb.schema),
     )
+    # 顺手清一次历史产物；失败只告警，不影响启动（见 _prune_output 的说明）
+    _prune_output()
     # 飞书双向问答：配了凭证就跟着服务一起起（后台线程，阻塞的是它自己）
     start_lark_bot()
     yield
@@ -112,6 +155,56 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.mount("/output", StaticFiles(directory=str(OUTPUT_DIR)), name="output")
+
+
+# 本机来源。未配置令牌时只放行这些 host——服务默认绑 127.0.0.1，但如果有人手动
+# 绑了 0.0.0.0 又忘了配令牌，这个判断就是最后一道闸。
+_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def require_token(request: Request) -> None:
+    """统一鉴权闸：凡是会泄露数据或产生副作用的接口都挂它。
+
+    默认安全——**没配置令牌 ≠ 不设防**：
+      - `QIULIWA_API_TOKEN` 非空：要求请求头 `X-QIULIWA-Token` 与之相等
+        （`?token=` 查询参数作为手测兜底）。比密钥用 `hmac.compare_digest`，
+        不用 `==`，避免短路比较的时序差。不等 → 401。
+      - `QIULIWA_API_TOKEN` 为空：只放行本机来源（`request.client.host`）；
+        其它来源 → 403，并告诉对方"要开放先把令牌设上"。
+
+    用 `dependencies=[Depends(require_token)]` 挂在路由上——它在**进入**处理函数
+    之前就跑完，所以 `/api/ask` 的 SSE 生成器不会因为鉴权失败而被污染半截。
+    """
+    token = get_settings().api_token
+    if token:
+        supplied = (
+            request.headers.get("X-QIULIWA-Token")
+            or request.query_params.get("token")
+            or ""
+        )
+        # 先编码成 bytes 再比：`compare_digest` 对 str 只接受 ASCII，令牌含非 ASCII
+        # 时会抛 TypeError——那会在请求里炸，而不是干脆地回 401。
+        if not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    "无访问权限：请带上请求头 X-QIULIWA-Token 再试"
+                    "（手工测试也可用 URL 查询参数 ?token=…）。"
+                    "令牌由部署者通过 QIULIWA_API_TOKEN 配置。"
+                    "浏览器用户可在控制台执行 "
+                    "localStorage.setItem('qiuliwa_token','<令牌>') 后刷新页面。"
+                ),
+            )
+        return
+    host = request.client.host if request.client else None
+    if host not in _LOCAL_HOSTS:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "本服务未配置访问令牌（QIULIWA_API_TOKEN），当前只接受本机访问。"
+                "要把服务开放给他人，请先设置 QIULIWA_API_TOKEN 后重启。"
+            ),
+        )
 
 
 class AskRequest(BaseModel):
@@ -195,7 +288,7 @@ async def health() -> dict:
     return {"ok": True}
 
 
-@app.post("/api/ask")
+@app.post("/api/ask", dependencies=[Depends(require_token)])
 async def ask(req: AskRequest, request: Request) -> StreamingResponse:
     loop = asyncio.get_running_loop()
     queue: Queue = Queue()
@@ -278,11 +371,19 @@ async def ask(req: AskRequest, request: Request) -> StreamingResponse:
     )
 
 
-@app.get("/api/catalog")
+@app.get("/api/catalog", dependencies=[Depends(require_token)])
 async def catalog() -> dict:
     """首页要用的东西：有什么指标、有哪些表。
 
     空状态首页最忌讳一片白——把"这里能干什么"直接摆出来，用户点一下就问了。
+
+    这是**鉴权后才能看**的内容：它会一次性抖出全部指标名 + 口径 + 来源表 + 全表
+    清单，正是 `/api/health` 当初因为"泄露指标名"被收紧掉的那类信息、而且更全。
+    所以它必须挂在 `require_token` 后面，不能像以前那样无条件返回。
+
+    这里不再返回 `project`（`MC_PROJECT`）：那是内部工程名，对首页渲染没有用处，
+    却和"这家公司在算哪些经营指标"一样属于不该无条件外泄的基建信息。前端
+    `loadCatalog()` 只读 `metrics`，删掉它不影响页面。
     """
     metrics = []
     for card in _kb.cards:
@@ -303,14 +404,13 @@ async def catalog() -> dict:
     settings = get_settings()
     return {
         "datasource": settings.datasource,
-        "project": os.environ.get("MC_PROJECT", ""),
         "metrics": metrics,
         "tables": tables,
         "table_count": len(tables),
     }
 
 
-@app.get("/api/conversations")
+@app.get("/api/conversations", dependencies=[Depends(require_token)])
 async def list_conversations(limit: int = Query(50, ge=1, le=200)) -> dict:
     """左侧历史列表。
 
@@ -331,7 +431,7 @@ async def list_conversations(limit: int = Query(50, ge=1, le=200)) -> dict:
     }
 
 
-@app.get("/api/conversations/{conversation_id}")
+@app.get("/api/conversations/{conversation_id}", dependencies=[Depends(require_token)])
 async def get_conversation(conversation_id: str) -> dict:
     """打开一个旧对话：返回它的全部轮次，前端直接渲染。
 
@@ -350,8 +450,13 @@ async def get_conversation(conversation_id: str) -> dict:
     }
 
 
-@app.delete("/api/conversations/{conversation_id}")
+@app.delete("/api/conversations/{conversation_id}", dependencies=[Depends(require_token)])
 async def delete_conversation(conversation_id: str) -> dict:
+    """删除一个会话。
+
+    这是**破坏性**操作：以前它无鉴权，局域网上任何人能删任何人的历史。现在挂在
+    `require_token` 后面——未配令牌时至少只对本机开放。
+    """
     _conversations.delete(conversation_id)
     return {"deleted": True, "id": conversation_id}
 

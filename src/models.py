@@ -266,6 +266,10 @@ class GuardResult(BaseModel):
 
     ok: bool
     reason: str = ""
+    #: 这次校验里**被断言且通过**的义务名：`partition` / `row_filter` / `group_by` / `measure`。
+    #: 下游靠它区分"度量口径已核对过"和"这次根本没核"——`_invented_measures` 的
+    #: "换个别名也是同一个度量"那条豁免，只有 `measure` 在里面时才敢放行。
+    satisfied: frozenset[str] = frozenset()
 
 
 class QueryResult(BaseModel):

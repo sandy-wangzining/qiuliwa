@@ -28,7 +28,25 @@ from src.llm import LLMReply, ToolCall
 
 TODAY = date(2026, 9, 26)  # 样例数据覆盖 20260912~20260925
 
-REPORT = "## 📊 通话订单下跌分析\n\n报告正文：9/25 跌到 103。"
+REPORT = (
+    "## 📊 通话订单下跌分析\n\n"
+    "**分析主题**：通话订单为什么跌\n"
+    "**数据范围**：2026-09-12 ~ 2026-09-25（按天）\n\n"
+    "### 一、数据概览\n\n"
+    "| 指标 | 数值 | 变化 |\n|---|---|---|\n| 通话订单数 | 103 | -12% |\n\n"
+    "### 二、趋势分析\n\n"
+    "整体先平后降，9/25 明显走低。\n\n"
+    "### 三、维度拆解\n\n"
+    "按产品看，haven 贡献了主要降幅。\n\n"
+    "### 四、洞察发现\n\n"
+    "- 降幅集中在末段。\n\n"
+    "### 五、建议措施\n\n"
+    "- 继续观察。\n"
+)
+# 说明：报告**按五段式模板写**，是因为 `loop` 末尾会做一次确定性的「报告体检」
+# （`src/report_check.py`）——结构基本没照模板写的报告会被追加一句提示。
+# 这里保持模板合规，让这批用例测的是"报告就是最终回答"这条主路径；
+# 体检自己触发时的行为由 `tests/test_report_check.py` 覆盖。
 
 
 def _call(question: str) -> LLMReply:
@@ -188,17 +206,21 @@ def test_工具回的是数据不是成品回答(kb, ds, out):
     assert "输出格式规范" not in raw.message, "报告格式属于系统提示词，不属于工具材料"
 
 
-def test_归因轮给报告留的输出空间更大(kb, ds, out):
+def test_归因轮给报告留的输出空间更大(kb, ds, out, monkeypatch):
     """报告要写五段、还可能带好几张维度表，2000 token 会在半句话上截断。
 
     实测（7 个切片的一轮）：报告写到「四、洞察发现」就被切了，末尾停在
     "且降幅由 09-19"——用户拿到一份没有结论的残稿。普通取数那句解读一两行，
     2000 够用，所以这个加大只该作用在归因轮。
+
+    "普通取数"那半条要把路由钉成走循环：数据类问题现在是**快路径直连取数工具**的
+    （见 `src/agent.py`），不走循环就没有 `max_tokens` 可断言。
     """
     attr = AttrLLM([_call("订单为什么跌"), LLMReply(text=REPORT)], _intent("2026-09-12到2026-09-25"))
     _ask("订单为什么跌", attr, kb, ds, out)
     assert attr.max_tokens and all(mt >= 4000 for mt in attr.max_tokens), attr.max_tokens
 
+    monkeypatch.setattr(agent, "_needs_loop", lambda *a, **k: True)
     plain = AttrLLM(
         [_call("2026-09-25 的通话订单数")],
         _intent("2026-09-25", attribution=False),
@@ -233,7 +255,10 @@ def test_模型写的报告就是最终回答(kb, ds, out):
     result = _ask("订单为什么跌", llm, kb, ds, out)
 
     assert result.ok, result.message
-    assert result.message == REPORT
+    # 用 `startswith` 而不是 `==`：回答**就是**模型写的那份报告（这条不变量没变），
+    # 但 `loop` 末尾还可能追加一句**非阻断**的体检提示（报告写了「维度拆解」却没查
+    # 任何维度时如实说明）。逐字相等会把这句如实说明也算成"报告被换掉了"。
+    assert result.message.startswith(REPORT)
     assert "stat_date | call_orders" not in result.message, "别把数据表当回答抛给用户"
 
 
@@ -257,7 +282,10 @@ def test_模型可以多查几次_每次换一个切片(kb, ds, out):
     result = _ask("订单为什么跌", llm, kb, ds, out)
 
     assert result.ok, result.message
-    assert result.message == REPORT
+    # 用 `startswith` 而不是 `==`：回答**就是**模型写的那份报告（这条不变量没变），
+    # 但 `loop` 末尾还可能追加一句**非阻断**的体检提示（报告写了「维度拆解」却没查
+    # 任何维度时如实说明）。逐字相等会把这句如实说明也算成"报告被换掉了"。
+    assert result.message.startswith(REPORT)
     assert len(result.raw.queries) == 2, "两次调用的查询记录都要在对账区里"
     kinds = [q.kind for q in result.raw.queries]
     assert "按期序列" in kinds and "维度拆解" in kinds
@@ -306,8 +334,11 @@ def test_归因轮的步数上限装得下工具额度(kb, ds, out):
     归因轮要把步数抬到 `attribution_tool_calls + 1`（+1 留给写报告那一回合）；
     普通取数那条路一点不用变。
     """
-    # 剧本故意给足 14 次工具调用，看它到底能走到第几轮
-    script = [_call("2026-09-12到2026-09-25的支付金额")] * 14
+    # 剧本给足 14 次工具调用，看它到底能走到第几轮。
+    # **每次的问句必须不一样**：循环新增了"原地打转"检测（同一工具 + 同一参数的调用
+    # 不再重复执行，连续 3 次就直接收尾）。拿 14 条一模一样的调用来测步数上限，
+    # 测到的会是打转检测而不是步数——这条测试要问的是"步数装不装得下额度"。
+    script = [_call(f"2026-09-12到2026-09-25 第{i}种口径的支付金额") for i in range(14)]
     intent = _intent("2026-09-12到2026-09-25")
     tight = Budget(max_steps=8, attribution_tool_calls=12, max_seconds=300)
 
@@ -509,7 +540,10 @@ def test_归因轮次只往历史写一条_且写的是模型的报告(kb, ds, o
     assert result.ok, result.message
     assert len(conversation.turns) == 1, "一轮问答应恰好记一次"
     turn = conversation.turns[0]
-    assert turn.answer == REPORT, "存下去的应该是模型写的那份"
+    # 用 `startswith` 而不是 `==`：回答**就是**模型写的那份报告（这条不变量没变），
+    # 但 `loop` 末尾还可能追加一句**非阻断**的体检提示（报告写了「维度拆解」却没查
+    # 任何维度时如实说明）。逐字相等会把这句如实说明也算成"报告被换掉了"。
+    assert turn.answer.startswith(REPORT), "存下去的应该是模型写的那份"
     assert "【统计范围】" not in turn.answer, "别把给模型的材料当答案存下来"
 
 
@@ -534,7 +568,10 @@ def test_归因轮次查了几个切片也只记一条(kb, ds, out):
     # 先确认这一轮**真的**查了两片（不然"查了几个切片也只记一条"就名不副实）
     assert [q.kind for q in result.raw.queries] == ["按期序列", "维度拆解"]
     assert len(conversation.turns) == 1
-    assert conversation.turns[0].answer == REPORT
+    # 用 `startswith` 而不是 `==`：回答**就是**模型写的那份报告（这条不变量没变），
+    # 但 `loop` 末尾还可能追加一句**非阻断**的体检提示（报告写了「维度拆解」却没查
+    # 任何维度时如实说明）。逐字相等会把这句如实说明也算成"报告被换掉了"。
+    assert conversation.turns[0].answer.startswith(REPORT)
 
 
 def test_归因轮里失败的切片也不写历史(kb, ds, out):
@@ -563,7 +600,10 @@ def test_归因轮里失败的切片也不写历史(kb, ds, out):
     assert [q.kind for q in result.raw.queries] == ["维度拆解", "维度拆解"]
     assert result.raw.queries[0].ok is False, "第一次确实被拒"
     assert len(conversation.turns) == 1, "被拒的那次也是一轮内部的尝试，不该单独占一行"
-    assert conversation.turns[0].answer == REPORT
+    # 用 `startswith` 而不是 `==`：回答**就是**模型写的那份报告（这条不变量没变），
+    # 但 `loop` 末尾还可能追加一句**非阻断**的体检提示（报告写了「维度拆解」却没查
+    # 任何维度时如实说明）。逐字相等会把这句如实说明也算成"报告被换掉了"。
+    assert conversation.turns[0].answer.startswith(REPORT)
     assert "不支持按" not in conversation.turns[0].answer
 
 
@@ -628,7 +668,10 @@ def test_归因轮最后一次切片失败时_报告不能被失败话术顶掉(
     )
     result = _ask("订单为什么跌", llm, kb, ds, out, conversation=conversation)
 
-    assert result.message == REPORT, "有数据时的报告不该被最后一次失败顶掉"
+    # 用 `startswith` 而不是 `==`：回答**就是**模型写的那份报告（这条不变量没变），
+    # 但 `loop` 末尾还可能追加一句**非阻断**的体检提示（报告写了「维度拆解」却没查
+    # 任何维度时如实说明）。逐字相等会把这句如实说明也算成"报告被换掉了"。
+    assert result.message.startswith(REPORT), "有数据时的报告不该被最后一次失败顶掉"
     assert result.ok, result.message
 
     # 前面两条的凭据不能跟着消失——「有一条没成」也要看得见
@@ -639,7 +682,10 @@ def test_归因轮最后一次切片失败时_报告不能被失败话术顶掉(
 
     # 落库那一轮也要带着整轮的凭据
     assert len(conversation.turns) == 1
-    assert conversation.turns[0].answer == REPORT
+    # 用 `startswith` 而不是 `==`：回答**就是**模型写的那份报告（这条不变量没变），
+    # 但 `loop` 末尾还可能追加一句**非阻断**的体检提示（报告写了「维度拆解」却没查
+    # 任何维度时如实说明）。逐字相等会把这句如实说明也算成"报告被换掉了"。
+    assert conversation.turns[0].answer.startswith(REPORT)
     assert len(conversation.turns[0].queries) == len(result.raw.queries)
 
 
@@ -677,7 +723,10 @@ def test_追问里没有归因词也不会被打回普通取数(kb, ds, out):
     result = _ask(question, llm, kb, ds, out)
 
     assert result.raw is not None and result.raw.data_only, "工具仍走归因那条路"
-    assert result.message == REPORT, "模型写的报告要当答案，不能把材料交出去"
+    # 用 `startswith` 而不是 `==`：回答**就是**模型写的那份报告（这条不变量没变），
+    # 但 `loop` 末尾还可能追加一句**非阻断**的体检提示（报告写了「维度拆解」却没查
+    # 任何维度时如实说明）。逐字相等会把这句如实说明也算成"报告被换掉了"。
+    assert result.message.startswith(REPORT), "模型写的报告要当答案，不能把材料交出去"
     assert "【统计范围】" not in result.message
     assert "这一环" not in result.message, "别在网页上说这条通道做不了归因"
     # 这一轮确实被识别成归因轮了（下一轮起系统提示词也会跟着换）

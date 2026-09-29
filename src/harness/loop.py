@@ -14,12 +14,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from src import attribution
+from src import attribution, report_check
 from src.harness.base import ToolContext, ToolResult
 from src.harness.budget import Budget, budget_hint, count_tokens_approx
 from src.harness.metrics import (
@@ -31,6 +32,7 @@ from src.harness.metrics import (
     TR_CLIENT_CANCELLED,
     TR_FINAL_ANSWER,
     TR_PROVIDER_NO_STOP_EVENT,
+    TR_REPEAT_DETECTED,
     TR_TOOL_CAP_REACHED,
     TR_TOOL_EXECUTION_DISABLED,
     TR_TOOL_NOT_CALLED,
@@ -41,6 +43,10 @@ from src.harness.metrics import (
 )
 from src.harness.registry import ToolRegistry
 from src.llm import LLMClient, normalize_messages, public_error_text
+# 归因轮只留给取数工具。名字从工具模块取，**不写字面量**——写死的话工具一改名，
+# 收窄就会静默失效，而失效的表现是"模型挑了知识库工具、用户拿到一段指标清单"，
+# 界面上完全看不出异常。
+from src.tools.query_metric import NAME as QUERY_METRIC_TOOL
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +61,7 @@ logger = logging.getLogger(__name__)
 _DATA_QUESTION = re.compile(
     r"(昨天|今天|前天|明日|本周|上周|本月|上月|本季|上季|今年|去年|近\s*\d+|最近|过去\s*\d+|"
     r"\d{4}\s*[-/年]\s*\d{1,2}|"
-    r"率|数|量|多少|金额|收入|花费|占比|趋势|排名|top|排名|涨|跌|对比|环比|同比|"
+    r"率|数|量|多少|金额|收入|花费|占比|趋势|排名|top|涨|跌|对比|环比|同比|"
     r"为什么|为何|原因|归因|怎么回事|导致)",
     re.IGNORECASE,
 )
@@ -74,8 +80,16 @@ _NO_ANSWER_REASONS = frozenset(
         TR_CLIENT_CANCELLED,
         TR_TOOL_PARSE_ERROR,
         TR_TOOL_NOT_CALLED,
+        # 打转被中止：这一轮是在"重复同一个口径"，除非之前已经取到过终局产物，
+        # 否则用户要的东西没拿到
+        TR_REPEAT_DETECTED,
     }
 )
+
+#: 同一个（工具名 + 参数）连续被要求调用几次就认定"在原地打转"并停止本轮。
+#: 3 次而不是 2 次：模型偶发重复一次是常见的（它可能没看清上一条结果），
+#: 连问三次同一件事则一定是策略卡住了，再放就是白扫分区。
+_MAX_REPEAT_STREAK = 3
 
 #: 归因轮给了报告多少输出空间。普通取数那句解读是一两行，2000 绰绰有余；
 #: 但归因的报告要写五段、还可能带好几张维度表——2000 会在半句话上截断。
@@ -158,19 +172,7 @@ def run(
         budget.attribution_tool_calls if attribution_turn else budget.max_tool_calls_per_tool
     )
     if attribution_turn:
-        # **步数才是真天花板**：每调一次工具占一步，而 `exceeded()` 在计数之后判，
-        # 所以 `max_steps=8` 只够查 7 片——额度写着 12 却永远用不到，模型会在
-        # "还有维度没查"的地方被拉去收尾，报告于是少一节（实测过）。
-        # `+1` 是留给"看完数写报告"那一回合。
-        #
-        # 时间上限同理：一次切片 = 一次生成 + 一次真扫分区，生产上单次扫描可能几十秒，
-        # 12 片排在 300 秒里必然被砍在半路。钱不是这里的约束（用户明确过），
-        # **被砍在半路拿到的半截结论才是**。
-        budget = replace(
-            budget,
-            max_steps=max(budget.max_steps, budget.attribution_tool_calls + 1),
-            max_seconds=max(budget.max_seconds, budget.max_seconds * 2),
-        )
+        budget = _widen_for_attribution(budget)
     # 告诉工具"这一轮是归因轮"：模型随后拆的每个切片都算归因的一部分，
     # 都要回数据而不是成品回答（`ctx` 是这一轮的对象，run() 每轮调一次）
     ctx.attribution_mode = attribution_turn
@@ -196,6 +198,12 @@ def run(
     # provider/模型的问题，重试多少次都一样——用终止原因把它标出来，
     # 而不是把步数预算耗光之后报一个含糊的 step_budget_reached。
     invalid_call_rounds = 0
+    # **原地打转的检测**：同一个工具 + 同一份参数被反复调用。
+    # 只有"同一工具最多调 N 次"是不够的——模型完全可以拿**完全相同的参数**刷满额度，
+    # 每一次都真扫一遍分区（按扫描量计费），而系统只会回一句"该工具次数到上限"，
+    # 完全没识别出这是打转；归因轮把额度抬到 12，窗口更大。
+    seen_calls: set[tuple[str, str]] = set()
+    repeat_streak = 0
 
     def note(text: str) -> None:
         steps.append(text)
@@ -238,7 +246,12 @@ def run(
             # 用户得到一段指标清单，而"答非所问"在界面上是看不出来的。
             # 归因类问题只有取数工具能给答案，所以这一轮把可选工具收窄掉：
             # 只剩一个时，tool_choice="required" 才真的等价于"必须调它"。
-            narrowed = [spec for spec in specs if spec.get("name") == "query_metric"]
+            #
+            # 走注册表的通用能力（`build_specs(enabled=…)`）而不是在循环里比对字符串：
+            # 注册表本来就提供了"按需披露子集"这层（`registry.py` 的 build_specs），
+            # 而这里曾经是硬编码 `spec.get("name") == "query_metric"`——那句话既让
+            # 通用能力没人用（形同装饰），又会在工具改名后静默失效。
+            narrowed = registry.build_specs(enabled={QUERY_METRIC_TOOL})
             round_specs = narrowed or specs
         try:
             reply = llm.complete_with_tools(
@@ -309,6 +322,7 @@ def run(
             {"role": "assistant", "content": reply.text, "tool_calls": reply.tool_calls}
         )
         round_had_valid_call = False
+        stop_round = False
         for call in reply.tool_calls:
             # 参数不是合法 JSON：provider 客户端把它收在 __raw__ 里送过来。
             # 当成"调用不合法"回灌给模型让它重写，而不是拿一个空参数去执行工具。
@@ -330,6 +344,38 @@ def run(
                     _tool_message(call.id, call.name, f"没有名为 {call.name} 的工具")
                 )
                 continue
+            # **打转检测要排在"次数上限"之前**：拿同一份参数刷额度是打转，不是"额度不够"。
+            # 命中的调用**不执行**——省下的是一次真扫分区（真金白银），
+            # 而不执行的代价只是给模型一句"这个口径刚查过"。
+            fingerprint = (
+                call.name,
+                json.dumps(call.arguments, sort_keys=True, ensure_ascii=False, default=str),
+            )
+            if fingerprint in seen_calls:
+                repeat_streak += 1
+                note(f"跳过重复调用 {call.name}（同一口径刚查过）")
+                messages.append(
+                    _tool_message(
+                        call.id,
+                        call.name,
+                        "这个口径（同一个工具、同一份参数）刚刚已经查过了，结果就在上面那条"
+                        "工具结果里。别重复查——每次查询都会真扫一遍分区（按扫描量计费）。"
+                        "请换一个维度、换一段时间，或者直接用已有的数据给结论。",
+                    )
+                )
+                if repeat_streak >= _MAX_REPEAT_STREAK:
+                    note(f"连续 {repeat_streak} 次重复同一个口径，停止本轮")
+                    termination = TR_REPEAT_DETECTED
+                    reply_text = (
+                        f"这一轮在重复查同一个口径（同一工具、同一参数连问 {repeat_streak} 次），"
+                        f"已经没有新信息可拿，先停在这里。请重试，或者把问题问得更具体一点"
+                        f"（换一个维度 / 换一段时间）。"
+                    )
+                    stop_round = True
+                    break
+                continue
+            seen_calls.add(fingerprint)
+            repeat_streak = 0
             cap = budget.tool_exceeded(call.name, limit=tool_cap)
             if cap and entry.counts_in_cap:
                 record_tool_error(ctx.metrics, TR_TOOL_CAP_REACHED, call.name)
@@ -353,6 +399,12 @@ def run(
                 note("归因：工具回的是数据，本轮按归因处理")
                 attribution_turn = True
                 ctx.attribution_mode = True
+                # **预算也要跟着放宽**，不能只抬工具次数上限。追问把归因意图继承过来时，
+                # 进门那次 `_looks_like_attribution(question)` 判的是 False、放宽没生效；
+                # 这里若只改 tool_cap，`max_steps` 还是 8，天花板依然是 7 片——
+                # 额度写着 12 却永远用不到，模型会在"还有维度没查"的地方被拉去收尾，
+                # 报告少一节（这正是本函数开头那段注释描述的失败，只是换了个触发形状）。
+                budget = _widen_for_attribution(budget)
                 tool_cap = budget.attribution_tool_calls
             if not result.ok and result.error_type:
                 record_tool_error(ctx.metrics, result.error_type, call.name)
@@ -372,6 +424,21 @@ def run(
 
             messages.append(_tool_message(call.id, call.name, result.message))
 
+        if stop_round:
+            break
+        # 这里**曾经**想省一次调用：工具已经给出 `is_final`，而循环末尾那次
+        # "请回复一句话收尾"的文本会被直接丢掉（交付一律用工具原文），
+        # 看上去是一次纯开销的往返。
+        #
+        # **但那是错的，别再"优化"回来。** `is_final` 只说明"这条产物本身可以交付"，
+        # 不说明"这一轮结束了"——模型完全可能在拿到一个终局产物之后再调另一个工具：
+        # `test_loop_chains_two_tools` 钉的就是这件事（先查表结构、再查数，
+        # 注释写着"这是引入 loop 的核心价值"）。提前 break 会把这个能力砍掉，
+        # 顺带让 `test_later_failure_beats_earlier_success` 的语义失效
+        # （后发生的失败盖不住先发生的成功）。
+        #
+        # 真正值得省的那两次调用在 `agent._needs_loop` 那一层解决：**数据类问题**
+        # 压根不走循环（连路由轮带收尾轮一起省掉），而需要循环的问题仍保留完整能力。
         if round_had_valid_call:
             invalid_call_rounds = 0
         else:
@@ -420,7 +487,19 @@ def run(
     #     这时那句"不支持按 X 拆，可拆维度是…"才是用户唯一有用的东西。
     #     （`best_raw` 也兜住了"卡片没可拆维度→走普通路径给趋势"那种正常的 is_final。）
     has_data = best_raw is not None
-    if called and last_failed and not (model_wrote_answer and has_data):
+    # **只有"什么都没成功过"时，最后一次失败才算这一轮的结论。**
+    #
+    # 以前判据是纯粹的"看最后发生了什么"，于是一个更早**真取到数**的产物会被后面
+    # 一次无关查询的失败顶掉：模型先查数（成功、带数据集）、再顺手问一句表结构（失败），
+    # 用户看到的是一句"知识库里没有表 foo"、ok=False，而他本来已经有数了——
+    # 那既是答非所问，也把已经花掉的扫描量白扔了。
+    #
+    # 加上 `best_raw is None` 方向就对了：
+    #   有成功产物 → 交付它（准确性的第一要求是"别把已经查到的数丢掉"）；
+    #   一次都没成 → 把最后一次失败如实说出来（那时它确实是唯一的结论）。
+    # 原先 `not (model_wrote_answer and has_data)` 那个例外因此变成多余的：
+    # `has_data` 为真本身就意味着不该进这里，留着会让条件读起来有两层否定。
+    if called and last_failed and best_raw is None:
         message = last_tool_message
         ok = False
         # 最后一次工具没有产物（失败通常就没有），但**前面成功取到的数据集不该跟着消失**：
@@ -430,6 +509,24 @@ def run(
         message = reply_text
         ok = termination not in _NO_ANSWER_REASONS
         raw = final_raw if final_raw is not None else best_raw
+        # **归因报告的两道体检**（V 层）。归因那条路的报告连数字都由模型写，
+        # 是全系统唯一数字化不保真的产物；而用户读得最认真的正是这一份。
+        # 两个检查都是**确定性兜底、非阻断**：对不上的数字、没有依据的章节，
+        # 在报告末尾如实标注，让用户可以拿页面上的「归因查询的 SQL」和原始序列去核。
+        issues = report_check.report_health(
+            message,
+            queried_dimensions=ctx.metrics.get("attribution_slices") or [],
+            menu_dimensions=ctx.metrics.get("attribution_menu") or [],
+        )
+        suspicious = report_check.unverified_numbers(
+            message, report_check.allowed_values(ctx.metrics.get("attribution_rows") or [])
+        )
+        ctx.metrics["report_numbers_unchecked"] = len(suspicious)
+        ctx.metrics["report_health_issues"] = len(issues)
+        caveat = report_check.number_caveat(suspicious)
+        health = report_check.health_caveat(issues)
+        if caveat or health:
+            message = "\n\n".join(part for part in (message, health, caveat) if part)
     else:
         # 归因轮次的工具消息是**给模型看的材料**（报告模板占位符、维度菜单、内部 SQL），
         # 不是给用户的回答——绝不能像普通路径那样拿它兜底。走到这里就说明模型没写出
@@ -459,6 +556,29 @@ def run(
         metrics=metrics,
         raw=raw,
         steps=steps,
+    )
+
+
+def _widen_for_attribution(budget: Budget) -> Budget:
+    """归因轮的预算：步数与墙钟都要跟着放宽。
+
+    **步数才是真天花板**：每调一次工具占一步，而 `exceeded()` 在计数之后判，
+    所以 `max_steps=8` 只够查 7 片——额度写着 12 却永远用不到，模型会在
+    "还有维度没查"的地方被拉去收尾，报告于是少一节（实测过）。
+    `+1` 是留给"看完数写报告"那一回合。
+
+    时间上限同理：一次切片 = 一次生成 + 一次真扫分区，生产上单次扫描可能几十秒，
+    12 片排在 300 秒里必然被砍在半路。钱不是这里的约束（用户明确过），
+    **被砍在半路拿到的半截结论才是**。
+
+    抽成函数是因为它有**两个**触发点：一进门就是归因轮（问题里有归因词），
+    以及循环中途被工具纠正成归因轮（追问把归因意图继承了过来）。两条路都要放宽——
+    只放宽后者的 `tool_cap` 而不动 `max_steps`，天花板依旧是 7 片，等于没放宽。
+    """
+    return replace(
+        budget,
+        max_steps=max(budget.max_steps, budget.attribution_tool_calls + 1),
+        max_seconds=max(budget.max_seconds, budget.max_seconds * 2),
     )
 
 

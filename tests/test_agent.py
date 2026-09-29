@@ -26,9 +26,15 @@ def test_没有_llm_key_时给出可读失败(monkeypatch):
 
 
 def test_llm_key_没问题时不会误报(monkeypatch, tmp_path):
-    """兜底不能把正常路径也包成失败。"""
+    """兜底不能把正常路径也包成失败。
+
+    这一条测的是**启动失败兜底**本身，与路由无关；所以把路由钉成"走循环"，
+    免得快路径（数据类问题直连取数工具）把 `loop.run` 绕过去、让断言测不到东西。
+    快路径自己的行为由 `test_快路径*.py` 那几条覆盖。
+    """
     from src.kb import KnowledgeBase
 
+    monkeypatch.setattr(agent, "_needs_loop", lambda *a, **k: True)
     monkeypatch.setattr(agent, "build_llm", lambda: object())
     monkeypatch.setattr(
         agent.loop,

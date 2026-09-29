@@ -77,6 +77,41 @@ def test_孤立代理字符给一句能看懂的报错():
     assert llm_mod._guard_encoding("正常文本", "prompt") == "正常文本"
 
 
+@pytest.mark.parametrize(
+    "raw, expected, must_keep",
+    [
+        # "api key" 带空格的老漏网：关键词要放宽到空格变体，同时保留 `Invalid api key`
+        ("Invalid api key: sk-FAKEabcdef123456", "Invalid api key: ***", "Invalid api key"),
+        ("api_key=sk-FAKEabcdef123456 rejected", "api_key=*** rejected", "rejected"),
+        # Authorization 头整段（含 Bearer 方案前缀），不能只抹到第一个词
+        ("Authorization: Bearer sk-FAKEabcdef123456", "Authorization: ***", "Authorization"),
+        # JWT：要保留 `token expired`（错误类型），只抹 JWT——别抹过头
+        (
+            "token expired: eyJFAKEheader.payload.sig1234567890",
+            "token expired: ***",
+            "token expired",
+        ),
+        # AccessKey ID（LTAI 前缀）裸出现在文本里也要抹，且保住 `has no permission`
+        ("AK LTAI5tFAKE1234567890 has no permission", "AK *** has no permission", "has no permission"),
+        ("access_key_id: LTAI5tFAKE1234567890", "access_key_id: ***", "access_key_id"),
+        ("password=sk-FAKEabcdef123456", "password=***", "password"),
+    ],
+)
+def test_公开错误文本抹掉凭证但保留原因(raw, expected, must_keep):
+    """这句话会进 SSE、会话历史、可能被转发到群里——必须抹掉凭证形态，
+    但要保住错误类型/原因，否则用户判断不了"是网络问题还是我写错了"。"""
+    out = llm_mod.public_error_text(raw)
+    assert out == expected
+    assert must_keep in out, f"错误类型/原因被抹掉了：{out!r}"
+    assert "FAKE" not in out, f"疑似凭证片段残留：{out!r}"
+
+
+def test_正常错误文本不被改动():
+    """抹除只针对凭证形态；普通报错原样透出，别把排障信息一起误伤。"""
+    raw = "Connection timed out after 30s to gateway; please retry"
+    assert llm_mod.public_error_text(raw) == raw
+
+
 def test_anthropic_路径把相邻的_user_消息合并(monkeypatch):
     """模型一次要调多个工具时，会连着来多条 tool 结果；预算收尾还会再追加一条 user 提示。
 

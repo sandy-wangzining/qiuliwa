@@ -943,3 +943,93 @@ def test_查不出分区状态时说的是查不出来而不是没数据(kb, out
     assert "查不出分区状态" in result.message, "要如实说是查不出来"
     assert "工具执行出错" not in result.message, "这不是工具崩了，是环境问题"
     assert "未产出" not in result.message, "别把它说成「没数据」，那会让人一直等"
+
+
+# ---------------------------------------------------------------------------
+# 口径透明与截断：两条"数字看着正常但是错的"通道
+# ---------------------------------------------------------------------------
+
+
+def test_普通取数里多写的过滤条件要写在回答里(kb, ds, out):
+    """十二类护栏只核"卡片声明的过滤有没有**漏**"，不核"有没有**多**"。
+
+    模型在 WHERE 里多写一句 `AND app_name = 'sitin'`，用户以为在看全平台、
+    实际看的是 sitin——数字全变而界面完全正常。这是项目自己认定的"最危险的失败"，
+    而这条防线（`extra_filters`）此前**只接在归因那条路上**，普通单表取数
+    （最常走的那条）反而没有任何检测。
+
+    提示必须落在**正文**里：用户拿走的通常就是这段文字（粘文档、转群）。
+    """
+    sql = """
+    SELECT app_name, sum(amount) AS call_revenue
+    FROM sitindw.dwd_social_call_di
+    WHERE pt = '20260925' AND status = 'PAID' AND app_name = 'sitin'
+    GROUP BY app_name
+    """
+    result = pipeline.run(
+        "查一下 sitin 昨天的通话收入",
+        llm=StubLLM(sql),
+        kb=kb,
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert "多加了卡片没声明的过滤条件" in result.message
+    assert "app_name = 'sitin'" in result.message
+
+
+def test_没多写过滤条件时一句提示都不加(kb, ds, out):
+    """反过来：正常 SQL 里不许冒出这句提示——假警报会训练用户忽略它。"""
+    result = pipeline.run(
+        "查一下 sitin 昨天的通话收入",
+        llm=StubLLM(),
+        kb=kb,
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert "多加了卡片没声明的过滤条件" not in result.message
+
+
+def test_sql_自带的_limit_也要标成截断(kb, ds, out):
+    """截断有**两个**来源，只看"顶到 row_limit"会漏掉模型自己写的 LIMIT。
+
+    `LIMIT 1` 时 `row_count` 根本没到上限（10000），`truncated` 却是误的——
+    回答里的"合计"会被读成全量合计，实际上只是前 1 行。
+    """
+    result = pipeline.run(
+        "查一下 sitin 昨天各产品的通话收入",
+        llm=StubLLM(CALL_BY_APP_SQL + "\nLIMIT 1\n"),
+        kb=kb,
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result is not None and result.result.truncated, "SQL 自己带 LIMIT 也算截断"
+    assert "LIMIT 1" in result.message
+    assert "合计可能不是全量" in result.message
+
+
+def test_没写_limit_时不许无端说截断(kb, ds, out):
+    """兜底的 `LIMIT 10000` 是我们自己补的，不能当成"模型写窄了"来报警。"""
+    result = pipeline.run(
+        "查一下 sitin 昨天的通话收入",
+        llm=StubLLM(),
+        kb=kb,
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result is not None and not result.result.truncated
+    assert "可能不是全量" not in result.message
+
+
+# ---------------------------------------------------------------------------
+# 口径透明与截断：两条"数字看着正常但是错的"通道
+# ---------------------------------------------------------------------------
+
+

@@ -3,7 +3,7 @@
 抄 siyu_analyst 的做法（`agent_loop.py` + `constants.py`）——它在生产上验证过，
 排障时这两个东西最有用：
 
-  termination_reason         这一轮为什么结束的（11 个枚举，见下）
+  termination_reason         这一轮为什么结束的（13 个枚举，见下）
   error_type@tool_name       哪类错发生在哪个工具上
 
 没有这两样，线上出问题时你只知道"没给出结果"，不知道是预算耗尽、模型没按格式
@@ -17,7 +17,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# ---- 终止原因（10 个，与 siyu 对齐）----
+# ---- 终止原因（13 个，与 siyu 对齐）----
 TR_FINAL_ANSWER = "final_answer"
 TR_STEP_BUDGET_REACHED = "step_budget_reached"
 TR_TOOL_CAP_REACHED = "tool_cap_reached"
@@ -31,6 +31,13 @@ TR_TOOL_EXECUTION_DISABLED = "tool_execution_disabled"
 # 这轮的文本里可能有编的数字，所以**不算答案**——单独一个枚举，排障时能一眼和
 # "模型没吐内容"区分开。
 TR_TOOL_NOT_CALLED = "tool_not_called"
+# **在原地打转**：同一个工具 + 同一份参数被反复调用。它和"次数到上限"是两件事——
+# 那个是资源不够，这个是策略卡住；排障时"为什么这次没给结论"的答案完全不同。
+TR_REPEAT_DETECTED = "repeat_detected"
+# 快路径（直连取数工具）那一次调用失败了。**和循环里的工具失败分开记**：
+# 循环里失败会回灌给模型重试，直连没有这一环，治理大盘上要能一眼看出
+# "这条没给结论"是出在快路径上（没有兜底）还是出在循环里（有过重试）。
+TR_TOOL_FAILED = "tool_failed"
 TR_UNKNOWN = "unknown"
 
 ALL_TERMINATION_REASONS = frozenset(
@@ -45,6 +52,8 @@ ALL_TERMINATION_REASONS = frozenset(
         TR_PROVIDER_NO_STOP_EVENT,
         TR_TOOL_EXECUTION_DISABLED,
         TR_TOOL_NOT_CALLED,
+        TR_REPEAT_DETECTED,
+        TR_TOOL_FAILED,
         TR_UNKNOWN,
     }
 )

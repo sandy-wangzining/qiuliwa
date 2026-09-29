@@ -407,10 +407,24 @@ function startNew() {
   $('q').focus();
 }
 
+// ---------------- 鉴权 ----------------
+// 所有 /api 请求统一带鉴权头。值从 localStorage 取（没有就是空串）；
+// 后端未配置 QIULIWA_API_TOKEN 时只放行本机来源，空串照常通过。
+// 远程部署（配了令牌）时，先在控制台执行：
+//   localStorage.setItem('qiuliwa_token', '<令牌>')  然后刷新。
+function apiFetch(url, opts) {
+  const options = Object.assign({}, opts);
+  options.headers = Object.assign(
+    {'X-QIULIWA-Token': localStorage.getItem('qiuliwa_token') || ''},
+    options.headers || {}
+  );
+  return fetch(url, options);
+}
+
 // ---------------- 首页内容 ----------------
 async function loadCatalog() {
   let data;
-  try { data = await (await fetch('/api/catalog')).json(); } catch (e) { return; }
+  try { data = await (await apiFetch('/api/catalog')).json(); } catch (e) { return; }
 
   const mc = $('metricChips');
   mc.innerHTML = '';
@@ -436,7 +450,7 @@ function groupLabel(ts) {
 
 async function loadHistory() {
   try {
-    const items = (await (await fetch('/api/conversations')).json()).items || [];
+    const items = (await (await apiFetch('/api/conversations')).json()).items || [];
     const box = $('convList');
     if (!items.length) {
       box.innerHTML = '<div class="conv-empty">还没有历史对话<br>问一句就自动存下来</div>';
@@ -454,7 +468,7 @@ async function loadHistory() {
       el.onclick = (ev) => { if (!ev.target.classList.contains('del')) openConversation(el.dataset.id); };
       el.querySelector('.del').onclick = async (ev) => {
         ev.stopPropagation();
-        await fetch('/api/conversations/' + encodeURIComponent(el.dataset.id), {method: 'DELETE'});
+        await apiFetch('/api/conversations/' + encodeURIComponent(el.dataset.id), {method: 'DELETE'});
         if (conversationId === el.dataset.id) startNew();
         loadHistory();
       };
@@ -468,7 +482,7 @@ function markActive(id) {
 }
 
 async function openConversation(id) {
-  const data = await (await fetch('/api/conversations/' + encodeURIComponent(id))).json();
+  const data = await (await apiFetch('/api/conversations/' + encodeURIComponent(id))).json();
   if (!data.found) { loadHistory(); return; }
 
   conversationId = id;
@@ -845,7 +859,7 @@ async function send() {
   // 永远执行不到，输入框从此点不动（外面看起来就是"聊了一句就再也发不出去了"）。
   let gotResult = false;
   try {
-    const resp = await fetch('/api/ask', {
+    const resp = await apiFetch('/api/ask', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({question, conversation_id: conversationId}),

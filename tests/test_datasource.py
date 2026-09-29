@@ -176,3 +176,86 @@ def test_fixture_数据源的分区声明照旧():
     ds = datasource.FixtureDataSource()
     # 没有声明过的表按"数据都在"处理；声明过的按声明判
     assert ds.partition_exists("不存在的表", "pt", "20260925") is True
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # 同一大类码下的**其它**语义错误，都不能当"分区不存在"，否则用户
+        # 会一直等一个永远不会来的数
+        "ODPS-0130071: Semantic analysis exception - expression not in GROUP BY key",
+        "ODPS-0130071: Semantic analysis exception - full scan on partitioned table is disallowed",
+        # 关键反例：这条含 `does not exist`，但它是列名语义错误、不是分区不存在。
+        # 判据必须先看大类码、再看单独特征，否则会被 `does not exist` 误判。
+        "ODPS-0130071: Semantic analysis exception - column 'pt' does not exist",
+    ],
+)
+def test_odps_0130071_其它语义错误要抛出来而不是谎报没数据(message):
+    """`ODPS-0130071` 是 MaxCompute 的 "Semantic analysis exception" 大类，
+    同一码下只有 `partition not found` 才是"分区不存在"。整码命中就 return False，
+    会把列名错、聚合违规全报成"分区还没有数据，请稍后再试"。"""
+    ds, table = _ds_with_table(RuntimeError(message))
+
+    with pytest.raises(PartitionCheckUnavailable):
+        ds.partition_exists("dwd_x", "pt", "20260925")
+
+    assert table.calls == 2, "先重试一次再放弃"
+
+
+def test_odps_0130071_带_partition_not_found_才算未产出():
+    """码 + 关键词**同时**命中才算"确实不存在"。"""
+    ds, table = _ds_with_table(
+        RuntimeError(
+            "ODPS-0130071: Semantic analysis exception - partition not found: pt=20260925"
+        )
+    )
+
+    assert ds.partition_exists("dwd_x", "pt", "20260925") is False
+    assert table.calls == 2, "网络抖动要重试一次"
+
+
+# ---------------------------------------------------------------------------
+# fixture 的 _rewrite：本地端到端验证 CTE 护栏的唯一通道，必须是字面量/CTE 感知的
+# ---------------------------------------------------------------------------
+
+
+def _fixture_with_recorder(monkeypatch):
+    """造一个 fixture 数据源，把 `_ensure_loaded` 换成记录器（避免真去读 CSV）。"""
+    ds = datasource.FixtureDataSource()
+    loaded: list[str] = []
+    monkeypatch.setattr(ds, "_ensure_loaded", loaded.append)
+    return ds, loaded
+
+
+def test_rewrite_不改写字面量里的_from_join(monkeypatch):
+    """`WHERE remark = 'from haven'` 里的 `from haven` 不是表——朴素正则会把
+    它当表去加载，报一个和真正问题无关的 `样例数据里没有 haven`。"""
+    ds, loaded = _fixture_with_recorder(monkeypatch)
+
+    out = ds._rewrite(
+        "SELECT x FROM sitindw.dwd_x WHERE remark = 'from haven' AND tag = 'join dwd_y'"
+    )
+
+    assert loaded == ["dwd_x"], f"字面量被当成表加载了：{loaded}"
+    assert "FROM dwd_x" in out, "真表名仍要压成裸名"
+    assert "'from haven'" in out and "'join dwd_y'" in out, "字面量必须原样保留"
+
+
+def test_rewrite_不把_cte_名当表加载(monkeypatch):
+    """`WITH daily AS (...) ... FROM daily` 里的 daily 是临时名字，不是表。"""
+    ds, loaded = _fixture_with_recorder(monkeypatch)
+
+    out = ds._rewrite("WITH daily AS (SELECT a FROM sitindw.dwd_x) SELECT a FROM daily")
+
+    assert loaded == ["dwd_x"], f"CTE 名被当成表加载了：{loaded}"
+    assert out == "WITH daily AS (SELECT a FROM dwd_x) SELECT a FROM daily"
+
+
+def test_rewrite_正常表名压成裸名(monkeypatch):
+    """回归：正常的 `FROM project.table` / `JOIN project.table` 仍要压成裸名并加载。"""
+    ds, loaded = _fixture_with_recorder(monkeypatch)
+
+    out = ds._rewrite("SELECT x FROM sitindw.dwd_x JOIN sitindw.dws_y ON 1=1")
+
+    assert "FROM dwd_x" in out and "JOIN dws_y" in out
+    assert loaded == ["dwd_x", "dws_y"]

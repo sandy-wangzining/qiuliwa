@@ -30,19 +30,20 @@ import logging
 import re
 import secrets
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from src import attribution, generate, interpret, multitable, notify, parse, retrieve
+from src import attribution, generate, interpret, multitable, notify, parse, report_check, retrieve
 from src import chart as chart_mod
 from src.config import OUTPUT_DIR, get_settings
 from src.conversation import Conversation, Turn
 from src.datasource import DataSource, build_datasource, to_query_result
 from src.entity import filter_fragments as entity_filter_fragments
 from src.entity import resolve_entity
-from src.guard import check_sql, ensure_limit, extra_filters, qualify_tables
+from src.guard import OB_MEASURE, check_sql, ensure_limit, extra_filters, mask_literals, qualify_tables
 from src.guard import required_filter_fragments as card_filter_fragments
 from src.harness.base import ToolContext, ToolResult
 from src.harness.metrics import ERR_INVALID_CALL, ERR_TOOL_FAILED
@@ -315,6 +316,32 @@ class QueryMetricTool:
         # 只记成功的：失败那次没拿到数，它必须继续留在"还没查"里。
         if result.data_only and result.ok:
             ctx.metrics.setdefault("attribution_slices", []).append(list(result.dimensions))
+        # 归因轮次的**数值账本**：报告里的数字要能在这份集合里找到出处。
+        # 归因那条路的报告连数字都由模型写，是全系统唯一数字化不保真的产物——
+        # 把每次切片查到的值攒起来，交给循环做一次确定性核对（`report_check`）。
+        # 失败或者非归因的切片不进账本：它们的结果不在材料里，模型也不该引用。
+        if result.data_only and result.ok and result.result is not None:
+            # **归因轮次的数值账本**：报告里的数字要能在这份集合里找到出处。
+            # 存的是整张结果表（不是扁平的值列表）——因为"允许出现的数"不只包含原始
+            # 单元格，还包含**在这张表上做的合法聚合**（7 天累计、某产品全周期合计、
+            # 日均…）。只给扁平值的话，模型正常做的加总会被报成可疑（实测一次
+            # 报告里 6 个数字被误报），而误报会让这条提示彻底失效。
+            measure_index, _ = interpret.measure_and_label_columns(
+                result.result, result.card.metric if result.card else ""
+            )
+            ctx.metrics.setdefault("attribution_rows", []).append(
+                {
+                    "rows": [list(row) for row in result.result.rows],
+                    "measure_index": -1 if measure_index is None else measure_index,
+                }
+            )
+            # 这张卡片**能拆哪些维度**。循环末尾要用它做报告体检：
+            # 报告写了「维度拆解」却一个维度都没查时，把"能拆什么"一并告诉用户，
+            # 否则那句提示就只是指责，没给出下一步。
+            if result.card is not None:
+                ctx.metrics.setdefault(
+                    "attribution_menu", [c.name for c in result.card.entity_columns]
+                )
         return ToolResult(
             ok=result.ok,
             message=result.message,
@@ -446,12 +473,30 @@ class _Outcome:
 
     `fatal` 非空 = 这条错误重试没有意义（拼装是确定性的、用户取消），
     直接把这句话给用户；否则带着 `error_feedback` 再试一次。
+
+    `written_limit` 是**模型自己写的**、且比 `row_limit` 小的那个 LIMIT。
+    必须在补兜底 LIMIT 之前取出来：`ensure_limit` 一跑，SQL 里就多出一条（或被改小的）
+    LIMIT，之后再也分不清"模型有意写窄"和"我们补的兜底"——而归因那条路要靠它提醒
+    "序列可能不全"。
     """
 
     sql: str = ""
     df: Any = None
     error_feedback: str = ""
     fatal: str = ""
+    written_limit: int | None = None
+
+
+def _written_limit(sql: str, row_limit: int) -> int | None:
+    """SQL 自己写的、且**小于** `row_limit` 的 LIMIT。没有（或写着更大的）返回 None。
+
+    比 `row_limit` 大的不算：那种情况 `ensure_limit` 会把它钳到 `row_limit`，
+    结果同样会顶到上限、走"行数上限"那条提示。
+    """
+    match = re.search(r"\blimit\s+(\d+)", mask_literals(sql), re.IGNORECASE)
+    if match and int(match.group(1)) < row_limit:
+        return int(match.group(1))
+    return None
 
 
 def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
@@ -493,6 +538,18 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     # 补全项目前缀：模型经常只写表名不写 sitindw.，在项目内跑能通，
     # 但用户拿这条 SQL 去 DataWorks 控制台复现就失败，也对不上知识库里的表名
     sql = qualify_tables(sql, project=PROJECT)
+    # 模型**自己写的** LIMIT 要在补兜底之前取出来（见 `_Outcome.written_limit` 的说明）
+    written_limit = _written_limit(sql, spec.row_limit)
+    # LIMIT 兜底放在**校验之前**：护栏必须校验"真正要执行的那一条"。
+    # 以前它在校验之后（`execute(ensure_limit(sql, ...))`），于是"校验的字符串 ≠ 执行的字符串"
+    # ——一个隐形的后置改写通道。目前它只动 LIMIT，风险低，但这条不变量一旦破了，
+    # 以后任何后置改写都会绕过护栏而没人发现。
+    sql = ensure_limit(sql, spec.row_limit, spec.partition_key)
+    # 严格档只在"SQL 由模型写"时开（每个析取分支都要各自满足分区/口径义务）：
+    # 代码拼的 SQL（多表分量、归因切片）谓词只有"代码算的分区 + 卡片声明的口径 +
+    # 用户指定的实体"三个来源，没有绕过的可能；而它们的过滤散在**各分量子查询**里，
+    # 逐分支核会把每一张多表卡片都误拦。
+    assembled = card.is_multi_table or bool(spec.slice_sql)
     verdict = check_sql(
         sql,
         spec.allowed,
@@ -507,11 +564,18 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
             *multitable.declared_filters(card, spec.partition_clause),
             *entity_filter_fragments(spec.entity_filters),
         ],
+        # 度量表达式也必须对上：`sum(amount)` 被写成 `sum(amount)*100`、`sum(distinct amount)`、
+        # `count(amount)`、换个字段，别名却还叫 payment_amount——**这是此前完全没有的一层**，
+        # 而它产出的正是"跑通了、数看着正常、口径是编的"那类错数。
+        # 多表卡片的投影是代码按分量重写的（`t1.refund / t1.payment AS ratio`），与
+        # `compute.expression` 不同形，对它核会误拦，所以跳过。
+        required_measure="" if card.is_multi_table else card.compute.expression,
         # 时间粒度也必须真的落进 SQL：模型漏写、或自己换成 date_format，
         # 分出来的粒度就不是用户要的，而 SQL 照样跑得通、数字看着正常
         required_expressions=spec.time_expressions,
         # 代码算好的区间，用来核对 SQL 没把范围写飞（写 20200101 会扫两年）
         partition_range=(spec.p_start, spec.p_end),
+        provenance="assembled" if assembled else "model",
     )
     if not verdict.ok:
         note("guard", f"护栏拦下：{verdict.reason}")
@@ -531,9 +595,16 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     if spec.approve is not None and not spec.approve(sql):
         return _Outcome(sql=sql, fatal="已取消执行。")
     try:
-        df = spec.datasource.execute(ensure_limit(sql, spec.row_limit, spec.partition_key))
+        # LIMIT 在校验之前就加好了（见上），这里直接执行**刚校验过的那一条**——
+        # "校验的字符串 == 执行的字符串"是一条应该被保住的不变量。
+        df = spec.datasource.execute(sql)
         invented = _invented_measures(
-            df, card, spec.dimensions, extra_allowed=spec.grain_aliases
+            df,
+            card,
+            spec.dimensions,
+            extra_allowed=spec.grain_aliases,
+            # 度量表达式这一层刚刚核对过，才敢相信"只有一个不明数值列 = 卡片那个度量换了别名"
+            measure_verified=OB_MEASURE in verdict.satisfied,
         )
         if invented:
             # 用户一次问了多个指标时，模型会"顺手"把没有卡片的那个也算出来：
@@ -549,10 +620,10 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
                     f"结果里多出了卡片没有定义的列：{'、'.join(invented)}。"
                     f"这个指标的 SQL 只能算出 {card.metric} 这一个度量列，"
                     f"不要用已知字段自己拼比率或汇总——那样算出来的数口径是编的。"
-                    f"用户问的其它指标如果知识库里没有，删掉它，另行说明未录入"
+                    f"                    用户问的其它指标如果知识库里没有，删掉它，另行说明未录入"
                 ),
             )
-        return _Outcome(sql=sql, df=df)
+        return _Outcome(sql=sql, df=df, written_limit=written_limit)
     # 数据源会抛各种驱动异常，这里全接住——错误信息原样喂回去，不做摘要，
     # 行号、字段名、类型不一致都是修复线索
     except Exception as e:  # noqa: BLE001
@@ -787,9 +858,19 @@ def _run_attribution(
 
     **只接单表卡片**：多表卡片没有 `entity_columns`，调用方已经挡住了。
     """
+    partition_key = card.partition.key
+    grain = _attribution_grain(time_slot, grain_hint)
+    grain_label = GRAIN_LABELS.get(grain, grain)
+    time_slot, widen_note = _widen_for_series(time_slot, grain)
+
     # `{date}` 锚定单日的卡片（dau 这类"末次活跃日期 = 当天"的快照）不能做多天归因：
-    # 口径要求 `last_visit_date = '{date}'`，而 `{date}` 只能锚一天——跨多天分组时每一期
+    # 口径要求 `last_visit_date = '{date}'`，而 `{date}` 只能锚一天——多期分组时每一期
     # 都拿同一天的值去比，序列是同一个数的 N 份拷贝，模型看到"很平稳"于是答"无明显变化"。
+    #
+    # **判据必须用扩窗之后的窗口**。这个检查原本跑在扩窗之前，于是问「昨天 dau 为什么跌」
+    # 时输入只有一天（`_slot_days == 1`）→ 保护不触发 → 紧接着扩窗成 7 天 →
+    # 第 7 期全用同一个 `last_visit_date`。而「昨天 X 为什么跌」正是最常见的归因问法，
+    # 也正是 `_widen_for_series` 文档里举的那个例子。
     if any("{date" in f for f in card.required_filters) and _slot_days(time_slot) > 1:
         return PipelineResult(
             ok=False,
@@ -803,11 +884,6 @@ def _run_attribution(
             intent=intent,
             steps=steps,
         )
-
-    partition_key = card.partition.key
-    grain = _attribution_grain(time_slot, grain_hint)
-    grain_label = GRAIN_LABELS.get(grain, grain)
-    time_slot, widen_note = _widen_for_series(time_slot, grain)
 
     try:
         p_start, p_end, pnote = resolve_partition_or_raise(
@@ -853,6 +929,7 @@ def _run_attribution(
     sql = ""
     error_feedback = ""
     result = None
+    written_limit: int | None = None
     allowed = kb.allowed_table_names()
     # 切片的 SQL 先由代码按卡片声明拼（见 `_build_slice_sql`）。拼不出来是空串，
     # 那就和以前一样让模型写——能力不降级。
@@ -932,6 +1009,7 @@ def _run_attribution(
             note("guard", "分组列缺失，要求重写")
             continue
         result = candidate
+        written_limit = outcome.written_limit
         break
 
     if result is None:
@@ -973,10 +1051,13 @@ def _run_attribution(
         if not extra
         else f"注：SQL 多加了 {'、'.join(extra)}，口径比卡片声明的窄"
     )
-    model_limit = re.search(r"\blimit\s+(\d+)", sql, re.IGNORECASE)
-    truncated = result.row_count >= settings.row_limit or bool(model_limit)
-    if model_limit:
-        impact += f"；注：SQL 自己带了 LIMIT {model_limit.group(1)}，序列可能不全"
+    # `written_limit` 是模型**自己写的**那个 LIMIT——我们补的兜底 LIMIT 已经在
+    # `_written_limit` 里排除了。不区分的话，自己补进去的 `LIMIT 10000` 会被当成
+    # "SQL 自己带了 LIMIT"，于是每一片都多一句"序列可能不全"：假警报同样有害，
+    # 它会训练用户忽略这一行。
+    truncated = result.row_count >= settings.row_limit or written_limit is not None
+    if written_limit is not None:
+        impact += f"；注：SQL 自己带了 LIMIT {written_limit}，序列可能不全"
     if result.row_count >= settings.row_limit:
         impact += f"；注：结果顶到行数上限 {settings.row_limit}，序列可能不全"
 
@@ -1305,6 +1386,7 @@ def _run_impl(
         error_feedback = ""
         sql = ""
         df = None
+        written_limit: int | None = None
         for attempt in range(1, settings.max_sql_retry + 1):
             # 客户端已经走了就别接着花钱：每一次重试都是一次 LLM 调用，
             # 执行还是一次按扫描量计费的查询。
@@ -1357,6 +1439,7 @@ def _run_impl(
                 )
             if outcome.df is not None:
                 df = outcome.df
+                written_limit = outcome.written_limit
                 break
             error_feedback = outcome.error_feedback
 
@@ -1375,12 +1458,41 @@ def _run_impl(
             )
 
         result = to_query_result(df, sql, ctx.table, partition_clause)
-        # 行数顶到上限就是"可能还有、但没取回来"：`truncated` 这个字段一直没人写，
-        # 于是用户（和解读模型）都把截断后的结果当全量看。宁可说清楚。
+        # 截断有**两个**来源，两个都要标，否则回答里的"合计"会被读成全量合计：
+        #   ① 顶到 row_limit（取回来这么多，可能还有）
+        #   ② 模型自己在 SQL 里写了 `LIMIT n`（n 比 row_limit 小）——那时 row_count 根本
+        #      没到上限，只看 ① 的话 `truncated` 是 False，而实际上只取了前 n 行
+        #      （还常常是**按度量降序**的前 n 行），"合计"就成了部分和。
+        #      归因那条路早就处理了这件事（写进 `impact`），普通取数这条路一直漏着。
+        truncation_note = ""
         if result.row_count >= settings.row_limit:
             result.truncated = True
-            note("execute", f"结果达到行数上限 {settings.row_limit}，只取了前 {settings.row_limit} 行")
+            truncation_note = (
+                f"结果达到行数上限 {settings.row_limit} 行，只取了前 {settings.row_limit} 行，"
+                f"下面的合计不是全量——需要全量请加过滤条件缩小范围"
+            )
+        elif written_limit is not None:
+            result.truncated = True
+            truncation_note = (
+                f"这条 SQL 自己带了 LIMIT {written_limit}，只取了前 {written_limit} 行，"
+                f"下面的合计可能不是全量"
+            )
+            note("execute", f"SQL 自带 LIMIT {written_limit}，结果可能不全")
         note("execute", f"查询完成，返回 {result.row_count} 行")
+
+        # 口径透明：SQL 里多出来的、没被卡片/实体/分区认领的过滤条件**必须报出来**。
+        # 十二类护栏只核"卡片声明的过滤有没有漏"，不核"有没有多"——模型多写一句
+        # `AND app_name = 'sitin'`，用户以为在看全平台、实际看的是 sitin，数字全变而
+        # 界面完全正常。这是本项目自己认定的"最危险的失败"，而这个函数此前
+        # **只接在归因那条路上**，普通单表取数（最常走的那条）反而完全没有检测。
+        extra = extra_filters(
+            sql,
+            partition_key=partition_key,
+            required_filters=multitable.declared_filters(card, partition_clause),
+            entity_filters=entity_filter_fragments(entity_filters),
+        )
+        if extra:
+            note("guard", f"SQL 多加了卡片未声明的过滤：{'、'.join(extra)}")
 
         # 结果为空是明确的失败，不是 0
         if result.row_count == 0:
@@ -1399,74 +1511,58 @@ def _run_impl(
                 steps=steps,
             )
 
-        # ---- [8] 呈现 ----
+        # ---- [8] 呈现：解读与出图**并发**跑 ----
+        # 这两个调用彼此独立（都只吃"问题 + 结果"），串行做等于白等一个完整的模型往返
+        # ——实测一次调用约 1.9 秒。省下的正是"数已经查到、页面还在转"的那一段，
+        # 是用户体感最强的地方。
+        #
+        # 两个函数都**自己吞掉异常**（降级成"只给数字" / "不出图"），所以并发不会把
+        # 任何一条失败路径放大成整轮的失败——数已经到手了，呈现层的加分项丢了就丢了。
         ratio = _ratio_hint(card, result)
-        try:
-            answer = interpret.interpret(
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            answer_future = pool.submit(
+                _interpret_answer,
                 question,
                 result,
-                card.definition,
+                card,
+                ratio,
                 llm,
                 settings.model_interpret or settings.model_sql,
-                measure_name=card.metric,  # 用指标名认出哪一列是度量
-                # 比率指标多行时不能求和——要给 sum(分子)/sum(分母)，
-                # 拿不到分子分母列就退成"逐行如下"，总之不能给假数
-                is_ratio=ratio[0],
-                ratio_columns=ratio[1],
+                note,
             )
-            note("interpret", "解读完成")
-        # 数已经查到了，解读写不出来不该把数也丢掉——退成只给数字和图表。
-        # 和下面图表那步同一个道理，只是这步原来漏了保护。
-        except Exception as e:  # noqa: BLE001
-            logger.warning("解读失败，降级为只给数字：%s", e)
-            note("interpret", f"解读失败，本次只给数字：{str(e)[:120]}")
-            try:
-                answer = interpret.build_headline(
-                    result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1]
-                )
-            except Exception as fallback_error:  # noqa: BLE001
-                # 连"只给数字"都失败了。**数必须交付**：这里是最后一道，
-                # 再让异常穿透出去，用户拿到的是"取数过程中出错"——已经查到的数
-                # 连同图表一起丢掉，正好违反这段代码自己的承诺。
-                logger.warning("兜底的数字摘要也失败了：%s", fallback_error)
-                answer = (
-                    f"{card.definition}：查询成功（{result.row_count} 行），"
-                    f"但本次没能生成可读的摘要，数据见下表与 SQL。"
-                )
-
+            option_future = pool.submit(
+                _chart_option,
+                question,
+                result,
+                card,
+                llm,
+                settings.model_chart or settings.model_interpret or settings.model_sql,
+                settings.max_chart_retry,
+                note,
+            )
+            answer = answer_future.result()
+            option = option_future.result()
         # 数字的"统计范围"必须跟着数字走：这句话会被粘进文档、转发到群里，
         # 光看数字不知道它是哪天的。分区回退时尤其要写——问"昨天"拿到前天的数，
         # 正文不写就是静默错日期（以前只有 SSE 的过程日志和图表页有这行说明）。
         answer = f"{answer}\n\n（统计范围：{partition_clause}"
         if partition_note:
             answer += f"；{partition_note}"
-        if result.truncated:
+        if result.truncated and truncation_note:
             # 截断必须写在数字旁边：不写的话，"合计"看起来是全量合计
-            answer += (
-                f"；结果达到行数上限 {settings.row_limit} 行，只取了前 {settings.row_limit} 行，"
-                f"下面的合计不是全量——需要全量请加过滤条件缩小范围"
-            )
+            answer += f"；{truncation_note}"
         answer += "）"
+        if extra:
+            # 口径被悄悄收窄这件事要写在**数字旁边**，不能只进过程日志：
+            # 用户拿走的通常只是这段正文（粘进文档、转发到群里）。
+            answer += (
+                f"\n\n（注：这条 SQL 多加了卡片没声明的过滤条件 {'、'.join(extra)}——"
+                f"口径比你问的窄，看到的范围比预期小。如果不是你要的，请把条件说清楚）"
+            )
         if attribution_notice:
             answer += attribution_notice
 
-        option = None
         html_path = None
-        try:
-            option = chart_mod.make_option(
-                question,
-                result,
-                llm,
-                settings.model_sql,
-                settings.max_chart_retry,
-                measure_name=card.metric,
-            )
-            note("chart", "图表已生成")
-        # 画不出图不影响给数——数已经查到了，图是呈现层的加分项
-        except Exception as e:  # noqa: BLE001
-            logger.warning("图表生成失败，降级为只给数据：%s", e)
-            note("chart", f"图表生成失败，本次只给数据：{str(e)[:120]}")
-
         if option is not None:
             title = (
                 f"{card.definition}"
@@ -1548,6 +1644,79 @@ def _entity_filter_error(filters: dict[str, str], card: MetricCard, kb: Knowledg
     )
 
 
+def _interpret_answer(
+    question: str,
+    result: QueryResult,
+    card: MetricCard,
+    ratio: tuple[bool, tuple[str, str] | None],
+    llm: LLMClient,
+    model: str,
+    note: Callable[[str, str], None],
+) -> str:
+    """[8a] 解读。**永不抛异常**——它跑在并发里，异常会污染另一条线的结果。
+
+    数已经查到了，解读写不出来不该把数也丢掉，所以降级链是
+    "模型解读 → 代码拼的数字摘要 → 一句如实说明"。
+    """
+    try:
+        text = interpret.interpret(
+            question,
+            result,
+            card.definition,
+            llm,
+            model,
+            measure_name=card.metric,  # 用指标名认出哪一列是度量
+            # 比率指标多行时不能求和——要给 sum(分子)/sum(分母)，
+            # 拿不到分子分母列就退成"逐行如下"，总之不能给假数
+            is_ratio=ratio[0],
+            ratio_columns=ratio[1],
+        )
+        note("interpret", "解读完成")
+        return text
+    except Exception as e:  # noqa: BLE001
+        logger.warning("解读失败，降级为只给数字：%s", e)
+        note("interpret", f"解读失败，本次只给数字：{str(e)[:120]}")
+    try:
+        return interpret.build_headline(
+            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1]
+        )
+    except Exception as fallback_error:  # noqa: BLE001
+        # 连"只给数字"都失败了。**数必须交付**：这里是最后一道，
+        # 再让异常穿透出去，用户拿到的是"取数过程中出错"——已经查到的数
+        # 连同图表一起丢掉，正好违反这段代码自己的承诺。
+        logger.warning("兜底的数字摘要也失败了：%s", fallback_error)
+        return (
+            f"{card.definition}：查询成功（{result.row_count} 行），"
+            f"但本次没能生成可读的摘要，数据见下表与 SQL。"
+        )
+
+
+def _chart_option(
+    question: str,
+    result: QueryResult,
+    card: MetricCard,
+    llm: LLMClient,
+    model: str,
+    retries: int,
+    note: Callable[[str, str], None],
+) -> dict | None:
+    """[8a] 图表 option。**永不抛异常**（同上）。
+
+    画不出图不影响给数——图是呈现层的加分项。模型档位单独可配（`model_chart`）：
+    把一份数据转成 ECharts JSON 是典型的"格式转换"，不需要旗舰模型。
+    """
+    try:
+        option = chart_mod.make_option(
+            question, result, llm, model, retries, measure_name=card.metric
+        )
+        note("chart", "图表已生成")
+        return option
+    except Exception as e:  # noqa: BLE001
+        logger.warning("图表生成失败，降级为只给数据：%s", e)
+        note("chart", f"图表生成失败，本次只给数据：{str(e)[:120]}")
+        return None
+
+
 def _ratio_hint(card: MetricCard, result: QueryResult) -> tuple[bool, tuple[str, str] | None]:
     """这个度量是不是比率？是的话能不能算出有意义的整体值？
 
@@ -1570,7 +1739,12 @@ def _ratio_hint(card: MetricCard, result: QueryResult) -> tuple[bool, tuple[str,
 
 
 def _invented_measures(
-    df, card: MetricCard, dimensions: list[str], extra_allowed: list[str] | None = None
+    df,
+    card: MetricCard,
+    dimensions: list[str],
+    extra_allowed: list[str] | None = None,
+    *,
+    measure_verified: bool = False,
 ) -> list[str]:
     """结果里哪些数值列是卡片没声明的——也就是模型自己发明了一个指标。
 
@@ -1582,8 +1756,13 @@ def _invented_measures(
     `sum(amount) AS call_revenue`，模型写成 `AS total_amount`——结果里只有一个
     数值列，值也是对的，那只是命名不同，不是"多算了一个指标"。以前这种情况
     会被判成发明指标、白烧一轮重试，还会把一句莫名其妙的"多出了卡片没有定义的列"
-    回灌给模型。判据因此改成：卡片声明的度量列在场（或者压根没出现）时多出来的
-    数值列才算发明；没出现且只有一列数值时，那一列就是它的度量列。
+    回灌给模型。
+
+    **但这个例外只在 `measure_verified=True` 时才成立**（= 护栏的度量表达式义务
+    刚核对过 SELECT 里那个聚合就是卡片声明的那个）。没核对过的话，"声明列缺席 +
+    恰好一个数值列"同样可能是"根本没算卡片那个度量、只回了一个自造指标"——
+    那时整列放过等于**两道网同时失效**。有了这个前提，两道网才是互补的：
+    护栏管表达式层、这里管列名层。
 
     `extra_allowed` 是代码自己造出来的列（时间粒度的别名，如 `stat_date`）。
     按天粒度时它的值就是 `pt`——一串数字，会被当成数值列，不排除掉就误伤了。
@@ -1600,7 +1779,7 @@ def _invented_measures(
         return extra
     declared_present = any(name.lower() in declared for name in numeric)
     if not declared_present and len(extra) == 1:
-        return []  # 换了别名的同一个度量列，别误伤
+        return [] if measure_verified else extra
     return extra
 
 

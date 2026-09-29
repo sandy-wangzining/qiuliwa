@@ -5,10 +5,12 @@
 
     加一个能力 = 加一个模块 + 注册一行，主干一行不改
 
-每个条目除了"名字 + 怎么跑"，还声明三件策略：
+每个条目除了"名字 + 怎么跑"，还声明两件策略：
   counts_in_cap   是否计入单工具调用上限（有些工具是内部动作，不该占额度）
-  silent          是否不推 tool_call / tool_result 事件（模型内部动作不该给用户看）
   emits_record    是否写进 metrics
+
+（曾经还有第三个 `silent`——声明得挺像回事，但全仓没有任何读取点。已经删掉：
+一个不生效的策略位比没有更贵，它让后来者以为"按需静默"已经支持了。）
 """
 
 from __future__ import annotations
@@ -24,10 +26,17 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class ToolEntry:
+    """一个工具 + 它的三条策略。
+
+    `silent`（"这个工具是模型内部动作，不推 tool_call 事件"）**被删掉了**：
+    它声明得挺像回事，但全仓**没有任何读取点**——一个不生效的策略位比没有更贵，
+    它让后来者以为"按需静默"已经支持了，据此设计。要用它得先有对应的
+    tool_call/tool_result 事件通道，那时再加回来。
+    """
+
     name: str
     tool: BaseTool
     counts_in_cap: bool = True
-    silent: bool = False
     emits_record: bool = True
 
     def spec(self) -> dict[str, Any]:

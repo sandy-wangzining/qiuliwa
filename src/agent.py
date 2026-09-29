@@ -11,12 +11,25 @@
 
 网页和命令行用 agent——因为用户会问"这张表有哪些字段"这类结构问题，
 那不是取数，得让模型有能力分流。
+
+## 快路径（2026-09-29）
+
+上面那条"有多种能力时要走 loop"是真的，但**不是每一问都需要**：占绝大多数的
+"要一个数"当场就能定下来该调取数工具。所以 `ask()` 先做一次确定性判断
+（`_needs_loop`），不需要分流的问题**直连取数工具**，省掉两次没有产出的模型往返：
+
+    路由轮   只为在两个工具里挑一个 —— 而 `_looks_like_data_question` 已经判定了
+    收尾轮   模型写的那句"已完成"会被直接丢掉（交付一律用工具原文）
+
+实测一问从 6 次 LLM 调用降到 4 次。判定拿不准时一律走 loop——多花两次调用是小事，
+把查结构的问题塞进取数工具、用户拿到一句"未录入"才是大事。
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import date
 from pathlib import Path
 
@@ -27,12 +40,51 @@ from src.datasource import DataSource
 from src.harness import loop
 from src.harness.base import ToolContext
 from src.harness.budget import Budget
+from src.harness.metrics import TR_FINAL_ANSWER, TR_TOOL_FAILED, log_summary, seal
 from src.harness.registry import ToolRegistry, default_registry
 from src.kb import KnowledgeBase
 from src.llm import LLMClient, build_llm
 from src.models import Intent
+from src.tools.query_metric import NAME as QUERY_METRIC_TOOL
 
 logger = logging.getLogger(__name__)
+
+#: 明显在问**结构**而不是要数字：有哪些表 / 某张表有哪些字段 / 这个指标怎么算 /
+#: 数据什么时候产出。命中的一律走循环——只有循环能在两个工具之间挑。
+#:
+#: **宁可放宽也不收紧**：多走一次循环的代价是两次模型调用，而把"这张表有哪些字段"
+#: 直连给取数工具，用户拿到的是"「字段」还没录入知识库"——答非所问，且看不出是系统
+#: 判错了。所以连「字段」「说明」「定义」这种只是**可能**指向元信息的词也一并收进来。
+_STRUCTURE_QUESTION = re.compile(
+    r"(有哪些表|哪些表|表结构|表清单|有哪些字段|哪些字段|字段名|字段含义|字段是什么|字段|"
+    r"什么意思|是什么意思|什么是|是什么含义|含义|定义|口径|怎么算|怎么计算|怎么实现|"
+    r"怎么来的|有哪些指标|哪些指标|指标清单|指标列表|有哪些维度|什么时候产出|产出时间|"
+    r"更新频率|多久更新|血缘|上游|文档|数据字典)",
+    re.IGNORECASE,
+)
+
+
+def _needs_loop(question: str, conversation: Conversation | None) -> bool:
+    """这一轮要不要走 agent 循环（而不是直连取数工具）。
+
+    走循环只有三个理由，其余一律可以直连：
+
+    1. **像在问结构**（有哪些表 / 有哪些字段 / 口径怎么算）——只有循环能分流；
+    2. **像在问归因**（为什么跌 / 什么原因）——报告要模型在循环末尾写，
+       工具那一路只会回**数据**；
+    3. **上一轮是归因**——追问会继承归因意图（「那9月12到9月20呢」一个归因词都没有），
+       直连的话工具会回一份"给模型看的材料"，而这条路上没有人读它。
+
+    拿不准就走循环：多两次调用是小事，把结构问题塞进取数工具才是大事。
+    """
+    text = (question or "").strip()
+    if loop._looks_like_attribution(text) or _STRUCTURE_QUESTION.search(text):
+        return True
+    previous = conversation.last_intent() if conversation is not None else None
+    if previous is not None and previous.attribution:
+        return True
+    # 既不像要数据、也不像问结构（"你好"这种）→ 交给循环，模型有权自由回复
+    return not loop._looks_like_data_question(text)
 
 
 def ask(
@@ -68,6 +120,7 @@ def ask(
     # 用户刚改完卡片，下一次提问就该用上新卡片，不用重启服务。
     knowledge = kb if kb is not None else KnowledgeBase()
     knowledge.refresh_if_changed()
+    tools = registry or default_registry()
     ctx = ToolContext(
         kb=knowledge,
         datasource=datasource,
@@ -80,24 +133,34 @@ def ask(
         cancel=cancel,
         # 这条路上有循环：归因时工具回数据、模型在循环末尾写报告。
         # 飞书那条直接调 `pipeline.run` 的没有这一环，所以那边保持 False。
+        #
+        # **快路径也置 True**：它虽然不跑循环，但工具要靠这个标志决定"归因做不做得了"。
+        # 置 False 的话，一个被判成归因的问题会被工具降级成"这条通道做不了分析"，
+        # 而用户明明就在能做的通道里。快路径因此改成"先试，发现是归因就交给循环"。
         loop_driven=True,
     )
     before = len(conversation.turns) if conversation is not None else 0
-    result = loop.run(
-        question,
-        registry=registry or default_registry(),
-        ctx=ctx,
-        llm=client,
-        model=settings.model_sql,
-        budget=budget
-        or Budget(
-            max_steps=settings.max_agent_steps,
-            max_tool_calls_per_tool=settings.max_tool_calls_per_tool,
-            attribution_tool_calls=settings.attribution_tool_calls,
-            max_seconds=settings.max_agent_seconds,
-            max_dialogue_tokens=settings.max_dialogue_tokens,
-        ),
+    turn_budget = budget or Budget(
+        max_steps=settings.max_agent_steps,
+        max_tool_calls_per_tool=settings.max_tool_calls_per_tool,
+        attribution_tool_calls=settings.attribution_tool_calls,
+        max_seconds=settings.max_agent_seconds,
+        max_dialogue_tokens=settings.max_dialogue_tokens,
     )
+    result = None
+    if settings.fast_path and not _needs_loop(question, conversation):
+        result = _direct_query(question, tools, ctx, turn_budget)
+        if result is not None:
+            logger.info("走快路径（直连取数工具）keyword=fast_path")
+    if result is None:
+        result = loop.run(
+            question,
+            registry=tools,
+            ctx=ctx,
+            llm=client,
+            model=settings.model_sql,
+            budget=turn_budget,
+        )
 
     # 取数工具会自己记轮次（它带着意图槽位和时间基准，最完整）。
     # 走别的工具（查知识库）时没人记——历史里就会多一条"空对话"，
@@ -138,3 +201,50 @@ def ask(
             )
         )
     return result
+
+
+def _direct_query(
+    question: str, registry: ToolRegistry, ctx: ToolContext, budget: Budget
+) -> loop.AgentResult | None:
+    """快路径：直连取数工具跑一轮。**该交给循环时返回 None**。
+
+    三种情况交给循环——判据都指向"这一问其实不该直连"，而不是"这一问失败了"：
+
+      1. 工具不在注册表里（理论上不会，但不能让快路径变成一个静默的空转）；
+      2. 工具回的是**材料**（`data_only`）——说明这一轮进的是归因分支，而报告要
+         模型读完数据自己写，这件事只有循环能做。交给循环重跑，而不是把带模板
+         占位符的材料当答案交出去（飞书那条通道踩过这个坑）；
+      3. **失败且连指标卡片都没定位到**（`card is None`）——那说明这一问多半根本
+         不是"要某个指标的数值"（典型：把"有哪些指标"问成了数据问题）。交给循环，
+         模型有机会改挑 `query_knowledge` 或者换个说法。
+
+    **运营性失败（卡片认出来了，但分区没产出 / 执行报错 / 护栏连续拦下）不交**：
+    循环重跑同一份参数只会拿到同一个结果，白白多花几次调用。这类失败工具自己给的
+    话已经足够准确（分区没产出 ≠ 0、护栏理由可操作）。
+    """
+    entry = registry.get(QUERY_METRIC_TOOL)
+    if entry is None:
+        return None
+    budget.count_step()
+    result = entry.tool.run({"question": question}, ctx)
+    raw = result.raw
+    if getattr(raw, "data_only", False):
+        logger.info("快路径发现这一轮其实是归因，交给循环 keyword=fast_path_handover")
+        return None
+    if not result.ok and raw is not None and getattr(raw, "card", None) is None:
+        logger.info("快路径没能定位到指标卡片，交给循环重新分流 keyword=fast_path_handover")
+        return None
+    metrics = ctx.metrics
+    metrics.update(loop.budget_metrics(budget))
+    metrics["tool_calls_total"] = int(metrics.get("tool_calls_total", 0)) + 1
+    seal(metrics, TR_FINAL_ANSWER if result.ok else TR_TOOL_FAILED)
+    log_summary(metrics, question=question, elapsed_ms=int(budget.elapsed_seconds * 1000))
+    return loop.AgentResult(
+        ok=result.ok,
+        message=result.message,
+        rounds=1,
+        tool_calls=[QUERY_METRIC_TOOL],
+        metrics=metrics,
+        raw=raw,
+        steps=["直连取数（快路径）"],
+    )
