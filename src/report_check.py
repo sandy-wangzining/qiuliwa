@@ -37,6 +37,17 @@ _MIN_CHECKED_ABS = 1000.0
 #: 写成 `11 万` 误差 13.6%，必须报出来。
 _TOLERANCE = 0.005
 
+#: 报告里**合法的派生量**：把各期加总（×k）或折算到日均（÷k）。
+#: 上限取 7 而不是更大：材料里给的是"每一期一行"的序列，最常见的一段就是一周，
+#: 所以 ×2..×7 / ÷2..÷7 覆盖了现实里的合计与日均。**故意不含 10**——
+#: "把 96819 写成 11 万"这类数量级错报正是要抓的目标，放它过去等于不设防。
+_MAX_MULTIPLE = 7
+
+#: 连续窗口求和/求均值的最大长度。同样取 7：材料是一周一期给出来的，
+#: 比一周更长的"一段"在现实报告里基本不出现；上界小一点，允许集合也不会膨胀到
+#: 什么数都能撞上（那会让这一层彻底失去意义）。
+_MAX_WINDOW = 7
+
 # 数字 token：允许千分位逗号与负号。两侧不能紧邻字母/数字/点，免得从 `v2.3.4` 里抠出数字。
 _NUMBER = re.compile(r"(?<![\w.])-?\d[\d,]*(?:\.\d+)?(?![\w.])")
 # 紧跟这些后缀的数字是**派生量**，不是原始查询值：百分比、带单位的数量级写法。
@@ -64,6 +75,92 @@ def numeric_values(result: Any) -> list[float]:
     return values
 
 
+def _numeric(value: Any) -> float | None:
+    if not interpret.is_number(value):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _series_from(rows: list[list[Any]], measure_index: int) -> list[list[float]]:
+    """把一张结果表拆成若干条"序列"。
+
+    序列 = 按**任意一个非度量列**分组后、组内按行序的度量值；再加度量列本身的整列。
+    不区分"哪列是期、哪列是维度"是有意的：模型在报告里做的加总既可能沿期、
+    也可能沿维度（"7 天累计" vs "haven 全周期合计"），两种都得算进允许集合。
+    """
+    series: list[list[float]] = []
+    if not rows or measure_index < 0:
+        return series
+    whole = [value for row in rows if (value := _numeric(row[measure_index])) is not None]
+    if whole:
+        series.append(whole)
+    width = len(rows[0])
+    for column in range(width):
+        if column == measure_index:
+            continue
+        groups: dict[str, list[float]] = {}
+        for row in rows:
+            value = _numeric(row[measure_index]) if measure_index < len(row) else None
+            if value is None:
+                continue
+            groups.setdefault(str(row[column]), []).append(value)
+        series.extend(groups.values())
+    return series
+
+
+def allowed_values(
+    slices: Iterable[dict[str, Any]], *, max_window: int = _MAX_WINDOW
+) -> list[float]:
+    """报告里**可以合法出现**的数值集合。比只收原始单元格宽一档。
+
+    两类来源：
+
+    1. **原始单元格值**——"查到的数"；
+    2. **在这张结果表上做的合法聚合**——按某一列分组的组内连续若干行的和与均值。
+       "4 天合计 19,599.58""7 天累计 21,768.90""日均 4,899.90""某产品全周期合计"
+       全是这一类，**实测占了误报的绝大部分**（一次报告里 6 个数字被判可疑，
+       逐个看全是模型合法算出来的）。不认它们，提示就变成了噪音——而噪音会让
+       整行提示彻底失效，那一列的价值就在于报了就是真的。
+
+    代价说清楚：**恰好等于某段窗口和的编造值会漏过**。这是有意的取舍——
+    宁可漏掉极少数巧合，也不能让提示失去可信度。真正要抓的（数量级写错、
+    数字抄反、凭印象编一个大数）都不落在这个集合里。
+    """
+    out: list[float] = []
+    for item in slices or []:
+        rows = item.get("rows") or []
+        measure_index = int(item.get("measure_index", -1))
+        out.extend(numeric_values_from_rows(rows))
+        for series in _series_from(rows, measure_index):
+            count = len(series)
+            for start in range(count):
+                total = 0.0
+                for end in range(start, min(start + max_window, count)):
+                    total += series[end]
+                    out.append(total)
+                    out.append(total / (end - start + 1))
+            if count > max_window:
+                # 整段合计与整段日均（窗口上限之外的那两种也最常见）
+                whole = sum(series)
+                out.append(whole)
+                out.append(whole / count)
+    return out
+
+
+def numeric_values_from_rows(rows: list[list[Any]]) -> list[float]:
+    """整张表的原始数值单元格。"""
+    out: list[float] = []
+    for row in rows or []:
+        for cell in row:
+            value = _numeric(cell)
+            if value is not None:
+                out.append(value)
+    return out
+
+
 def _candidates(report: str) -> list[str]:
     """报告里**值得核对**的数字原文（已排除派生量与小量级）。"""
     found: list[str] = []
@@ -83,27 +180,38 @@ def _candidates(report: str) -> list[str]:
     return found
 
 
-def _matches(value: float, allowed: Iterable[float]) -> bool:
+def _matches(value: float, allowed: list[float]) -> bool:
     for candidate in allowed:
         base = max(abs(value), abs(candidate))
         if base == 0:
             return True
         if abs(value - candidate) / base <= _TOLERANCE:
             return True
+        # 派生量：各期加总 / 折算日均。不认这两类的话，凡是"4 天合计 19,599.58"
+        # "日均 4,899.90"都会被报成可疑——**实测一次报告里 6 个数被误报**，
+        # 而误报会让整行提示彻底失效（那一列的价值就在于报了就是真的）。
+        for k in range(2, _MAX_MULTIPLE + 1):
+            for derived in (candidate * k, candidate / k):
+                span = max(abs(value), abs(derived))
+                if span and abs(value - derived) / span <= _TOLERANCE:
+                    return True
     return False
 
 
 def unverified_numbers(report: str, allowed_values: Iterable[float]) -> list[str]:
     """报告里**在本次查询结果里找不到出处**的数字（原文），去重保序。
 
-    返回空列表有两种情况，都要区别对待：
-      - 报告里的数字全都能对上 → 好事；
+    返回空列表有三种情况，都要区别对待：
+      - 报告里的数字全都能对上（含合法的合计/日均）→ 好事；
       - 一次数都没取到（`allowed_values` 为空）→ 没有"允许集合"可言，
-        这时报出来的等于全是误报，所以直接返回空。
+        这时报出来的等于全是误报，所以直接返回空；
+      - 报告压根没写数字。
     """
     allowed = [float(value) for value in allowed_values or []]
     if not allowed:
         return []
+    # 全量合计与日均一并算进"允许集合"——那是模型最常写、也最合法的两个派生量。
+    allowed = allowed + [sum(allowed), sum(allowed) / len(allowed)]
     suspicious: list[str] = []
     for raw in _candidates(report):
         value = float(raw.replace(",", ""))
@@ -130,3 +238,57 @@ def number_caveat(suspicious: list[str]) -> str:
 def check_report_numbers(report: str, allowed_values: Iterable[float]) -> str:
     """`unverified_numbers` + `number_caveat` 的便捷入口。没有可疑的就返回空串。"""
     return number_caveat(unverified_numbers(report, allowed_values))
+
+
+#: 五段式报告的必需小节（模板见 `attribution.REPORT_SPEC`）。
+_SECTIONS = ("数据概览", "趋势分析", "维度拆解", "洞察", "建议")
+
+
+def report_health(
+    report: str,
+    *,
+    queried_dimensions: list[list[str]],
+    menu_dimensions: list[str],
+) -> list[str]:
+    """归因报告的**结构体检**：报告里有没有"没有依据的那一节"。
+
+    返回一串问题描述（空列表 = 没发现问题）。全部是**非阻断**提示：报告照给，
+    缺哪块如实说——而不是替用户圆一份看起来完整的分析。
+
+    两条判据都用现成事实直接判定，不需要理解报告语义：
+
+    1. 报告写了「维度拆解」，而本轮**一个维度切片都没查**——那一节里的数字没有出处
+       （本轮的材料只给了总计序列）。提示词和「还没查」账本都在拦这件事，
+       但那是软约束，实测模型会一条维度都不查就写"当前数据无法完成维度拆解"。
+    2. 五段式**基本没照模板写**（缺 3 节及以上）——说明这一轮输出跑偏或被截断了。
+
+    判据刻意偏松（第 2 条要缺 3 节才报）：体检报告本身变成噪音就没人看了。
+    """
+    text = report or ""
+    issues: list[str] = []
+    if "维度拆解" in text and not any(queried_dimensions or []):
+        scope = "、".join(menu_dimensions) if menu_dimensions else "（卡片没声明可拆维度）"
+        issues.append(
+            f"报告里有「维度拆解」这一节，但本轮**一个维度切片都没查**——"
+            f"那一节的数字没有出处（本轮只查了总计序列）。"
+            f"这张卡片能拆的是：{scope}"
+        )
+    missing = [name for name in _SECTIONS if name not in text]
+    if len(missing) >= 3:
+        issues.append(
+            f"报告结构不完整：缺了 {'、'.join(missing)} 这些小节"
+            f"（五段式模板在系统提示词里）——可能是输出被截断，或者模型没按模板写"
+        )
+    return issues
+
+
+def health_caveat(issues: list[str]) -> str:
+    """把体检结论渲染成一段**可直接追加到报告末尾**的话（非阻断）。"""
+    if not issues:
+        return ""
+    lines = "\n".join(f"> - {issue}" for issue in issues)
+    return (
+        f"> ⚠️ 下面这 {len(issues)} 处需要你自己确认（**不影响上面内容的交付**）：\n"
+        f"{lines}\n"
+        "> 数字与口径请以页面上的「归因查询的 SQL」和原始序列为准。"
+    )

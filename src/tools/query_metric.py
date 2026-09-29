@@ -30,6 +30,7 @@ import logging
 import re
 import secrets
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
@@ -320,9 +321,27 @@ class QueryMetricTool:
         # 把每次切片查到的值攒起来，交给循环做一次确定性核对（`report_check`）。
         # 失败或者非归因的切片不进账本：它们的结果不在材料里，模型也不该引用。
         if result.data_only and result.ok and result.result is not None:
-            ctx.metrics.setdefault("attribution_values", []).extend(
-                report_check.numeric_values(result.result)
+            # **归因轮次的数值账本**：报告里的数字要能在这份集合里找到出处。
+            # 存的是整张结果表（不是扁平的值列表）——因为"允许出现的数"不只包含原始
+            # 单元格，还包含**在这张表上做的合法聚合**（7 天累计、某产品全周期合计、
+            # 日均…）。只给扁平值的话，模型正常做的加总会被报成可疑（实测一次
+            # 报告里 6 个数字被误报），而误报会让这条提示彻底失效。
+            measure_index, _ = interpret.measure_and_label_columns(
+                result.result, result.card.metric if result.card else ""
             )
+            ctx.metrics.setdefault("attribution_rows", []).append(
+                {
+                    "rows": [list(row) for row in result.result.rows],
+                    "measure_index": -1 if measure_index is None else measure_index,
+                }
+            )
+            # 这张卡片**能拆哪些维度**。循环末尾要用它做报告体检：
+            # 报告写了「维度拆解」却一个维度都没查时，把"能拆什么"一并告诉用户，
+            # 否则那句提示就只是指责，没给出下一步。
+            if result.card is not None:
+                ctx.metrics.setdefault(
+                    "attribution_menu", [c.name for c in result.card.entity_columns]
+                )
         return ToolResult(
             ok=result.ok,
             message=result.message,
@@ -1492,41 +1511,37 @@ def _run_impl(
                 steps=steps,
             )
 
-        # ---- [8] 呈现 ----
+        # ---- [8] 呈现：解读与出图**并发**跑 ----
+        # 这两个调用彼此独立（都只吃"问题 + 结果"），串行做等于白等一个完整的模型往返
+        # ——实测一次调用约 1.9 秒。省下的正是"数已经查到、页面还在转"的那一段，
+        # 是用户体感最强的地方。
+        #
+        # 两个函数都**自己吞掉异常**（降级成"只给数字" / "不出图"），所以并发不会把
+        # 任何一条失败路径放大成整轮的失败——数已经到手了，呈现层的加分项丢了就丢了。
         ratio = _ratio_hint(card, result)
-        try:
-            answer = interpret.interpret(
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            answer_future = pool.submit(
+                _interpret_answer,
                 question,
                 result,
-                card.definition,
+                card,
+                ratio,
                 llm,
                 settings.model_interpret or settings.model_sql,
-                measure_name=card.metric,  # 用指标名认出哪一列是度量
-                # 比率指标多行时不能求和——要给 sum(分子)/sum(分母)，
-                # 拿不到分子分母列就退成"逐行如下"，总之不能给假数
-                is_ratio=ratio[0],
-                ratio_columns=ratio[1],
+                note,
             )
-            note("interpret", "解读完成")
-        # 数已经查到了，解读写不出来不该把数也丢掉——退成只给数字和图表。
-        # 和下面图表那步同一个道理，只是这步原来漏了保护。
-        except Exception as e:  # noqa: BLE001
-            logger.warning("解读失败，降级为只给数字：%s", e)
-            note("interpret", f"解读失败，本次只给数字：{str(e)[:120]}")
-            try:
-                answer = interpret.build_headline(
-                    result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1]
-                )
-            except Exception as fallback_error:  # noqa: BLE001
-                # 连"只给数字"都失败了。**数必须交付**：这里是最后一道，
-                # 再让异常穿透出去，用户拿到的是"取数过程中出错"——已经查到的数
-                # 连同图表一起丢掉，正好违反这段代码自己的承诺。
-                logger.warning("兜底的数字摘要也失败了：%s", fallback_error)
-                answer = (
-                    f"{card.definition}：查询成功（{result.row_count} 行），"
-                    f"但本次没能生成可读的摘要，数据见下表与 SQL。"
-                )
-
+            option_future = pool.submit(
+                _chart_option,
+                question,
+                result,
+                card,
+                llm,
+                settings.model_chart or settings.model_interpret or settings.model_sql,
+                settings.max_chart_retry,
+                note,
+            )
+            answer = answer_future.result()
+            option = option_future.result()
         # 数字的"统计范围"必须跟着数字走：这句话会被粘进文档、转发到群里，
         # 光看数字不知道它是哪天的。分区回退时尤其要写——问"昨天"拿到前天的数，
         # 正文不写就是静默错日期（以前只有 SSE 的过程日志和图表页有这行说明）。
@@ -1547,23 +1562,7 @@ def _run_impl(
         if attribution_notice:
             answer += attribution_notice
 
-        option = None
         html_path = None
-        try:
-            option = chart_mod.make_option(
-                question,
-                result,
-                llm,
-                settings.model_sql,
-                settings.max_chart_retry,
-                measure_name=card.metric,
-            )
-            note("chart", "图表已生成")
-        # 画不出图不影响给数——数已经查到了，图是呈现层的加分项
-        except Exception as e:  # noqa: BLE001
-            logger.warning("图表生成失败，降级为只给数据：%s", e)
-            note("chart", f"图表生成失败，本次只给数据：{str(e)[:120]}")
-
         if option is not None:
             title = (
                 f"{card.definition}"
@@ -1643,6 +1642,79 @@ def _entity_filter_error(filters: dict[str, str], card: MetricCard, kb: Knowledg
         f"所以没法按「{conditions}」过滤。请去掉实体条件，或换一张带这个字段的指标；"
         f"如果字典里这个实体的 column 写错了，改 knowledge/entities/ 下对应的 yaml"
     )
+
+
+def _interpret_answer(
+    question: str,
+    result: QueryResult,
+    card: MetricCard,
+    ratio: tuple[bool, tuple[str, str] | None],
+    llm: LLMClient,
+    model: str,
+    note: Callable[[str, str], None],
+) -> str:
+    """[8a] 解读。**永不抛异常**——它跑在并发里，异常会污染另一条线的结果。
+
+    数已经查到了，解读写不出来不该把数也丢掉，所以降级链是
+    "模型解读 → 代码拼的数字摘要 → 一句如实说明"。
+    """
+    try:
+        text = interpret.interpret(
+            question,
+            result,
+            card.definition,
+            llm,
+            model,
+            measure_name=card.metric,  # 用指标名认出哪一列是度量
+            # 比率指标多行时不能求和——要给 sum(分子)/sum(分母)，
+            # 拿不到分子分母列就退成"逐行如下"，总之不能给假数
+            is_ratio=ratio[0],
+            ratio_columns=ratio[1],
+        )
+        note("interpret", "解读完成")
+        return text
+    except Exception as e:  # noqa: BLE001
+        logger.warning("解读失败，降级为只给数字：%s", e)
+        note("interpret", f"解读失败，本次只给数字：{str(e)[:120]}")
+    try:
+        return interpret.build_headline(
+            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1]
+        )
+    except Exception as fallback_error:  # noqa: BLE001
+        # 连"只给数字"都失败了。**数必须交付**：这里是最后一道，
+        # 再让异常穿透出去，用户拿到的是"取数过程中出错"——已经查到的数
+        # 连同图表一起丢掉，正好违反这段代码自己的承诺。
+        logger.warning("兜底的数字摘要也失败了：%s", fallback_error)
+        return (
+            f"{card.definition}：查询成功（{result.row_count} 行），"
+            f"但本次没能生成可读的摘要，数据见下表与 SQL。"
+        )
+
+
+def _chart_option(
+    question: str,
+    result: QueryResult,
+    card: MetricCard,
+    llm: LLMClient,
+    model: str,
+    retries: int,
+    note: Callable[[str, str], None],
+) -> dict | None:
+    """[8a] 图表 option。**永不抛异常**（同上）。
+
+    画不出图不影响给数——图是呈现层的加分项。模型档位单独可配（`model_chart`）：
+    把一份数据转成 ECharts JSON 是典型的"格式转换"，不需要旗舰模型。
+    """
+    try:
+        option = chart_mod.make_option(
+            question, result, llm, model, retries, measure_name=card.metric
+        )
+        note("chart", "图表已生成")
+        return option
+    except Exception as e:  # noqa: BLE001
+        logger.warning("图表生成失败，降级为只给数据：%s", e)
+        note("chart", f"图表生成失败，本次只给数据：{str(e)[:120]}")
+        return None
 
 
 def _ratio_hint(card: MetricCard, result: QueryResult) -> tuple[bool, tuple[str, str] | None]:

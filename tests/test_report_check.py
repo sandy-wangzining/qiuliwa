@@ -91,3 +91,103 @@ def test_可疑数字很多时只列前几个():
 def test_重复出现的同一个数字只报一次():
     allowed = report_check.numeric_values(_result([96819.16]))
     assert report_check.unverified_numbers("110000 和 110000 都是错的", allowed) == ["110000"]
+
+
+# ── 合法派生量：合计 / 日均 / 全量和 ────────────────────────────────────
+#
+# 这一组是**真实模型跑出来的误报**换来的：一次归因报告里 6 个数字被判可疑，
+# 逐个看全是模型合法算出来的（4 天合计、日均、全量累计）。
+# 误报会让整行提示彻底失效——那一列的价值就在于报了就是真的。
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "9/19–9/22 合计 19599.58",        # 4 天加总（≈4899.9 × 4）
+        "日均通话收入 4899.90",             # 折算日均
+        "近 3 天合计 14699.70",
+        "7 天累计 34299.30",
+    ],
+)
+def test_合计与日均不算可疑(text: str):
+    allowed = report_check.numeric_values(_result([4899.90]))
+    assert report_check.unverified_numbers(text, allowed) == [], text
+
+
+def test_数量级错报仍然要抓():
+    """`×2..×7` 是为了认"周内加总"，**故意不含 10**：
+    "把 96819 写成 11 万"这类数量级错报正是要抓的目标。"""
+    allowed = report_check.numeric_values(_result([96819.16]))
+    assert report_check.unverified_numbers("本月支付金额 110000", allowed) == ["110000"]
+    assert report_check.unverified_numbers("本月支付金额 968000", allowed) == ["968000"]
+
+
+# ── 报告体检：有没有"没有依据的那一节" ─────────────────────────────────
+
+
+_GOOD_REPORT = """
+## 📊 标题
+### 一、数据概览
+| 指标 | 数值 |
+|---|---|
+| 支付金额 | 96819.16 |
+### 二、趋势分析
+先降后升。
+### 三、维度拆解
+按产品拆：haven 占比最高。
+### 四、洞察发现
+- 主要来自 haven。
+### 五、建议措施
+- 关注 haven。
+"""
+
+
+def test_报告写了维度拆解却一个维度都没查要报出来():
+    """提示词和「还没查」账本都在拦这件事，但那是软约束。
+
+    实测模型会一条维度都不查就写"当前数据无法完成维度拆解"。这里把它变成
+    一条**如实的**末尾提示，并顺带告诉用户这张卡片能拆什么（否则只是指责）。
+    """
+    issues = report_check.report_health(
+        _GOOD_REPORT, queried_dimensions=[[]], menu_dimensions=["app_name", "channel"]
+    )
+    assert len(issues) == 1
+    assert "一个维度切片都没查" in issues[0]
+    assert "app_name" in issues[0]
+    assert "维度拆解" in report_check.health_caveat(issues)
+
+
+def test_查过维度就不报():
+    issues = report_check.report_health(
+        _GOOD_REPORT, queried_dimensions=[[], ["app_name"]], menu_dimensions=["app_name"]
+    )
+    assert issues == []
+
+
+def test_报告结构基本没照模板写要报出来():
+    issues = report_check.report_health(
+        "## 随便写了一段话\n支付金额是 96819.16，跌了。",
+        queried_dimensions=[[], ["app_name"]],
+        menu_dimensions=["app_name"],
+    )
+    assert len(issues) == 1
+    assert "结构不完整" in issues[0]
+
+
+def test_合规的报告一句提示都不加():
+    assert report_check.report_health(
+        _GOOD_REPORT, queried_dimensions=[[], ["app_name"]], menu_dimensions=["app_name"]
+    ) == []
+    assert report_check.health_caveat([]) == ""
+
+
+# ── 合法派生量：合计 / 日均 / 全量和 ────────────────────────────────────
+#
+# 这一组是**真实模型跑出来的误报**换来的：一次归因报告里 6 个数字被判可疑，
+# 逐个看全是模型合法算出来的（4 天合计、日均、全量累计）。
+# 误报会让整行提示彻底失效——那一列的价值就在于报了就是真的。
+
+
+# ── 报告体检：有没有"没有依据的那一节" ─────────────────────────────────
+
+

@@ -586,3 +586,25 @@ def test_tool_failure_message_wins_over_model_invention():
     assert not result.ok
     assert result.message == "「付费率」还没有录入知识库"
     assert "12.5" not in result.message, "模型编的数字不能进最终回答"
+
+
+def test_后面的失败不能顶掉前面真取到的数():
+    """**准确性的第一要求：别把已经查到的数丢掉。**
+
+    模型先查数（成功、带数据集），再顺手问一句表结构（失败）——以前判据是纯粹的
+    "看最后发生了什么"，于是用户看到一句"知识库里没有表 foo"、ok=False，
+    而他本来已经有数了：既答非所问，也把已经花掉的扫描量白扔了。
+
+    现在只有"一次都没成功过"时，最后一次失败才算结论。
+    """
+    metric = SpyTool("metric", ToolResult(ok=True, message="数字：42", raw={"rows": 1}, is_final=True))
+    knowledge = SpyTool("knowledge", ToolResult(ok=False, message="知识库里没有表 foo", error_type="tool_failed"))
+    llm = StubLLM([_call("metric"), _call("knowledge"), LLMReply(text="收尾")])
+    result = loop.run(
+        "先查数再看表", registry=_registry(metric, knowledge), ctx=ToolContext(), llm=llm, model="stub"
+    )
+    assert result.ok, "已经取到的数不该被后面一次无关失败顶掉"
+    assert result.message == "数字：42"
+    assert result.raw == {"rows": 1}, "数据集也要跟着交付出去"
+
+

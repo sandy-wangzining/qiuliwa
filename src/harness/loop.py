@@ -426,6 +426,19 @@ def run(
 
         if stop_round:
             break
+        # 这里**曾经**想省一次调用：工具已经给出 `is_final`，而循环末尾那次
+        # "请回复一句话收尾"的文本会被直接丢掉（交付一律用工具原文），
+        # 看上去是一次纯开销的往返。
+        #
+        # **但那是错的，别再"优化"回来。** `is_final` 只说明"这条产物本身可以交付"，
+        # 不说明"这一轮结束了"——模型完全可能在拿到一个终局产物之后再调另一个工具：
+        # `test_loop_chains_two_tools` 钉的就是这件事（先查表结构、再查数，
+        # 注释写着"这是引入 loop 的核心价值"）。提前 break 会把这个能力砍掉，
+        # 顺带让 `test_later_failure_beats_earlier_success` 的语义失效
+        # （后发生的失败盖不住先发生的成功）。
+        #
+        # 真正值得省的那两次调用在 `agent._needs_loop` 那一层解决：**数据类问题**
+        # 压根不走循环（连路由轮带收尾轮一起省掉），而需要循环的问题仍保留完整能力。
         if round_had_valid_call:
             invalid_call_rounds = 0
         else:
@@ -474,7 +487,19 @@ def run(
     #     这时那句"不支持按 X 拆，可拆维度是…"才是用户唯一有用的东西。
     #     （`best_raw` 也兜住了"卡片没可拆维度→走普通路径给趋势"那种正常的 is_final。）
     has_data = best_raw is not None
-    if called and last_failed and not (model_wrote_answer and has_data):
+    # **只有"什么都没成功过"时，最后一次失败才算这一轮的结论。**
+    #
+    # 以前判据是纯粹的"看最后发生了什么"，于是一个更早**真取到数**的产物会被后面
+    # 一次无关查询的失败顶掉：模型先查数（成功、带数据集）、再顺手问一句表结构（失败），
+    # 用户看到的是一句"知识库里没有表 foo"、ok=False，而他本来已经有数了——
+    # 那既是答非所问，也把已经花掉的扫描量白扔了。
+    #
+    # 加上 `best_raw is None` 方向就对了：
+    #   有成功产物 → 交付它（准确性的第一要求是"别把已经查到的数丢掉"）；
+    #   一次都没成 → 把最后一次失败如实说出来（那时它确实是唯一的结论）。
+    # 原先 `not (model_wrote_answer and has_data)` 那个例外因此变成多余的：
+    # `has_data` 为真本身就意味着不该进这里，留着会让条件读起来有两层否定。
+    if called and last_failed and best_raw is None:
         message = last_tool_message
         ok = False
         # 最后一次工具没有产物（失败通常就没有），但**前面成功取到的数据集不该跟着消失**：
@@ -484,16 +509,24 @@ def run(
         message = reply_text
         ok = termination not in _NO_ANSWER_REASONS
         raw = final_raw if final_raw is not None else best_raw
-        # **归因报告的数字核对**（V 层）。归因那条路的报告连数字都由模型写，
+        # **归因报告的两道体检**（V 层）。归因那条路的报告连数字都由模型写，
         # 是全系统唯一数字化不保真的产物；而用户读得最认真的正是这一份。
-        # 这里是**确定性兜底**，不阻断交付：对不上的数字在报告末尾如实标注，
-        # 让用户可以拿页面上的「归因查询的 SQL」和原始序列去核。
+        # 两个检查都是**确定性兜底、非阻断**：对不上的数字、没有依据的章节，
+        # 在报告末尾如实标注，让用户可以拿页面上的「归因查询的 SQL」和原始序列去核。
+        issues = report_check.report_health(
+            message,
+            queried_dimensions=ctx.metrics.get("attribution_slices") or [],
+            menu_dimensions=ctx.metrics.get("attribution_menu") or [],
+        )
         suspicious = report_check.unverified_numbers(
-            message, ctx.metrics.get("attribution_values") or []
+            message, report_check.allowed_values(ctx.metrics.get("attribution_rows") or [])
         )
         ctx.metrics["report_numbers_unchecked"] = len(suspicious)
-        if suspicious:
-            message = f"{message}\n\n{report_check.number_caveat(suspicious)}"
+        ctx.metrics["report_health_issues"] = len(issues)
+        caveat = report_check.number_caveat(suspicious)
+        health = report_check.health_caveat(issues)
+        if caveat or health:
+            message = "\n\n".join(part for part in (message, health, caveat) if part)
     else:
         # 归因轮次的工具消息是**给模型看的材料**（报告模板占位符、维度菜单、内部 SQL），
         # 不是给用户的回答——绝不能像普通路径那样拿它兜底。走到这里就说明模型没写出

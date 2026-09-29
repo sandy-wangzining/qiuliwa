@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     model_sql: str = ""  # 生成 SQL，必须旗舰模型
     model_parse: str = ""  # 意图解析，可小模型
     model_interpret: str = ""  # 解读，可小模型
+    # 出图 option（数据 → ECharts JSON）与循环里的**首轮路由**。两者都是
+    # "格式转换 / 二选一"级别的判断题，不需要旗舰；留空则回落到 model_sql
+    # （保持老行为，配了才生效——免得换了便宜模型反而把工具调用格式写坏）。
+    model_chart: str = ""
+    model_route: str = ""
     # 单次请求的超时与 SDK 层重试。**必须显式传**：SDK 默认超时是 10 分钟，
     # 网关卡住时一个请求能把工作线程占住十分钟，而 loop 的墙钟预算只在
     # "两次 think 之间"检查，拦不住正在飞的那一次调用。
@@ -51,6 +56,12 @@ class Settings(BaseSettings):
 
     # ---- 链路参数 ----
     max_sql_retry: int = 3  # 取数内部 generate→guard→execute 的硬上限
+    # **快路径**：像"要一个数"的问题直连取数工具，跳过循环的路由轮与收尾轮。
+    # 那两次模型往返都不产出任何数字（路由只为在两个工具里挑一个，收尾那句
+    # "已完成"会被直接丢掉），实测一问从 6 次调用降到 4 次。
+    # 判定拿不准的问题（像问结构、像问归因、上一轮是归因）仍然走循环。
+    # 关掉它就回到"每一问都先问一次模型"的老行为。
+    fast_path: bool = True
     # agent 循环的四层预算（各自独立触发，见 src/harness/budget.py）。
     # 以前只有步数可配，另外三层写死在 Budget 的默认值里——线上想放宽/收紧
     # 只能改代码。

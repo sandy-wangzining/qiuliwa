@@ -77,11 +77,30 @@ MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张�
 
 | 问法 | 次数 | 花在哪 |
 |---|---|---|
-| 单表指标取值（例："昨天各产品的通话收入"） | **6** | 外层路由 1 + 意图解析 1 + 生成 SQL 1 + 解读 1 + 图表 1 + 收尾 1 |
-| 多表指标（例："昨天的退款率"） | **5** | 少掉"生成 SQL"——SQL 由代码拼（`src/multitable.py`） |
-| 问结构（"这张表有哪些字段""有哪些指标"） | **2** | 路由 + 收尾；**零 SQL、零扫描** |
+| 单表指标取值（例："昨天各产品的通话收入"） | **4** | 意图解析 1 + 生成 SQL 1 + 解读 1 + 图表 1。**路由与收尾两次被快路径省掉了**（见下） |
+| 多表指标（例："昨天的退款率"） | **4** | 少掉"生成 SQL"（`src/multitable.py` 拼），多一次解读 —— 与单表一样是 4 |
+| 问结构（"这张表有哪些字段""有哪些指标"） | **3** | 路由 + 工具 + 收尾；**零 SQL、零扫描** |
 | 闲聊（"你好"） | **1** | 不强制调工具 |
 | **归因（"9月为什么跌"）** | **由模型定** | 路由 1 + **每查一个切片 1 次**（意图解析；**切片 SQL 由代码拼，不再叫模型写**）+ 写报告 1 + 收尾 1。模型自己决定拆几个切片（上限 `QIULIWA_ATTRIBUTION_TOOL_CALLS`，默认 12），实测一句话通常拆 3~7 个 |
+
+#### 快路径：数据类问题不再问模型"该调哪个工具"
+
+一次普通取数原本要 6 次调用，其中**两次不产出任何数字**：
+
+- **路由轮**——只为在两个工具里挑一个，而 `_looks_like_data_question` 已经判定了；
+- **收尾轮**——模型写的那句"已完成"会被直接丢掉（交付一律用工具原文）。
+
+所以"要一个数"的问题**直连取数工具**（`src/agent.py` 的 `_needs_loop`）。判定刻意保守：
+**像问结构、像问归因、上一轮是归因**一律走循环——多两次调用是小事，把"这张表有哪些字段"
+塞进取数工具、用户拿到一句"「字段」还没录入知识库"才是大事。
+
+判错也留了后路：快路径若**连指标卡片都没认出来**（说明这一问多半不是"要某个指标的数值"），
+会把这一轮交回循环，让模型重新分诊。运营性失败（分区没产出、执行报错、护栏拦下）不交回——
+循环重跑同一份参数只会拿到同一个结果，白花钱。关掉它：`QIULIWA_FAST_PATH=false`。
+
+**解读与出图是并发跑的**：两者只吃"问题 + 结果"，串行做等于白等一个完整往返。
+
+本机实测（DeepSeek，`sitin 昨天各产品的通话收入`）：**6 次调用 / 4.2 秒 → 4 次调用 / 3.0 秒**。
 
 多出来的次数只在失败时发生：护栏拦下或执行报错会带着错误回灌再生成一次 SQL（上限
 `QIULIWA_MAX_SQL_RETRY`，默认 3）；图表数据点数和结果行数对不上会再要一次 option（默认 3 次）。
@@ -152,7 +171,7 @@ ToolEntry(name=QueryDataWorksTool.name, tool=QueryDataWorksTool())
 | | 内容 |
 |---|---|
 | **四层预算** | 步数 / 单工具次数 / 时间 / token，各自独立触发 |
-| **12 个终止原因** | `final_answer` / `step_budget_reached` / `tool_cap_reached` / `time_budget_reached` / `token_budget_reached` / `tool_parse_error` / `client_cancelled` / `provider_no_stop_event` / `tool_execution_disabled` / `tool_not_called` / `repeat_detected`（同一工具 + 同一参数连问，**原地打转**）/ `unknown`。**每一个都有代码真的会产生它**——枚举里挂两个永远不会出现的值，排障时只会误导人 |
+| **13 个终止原因** | `final_answer` / `step_budget_reached` / `tool_cap_reached` / `time_budget_reached` / `token_budget_reached` / `tool_parse_error` / `client_cancelled` / `provider_no_stop_event` / `tool_execution_disabled` / `tool_not_called` / `repeat_detected`（同一工具 + 同一参数连问，**原地打转**）/ `tool_failed`（快路径直连那一次失败，**没有**循环的重试兜底）/ `unknown`。**每一个都有代码真的会产生它**——枚举里挂两个永远不会出现的值，排障时只会误导人 |
 | **错误分桶** | `error_type@tool_name`，排障时一眼看到"哪类错在哪个工具上" |
 | **收尾而非硬切** | 预算耗尽时告诉模型"基于已有信息给最终回答"，比抛异常给用户的体验好；客户端断开则直接停手（下一次 LLM 调用和扫描量都不花） |
 
@@ -213,7 +232,7 @@ qiuliwa/
 │   └── sitin_指标 wiki.md       ★ 手写：人读的口径文档
 │
 ├── static/                     网页前端（index.html + echarts.min.js）
-├── tests/                      610 个测试 + 三个需要真模型的验收脚本
+├── tests/                      646 个测试 + 三个需要真模型的验收脚本
 ├── output/                     图表 HTML（gitignore，不自动清理）
 └── data/                       历史对话 history.db / 缺口台账 gaps.db（gitignore）
 ```
@@ -944,17 +963,17 @@ LIMIT 10000
 |---|---|---|
 | `src/harness/base.py` | 工具契约（ToolContext / ToolResult） | 117 |
 | `src/harness/registry.py` | 声明式工具注册表 | 85 |
-| `src/harness/loop.py` | think → act → observe 主循环（含打转检测、归因轮预算放宽） | 635 |
+| `src/harness/loop.py` | think → act → observe 主循环（含打转检测、归因轮预算放宽、最后回答的交付优先级） | 668 |
 | `src/harness/budget.py` | 四层预算：步数 / 单工具次数 / 时间 / token | 108 |
-| `src/harness/metrics.py` | 终止原因 / 错误分桶 / 治理摘要 | 112 |
-| `src/tools/query_metric.py` | 取数工具（单表模型写 SQL，多表与**归因切片**由代码拼）+ 归因分支 | 1723 |
+| `src/harness/metrics.py` | 终止原因 / 错误分桶 / 治理摘要 | 117 |
+| `src/tools/query_metric.py` | 取数工具（单表模型写 SQL，多表与**归因切片**由代码拼）+ 归因分支 | 1795 |
 | `src/tools/query_knowledge.py` | 查知识库（表结构 / 指标清单，零 SQL） | 251 |
 | `src/attribution.py` | 归因：把这一片数据 + 还能按什么拆交给模型；报告格式（`REPORT_SPEC`）归系统提示词 | 278 |
 | `src/multitable.py` | 多表指标的 SQL 拼装、时间粒度外层聚合、关联规则校验 | 371 |
-| `src/agent.py` | agent 入口（网页 / 命令行走它）；兜底记轮次、挂整轮的对账凭据 | 140 |
+| `src/agent.py` | agent 入口 + **快路径**（数据类问题直连取数工具）；兜底记轮次、挂整轮的对账凭据 | 250 |
 | `src/pipeline.py` | 取数入口的薄兼容层 | 60 |
 | `src/models.py` | 全链路数据契约（pydantic） | 308 |
-| `src/config.py` | 配置，敏感项只走环境变量 | 143 |
+| `src/config.py` | 配置，敏感项只走环境变量 | 169 |
 | `src/cardfile.py` | 卡片文件解析（yaml 块 + Markdown 散文） | 233 |
 | `src/card_draft.py` | 从参考 SQL 起草卡片字段（命令行工具） | 288 |
 | `src/kb.py` | 知识库加载 + 确定性匹配 + 别名契约复核 + 热更新 | 355 |
@@ -967,7 +986,7 @@ LIMIT 10000
 | `src/partition.py` | [4] 时间解析（含任意区间）+ 时间粒度 + 分区检查 + 粒度分桶边界 | 610 |
 | `src/generate.py` | [5] SQL 生成 prompt | 180 |
 | `src/guard.py` | [6] 护栏：结构检查 + obligations 四族（partition / row_filter / group_by / measure）+ `extra_filters` | 1431 |
-| `src/report_check.py` | 归因报告的**数字核对**（模型写的数字有没有出处） | 132 |
+| `src/report_check.py` | 归因报告的**数字核对 + 结构体检**（模型写的数字有没有出处、有没有没依据的章节） | 294 |
 | `src/datasource.py` | [7] 执行抽象（fixture / odps） | 289 |
 | `src/chart.py` | [8a] 图表 + HTML 模板 | 259 |
 | `src/interpret.py` | [8b] 解读 + 数字格式化 | 299 |
@@ -977,7 +996,7 @@ LIMIT 10000
 | `src/llm.py` | LLM 通路（Anthropic / OpenAI 兼容） | 413 |
 | `src/cli.py` / `src/web.py` / `src/lark.py` / `run.py` | 三个入口 + 启动脚本（飞书长连接由 web 启动时拉起） | 1518 |
 
-合计约 12700 行 Python（含 harness、工具层和卡片工具链），另外 9200 行在 `tests/`。
+合计约 13100 行 Python（含 harness、工具层和卡片工具链），另外 9600 行在 `tests/`。
 
 ## 测试怎么组织的
 
@@ -988,7 +1007,7 @@ python tests/probe_retrieval.py # 10 个口语问法，验指标定位命中率
 python tests/web_smoke.py       # 网页端冒烟：真浏览器点一遍（需要起服务，见下）
 ```
 
-517 个测试全部不依赖网络和 LLM。`pytest` 用桩 LLM 驱动整条链路，**fixture 数据源是 SQLite 真跑 SQL**，所以断言验的是真行为。重点覆盖失败路径——正常路径只有一条，失败方式有十几种：
+646 个测试全部不依赖网络和 LLM。`pytest` 用桩 LLM 驱动整条链路，**fixture 数据源是 SQLite 真跑 SQL**，所以断言验的是真行为。重点覆盖失败路径——正常路径只有一条，失败方式有十几种：
 
 | 测试 | 钉住的约定 |
 |---|---|
@@ -1273,7 +1292,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 
 | 项 | 标准 | 实测 | 怎么跑的 |
 |---|---|---|---|
-| 单元测试 | 全绿 | **610 passed** | `pytest`（不依赖网络和 LLM） |
+| 单元测试 | 全绿 | **646 passed** | `pytest`（不依赖网络和 LLM） |
 | 静态检查 | 无告警 | **干净** | `ruff check src tests scripts run.py` |
 | 指标定位 | 口语问法落到正确的卡片 | **10/10，误路由 0** | `python tests/probe_retrieval.py`（真模型，10 次调用） |
 | SQL 生成 | ≥ 8/10 | **10/10** | `python tests/acceptance_sql.py`（真模型 + fixture 执行） |
