@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 from pydantic import field_validator
@@ -42,7 +43,10 @@ class Settings(BaseSettings):
     llm_max_retries: int = 2
 
     # ---- 数据源 ----
-    datasource: str = "fixture"  # fixture | odps
+    # 取值必须在这里就挡住。以前是裸 str，写错（比如 `QIULIWA_DATASOURCE=odps2`）
+    # 能一路加载成功，错误推迟到 build_datasource() 才抛——那已经是服务/流程跑到
+    # 中途了。改成枚举后，load_settings() 那句人话报错能把它覆盖住。
+    datasource: Literal["fixture", "odps"] = "fixture"
     fixture_dir: str = str(ROOT / "tests" / "fixtures")
 
     # ---- 链路参数 ----
@@ -94,8 +98,19 @@ class Settings(BaseSettings):
     lark_notify_id_type: str = "open_id"
 
     # ---- 服务 ----
-    host: str = "0.0.0.0"
+    # 默认只绑本机。以前默认 0.0.0.0 = 把"全公司都能连"当成默认值，而这个服务
+    # 的接口默认是要鉴权的（见 web.py 的 require_token）——安全默认应该是**关**。
+    # 要开放给他人：设 QIULIWA_HOST=0.0.0.0 **并且**设 QIULIWA_API_TOKEN。
+    host: str = "127.0.0.1"
     port: int = 18050
+    # 访问令牌。**非空即开启鉴权**：所有需要保护的 /api 接口都要求请求头
+    # `X-QIULIWA-Token`（`?token=` 作为手测兜底）与它相等；留空时只放行本机来源
+    # （本机来源判定见 web.py::require_token）。要安全地给全公司用，就设一个
+    # 足够随机的 QIULIWA_API_TOKEN，并把 host 显式改成 0.0.0.0。
+    api_token: str = ""
+    # output/ 里历史产物的保留上限（最新的 N 个 `*.html`；0 = 不清理）。
+    # 每次取数会写一个 HTML，不设上限会只增不减。清理后老的 html_url 会 404，属预期。
+    output_keep: int = 500
     # 本地数据目录（历史对话 history.db、缺口台账 gaps.db）。
     # 单独抽成配置是为了**测试隔离**：跑冒烟/联调时把它指到临时目录，
     # 就不会往使用者的真实历史里写测试问答（踩过）。

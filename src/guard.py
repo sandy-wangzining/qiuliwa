@@ -3,20 +3,46 @@
 MaxCompute 按扫描量计费，被绕过的代价是真金白银，所以这一层不信任 prompt，
 用代码硬拦。检查失败时返回的原因会原样回灌给模型重试——错误信息本身就是修复线索。
 
-十二类检查（对应 knowledge/boundaries/README.md 的硬边界），顺序即下文的执行顺序：
-  1. 只允许单条语句（防多语句注入）
-  2. 只允许 SELECT / WITH，禁止 DDL / DML
-  3. 禁止 SELECT *（含 `t.*`、`distinct a.*`）
-  4. 必须有分区字面量过滤（成本风险）
-  5. 分区区间必须和代码算出来的一致（写宽多花钱，**写窄数字偏小**）
-  6. 卡片声明的口径过滤不能漏（`status = 'PAID'`、`level = 'account'`）
-  7. 代码算好的时间粒度表达式必须原样出现（模型换个写法分出来的粒度就不对，
-     而 SQL 照样跑得通、数字照样"看着正常"）
-  8. 禁止查询隐私字段（手机号 / 邮箱）
-  9. 引用的表必须都在知识库白名单内（防编表名）
- 10. 禁止从 ADS / AL 层取数（取数只走 DWD / DWS）
- 11. 多表时**每张表都要有分区过滤**（JOIN 的第二张表漏了就是全分区扫描）
- 12. **没被引用的 CTE 不算数**（把合格条件写在用不到的 CTE 里骗不过检查）
+## 判据：在场 ≠ 生效（这是这个模块最重要的一条）
+
+护栏里有一半检查回答的是「某个片段**在不在** SQL 里」（存在性检查）。这一类判据
+可以被**同一布尔层级的兄弟条件**架空——片段仍在场，但它已经不起作用了：
+
+    pt = '20260925' OR 1 = 1          → 分区字面量在场，分区裁剪却失效 → 全表扫描
+    pt='x' AND status='PAID' OR app='sugo'   → 分区与口径都在场，第二个 OR 分支两个都没有
+    NOT status = 'PAID'               → 口径片段在场，方向却是反的
+    (status = 'PAID' OR status = 'REFUNDED')  → 口径片段在场，口径被污染
+    sum(amount) * 100 AS payment_amount       → 别名在场，度量口径是编的
+
+所以**存在性检查之外，还有一组约束性检查**：把义务写成 `WHERE ⇒ obligation`，在 DNF 下
+即**每一个顶层析取分支都必须各自蕴含该义务**（∀ 分支，不是"存在某个分支"——只写 ∃ 会被
+`(status='PAID' AND a=1) OR (b=2)` 绕过）。
+
+严格档只施加于**模型生成的 SQL**（`provenance="model"`）。代码拼装的 SQL
+（`multitable.build_sql` 的多表量、`_build_slice_sql` 的归因切片）走宽松档：
+它们的谓词本来就只有"代码算的分区 + 卡片声明的口径 + 用户指定的实体"三个来源，
+没有绕过的可能，而对它们做 ∀ 会把**每一张多表卡片都误拦**（每个分量只满足自己那条过滤）。
+
+## 检查清单
+
+顺序即下文的执行顺序。前六条与最后一族是"结构"类，中间按 obligation 四族分组
+（partition / row_filter / group_by / measure）——每条后面的方括号是它属于哪一族：
+
+  1. 只允许单条语句（防多语句注入）                                       [结构]
+  2. 只允许 SELECT / WITH，禁止 DDL / DML                                 [结构]
+  3. 禁止 SELECT *（含 `t.*`、`distinct a.*`、`all *`）                    [结构]
+  4. 必须有分区字面量过滤（成本风险）                                      [partition]
+  5. 分区区间必须和代码算出来的一致（写宽多花钱，**写窄数字偏小**）           [partition]
+  6. **分区义务必须在每个顶层析取分支里各自成立**（`pt='x' OR 1=1`）         [partition]
+  7. 卡片声明的口径过滤不能漏（`status = 'PAID'`、`level = 'account'`）      [row_filter]
+  8. **口径义务必须在每个顶层析取分支里各自成立**（`NOT status=…`、`(A OR B)`）[row_filter]
+  9. 代码算好的时间粒度表达式必须是 `GROUP BY` 的**一等分组项**              [group_by]
+ 10. **度量表达式必须与卡片声明的口径一致**（禁 `*100`/`distinct`/换字段）   [measure]
+ 11. 禁止查询隐私字段（手机号 / 邮箱）                                     [结构]
+ 12. 禁止从 ADS / AL 层取数（取数只走 DWD / DWS）                          [结构]
+ 13. 引用的表必须都在知识库白名单内（防编表名）                             [结构]
+ 14. 多表时**每张表都要有分区过滤**（JOIN 的第二张表漏了就是全分区扫描）      [partition]
+ 15. **没被引用的 CTE 不算数**（把合格条件写在用不到的 CTE 里骗不过检查）     [结构]
 """
 
 from __future__ import annotations
@@ -38,15 +64,20 @@ _FORBIDDEN = re.compile(
     re.IGNORECASE,
 )
 # 也要拦带别名/前缀的写法：SELECT t.* / SELECT DISTINCT a.* ——
-# 模型在带别名的 SQL 里写 t.* 很常见，只拦裸的 SELECT * 等于没拦
-_SELECT_STAR = re.compile(r"\bselect\s+(?:distinct\s+)?[\w.]*\*", re.IGNORECASE)
+# 模型在带别名的 SQL 里写 t.* 很常见，只拦裸的 SELECT * 等于没拦。
+# `ALL` 也要认：它在 Hive / MaxCompute 里是合法关键字（`SELECT ALL *`），
+# 只写 `distinct` 的话那次"补别名写法"的修复就漏了这一种形状。
+_SELECT_STAR = re.compile(r"\bselect\s+(?:all\s+|distinct\s+)?[\w.]*\*", re.IGNORECASE)
 # 逗号隐式 join（FROM a, b）也要抓——只认 from/join 关键字的话，
 # 第二张表既不进白名单也不做 ADS/AL 前缀校验，等于开了个口子。
 # 但它不能并进这条正则：`SELECT t1.a, t2.b FROM ...` 里 SELECT 的逗号后面
 # 也是 `a.b` 的形状，一刀切会把列引用当成表名（多表指标的 SQL 必然带表别名，
 # 一写就踩）。所以逗号单独扫，只在 FROM 子句范围内认——见 _comma_join_tables。
 _FROM_JOIN = re.compile(r"\b(?:from|join)\s+([`\w.]+)", re.IGNORECASE)
-_FROM_WORD = re.compile(r"from\b", re.IGNORECASE)
+# 前边界是必须的：`SELECT afrom, b FROM t` 里 `afrom` 的结尾就是 `from`，
+# 不带边界的话它会被当成 FROM 子句的开始，后面的列 `b` 被当成表名送进白名单校验
+# ——一条正确的 SQL 被判成"表 b 不在知识库中"。
+_FROM_WORD = re.compile(r"(?<![A-Za-z0-9_])from\b", re.IGNORECASE)
 # FROM 子句的结束标志。碰到它们就不再认逗号——否则 GROUP BY a, b 会被当成表。
 #
 # `join` / `on` / `left` / `right` / `full` / `inner` / `cross` **不能算结束**：
@@ -92,9 +123,57 @@ def _partition_key(partition_key: str) -> str:
     return rf"(?<![A-Za-z0-9_])`?{re.escape(partition_key)}`?"
 
 
+def _skip_literal(sql: str, start: int) -> int:
+    """从 `start`（指向开引号）跳到字面量**之后**的下标。处理 `''` 转义。"""
+    index = start + 1
+    length = len(sql)
+    while index < length:
+        if sql[index] == "'":
+            if index + 1 < length and sql[index + 1] == "'":
+                index += 2
+                continue
+            return index + 1
+        index += 1
+    return length
+
+
 def _strip_comments(sql: str) -> str:
-    """只去注释。分区检查要用它——字面量本身就是要检查的内容，不能抠掉。"""
-    return _COMMENT.sub(" ", sql)
+    """只去注释、**保留字符串字面量**。分区检查要用它——字面量本身就是要检查的内容。
+
+    不能直接用 `_COMMENT` 正则：它不认字面量，于是
+    `... WHERE note = 'a--b' AND pt = '20260925'` 里的 `'a--b'` 被当成行注释的起点，
+    **后面的分区过滤被一起砍掉**，一条正确的 SQL 被判成"缺少 pt 分区字面量"——
+    白烧一次重试，而错误信息指向的是分区，不是那个连字符。
+
+    这与 `_NOISE` 上面那条注释记的是**同一个 hazard**（那里是靠"合成一条正则、按最左优先"
+    解决的），但分区检查走的是另一条路径，没享受到那次修复。所以这里改成逐字符扫描：
+    进字面量整段照抄、注释整段丢弃、其余原样。
+
+    输出长度与输入**不等**（注释被删），所以只可用于文本级判断，不能拿它取偏移。
+    """
+    out: list[str] = []
+    index = 0
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char == "'":
+            end = _skip_literal(sql, index)
+            out.append(sql[index:end])
+            index = end
+            continue
+        if sql.startswith("--", index):
+            newline = sql.find("\n", index)
+            index = length if newline < 0 else newline
+            out.append(" ")
+            continue
+        if sql.startswith("/*", index):
+            close = sql.find("*/", index + 2)
+            index = length if close < 0 else close + 2
+            out.append(" ")
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
 
 
 def _strip_noise(sql: str) -> str:
@@ -110,6 +189,69 @@ def _mask_literals(sql: str) -> str:
     否则偏移整体错位——改错位置比不改更糟。
     """
     return _NOISE.sub(lambda m: " " * (m.end() - m.start()), sql)
+
+
+# 对外入口。这两件事（掩码字面量、取 CTE 名）在 `qualify_tables` 里已经各写过一遍，
+# 别的模块（例如 fixture 数据源改写表名）需要同样的语义时应该复用，而不是再抄一份——
+# 抄出来的那份一定会和这边走散。
+mask_literals = _mask_literals
+
+
+def cte_names(sql: str) -> set[str]:
+    """SQL 里定义过的 CTE 名字（小写）。
+
+    用**去噪版本**取名字：注释和字面量里的 `with x as (` 不算定义。
+    只看名字、不用偏移，所以这里不需要等长掩码。
+    """
+    return {m.group(1).strip("`").lower() for m in _CTE_NAME.finditer(_strip_noise(sql))}
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    """按**括号外层**的逗号切（SELECT 列表、GROUP BY 列表）。字面量里的逗号不算。"""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "'":
+            index = _skip_literal(text, index)
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+        elif char == "," and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+        index += 1
+    parts.append(text[start:])
+    return [part for part in parts if part.strip()]
+
+
+# 显式别名尾巴：`sum(amount) AS payment_amount`
+_ALIAS_TAIL = re.compile(r"\s+as\s+[`\w]+\s*$", re.IGNORECASE)
+# 隐式别名尾巴：`sum(amount) total`。要求尾巴前面那段以 `)` / `'` / 标识符字符结尾，
+# 这样 `sum(a) + b` 不会被误剥（`+` 不在那个集合里）。
+_IMPLICIT_ALIAS_TAIL = re.compile(r"^(.*[)'\w])\s+[`\w]+$", re.DOTALL)
+
+
+def _strip_alias(item: str) -> str:
+    """剥掉 SELECT 项的列别名，只留表达式。
+
+    别名**不是口径**：`sum(amount) AS call_revenue` 和 `sum(amount) AS total_amount`
+    算的是同一个数。核对度量时必须先剥掉它，否则模型换个别名就会被误拦
+    （而 prompt 里其实还要求它用指标名当别名，两种写法都合法）。
+    """
+    text = item.strip()
+    explicit = _ALIAS_TAIL.sub("", text).strip()
+    if explicit != text:
+        return explicit
+    implicit = _IMPLICIT_ALIAS_TAIL.match(text)
+    if implicit:
+        return implicit.group(1).strip()
+    return text
 
 
 # 敏感字段黑名单。prompt 里已经明令禁止，但那是"管模型的嘴"——
@@ -168,9 +310,12 @@ def _comma_join_tables(sql: str) -> list[tuple[int, int, str]]:
             in_from = saved.pop() if saved else False
             i += 1
             continue
-        if _FROM_WORD.match(sql, i):
+        from_match = _FROM_WORD.match(sql, i)
+        if from_match:
             in_from = True
-            i += 4
+            # 用 match.end() 而不是写死 `i += 4`：`_FROM_WORD` 现在带了前边界与 `\b`，
+            # 长度由正则自己说了算，写死 4 会在改正则时静默错位。
+            i = from_match.end()
             continue
         if in_from and _CLAUSE_END.match(sql, i):
             in_from = False
@@ -268,8 +413,6 @@ def required_filter_fragments(required_filters: list[str] | None) -> list[str]:
     return fragments
 
 
-_NEVER_MATCH = re.compile(r"(?!x)x")
-
 # 口径过滤片段的分词。分三类：字符串字面量 / 标识符 / 数字，剩下的非空白字符
 # （`(` `,` `)` `=` 这些）各自成一个 token。
 #
@@ -279,34 +422,10 @@ _NEVER_MATCH = re.compile(r"(?!x)x")
 _FRAGMENT_TOKEN = re.compile(r"'[^']*'|[A-Za-z_][A-Za-z0-9_.]*|\d+(?:\.\d+)?|\S")
 
 
-def _filter_pattern(fragment: str) -> re.Pattern[str]:
-    """把卡片里的口径过滤片段编译成一条正则。
-
-    判据是**语义一样就放行**：token 之间的空白随便怎么写——`status = 'PAID'`、
-    `status='PAID'`、`status  =  'PAID'`、`status in ( 'A' , 'B' )` 都算写对了。
-    以前做的是归一化后的子串比对，**写对了却被判成漏写**，白烧一次重试
-    （三次重试里少了三分之一）。
-
-    为什么也不能把空白全删掉再比：`order_status='PAID'` 删掉空白后包含
-    `status='PAID'`，一个**不同列**的过滤会被当成已满足——那是"漏写却没拦住"，
-    比误判严重得多。所以两头都要求标识符边界。
-
-    边界只排除 `[A-Za-z0-9_]`、不排除 `.`：`t.status = 'PAID'` 这种带表别名
-    的写法是在过滤同一列，必须算数。
-
-    token 之间还允许反引号：`` `level` = 'account' `` 和 `level = 'account'`
-    是同一列，分区列那边已经认反引号了，这里不认就成了"同一个 SQL 里两套规矩"，
-    模型被挡一次就得重写一轮。
-    """
-    tokens = _FRAGMENT_TOKEN.findall(fragment or "")
-    if not tokens:
-        return _NEVER_MATCH
-    body = r"`?\s*`?".join(re.escape(token) for token in tokens)
-    return re.compile(rf"(?<![A-Za-z0-9_]){body}(?![A-Za-z0-9_])", re.IGNORECASE)
-
-
-def _check_required_filters(sql: str, fragments: list[str]) -> str:
-    """卡片声明的固定过滤必须在最终 SQL 里出现。
+def _check_required_filters(
+    literal_sql: str, fragments: list[str], *, strip_qualifier: bool
+) -> str:
+    """卡片声明的固定过滤必须在最终 SQL 里**可被认领**。
 
     这是「跑通了但数不对」的第一道防线：`level = 'account'` 是投放表的命门
     （四个层级各存一份花费，不锁层直接求和会翻几倍），`status = 'PAID'` 是通话收入的命门。
@@ -316,9 +435,22 @@ def _check_required_filters(sql: str, fragments: list[str]) -> str:
     传进来的必须是**去过注释、保留字面量**的那一版（`check_sql` 里的 `literal_sql`）：
     写在 `--` 注释里不算满足；而换成去字面量的版本的话，`status = 'PAID'` 会被洗成
     `status = ''`，正常写法反而永远匹配不上。
+
+    **判据是合取项级 token 相等（`_claims`），不是子串搜索。** 子串搜索两头都会出错：
+
+    - **漏放**：`order_status = 'PAID'` 里含 `status = 'PAID'`，一个**不同列**的过滤
+      会被当成已满足；
+    - **误拦**：`status IN ('PAID')` 与 `status = 'PAID'` 完全等价，子串却匹配不上，
+      一律判成"漏写"——白烧一次重试。
+
+    归一化时统一处理空白/反引号/大小写/单值 IN，所以"写法不一样"一律放行，
+    而"列名更长""集合取值不同"照样拦。
     """
+    clauses = _where_clauses(literal_sql)
     for fragment in fragments:
-        if not _filter_pattern(fragment).search(sql):
+        if not any(
+            _claims(clause, fragment, strip_qualifier=strip_qualifier) for clause in clauses
+        ):
             return (
                 f"缺少口径要求的过滤条件：{fragment}。"
                 f"这个条件是卡片声明的口径，不能省略或改写——缺了它结果不对，但看起来是正常的"
@@ -326,22 +458,127 @@ def _check_required_filters(sql: str, fragments: list[str]) -> str:
     return ""
 
 
-def _check_required_expressions(sql: str, expressions: list[str]) -> str:
-    """代码算好的**分组表达式**必须原样出现在 SQL 里（例如按月分组的 `substr(pt, 1, 6)`）。
+_SELECT_WORD = re.compile(r"\bselect\b", re.IGNORECASE)
+_GROUP_BY_WORD = re.compile(r"\bgroup\s+by\b", re.IGNORECASE)
+_GROUP_BY_END = re.compile(
+    r"\b(?:order\s+by|having|limit|union|qualify|window)\b", re.IGNORECASE
+)
+
+
+def _projection(sql: str) -> str:
+    """最外层 SELECT 的投影列表（`SELECT` 与顶层 `FROM` 之间）。找不到返回空串。
+
+    取**括号深度为 0 的第一个 `SELECT`**：`WITH x AS (SELECT ...) SELECT a, b FROM t`
+    里 CTE 那两个 SELECT 都在括号里，要跳过——否则会把 CTE 的投影当成结果列去核对。
+    """
+    depth = 0
+    index = 0
+    length = len(sql)
+    start = -1
+    while index < length:
+        char = sql[index]
+        if char == "'":
+            index = _skip_literal(sql, index)
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        if depth == 0:
+            if start < 0:
+                match = _SELECT_WORD.match(sql, index)
+                if match:
+                    start = match.end()
+                    index = match.end()
+                    continue
+            elif _FROM_WORD.match(sql, index):
+                return sql[start:index]
+        index += 1
+    return ""
+
+
+def _group_by_list(sql: str) -> list[str] | None:
+    """最外层 `GROUP BY` 的一等分组项。没有 GROUP BY 时返回 None。
+
+    只看**括号深度为 0** 的 `GROUP BY`：子查询里的那个在括号内，不算。
+    """
+    depth = 0
+    index = 0
+    length = len(sql)
+    found: list[str] | None = None
+    while index < length:
+        char = sql[index]
+        if char == "'":
+            index = _skip_literal(sql, index)
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        if depth == 0:
+            match = _GROUP_BY_WORD.match(sql, index)
+            if match:
+                segment = sql[match.end():]
+                end = _GROUP_BY_END.search(segment)
+                if end:
+                    segment = segment[: end.start()]
+                found = _split_top_level_commas(segment)
+                index = match.end()
+                continue
+        index += 1
+    return found
+
+
+def _check_required_expressions(
+    sql: str, expressions: list[str], *, partition_key: str = "pt"
+) -> str:
+    """代码算好的**分组表达式**必须作为 `GROUP BY` 的**一等分组项**出现。
 
     为什么也要代码核：时间粒度是代码算好了交给模型照抄的（它只作用在分区列上，
     WHERE 里的分区裁剪才不会被破坏）。模型漏写、或者自己换个写法
     （`date_format(pt, 'yyyy-MM')`）的话，分出来的粒度就不是用户要的那个，
     而 SQL 照样跑得通、数字照样"看着正常"——正是这套东西一直在防的那类失败。
 
-    判据和口径过滤一致：容忍空格差异，但要求语义一致。
+    两条判据：
+
+    1. 表达式要是 `GROUP BY` 的一等分组项。只查"在不在 SQL 里"的话
+       `GROUP BY substr(pt,1,6), pt` 也能过，而错误文案一直写的是"要在 GROUP BY
+       里用同一个表达式"——文案和实现不一致本身就是缺陷。
+    2. **裸的分区列不能同时出现**。粒度由**最细的那个键**决定：要求按月分组、
+       却还写着 `GROUP BY …, pt`，结果会退回按天一行，而模型照样把它当"月度汇总"
+       讲给用户听。要求按天分组时（表达式就是 `pt` 本身）不适用这条。
     """
+    partition_tokens = _norm_atom(partition_key)
     for expression in expressions or []:
-        if not _filter_pattern(expression).search(sql):
+        wanted = _norm_atom(expression)
+        group_by = _group_by_list(sql)
+        if group_by is None:
             return (
-                f"SQL 里没有按代码算好的时间粒度分组：找不到 `{expression}`。"
+                f"SQL 里没有 GROUP BY，但时间粒度要求按 `{expression}` 分组。"
+                f"时间粒度必须用这个表达式（它只作用在分区列上，WHERE 里的分区裁剪才不会失效）"
+            )
+        if not any(_norm_atom(_strip_alias(item)) == wanted for item in group_by):
+            return (
+                f"SQL 里没有按代码算好的时间粒度分组：`GROUP BY` 里找不到 `{expression}`。"
                 f"时间粒度必须用这个表达式（它只作用在分区列上，WHERE 里的分区裁剪才不会失效），"
-                f"并且要在 GROUP BY 里用同一个表达式"
+                f"并且它要是 `GROUP BY` 的一等分组项——和别的列一起分组会让粒度退回更细的那一档"
+            )
+        if wanted != partition_tokens and any(
+            _norm_atom(_strip_alias(item)) == partition_tokens for item in group_by
+        ):
+            return (
+                f"`GROUP BY` 里同时出现了裸的分区列 `{partition_key}` 和要求的时间粒度 "
+                f"`{expression}`。粒度由**最细的那个键**决定：这样分组的结果是"
+                f"每个分区一行，不是你要的那一档——数字看着正常，粒度却是错的。"
+                f"请去掉 `{partition_key}`"
             )
     return ""
 
@@ -399,6 +636,139 @@ def _check_partition_range(
     return ""
 
 
+def _check_partition_in_every_branch(
+    literal_sql: str, partition_key: str, *, strict: bool
+) -> str:
+    """分区义务必须在**每个顶层析取分支**里各自成立。
+
+    存在性检查（`_check_partition`）只问"分区列上有没有 8 位字面量"，于是
+    `pt = '20260925' OR 1 = 1` 过关——分区裁剪失效、全表扫描，而字面量确实在场。
+    更隐蔽的是模型最可能写出的那种形状：
+
+        pt = '20260925' AND status = 'PAID' AND app_name = 'haven' OR app_name = 'sugo'
+
+    按优先级它是 `(… AND app_name='haven') OR app_name='sugo'`：第二个分支既没有分区
+    也没有口径，**两道核心护栏被同一个 OR 同时废掉**，而这一行 SQL 长得完全正常。
+
+    判据就是这条：`WHERE` 蕴含"有分区裁剪"，等价于**每个顶层析取分支都有分区裁剪**。
+    注意是 ∀（每个分支）而不是 ∃（存在某个分支）：只写 ∃ 会被
+    `(a=1 AND b=2) OR c` 绕过——第一个分支确实带着条件，第二个什么都没有。
+
+    `strict=False`（代码拼装的 SQL）直接放行：多表 SQL 的过滤在**各分量子查询**里，
+    对整条语句做 ∀ 会把每一张多表卡片都误拦。
+    """
+    if not strict:
+        return ""
+    for segment_index, clause in enumerate(_where_clauses(literal_sql), start=1):
+        for branch_index, branch in enumerate(_split_top_level(clause, on=("OR",)), start=1):
+            if not _has_partition_crop(branch, partition_key):
+                shown = " ".join(branch.split())[:120]
+                return (
+                    f"分区条件被 OR 架空了：WHERE 第 {segment_index} 段的第 {branch_index} 个"
+                    f"分支里没有分区裁剪（`{shown}`）——走那条路径会扫全分区，"
+                    f"而 MaxCompute 按扫描量计费。请让**每个** OR 分支各自带上 "
+                    f"{partition_key} 条件，或者拆成两条查询分别取。"
+                )
+    return ""
+
+
+def _check_filters_in_every_branch(
+    literal_sql: str, fragments: list[str], *, strict: bool, strip_qualifier: bool
+) -> str:
+    """口径义务必须在某个 `WHERE` 段的**每个顶层析取分支**里各自成立。
+
+    存在性检查（`_check_required_filters`）是子串搜索，于是下面四种写法全部过关——
+    它们都是"片段在场、语义已变"，数字随之改变而界面完全正常：
+
+        pt = 'x' AND NOT status = 'PAID'                      方向反了（反口径）
+        pt = 'x' AND NOT (status = 'PAID')                    同上
+        pt = 'x' AND (status = 'PAID' OR status = 'REFUNDED') 口径被污染
+        pt = 'x' AND status = 'PAID' OR 1 = 1                 口径被架空
+
+    末两条尤其危险：把退款也算进来、或者在 OR 的一支上挂恒真，都是模型很自然的写法。
+
+    判据是 **∃ 段（∀ 分支）**，不是"每个段都要满足"：口径过滤完全可能只写在子查询里、
+    或者只写在外层——`SELECT ... FROM (SELECT ... WHERE pt='x' AND status='PAID') a
+    WHERE a.app_name = 'sitin'` 是合法且常见的形状，要求"每一段都带口径"会把它误拦。
+    而"∀ 分支"必须保住：只在 OR 的一支上写、另一支不写，就是口径被架空的形状。
+
+    `strip_qualifier` 只在**单表** SQL 上为真：`t.status` 要去掉前缀才认得出是同一列，
+    而 `a.status` / `b.status` 在 JOIN 下归一后同形，多表时不能去。
+    """
+    if not strict or not fragments:
+        return ""
+    clauses = _where_clauses(literal_sql)
+    for fragment in fragments:
+        failure = ""
+        for segment_index, clause in enumerate(clauses, start=1):
+            branches = _split_top_level(clause, on=("OR",))
+            unclaimed = [
+                (index, branch)
+                for index, branch in enumerate(branches, start=1)
+                if not _claims(branch, fragment, strip_qualifier=strip_qualifier)
+            ]
+            if not unclaimed:
+                failure = ""
+                break
+            if not failure:
+                index, branch = unclaimed[0]
+                shown = " ".join(branch.split())[:120]
+                failure = (
+                    f"WHERE 第 {segment_index} 段的第 {index} 个分支里没有可认领的 "
+                    f"`{fragment}`（`{shown}`）"
+                )
+        if failure:
+            return (
+                f"口径过滤被架空了：{failure}。\n"
+                f"这个条件是卡片声明的口径，必须在**每个** OR 分支里各自成立——"
+                f"写在 OR 的一条分支上、用 NOT 取反、或者被 `(A OR B)` 稀释，"
+                f"都会让数字变掉而看起来完全正常。"
+            )
+    return ""
+
+
+def _check_measure(sql: str, required_measure: str) -> str:
+    """SELECT 里的度量表达式必须与卡片声明的口径**同形**。
+
+    这是护栏体系里整块缺失的一层：`required_filters` 管 WHERE、`required_expressions`
+    管 GROUP BY，**没有人管 SELECT 的度量**。于是下面这些全部放行——
+
+        sum(amount) * 100      AS payment_amount
+        sum(distinct amount)   AS payment_amount
+        count(amount)          AS payment_amount
+        sum(shipping_fee)      AS payment_amount
+        coalesce(sum(amount),0) AS payment_amount
+
+    ——因为别名是 prompt 硬性约束要求写成 `card.metric` 的，而 `_invented_measures`
+    只看**列名**。"留着别名、改了写法"这一整类错数，此前无人拦。
+
+    判据：投影列表里存在一个项，**剥掉别名后**的 token 序列与卡片声明**恰好相等**。
+    这一条同时放行空白 / 反引号 / 大小写 / 换行 / 别名不同（别名不是口径），
+    而拦住加系数、加减、加去 `distinct`、换字段、多套一层函数。
+    """
+    if not required_measure:
+        return ""
+    wanted = _norm_atom(_strip_alias(required_measure))
+    if not wanted:
+        return ""
+    projection = _projection(sql)
+    if not projection:
+        return (
+            "没解析出最外层 SELECT 的投影列表，没法核对度量表达式。"
+            "请把查询写成一条平整的 SELECT（不要在 SELECT 里嵌子查询）"
+        )
+    for item in _split_top_level_commas(projection):
+        if _norm_atom(_strip_alias(item)) == wanted:
+            return ""
+    return (
+        f"SELECT 的度量表达式和卡片声明的不一致：卡片要求 `{required_measure}`，"
+        f"而这条 SQL 的投影里找不到它。\n"
+        f"**不要改写度量口径**——加系数、加/去 `distinct`、外面套 `coalesce`、换一个字段，"
+        f"都会让数字变掉，而 SQL 照样跑得通、图照样画得出来，用户分不出来。"
+        f"要算别的指标就另说（知识库里没有的，如实说没录入）"
+    )
+
+
 def _partition_literals(sql: str, partition_key: str) -> set[str]:
     """抽出**绑在该分区列上**的 8 位字面量。
 
@@ -418,6 +788,81 @@ _WHERE_CLAUSE = re.compile(r"\b(?:WHERE|HAVING)\b", re.IGNORECASE)
 _WHERE_END = re.compile(
     r"\b(?:GROUP\s+BY|ORDER\s+BY|LIMIT|UNION|QUALIFY|WINDOW)\b", re.IGNORECASE
 )
+# `JOIN ... ON` 段到哪里为止：再往后就是下一个 join 或 WHERE。
+# 内连接下 ON 与 WHERE 等价，所以 ON 里多写的过滤同样是"悄悄改窄了口径"的通道。
+_ON_WORD = re.compile(r"(?<![A-Za-z0-9_])on\b", re.IGNORECASE)
+_ON_END = re.compile(
+    r"\b(?:join|on|where|group\s+by|having|order\s+by|limit|union|qualify|window|"
+    r"left|right|inner|full|cross)\b",
+    re.IGNORECASE,
+)
+# "带字面量的条件"：`a.app_name = 'sitin'`、`amount > 100`。
+# 用来把 ON 段里的**关联键**（`t1.uid = t2.uid`，列对列的比较）排除掉。
+_LITERAL_IN_CONDITION = re.compile(r"'[^']*'|\b\d+(?:\.\d+)?\b")
+
+
+def _where_clauses(sql: str) -> list[str]:
+    """所有 WHERE / HAVING 段的文本。
+
+    段的作用域要按**每一段**算，不能假设"只有顶层那一个 WHERE"，也不能一路扫到句子末尾：
+
+    - **UNION 是另一个轴**：`... WHERE pt = 'x' AND status = 'PAID' UNION ALL SELECT ... WHERE pt = '20200101'`
+      的第二段同样要被约束（`_WHERE_END` 已经把 UNION 当成段的结束）；
+    - **闭合括号也要当结束**：`(SELECT ... WHERE pt='x' AND status='PAID') a JOIN (...) b`
+      里第一段的结尾是那个 `)`，不认它的话段文本会把后面的 `JOIN`、`ON`、
+      甚至第二个段的别名全卷进来，于是 `status = 'PAID'` 后面跟着一串垃圾 token，
+      认领失败——一条完全正确的 SQL 被判成"口径过滤被架空"。
+    """
+    clauses: list[str] = []
+    for match in _WHERE_CLAUSE.finditer(sql):
+        depth = 0
+        index = match.end()
+        length = len(sql)
+        while index < length:
+            char = sql[index]
+            if char == "'":
+                index = _skip_literal(sql, index)
+                continue
+            if char == "(":
+                depth += 1
+                index += 1
+                continue
+            if char == ")":
+                if depth == 0:
+                    break  # 这一段所在的括号闭合了（子查询 / CTE 结束）
+                depth -= 1
+                index += 1
+                continue
+            if depth == 0 and _WHERE_END.match(sql, index):
+                break
+            index += 1
+        clauses.append(sql[match.end():index])
+    return clauses
+
+
+def _on_clauses(sql: str) -> list[str]:
+    """所有 `JOIN ... ON ...` 段里的条件文本。"""
+    clauses: list[str] = []
+    for match in _ON_WORD.finditer(sql):
+        segment = sql[match.end():]
+        end = _ON_END.search(segment)
+        if end:
+            segment = segment[: end.start()]
+        clauses.append(segment)
+    return clauses
+
+
+def _filter_segments(sql: str) -> list[tuple[str, bool]]:
+    """过滤条件的段列表：`[(段文本, 这个段是否只认带字面量的条件)]`。
+
+    `WHERE` / `HAVING` 段全认；`JOIN ... ON` 段**只认带字面量的条件**——
+    ON 里 `t1.uid = t2.uid` 这类列对列的关联键不是过滤条件，全认的话每次 join
+    都会报一堆假警报；而这一列（"口径被悄悄改窄了"）的全部价值就在于**报了就是真的**，
+    假警报会训练用户忽略它，比不报更坏。
+    """
+    return [(clause, False) for clause in _where_clauses(sql)] + [
+        (clause, True) for clause in _on_clauses(sql)
+    ]
 _COMPARISON = re.compile(
     r"<=|>=|<>|!=|(?<!<)=(?!=)|<|>|\bIN\b|\bLIKE\b|\bIS\b|\bBETWEEN\b", re.IGNORECASE
 )
@@ -434,14 +879,18 @@ _LEADING_COMPARE = re.compile(
 _PARTITION_SHAPES = {"=", ">=", "<=", ">", "<", "BETWEEN", "IN"}
 
 
-def _split_top_level(segment: str) -> list[str]:
-    """按**括号外层**的 AND / OR 切条件。
+def _split_top_level(segment: str, on: tuple[str, ...] = ("AND", "OR")) -> list[str]:
+    """按**括号外层**的 AND / OR 切条件。`on` 限定切哪几个（默认两个都切）。
 
     两处不能切：
     - 括号里的 `AND`（`a IN ('x','y')` 不算），切开每一半都缺语义；
     - `BETWEEN x AND y` 里那个 `AND` 是语法的一部分，切开会得到两个都不含比较符的碎片，
       于是整条过滤被当成"不是过滤条件"静默丢掉。
+
+    `on` 是给 DNF 展开用的：算析取分支时只切 OR（`on=("OR",)`），算合取项时只切 AND。
+    `BETWEEN` 的跟踪只在 AND 参与切分时才有意义。
     """
+    split_on = {token.upper() for token in on}
     parts: list[str] = []
     depth = 0
     start = 0
@@ -455,7 +904,7 @@ def _split_top_level(segment: str) -> list[str]:
         elif depth == 0:
             if token == "BETWEEN":
                 in_between = True
-            elif token in ("AND", "OR") and not in_between:
+            elif token in split_on and not in_between:
                 parts.append(segment[start : match.start()])
                 start = match.end()
             else:
@@ -489,18 +938,55 @@ def _unwrap(text: str) -> str:
     return text
 
 
-def _norm_tokens(text: str) -> tuple[str, ...]:
+def _norm_atom(text: str, *, strip_qualifier: bool = False) -> tuple[str, ...]:
     """把一条条件归一化成 token 序列，供**整体相等**比较。
 
-    标识符小写、丢掉反引号：`` `level` = 'account' `` 和 `level = 'account'`
-    是同一个条件，只是写法不同。字符串字面量原样保留（大小写有意义）。
+    归一化四件事，每一件都对应作者踩过的一次"写对了却被拦"：
+
+    1. **反引号先整段去掉**：`` `t`.`status` `` 和 `t.status` 是同一个引用。不去的话
+       反引号会被 `\\S` 当成独立 token，`t` `.` `status` 三个 token 拼不回带点的那种写法，
+       两种写法就永远对不上。
+    2. **标识符小写**：`STATUS = 'PAID'` 和 `status = 'PAID'` 是同一个条件。
+       字符串字面量原样保留——大小写在值上有意义。
+    3. **单值 `IN` 归一成等值**：`status IN ('PAID')` ≡ `status = 'PAID'`。
+       多值 `IN` 不动，那是另一个集合，语义不同。分区侧早就认这个等价
+       （`_PARTITION_IN_ONE`），这里不认就成了"同一个 SQL 里两套规矩"。
+    4. **可选去表限定前缀**（`strip_qualifier=True`，`t.status` → `status`）。
+       **只在单表 SQL 上可以这么做**：`a.status` / `b.status` 归一后同形，
+       JOIN 下会认错表，所以调用方必须先确认"这条 SQL 只有一张表"。别默认打开。
+
+    `_norm_tokens` 是它的不去前缀版本——`extra_filters` 用它，那边多表下前缀有意义。
     """
     tokens: list[str] = []
-    for token in _FRAGMENT_TOKEN.findall(text or ""):
-        if token == "`":
+    for token in _FRAGMENT_TOKEN.findall((text or "").replace("`", "")):
+        if token == "`":  # 上一行的 replace 之后不该再有；留着不碍事
             continue
-        tokens.append(token if token.startswith("'") else token.lower())
-    return tuple(tokens)
+        if token.startswith("'"):
+            tokens.append(token)
+            continue
+        token = token.lower()
+        if strip_qualifier and "." in token:
+            token = token.split(".")[-1]
+        tokens.append(token)
+    return _collapse_single_in(tuple(tokens))
+
+
+def _collapse_single_in(tokens: tuple[str, ...]) -> tuple[str, ...]:
+    """`col in ( 'v' )` → `col = 'v'`；多值不动。"""
+    if (
+        len(tokens) == 5
+        and tokens[1] == "in"
+        and tokens[2] == "("
+        and tokens[3].startswith("'")
+        and tokens[4] == ")"
+    ):
+        return (tokens[0], "=", tokens[3])
+    return tokens
+
+
+def _norm_tokens(text: str) -> tuple[str, ...]:
+    """`_norm_atom` 的不去限定前缀版本。"""
+    return _norm_atom(text, strip_qualifier=False)
 
 
 def _is_partition_crop(condition: str, key: str) -> bool:
@@ -510,6 +996,72 @@ def _is_partition_crop(condition: str, key: str) -> bool:
         return False
     column = match.group(1).lower().split(".")[-1]
     return column == key and match.group(2).upper() in _PARTITION_SHAPES
+
+
+def _has_partition_crop(text: str, partition_key: str) -> bool:
+    """这段文本里有没有"绑在该分区列上的裁剪"（四种写法，与 `_check_partition` 同一套正则）。
+
+    与 `_is_partition_crop` 的分工：那个判**一条条件**是不是裁剪（给 `extra_filters`
+    做认领用），这个判**一段文本**里有没有裁剪（给义务检查用）。后者必须"能往下看"：
+    `WHERE x = 1 AND y IN (SELECT ... WHERE pt = '20260925')` 里分区条件在子查询里，
+    对这条 SQL 而言它确实在约束扫描范围，不该被误拦。
+    """
+    key = _partition_key(partition_key)
+    for pattern in (_PARTITION_EQ, _PARTITION_RANGE, _PARTITION_BETWEEN, _PARTITION_IN_ONE):
+        if re.search(pattern.format(key=key), text, re.IGNORECASE):
+            return True
+    return False
+
+
+def _contains_atom(condition: str, wanted: tuple[str, ...], *, strip_qualifier: bool) -> bool:
+    """这段条件里有没有一个**合取叶子**与 `wanted` 完全同形（token 序列相等）。
+
+    为什么要**下钻括号里的 AND**：`(status = 'PAID' AND app_name = 'haven')` 是模型
+    很自然的写法——它是一个"括起来的合取组"，两个条件语义上都在 AND 层，必须能被认领。
+
+    为什么**不下钻 OR**：`(status = 'PAID' OR status = 'REFUNDED')` 里两个取值是**二选一**，
+    认下它就等于承认口径被污染了——那是"漏放却没拦住"，比误拦严重得多。
+    只按顶层 AND 下钻，恰好把这两件事分开。
+    """
+    inner = _unwrap(condition)
+    if not inner:
+        return False
+    if _norm_atom(inner, strip_qualifier=strip_qualifier) == wanted:
+        return True
+    conjuncts = _split_top_level(inner, on=("AND",))
+    if len(conjuncts) > 1:
+        return any(
+            _contains_atom(part, wanted, strip_qualifier=strip_qualifier) for part in conjuncts
+        )
+    return False
+
+
+def _claims(condition: str, fragment: str, *, strip_qualifier: bool) -> bool:
+    """`condition` 里能不能**认领** `fragment`（卡片声明的口径过滤）。
+
+    两级判据，与 `_unclaimed` 的两级同构：
+      1. **整条相等**：某个合取叶子的 token 序列等于 fragment 的
+         （`(a = 1 AND b = 2)` 这种"整组被括起来"的写法要能认）；
+      2. 整条不等时，把 **fragment 自己**按顶层 AND 拆开，要求它的每个合取项都能被认领
+         （SQL 把 `a = 1 AND b = 2` 摊平写成两层 AND 时要能认）。
+    """
+    if _contains_atom(
+        condition,
+        _norm_atom(fragment, strip_qualifier=strip_qualifier),
+        strip_qualifier=strip_qualifier,
+    ):
+        return True
+    parts = _split_top_level(_unwrap(fragment), on=("AND",))
+    if len(parts) > 1:
+        return all(
+            _contains_atom(
+                condition,
+                _norm_atom(part, strip_qualifier=strip_qualifier),
+                strip_qualifier=strip_qualifier,
+            )
+            for part in parts
+        )
+    return False
 
 
 def _unclaimed(condition: str, known_tokens: set[tuple[str, ...]], key: str,
@@ -577,13 +1129,13 @@ def extra_filters(
     known_tokens = {_norm_tokens(fragment) for fragment in known if fragment}
     key = partition_key.strip().strip("`").lower()
     found: list[str] = []
-    for clause in _WHERE_CLAUSE.finditer(sql):
-        segment = sql[clause.end() :]
-        end = _WHERE_END.search(segment)
-        if end:
-            segment = segment[: end.start()]
+    for segment, literal_only in _filter_segments(sql):
         for part in _split_top_level(segment):
-            found.extend(_unclaimed(part.strip(), known_tokens, key))
+            condition = part.strip()
+            # ON 段里不带字面量的比较是关联键（`t1.uid = t2.uid`），不是过滤条件
+            if literal_only and not _LITERAL_IN_CONDITION.search(condition):
+                continue
+            found.extend(_unclaimed(condition, known_tokens, key))
     return found
 
 
@@ -632,10 +1184,12 @@ def _check_partition_binding(
     """
     if len(tables) <= 1:
         return ""
-    key = re.escape(partition_key)
-    # 一个"分区过滤"= 分区列上带 8 位字面量的比较/区间/单值 IN
+    # 分区列要用 `_partition_key` 带上**标识符前边界**：不带的话 `a.receipt = '20260925'`
+    # 里的 `pt` 会被计成一处分区过滤，于是"第二张表根本没写分区条件"被判成写好了——
+    # 而那条路径是全分区扫描，按扫描量计费。作者已经为"是否存在分区字面量"那条
+    # 加过这个边界（`_partition_key` 就是为它写的），这条漏了。
     pattern = re.compile(
-        rf"(?:(?P<qual>[`\w]+)\.)?`?{key}`?\s*"
+        rf"(?:(?P<qual>[`\w]+)\.)?{_partition_key(partition_key)}\s*"
         rf"(?:=|>=|<=|>|<|between\s+'?\d{{8}}'?\s+and|in\s*\(\s*'?\d{{8}}'?\s*\))"
         rf"\s*'?\d{{8}}'?",
         re.IGNORECASE,
@@ -679,6 +1233,15 @@ def _check_unused_cte(clean_sql: str) -> str:
     return ""
 
 
+# ---- obligation（义务）名 ----
+# 守卫结果里带回"哪些义务被断言且通过"。下游（`_invented_measures`）靠它决定兜底网
+# 要不要收紧——用字符串常量而不是布尔，以后加一类义务，下游不用跟着加参数。
+OB_PARTITION = "partition"
+OB_ROW_FILTER = "row_filter"
+OB_GROUP_BY = "group_by"
+OB_MEASURE = "measure"
+
+
 def check_sql(
     sql: str,
     allowed_tables: set[str],
@@ -686,14 +1249,23 @@ def check_sql(
     required_filters: list[str] | None = None,
     partition_range: tuple[str, str] | None = None,
     required_expressions: list[str] | None = None,
+    required_measure: str = "",
+    provenance: str = "model",
 ) -> GuardResult:
-    """十二类检查（见模块文档的清单）。allowed_tables 用小写裸表名（不含 project.schema 前缀）。
+    """十五类检查（见模块文档的清单）。allowed_tables 用小写裸表名（不含 project.schema 前缀）。
 
-    `required_filters` 是卡片声明的口径过滤（必须真的出现在 SQL 里）；
-    `required_expressions` 是代码算好的分组表达式（如按月分组的 `substr(pt, 1, 6)`），
-    同样必须出现在 SQL 里——时间粒度错了，数字会看着正常但粒度不对；
-    `partition_range` 是代码已经算好的分区区间，用来核对 SQL 写的范围没跑偏——
-    只检查"有没有 8 位数字"是不够的，写个 20200101 照样扫两年。
+    四个 obligation 参数说的是"这条 SQL 必须满足什么"：
+      `partition_range`      —— 分区区间必须和代码算出来的一致（写宽多花钱、写窄数字偏小）
+      `required_filters`     —— 卡片声明的口径过滤
+      `required_expressions` —— 代码算好的时间粒度表达式（必须是 GROUP BY 的一等分组项）
+      `required_measure`     —— 卡片的度量表达式（`sum(amount) AS payment_amount` 那一截）
+
+    `provenance` 决定**严格档**开不开：
+      `"model"`     —— SQL 由模型写（单表取数）。分区与口径两个义务要**在每个顶层析取
+                       分支里各自成立**，否则一个 `OR` 就能把它们一起架空。
+      `"assembled"` —— SQL 由代码拼（多表、归因切片）。谓词只有"代码算的分区 + 卡片声明的
+                       口径 + 用户指定的实体"三个来源，没有绕过的可能；而多表 SQL 的过滤在
+                       **各分量子查询**里，对它做 ∀ 会把每一张多表卡片都误拦。走宽松档。
     """
     statement = (sql or "").strip()
     if not statement:
@@ -728,19 +1300,43 @@ def check_sql(
     if range_reason:
         return GuardResult(ok=False, reason=range_reason)
 
-    filter_reason = _check_required_filters(literal_sql, required_filter_fragments(required_filters))
+    strict = provenance == "model"
+    tables = extract_tables(clean)
+    # 只有"单表 + 模型写的 SQL"才允许去掉表限定前缀：`a.status` / `b.status` 归一后同形，
+    # JOIN 下会认错表，多表时不能去。
+    strip_qualifier = strict and len(tables) <= 1
+
+    branch_reason = _check_partition_in_every_branch(literal_sql, partition_key, strict=strict)
+    if branch_reason:
+        return GuardResult(ok=False, reason=branch_reason)
+
+    fragments = required_filter_fragments(required_filters)
+    filter_reason = _check_required_filters(
+        literal_sql, fragments, strip_qualifier=strip_qualifier
+    )
     if filter_reason:
         return GuardResult(ok=False, reason=filter_reason)
 
-    expression_reason = _check_required_expressions(literal_sql, required_expressions or [])
+    filter_branch_reason = _check_filters_in_every_branch(
+        literal_sql, fragments, strict=strict, strip_qualifier=strip_qualifier
+    )
+    if filter_branch_reason:
+        return GuardResult(ok=False, reason=filter_branch_reason)
+
+    expression_reason = _check_required_expressions(
+        literal_sql, required_expressions or [], partition_key=partition_key
+    )
     if expression_reason:
         return GuardResult(ok=False, reason=expression_reason)
+
+    measure_reason = _check_measure(literal_sql, required_measure)
+    if measure_reason:
+        return GuardResult(ok=False, reason=measure_reason)
 
     privacy_reason = _check_privacy(body)
     if privacy_reason:
         return GuardResult(ok=False, reason=privacy_reason)
 
-    tables = extract_tables(clean)
     if not tables:
         return GuardResult(ok=False, reason="没解析出 FROM/JOIN 的表名，请检查 SQL")
 
@@ -781,7 +1377,18 @@ def check_sql(
             ),
         )
 
-    return GuardResult(ok=True)
+    # 走到这里说明上面全都过了。记下"这次被断言过的义务"，供下游区分
+    # "度量口径已核对"与"这次没核"——`_invented_measures` 的改名豁免靠它。
+    satisfied: set[str] = set()
+    if _has_partition_crop(literal_sql, partition_key):
+        satisfied.add(OB_PARTITION)
+    if fragments:
+        satisfied.add(OB_ROW_FILTER)
+    if required_expressions:
+        satisfied.add(OB_GROUP_BY)
+    if required_measure:
+        satisfied.add(OB_MEASURE)
+    return GuardResult(ok=True, satisfied=frozenset(satisfied))
 
 
 _LIMIT_PRESENT = re.compile(r"\blimit\b", re.IGNORECASE)
@@ -791,16 +1398,34 @@ _LIMIT_VALUE = re.compile(r"\blimit\s+(\d+)", re.IGNORECASE)
 def ensure_limit(sql: str, limit: int, partition_key: str = "pt") -> str:
     """给查询一个 LIMIT 上限。
 
-    这是兜底，不是性能优化：模型偶尔会忘记写，而结果集大小直接进内存。
+    兜底，不是性能优化：模型偶尔会忘记写，而结果集大小直接进内存。
 
-    已经有 LIMIT 的也要看一眼数值：模型写 `LIMIT 500000` 的话，行数上限就被它自己
-    架空了（`row_limit` 形同虚设，50 万行照样进 pandas）。写超了就改写成本身的 limit。
+    **每一个** LIMIT 都要看，不只是第一个。以前用 `search` 只取第一个，于是
+
+        SELECT a, b FROM (SELECT a, b FROM t WHERE pt='…' LIMIT 5) x LIMIT 500000
+
+    里内层那个小的让外层 500000 原样留下——`row_limit`（默认 10000）形同虚设，
+    50 万行照样进 pandas。带子查询的 SQL（去重、取 topN）里这种形状很常见。
+    比上限**小**的 LIMIT 不动：那是模型/卡片有意写窄的。
     """
     body = sql.strip().rstrip().rstrip(";")
-    match = _LIMIT_VALUE.search(_mask_literals(body))
-    if match is None:
-        # 有 LIMIT 但不是数字（`LIMIT ?` 之类），不动它
-        return body if _LIMIT_PRESENT.search(_strip_noise(body)) else f"{body}\nLIMIT {limit}"
-    if int(match.group(1)) <= limit:
+    # 有没有 LIMIT 用去噪版本判（注释和字面量里的 `limit` 不算）；
+    # 值的位置从**等长掩码**上取，才能安全地回原串上改写。
+    if not _LIMIT_PRESENT.search(_strip_noise(body)):
+        return f"{body}\nLIMIT {limit}"
+
+    masked = _mask_literals(body)
+    pieces: list[str] = []
+    cursor = 0
+    changed = False
+    for match in _LIMIT_VALUE.finditer(masked):
+        if int(match.group(1)) <= limit:
+            continue
+        pieces.append(body[cursor : match.start(1)])
+        pieces.append(str(limit))
+        cursor = match.end(1)
+        changed = True
+    if not changed:
         return body
-    return body[: match.start(1)] + str(limit) + body[match.end(1) :]
+    pieces.append(body[cursor:])
+    return "".join(pieces)

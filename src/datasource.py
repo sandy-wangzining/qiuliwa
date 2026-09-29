@@ -31,6 +31,25 @@ logger = logging.getLogger(__name__)
 # 整条替换会把它当成 schema.table 去加载，报一个和真正问题无关的错。
 _TABLE_REF = re.compile(r"\b(from|join)\s+([`\w.]+)", re.IGNORECASE)
 
+# 字符串字面量与注释，一次扫完。与 src/guard.py 的 `_NOISE` 同源——datasource 这一份
+# 是**有意重复**的：只为了不让 fixture 执行层反向依赖护栏模块（护栏改判据时不该动到取数）。
+# 合成一条正则才按"最左优先"判定：分两趟替换的话，`'a--b'`（字面量里含 --）会被后一趟
+# 当注释砍掉，`-- it's fine` 里的引号又会被前一趟当字面量开头。
+_NOISE = re.compile(r"'(?:[^'\\]|\\.)*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
+# CTE 名（`WITH daily AS (...)` / `, daily AS (...)`）。这些是临时名字，不是真表，
+# 不能被当成 FROM 的表去加载样例数据。
+_CTE_NAME = re.compile(r"(?:\bwith\b|,)\s*([`\w]+)\s+as\s*\(", re.IGNORECASE)
+
+
+def _mask_literals(sql: str) -> str:
+    """把字面量和注释换成**等长**空白。
+
+    与 `src/guard.py` 的 `_mask_literals` 同源（这里复制一份是为了不让 datasource
+    依赖 guard）。必须等长：要在掩码文本上取匹配位置、再切片回原 SQL，偏移一旦错位
+    就会改错位置——改错比不改更糟。
+    """
+    return _NOISE.sub(lambda m: " " * (m.end() - m.start()), sql)
+
 
 class DataSource(Protocol):
     def execute(self, sql: str) -> pd.DataFrame: ...
@@ -118,15 +137,34 @@ class FixtureDataSource:
         logger.debug("已加载样例表 %s", bare_name)
 
     def _rewrite(self, sql: str) -> str:
-        """把 `project.schema.table` / `schema.table` 压成裸表名，并加载对应的样例表。"""
+        """把 `project.schema.table` / `schema.table` 压成裸表名，并加载对应的样例表。
 
-        def _replace(match: re.Match[str]) -> str:
+        匹配位置从 `_mask_literals` 后的文本上取、替换回原 SQL 上做——直接对原 SQL
+        匹配的话，`WHERE remark = 'from haven'` 会把字面量里的 `from haven` 当成表去
+        加载（报一个和真正问题无关的 `样例数据里没有 haven`）。掩码是等长的，位置可直接用。
+
+        CTE 名也不能加载：`WITH daily AS (...) SELECT x FROM daily` 里的 `daily` 是
+        临时名字，按表去加载会报 `样例数据里没有 daily`——而 CTE 护栏恰恰是这里要
+        能在本地端到端验的东西。
+        """
+        masked = _mask_literals(sql)
+        cte_names = {m.group(1).strip("`").lower() for m in _CTE_NAME.finditer(masked)}
+
+        pieces: list[str] = []
+        cursor = 0
+        for match in _TABLE_REF.finditer(masked):
             keyword, raw = match.group(1), match.group(2).strip("`")
             bare = raw.split(".")[-1]
+            if bare.lower() in cte_names:
+                continue
             self._ensure_loaded(bare)
-            return f"{keyword} {bare}"
-
-        return _TABLE_REF.sub(_replace, sql)
+            pieces.append(sql[cursor:match.start()])
+            pieces.append(f"{keyword} {bare}")
+            cursor = match.end()
+        if not pieces:
+            return sql
+        pieces.append(sql[cursor:])
+        return "".join(pieces)
 
     def execute(self, sql: str) -> pd.DataFrame:
         with self._lock:
@@ -231,7 +269,7 @@ class OdpsDataSource:
                 if attempt == 0:
                     logger.info("分区检查失败，重试一次 table=%s value=%s err=%s", table, value, e)
         message = str(last)
-        if any(marker in message for marker in _NOT_FOUND_MARKERS):
+        if _is_partition_missing(message):
             logger.info("分区不存在 table=%s value=%s", table, value)
             return False
         raise PartitionCheckUnavailable(
@@ -242,16 +280,45 @@ class OdpsDataSource:
 
 
 # "这个分区不存在"的报错特征（各版本 pyodps / MC 的措辞不完全一样，多收几个）。
-# 命中这些的才当"未产出"，其他一律当成"查不出来"往上抛——方向是**宁可报错也不谎报**
-_NOT_FOUND_MARKERS = (
+# 命中才当"未产出"，其他一律当成"查不出来"往上抛——方向是**宁可报错也不谎报**。
+#
+# 分两层，因为**不能只看错误码**：`ODPS-0130071` 是 MaxCompute 的 "Semantic analysis
+# exception" **大类**，同一码下至少含 `expression not in GROUP BY`、
+# `full scan on partitioned table is disallowed`、`type is not enabled`、
+# `Invalid column reference`、`column mismatch on insert`，以及 `partition not found`。
+# 只有最后一个是"分区不存在"——整码命中就 `return False` 的话，任何语义错误都会被报成
+# "分区还没有数据，请稍后再试"，用户会一直等一个永远不会来的数。
+# （来源：阿里云 MaxCompute SQL 错误码页 <https://help.aliyun.com/en/maxcompute/sql-errors>）
+#
+# _ALONE_MARKERS: 出现即足以断定"不存在"。
+_ALONE_MARKERS = (
     "not exist",
     "does not exist",
-    "NoSuchPartition",
-    "ObjectNotExists",
-    "TableNotFound",
-    "ODPS-0420095",  # partition not found
-    "ODPS-0130071",
+    "nosuchpartition",
+    "objectnotexists",
+    "tablenotfound",
+    "odps-0420095",  # partition not found
 )
+# _PAIRED_MARKERS: (错误码, 关键词) 二元组——**两个都要命中**才算"不存在"。
+# 命中码就先按码走：该码下没有这个关键词，一律当"查不出来"（即使它同时含
+# `does not exist`，那也可能是 `column ... does not exist` 这种语义错误，不是分区）。
+_PAIRED_MARKERS = (
+    ("ODPS-0130071", "partition not found"),
+)
+
+
+def _is_partition_missing(message: str) -> bool:
+    """把一段错误文本判成"分区确实不存在"。整体大小写不敏感。
+
+    判据顺序是"先看大类码、再看单独充分特征"，不能反过来：`ODPS-0130071` 里那条
+    `Invalid column reference` 之类的语义错误若走 _ALONE_MARKERS，会被
+    `does not exist`（如 `column xxx does not exist`）误判成"分区不存在"。
+    """
+    lowered = message.lower()
+    for code, keyword in _PAIRED_MARKERS:
+        if code.lower() in lowered:
+            return keyword in lowered
+    return any(marker in lowered for marker in _ALONE_MARKERS)
 
 
 def build_datasource(name: str | None = None) -> DataSource:

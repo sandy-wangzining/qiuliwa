@@ -978,3 +978,364 @@ def test_extra_filters(sql, kwargs, expected):
     from src.guard import extra_filters
 
     assert extra_filters(sql, **kwargs) == expected
+
+
+# ---------------------------------------------------------------------------
+# 语义对抗：布尔组合把义务架空（在场 ≠ 生效）
+#
+# 上面 87 个用例覆盖的是**写法变体**（空格、别名、反引号、BETWEEN、单值 IN），
+# 一条都没有覆盖"条件确实写在 SQL 里、但已经不起作用"的形状——而那正是这套系统
+# 最怕的失败：SQL 跑得通、数字看着正常，结果却是错的、或者贵了一个数量级。
+#
+# 分组：① 分区义务被 OR 架空 ② 口径义务被 NOT/OR 架空 ③ 度量口径被改写
+#       ④ 合法等价写法一个都不许误拦（修判据最容易在这里翻车）
+# ---------------------------------------------------------------------------
+
+_SELECT_PREFIX = "SELECT app_name, sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di"
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "pt = '20260925' OR 1 = 1",  # 恒真
+        "pt = '20260925' OR true",
+        "pt = '20260925' OR 9999 = 9999",
+        "(pt = '20260925') OR (1 = 1)",  # 两边都括起来也照样
+        "pt >= '20260925' AND pt <= '20260925' OR 1 = 1",
+        "pt = '20260925' OR app_name = 'sitin'",  # 不需要恒真式，普通条件一样架空
+    ],
+)
+def test_分区条件不能只写在_or_的一条分支上(where: str):
+    """`pt = '...' OR 1 = 1` 里分区字面量**在场**，但分区裁剪已经失效。
+
+    后果是**全分区扫描**——MaxCompute 按扫描量计费，这正是这条护栏存在的全部理由。
+    `_check_partition_range` 也抓不到：`1 = 1` 不含第二个 8 位字面量。
+    """
+    result = check_sql(
+        f"{_SELECT_PREFIX} WHERE {where}\nGROUP BY app_name",
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+    )
+    assert not result.ok, f"这条 SQL 会扫全分区，必须拦：{where}"
+    assert "OR" in result.reason
+
+
+def test_优先级滑手_or_的第二个分支既没有分区也没有口径():
+    """按 SQL 优先级，`a AND b AND c OR d` 读作 `(a AND b AND c) OR d`。
+
+    模型在"或"义上补一句（「或 sugo 的」「haven 或 sugo」）就会写成这样，而这行 SQL
+    长得完全正常：第二个分支既没有分区条件（全分区扫描）又没有口径条件（数字被改），
+    **两道核心护栏被同一个 OR 同时废掉**。这是最现实的一种触发形状，不是畸形输入。
+    """
+    sql = (
+        f"{_SELECT_PREFIX} WHERE pt = '20260925' AND status = 'PAID' "
+        f"AND app_name = 'haven' OR app_name = 'sugo'\nGROUP BY app_name"
+    )
+    result = check_sql(
+        sql,
+        ALLOWED,
+        required_filters=["status = 'PAID'"],
+        partition_range=("20260925", "20260925"),
+    )
+    assert not result.ok
+
+
+def test_union_的第二个分支也要带分区():
+    """UNION 是另一个轴：只看"顶层那一个 WHERE"会把第二个分支整段漏掉。"""
+    sql = (
+        f"{_SELECT_PREFIX} WHERE pt = '20260925'\nUNION ALL\n"
+        f"SELECT app_name, sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+        f"WHERE status = 'PAID'"
+    )
+    result = check_sql(sql, ALLOWED, partition_range=("20260925", "20260925"))
+    assert not result.ok
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "pt = '20260925' AND NOT status = 'PAID'",  # 方向反了
+        "pt = '20260925' AND NOT (status = 'PAID')",
+        "pt = '20260925' AND (status = 'PAID' OR status = 'REFUNDED')",  # 口径被污染
+        "pt = '20260925' AND status = 'PAID' OR 1 = 1",  # 口径被架空
+    ],
+)
+def test_口径条件不能只写在_or_的一条分支上或被_not_取反(where: str):
+    """这四种写法里 `status = 'PAID'` 都**在场**，但口径已经不成立了。
+
+    `(status = 'PAID' OR status = 'REFUNDED')` 尤其危险：模型"顺手把退款也算进来"
+    是极自然的写法，数字被放大而界面完全正常。这正是 `_check_required_filters`
+    的 docstring 自己声明要防的"跑通了但数不对"。
+    """
+    result = check_sql(
+        f"{_SELECT_PREFIX} WHERE {where}\nGROUP BY app_name",
+        ALLOWED,
+        required_filters=["status = 'PAID'"],
+        partition_range=("20260925", "20260925"),
+    )
+    assert not result.ok, f"口径已经被改写/架空，必须拦：{where}"
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        # 卡片声明的是 `sum(amount) AS call_revenue`（真实卡片里就写 AS 别名）
+        (f"{_SELECT_PREFIX} WHERE pt = '20260925'", True),
+        ("SELECT app_name, sum(amount) * 100 AS call_revenue FROM sitindw.dwd_social_call_di "
+         "WHERE pt = '20260925'", False),
+        ("SELECT app_name, sum(distinct amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+         "WHERE pt = '20260925'", False),
+        ("SELECT app_name, count(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+         "WHERE pt = '20260925'", False),
+        ("SELECT app_name, sum(other_fee) AS call_revenue FROM sitindw.dwd_social_call_di "
+         "WHERE pt = '20260925'", False),
+        ("SELECT app_name, coalesce(sum(amount), 0) AS call_revenue "
+         "FROM sitindw.dwd_social_call_di WHERE pt = '20260925'", False),
+        # 写法差异不算改写口径：空格 / 反引号 / 大小写 / 换行 / 别名不同
+        ("SELECT app_name, SUM( `amount` ) AS call_revenue FROM sitindw.dwd_social_call_di "
+         "WHERE pt = '20260925'", True),
+        ("SELECT app_name, sum(\n  amount\n) AS 营业额 FROM sitindw.dwd_social_call_di "
+         "WHERE pt = '20260925'", True),
+    ],
+)
+def test_度量表达式必须和卡片口径一致(sql: str, expected: bool):
+    """SELECT 层此前**完全没有硬校验**：WHERE 和 GROUP BY 都有人管，度量没人管。
+
+    于是"留着别名、改了写法"这一整类错数无人拦——加系数、去/加 `distinct`、换字段、
+    多套一层函数，SQL 全都跑得通、图全都画得出来，而用户分不出数字已经被改了。
+    """
+    result = check_sql(
+        sql,
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+        required_measure="sum(amount) AS call_revenue",
+    )
+    assert result.ok is expected, result.reason
+    if expected:
+        assert "measure" in result.satisfied
+
+
+# ── 合法等价写法：修判据最容易在这里翻车（误拦 = 白烧一次重试）──────────────
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # 单表带别名：`t.status` 就是 `status`
+        "SELECT t.app_name, sum(t.amount) AS call_revenue FROM sitindw.dwd_social_call_di t "
+        "WHERE t.pt = '20260925' AND t.status = 'PAID'",
+        # 整条被括号包住
+        "SELECT app_name, sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+        "WHERE (pt = '20260925') AND (status = 'PAID')",
+        # 括起来的一组合取项（语义上仍在 AND 层，必须能被认领）
+        "SELECT app_name, sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260925' AND (status = 'PAID' AND app_name IS NOT NULL)",
+        # 单值 IN 与等值等价
+        "SELECT app_name, sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260925' AND status IN ('PAID')",
+        # 反引号 + 大小写
+        "SELECT app_name, sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+        "WHERE `pt` = '20260925' AND STATUS = 'PAID'",
+        # 分区用 BETWEEN
+        "SELECT app_name, sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+        "WHERE pt BETWEEN '20260925' AND '20260925' AND status = 'PAID'",
+        # CTE 里的分区与口径是真的生效的
+        "WITH daily AS (SELECT pt, sum(amount) AS amt FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260925' AND status = 'PAID' GROUP BY pt) SELECT pt, amt FROM daily",
+        # `(A OR B)` 只在一个合取项内部：分区与口径对两条路径都生效，是正常的"或"义过滤
+        "SELECT app_name, sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260925' AND status = 'PAID' "
+        "AND (app_name = 'haven' OR app_name = 'sugo')",
+    ],
+)
+def test_合法的等价写法一个都不许误拦(sql: str):
+    """判据升级到"约束性"最大的风险就是把**写对了的**也拦下来。
+
+    上面每一条都是合法 SQL，误拦的代价是白烧一次 LLM 重试（项目反复强调过这件事）。
+    """
+    result = check_sql(
+        sql,
+        ALLOWED,
+        required_filters=["status = 'PAID'"],
+        partition_range=("20260925", "20260925"),
+    )
+    assert result.ok, result.reason
+
+
+def test_已知边界_外层过滤叠内层子查询会被判拦_fail_closed():
+    """**这是一条有意保留的过度拦截**，钉在这里是为了它不会被悄悄改掉。
+
+    `SELECT ... FROM (SELECT ... WHERE pt='x') a WHERE a.app = 'sitin'` 里分区条件
+    在子查询里、对这条 SQL 是有效的成本约束，按理该放行。但"分区义务要在每个 WHERE
+    段里成立"这条判据做了个保守取舍：
+
+      选它 → 代价是这种形状被误拦一次（白烧一次重试，模型收到可操作的提示后能改写）
+      不选它 → `... WHERE pt='x' UNION ALL SELECT ... WHERE a=1` 的第二个分支会漏过去，
+                那是**真扫全分区**、按扫描量计费，而且没有任何别的检查能兜住
+
+    方向按项目一贯的取舍（"误拦只是白烧一次重试，漏放是真金白银"）定死。真要放宽，
+    得先把判据升级成"按每个查询块递归判定 FROM 子查询里有没有分区裁剪"，
+    而不是在这里放水。
+    """
+    result = check_sql(
+        "SELECT x.app_name, sum(x.amount) AS call_revenue FROM "
+        "(SELECT app_name, amount FROM sitindw.dwd_social_call_di "
+        " WHERE pt = '20260925' AND status = 'PAID') x "
+        "WHERE x.app_name = 'sitin' GROUP BY x.app_name",
+        ALLOWED,
+        required_filters=["status = 'PAID'"],
+        partition_range=("20260925", "20260925"),
+    )
+    assert not result.ok
+    assert "分区" in result.reason
+
+
+def test_代码拼的_sql_走宽松档():
+    """多表 / 归因切片的 SQL 由代码拼，谓词只有"代码算的分区 + 卡片声明的口径 +
+    用户指定的实体"三个来源；而它们的过滤散在**各分量子的子查询**里，
+    对整条语句做 ∀ 会把每一张多表卡片都误拦。所以 `provenance="assembled"` 不开严格档。
+    """
+    sql = (
+        "SELECT a.app_name FROM "
+        "(SELECT app_name FROM sitindw.dwd_social_call_di WHERE pt = '20260925') a "
+        "JOIN (SELECT app_name FROM sitindw.dwd_social_call_di WHERE pt = '20260925') b "
+        "ON a.app_name = b.app_name"
+    )
+    strict = check_sql(sql, ALLOWED, partition_range=("20260925", "20260925"))
+    relaxed = check_sql(
+        sql, ALLOWED, partition_range=("20260925", "20260925"), provenance="assembled"
+    )
+    assert strict.ok and relaxed.ok, (strict.reason, relaxed.reason)
+
+
+def test_时间粒度必须是_group_by_的一等分组项():
+    """只查"表达式在不在 SQL 里"挡不住 `GROUP BY substr(pt,1,6), pt`。
+
+    那种写法表达式在场，可结果实际是按天一行——粒度悄悄变细，数字看着正常。
+    错误文案一直说的是"要在 GROUP BY 里用同一个表达式"，现在实现和文案对齐了。
+    """
+    bad = check_sql(
+        "SELECT substr(pt,1,6) AS stat_month, sum(amount) AS call_revenue "
+        "FROM sitindw.dwd_social_call_di "
+        "WHERE pt >= '20260901' AND pt <= '20260915' GROUP BY substr(pt,1,6), pt",
+        ALLOWED,
+        partition_range=("20260901", "20260915"),
+        required_expressions=["substr(pt, 1, 6)"],
+    )
+    assert not bad.ok and "时间粒度" in bad.reason
+
+    good = check_sql(
+        "SELECT substr(pt,1,6) AS stat_month, sum(amount) AS call_revenue "
+        "FROM sitindw.dwd_social_call_di "
+        "WHERE pt >= '20260901' AND pt <= '20260915' GROUP BY substr(pt, 1, 6)",
+        ALLOWED,
+        partition_range=("20260901", "20260915"),
+        required_expressions=["substr(pt, 1, 6)"],
+    )
+    assert good.ok, good.reason
+
+
+# ── 其余几个具体缺陷 ──────────────────────────────────────────────────────
+
+
+def test_ensure_limit_只看第一个_limit_曾经让外层大_limit_逃掉():
+    """`(SELECT ... LIMIT 5) t LIMIT 500000` 里内层那个小的让外层 500000 原样留下。
+
+    `row_limit`（默认 10000）形同虚设，50 万行照样进 pandas。带子查询的 SQL
+    （去重、取 topN）里这种形状很常见。
+    """
+    sql = (
+        "SELECT a, b FROM (SELECT a, b FROM dwd_x WHERE pt = '20260925' LIMIT 5) t LIMIT 500000"
+    )
+    out = ensure_limit(sql, 10000)
+    assert "LIMIT 500000" not in out
+    assert out.rstrip().endswith("LIMIT 10000")
+    assert "LIMIT 5" in out, "小的那个是有意写窄的，不该被改"
+
+
+def test_select_all_star_也要拦():
+    """`ALL` 在 Hive / MaxCompute 里是合法关键字——那次"补别名写法"的修复漏了它。"""
+    assert not check_sql(
+        "SELECT ALL * FROM sitindw.dwd_social_call_di WHERE pt = '20260925'", ALLOWED
+    ).ok
+
+
+def test_字面量里的双横线不能把分区过滤一起砍掉():
+    """`note = 'a--b'` 里的 `--` 不是注释开头。
+
+    去掉注释时若不认字面量，`WHERE note='a--b' AND pt='20260925'` 会被砍成
+    `WHERE note='a` —— 一条正确的 SQL 被判成"缺少分区字面量"，白烧一次重试，
+    而错误信息指向的是分区，不是那个连字符。
+    """
+    result = check_sql(
+        "SELECT app_name, sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+        "WHERE note = 'a--b' AND pt = '20260925'\nGROUP BY app_name",
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+    )
+    assert result.ok, result.reason
+
+
+def test_以_pt_结尾的列不能在_join_里冒充第二张表的分区过滤():
+    """`a.receipt = '20260925'` 里含 `pt = '20260925'`，但它不是分区条件。
+
+    不带标识符边界的话，"第二张表根本没写分区条件"会被判成写好了——
+    而那条路径是全分区扫描，按扫描量计费。作者已经为"是否存在分区字面量"
+    那条加过这个边界，多表这条漏了。
+    """
+    result = check_sql(
+        "SELECT a.app_name FROM sitindw.dwd_social_call_di a "
+        "JOIN sitindw.dwd_trade_payment_di b ON a.app_name = b.app_name "
+        "WHERE a.pt = '20260925' AND a.receipt = '20260925'",
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+    )
+    assert not result.ok
+    assert "分区" in result.reason
+
+
+def test_join_on_里多写的过滤也要报出来():
+    """内连接下 ON 与 WHERE 等价，ON 里多写的过滤同样是"悄悄改窄口径"的通道。
+
+    但**列对列的关联键不算**（`t1.uid = t2.uid`）——全认的话每次 join 都报一堆假警报，
+    而这一列的价值就在于报了就是真的。
+    """
+    from src.guard import extra_filters
+
+    assert extra_filters(
+        "SELECT a.user_id FROM dwd_a a JOIN dwd_b b ON a.user_id = b.user_id "
+        "AND a.app_name = 'sitin' WHERE a.pt = '20260925'"
+    ) == ["a.app_name = 'sitin'"]
+    assert extra_filters(
+        "SELECT a.user_id FROM dwd_a a JOIN dwd_b b ON a.user_id = b.user_id "
+        "WHERE a.pt = '20260925'"
+    ) == []
+
+
+def test_不带前边界的_from_会把列名当表名():
+    """`SELECT afrom, b FROM t` 里 `afrom` 的结尾就是 `from`。
+
+    不带边界的话后面的列 `b` 会被当成表名送进白名单校验，一条正确的 SQL 被判成
+    "表 b 不在知识库中"。
+    """
+    assert extract_tables(
+        "SELECT afrom, b FROM sitindw.dwd_social_call_di WHERE pt = '20260925'"
+    ) == ["sitindw.dwd_social_call_di"]
+
+
+def test_护栏结果带回被满足的义务():
+    """下游（`_invented_measures` 的改名豁免）要靠它区分"核过了"和"这次没核"。"""
+    ok = check_sql(
+        "SELECT sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260925'",
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+        required_measure="sum(amount) AS call_revenue",
+    )
+    assert ok.satisfied == {"partition", "measure"}
+    bare = check_sql(
+        "SELECT sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260925'",
+        ALLOWED,
+    )
+    assert bare.satisfied == {"partition"}

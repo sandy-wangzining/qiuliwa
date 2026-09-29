@@ -14,6 +14,7 @@ from src.harness.budget import Budget, count_tokens_approx
 from src.harness.metrics import (
     ALL_TERMINATION_REASONS,
     TR_FINAL_ANSWER,
+    TR_REPEAT_DETECTED,
     TR_STEP_BUDGET_REACHED,
     TR_TOOL_CAP_REACHED,
     TR_UNKNOWN,
@@ -223,7 +224,10 @@ def test_loop_stops_at_step_budget():
 
 def test_loop_enforces_per_tool_cap():
     tool = SpyTool("q", ToolResult(ok=False, message="没查到"))
-    llm = StubLLM([_call("q")] * 20)
+    # **每次参数都不一样**：循环里有"原地打转"检测（同一工具 + 同一参数不重复执行），
+    # 拿 20 条一模一样的调用去测"单工具次数上限"，测到的会是打转检测。
+    # 这条要问的是"额度到了还执不执行"，所以让参数区分开。
+    llm = StubLLM([_call("q", n=i) for i in range(20)])
     result = loop.run(
         "问点什么",
         registry=_registry(tool),
@@ -236,6 +240,70 @@ def test_loop_enforces_per_tool_cap():
     assert any(
         TR_TOOL_CAP_REACHED in k for k in result.metrics.get("tool_error_type_tool_counts", {})
     )
+
+
+class _DataOnlyResult:
+    """冒充 PipelineResult：带 `data_only=True`，循环会据此把这一轮翻成归因轮。"""
+
+    data_only = True
+    attribution = True
+
+
+def test_同一个工具同一份参数不会重复执行():
+    """**原地打转**是"资源不够"之外的另一种失败：拿同一份参数刷额度。
+
+    每刷一次都真扫一遍分区（真金白银），而系统以前只会回一句"该工具次数到上限"，
+    完全没识别出这是打转。归因轮把额度抬到 12，窗口更大。
+    """
+    tool = SpyTool("q", ToolResult(ok=True, message="数据", raw=_DataOnlyResult()))
+    llm = StubLLM([_call("q", question="各产品")] * 8)
+    result = loop.run(
+        "9月为什么跌",
+        registry=_registry(tool),
+        ctx=ToolContext(),
+        llm=llm,
+        model="stub",
+        budget=Budget(max_steps=20, attribution_tool_calls=12),
+    )
+    assert len(tool.calls) == 1, "同一份参数只该真跑一次，其余命中打转检测"
+    assert result.metrics["termination_reason"] == TR_REPEAT_DETECTED
+
+
+def test_参数不同的连续调用不算打转():
+    """换维度、换区间都是在推进，不能误伤——那正是归因要靠的探索方式。"""
+    tool = SpyTool("q", ToolResult(ok=True, message="数据"))
+    llm = StubLLM([_call("q", n=index) for index in range(5)] + [LLMReply(text="结论")])
+    result = loop.run(
+        "问点什么",
+        registry=_registry(tool),
+        ctx=ToolContext(),
+        llm=llm,
+        model="stub",
+        budget=Budget(max_steps=10, max_tool_calls_per_tool=99),
+    )
+    assert len(tool.calls) == 5
+    assert result.metrics["termination_reason"] == TR_FINAL_ANSWER
+
+
+def test_追问继承来的归因轮也要放宽步数上限():
+    """**步数才是真天花板**（每调一次工具占一步，`exceeded()` 在计数之后判）。
+
+    追问会把归因意图继承过来（「那9月12到9月20呢」一个归因词都没有，但意图是归因），
+    进门时按**问句**判的"这一轮是归因"是 False、放宽没生效。若中途只抬高工具次数上限
+    而不放宽步数，`max_steps` 仍是 8，天花板还是 7 片——额度写着 12 却永远用不到，
+    模型会在"还有维度没查"的地方被拉去收尾，报告少一节。
+    """
+    tool = SpyTool("q", ToolResult(ok=True, message="数据", raw=_DataOnlyResult()))
+    llm = StubLLM([_call("q", n=index) for index in range(14)])
+    result = loop.run(
+        "那9月12到9月20呢",
+        registry=_registry(tool),
+        ctx=ToolContext(),
+        llm=llm,
+        model="stub",
+        budget=Budget(max_steps=8, attribution_tool_calls=12, max_seconds=300),
+    )
+    assert len(tool.calls) > 8, "继承归因意图的追问同样要放宽步数"
 
 
 def test_loop_with_no_tools_reports_clearly():

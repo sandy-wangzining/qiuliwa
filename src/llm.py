@@ -395,19 +395,66 @@ def complete_json(
     raise LLMError(f"连续 {retries + 1} 次拿不到合法 JSON：{last_error}")
 
 
-_SECRET_IN_TEXT = re.compile(
-    r"(?i)\b(api[_-]?key|authorization|bearer|token|secret|access[_-]?key|password)"
-    r"(\s*[:=]\s*|\s+)([A-Za-z0-9_\-\.]{6,})"
+# 错误文本里的密钥形态，三段式，顺序执行（理由见 public_error_text 的 docstring）。
+#
+# [1] 高熵凭证本身：**不依赖上下文关键词**，最先扫。供应商回显时经常不带
+#     `api key:` 这种前缀（典型：`Authorization: Bearer sk-...`），只认关键词必漏。
+#
+# 取舍：最后一条"长 hex（≥32 位、两侧非字母数字）"会连**正当的哈希**（如 32 位
+# MD5）一起抹掉。这是有意的——这段文本会进 SSE、会话历史、可能被转发到群里，
+# 对这类高熵串"宁可抹错、不可漏网"；而哈希通常不是排障必需（真要核对可去服务端
+# 日志查原文）。长度门槛取 32 是为了放过 `sk-` 后缀那种 16 位片段、只抓真正长的。
+_HIGH_ENTROPY = re.compile(
+    r"sk-[A-Za-z0-9_\-]{12,}"
+    r"|LTAI[A-Za-z0-9]{10,}"
+    r"|AKIA[0-9A-Z]{12,}"
+    r"|eyJ[A-Za-z0-9_\-\.]{20,}"
+    r"|(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])"
+)
+# [2] Authorization 头**整段**（含 `Bearer `/`Basic ` 方案前缀）。整段抹而不是逐个
+#    抹 token：老实现只抹到第一个词，`Authorization: Bearer sk-...` 里真 key 会残留。
+_AUTH_HEADER = re.compile(
+    r"(?i)\b(authorization)\b\s*[:=]?\s*(?:bearer\s+|basic\s+)?\S+"
+)
+# [3] 裸 `Bearer <token>`（没有 Authorization 前缀时）。单列一条是为了不改 [4] 的
+#    分隔符：如果把 bear 并进 [4]、再为了 `Bearer xxx` 放宽分隔符到空格，
+#    `token expired` 这种"关键词+空格+普通词"又会被误抹（见 [4] 说明）。
+_BEARER_HEADER = re.compile(r"(?i)\b(bearer)\s+(\S+)")
+# [4] 关键词 + **显式分隔符** + 值。只认 `:` / `=`，**不再认空格分隔**：
+#    老实现那个 `\s+` 分支会把 `token expired` 的 `expired` 当值抹掉，
+#    `token ***: eyJ...` 既丢了错误类型、又留着真 JWT——"抹过头"比不抹更误导排障。
+#     关键词放宽到允许空格变体：`api key`、`access key id`、`secret key` 都要认。
+_SECRET_KV = re.compile(
+    r"(?i)\b("
+    r"api[ _-]?key"
+    r"|access[ _-]?key(?:[ _-]?id)?"
+    r"|secret[ _-]?key"
+    r"|token"
+    r"|secret"
+    r"|password"
+    r")\s*([:=])\s*([A-Za-z0-9_\-\.]{6,})"
 )
 
 
 def public_error_text(text: object, limit: int = 200) -> str:
     """错误文本 → 能给用户看的样子。
 
-    供应商和驱动的异常经常带内部细节：鉴权错误里会回显 key 的开头、连接类错误会带
-    完整的 base_url（内网地址）。这些话会进 SSE、进会话历史、可能被转发到群里，
+    供应商和驱动的异常经常带内部细节：鉴权错误里会回显 key、连接类错误会带完整的
+    base_url（内网地址）。这些话会进 SSE、进会话历史、可能被转发到群里，
     所以先把密钥形态的片段抹掉——**只抹密钥，错误类型和原因保留**，
     否则用户拿到的信息不足以判断"是网络问题还是我写错了"。
+
+    四趟，顺序有讲究：
+      1. 高熵凭证（不依赖关键词，先扫最宽的）
+      2. `Authorization:` 头整段
+      3. 裸 `Bearer <token>`
+      4. 关键词 `:`/`=` 值
+
+    先扫高熵、后扫关键词：高熵这条路连"关键词写错/带空格"的情况也能兜住，
+    而关键词路只认 `:`/`=`，不会去动 `token expired` 里的 `expired`。
     """
-    cleaned = _SECRET_IN_TEXT.sub(r"\1\2***", str(text))
+    cleaned = _HIGH_ENTROPY.sub("***", str(text))
+    cleaned = _AUTH_HEADER.sub(r"\1: ***", cleaned)
+    cleaned = _BEARER_HEADER.sub(r"\1 ***", cleaned)
+    cleaned = _SECRET_KV.sub(r"\1\2***", cleaned)
     return cleaned[:limit]
