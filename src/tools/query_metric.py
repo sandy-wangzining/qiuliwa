@@ -36,11 +36,11 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from src import attribution, generate, interpret, multitable, notify, parse, report_check, retrieve
+from src import attribution, generate, interpret, multitable, notify, parse, retrieve
 from src import chart as chart_mod
 from src.config import OUTPUT_DIR, get_settings
 from src.conversation import Conversation, Turn
-from src.datasource import DataSource, build_datasource, to_query_result
+from src.datasource import DataSource, QueryCancelled, build_datasource, to_query_result
 from src.entity import filter_fragments as entity_filter_fragments
 from src.entity import resolve_entity
 from src.guard import OB_MEASURE, check_sql, ensure_limit, extra_filters, mask_literals, qualify_tables
@@ -391,12 +391,18 @@ class QueryMetricTool:
             attribution_slices=attribution_slices,
             loop_driven=loop_driven,
         )
-        # **这一条产物是不是"归因轮里的查询"，由轮次定，在这里一处标完。**
-        # 标在 `_run_attribution` 的调用点上会漏：维度白名单那道校验在 [2] 指标定位
-        # 就跑了，比归因分支还早（实测漏过，那条"不支持按用户等级拆"的记录进不了
-        # 对账区）。`_run` 靠它决定"这条产物要不要进这一轮的对账区"——被拒的试探
-        # 也要进，"有一条没成"正是用户最该看见的。
-        result.attribution = attribution_mode
+        # **这一条产物是不是"归因轮里的查询"，在这里一处标完。**
+        # 判据是三个来源取或——少任何一个都会漏掉一条边：
+        #   - `_run_impl` 置的（`is_attribution_round`）：确认进了归因分支的那条；
+        #   - 轮次标志 `attribution_mode`：循环判定这一轮是归因轮；
+        #   - `intent.attribution`：**早于归因分支返回**的那些路径。维度白名单校验
+        #     在 [2] 指标定位就跑了，比归因分支还早——那条"不支持按 X 拆"的失败记录
+        #     同样要进对账区（"有一条没成"正是用户最该看见的半）。
+        result.attribution = bool(
+            result.attribution
+            or attribution_mode
+            or (result.intent is not None and result.intent.attribution)
+        )
         if conversation is not None:
             result.conversation_id = conversation.id
             # **归因轮一次都不在这里记轮次**：这条路上 `result.message` 要么是给模型看的
@@ -406,11 +412,13 @@ class QueryMetricTool:
             # "工具没记过我才记"，于是那句真报告**永远进不了历史**，用户重开会话
             # 看到的是材料被当报告渲染（截图里那一坨）。
             #
-            # 判据用 `attribution_mode`（轮次级）而**不是 `data_only`**：失败的切片
-            # 不设 `data_only`（date 锚定、分区没产出、维度没声明被拒、护栏拦下、
-            # 重试耗尽…），只跳 `data_only` 的话，一次"问了没声明的维度被拒"照样写一条
-            # 把兜底顶掉——同一个 bug 换个形状再来一次。
-            if not attribution_mode:
+            # 判据是 `result.attribution`（= 这一轮**实际**走了归因分支）而不是
+            # `data_only`：失败的切片不设 `data_only`（date 锚定、分区没产出、
+            # 维度没声明被拒、护栏拦下、重试耗尽…），只跳 `data_only` 的话，
+            # 一次"问了没声明的维度被拒"照样写一条把兜底顶掉——同一个 bug 换个形状
+            # 再来一次。也不能用轮次标志 `attribution_mode`：快路径上它是 False，
+            # 而工具可能正走在归因分支里。
+            if not result.attribution:
                 conversation.add(
                     Turn(
                         question=question,
@@ -465,6 +473,10 @@ class _QuerySpec:
     error_feedback: str = ""
     approve: Approver | None = None
     note: Callable[[str, str], None] = _noop
+    # 用户离开的判据，一路透传到 `datasource.execute`——查询是**飞行中**最长的一段
+    # （默认超时 900 秒），不把它接进去的话，"取消"要等查询自己跑完才生效，
+    # 那段时间扫描量照计。
+    is_cancelled: Callable[[], bool] | None = None
 
 
 @dataclass
@@ -597,7 +609,7 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     try:
         # LIMIT 在校验之前就加好了（见上），这里直接执行**刚校验过的那一条**——
         # "校验的字符串 == 执行的字符串"是一条应该被保住的不变量。
-        df = spec.datasource.execute(sql)
+        df = spec.datasource.execute(sql, is_cancelled=spec.is_cancelled)
         invented = _invented_measures(
             df,
             card,
@@ -624,6 +636,10 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
                 ),
             )
         return _Outcome(sql=sql, df=df, written_limit=written_limit)
+    except QueryCancelled as e:
+        # 人已经走了。**不能当成执行失败**：那样会带着同一份参数再提交一次查询，
+        # 刚停掉的实例白停，扫描量再计一遍——正是"取消"要避免的事。直接终止这一轮。
+        return _Outcome(sql=sql, fatal=str(e))
     # 数据源会抛各种驱动异常，这里全接住——错误信息原样喂回去，不做摘要，
     # 行号、字段名、类型不一致都是修复线索
     except Exception as e:  # noqa: BLE001
@@ -975,6 +991,7 @@ def _run_attribution(
                 error_feedback=error_feedback,
                 approve=approve,
                 note=note,
+                is_cancelled=cancelled,
             )
         )
         sql = outcome.sql
@@ -1127,8 +1144,15 @@ def _run_impl(
     # 解析出来的槽位对**失败**的轮次同样有意义——对账区靠它认"这条是维度拆解
     # 还是按期序列"（试了一片维度、被拒了，不该被标成按期序列）。
     intent: Intent | None = None
+    # **这一轮实际走的是不是归因分支**（不管成没成）。它和 `attribution_mode` 不是
+    # 一回事：快路径上 `attribution_mode=False`（那是个轮次标志），但解析层判出
+    # `intent.attribution=True` 时工具照样进归因分支、照样回材料。两者不一致时，
+    # "记不记轮次""进不进对账区"必须按**实际走的那条**算——否则那条材料会被当成
+    # 报告写进历史（重开会话看到一坨模板占位符），而模型随后写的真报告被顶掉。
+    is_attribution_round = False
 
     def _result(**kw) -> PipelineResult:
+        kw.setdefault("attribution", is_attribution_round)
         return PipelineResult(is_followup=is_followup, resolved_time=resolved_time, **kw)
 
     def note(step: str, message: str) -> None:
@@ -1280,6 +1304,7 @@ def _run_impl(
         # **做不了的时候不能装作做了**：如实说明，然后照常把趋势给出来。
         attribution_notice = ""
         if intent.attribution or attribution_mode:
+            is_attribution_round = True
             # 走同一个 helper，别在这里再抄一遍"哪些维度能用"——菜单、
             # "还没查"清单、可拆判定三处必须永远一致
             splittable = _usable_dimensions(card, entity_filters)
@@ -1333,6 +1358,11 @@ def _run_impl(
                 outcome.is_followup = is_followup
                 outcome.resolved_time = resolved_time
                 outcome.conversation_id = conversation.id if conversation else ""
+                # 这条路径**不经过 `_result` 工厂**（`_run_attribution` 有自己的
+                # outcome 对象），所以"走了归因分支"这个标记得在这里补上——
+                # 漏掉它的后果很具体：这条给模型看的材料会被当成报告写进会话，
+                # 而模型随后真正写的那份报告反而进不了历史。
+                outcome.attribution = is_attribution_round
                 return outcome
         try:
             if card.is_multi_table:
@@ -1424,6 +1454,7 @@ def _run_impl(
                     error_feedback=error_feedback,
                     approve=approve,
                     note=note,
+                    is_cancelled=cancelled,
                 )
             )
             sql = outcome.sql

@@ -63,6 +63,10 @@ def numeric_values(result: Any) -> list[float]:
 
     判"是不是数值"用 `interpret.is_number`——那条判据已经处理了 `Decimal`
     （MaxCompute 的 DECIMAL 列经 pandas 过来就是它）和 numpy 的 int64/float64。
+
+    **不在主链路上**：`loop` 收尾时用的是 `allowed_values`——它除原始单元格外
+    还要算上"在这张表上做的合法聚合"（窗口累计、合计…），只喂这个函数的话
+    模型正常的加总会被报成可疑。留着它是因为它是最直观的那份"结果集里的数"。
     """
     values: list[float] = []
     for row in getattr(result, "rows", []) or []:
@@ -236,7 +240,11 @@ def number_caveat(suspicious: list[str]) -> str:
 
 
 def check_report_numbers(report: str, allowed_values: Iterable[float]) -> str:
-    """`unverified_numbers` + `number_caveat` 的便捷入口。没有可疑的就返回空串。"""
+    """`unverified_numbers` + `number_caveat` 的便捷入口。没有可疑的就返回空串。
+
+    **不在主链路上**：`loop` 收尾时分开调那两个函数——它还要把 `health_caveat`
+    的结果拼在同一个提示里，包成一体会拿不到中间值。别拿这里当"校验接在哪"的入口。
+    """
     return number_caveat(unverified_numbers(report, allowed_values))
 
 

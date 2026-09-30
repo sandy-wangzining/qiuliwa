@@ -57,12 +57,17 @@ class StubLLM:
             return json.dumps(self.intent, ensure_ascii=False)
         if "可视化专家" in system:
             rows = int(re.search(r"共 (\d+) 行", user).group(1))
+            # 图上的点要逐点等于查询结果（chart.validate_option 现在核数值），桩也得照抄
+            # prompt 里的数据——编的数会被拦下、图降级成"只给数据"，用例就验不到出图那一段
+            payload = json.loads(re.search(r"^(\[.*\])$", user, re.M).group(1))
+            hint = re.search(r"【要画的指标】(\S+?)（", user)
+            key = hint.group(1) if hint else list(payload[0])[-1]  # 没给提示就取最后一列
             return json.dumps(
                 {
                     "title": "通话收入",
                     "xAxis": {"type": "category", "data": [f"c{i}" for i in range(rows)]},
                     "yAxis": {"type": "value"},
-                    "series": [{"type": "bar", "data": [100 + i for i in range(rows)]}],
+                    "series": [{"type": "bar", "data": [row[key] for row in payload]}],
                 },
                 ensure_ascii=False,
             )
@@ -672,9 +677,14 @@ class _WindowLLM:
             return json.dumps(self.intent, ensure_ascii=False)
         if "可视化专家" in system:
             rows = int(re.search(r"共 (\d+) 行", user).group(1))
+            # 同上：点数对还不够，数值也得逐点来自结果
+            payload = json.loads(re.search(r"^(\[.*\])$", user, re.M).group(1))
+            hint = re.search(r"【要画的指标】(\S+?)（", user)
+            key = hint.group(1) if hint else list(payload[0])[-1]
             return json.dumps(
                 {"title": "t", "xAxis": {"type": "category", "data": [f"m{i}" for i in range(rows)]},
-                 "yAxis": {"type": "value"}, "series": [{"type": "bar", "data": [1] * rows}]},
+                 "yAxis": {"type": "value"},
+                 "series": [{"type": "bar", "data": [row[key] for row in payload]}]},
                 ensure_ascii=False,
             )
         if "数据分析师" in system:

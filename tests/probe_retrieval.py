@@ -34,10 +34,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.config import get_settings
-from src.kb import KnowledgeBase, KnowledgeBaseError
-from src.llm import build_llm
-from src.parse import parse_intent
+# 导入必须排在 `sys.path` 那两行之后——这个脚本要能在没装包的情况下直接跑起来，
+# 所以它得先把仓库根塞进 path 才能 import src（E402 是这里唯一正确的写法）
+from src.config import get_settings  # noqa: E402
+from src.kb import KnowledgeBase, KnowledgeBaseError  # noqa: E402
+from src.llm import build_llm  # noqa: E402
+from src.parse import parse_intent  # noqa: E402
 
 # (问法, 期望命中的指标)。期望值按别名清单定，不是拍脑袋。
 PROBES = [

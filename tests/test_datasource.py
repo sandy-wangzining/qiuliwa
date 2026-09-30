@@ -34,15 +34,27 @@ class _FakeReader:
 
 
 class _FakeInstance:
+    """假 MC 实例。
+
+    `fail=True` 表示"**永远不结束**"——超时和取消这两条路都要靠它复现：
+    客户端撒手之后，实例还在那边跑着按扫描量计费。
+
+    等待是**轮询** `is_terminated()` 的（见 `OdpsDataSource.execute`），
+    所以这里实现的是状态查询而不是 `wait_for_success`。
+    """
+
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
         self.stopped = False
-        self.timeout: object = "没传"
+        self.status = "Running" if fail else "Terminated"
+        self.terminated_calls = 0
 
-    def wait_for_success(self, timeout=None):
-        self.timeout = timeout
-        if self.fail:
-            raise RuntimeError("TimeoutError: instance is still running")
+    def is_terminated(self) -> bool:
+        self.terminated_calls += 1
+        return not self.fail
+
+    def is_successful(self) -> bool:
+        return not self.fail
 
     def stop(self) -> None:
         self.stopped = True
@@ -72,7 +84,7 @@ def _ds_with_instance(instance: _FakeInstance) -> tuple[object, _FakeClient]:
     return ds, fake
 
 
-def test_执行时把超时和成本门控传下去(monkeypatch):
+def test_执行时把成本门控传下去(monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "odps_query_timeout_seconds", 42)
     monkeypatch.setattr(settings, "odps_max_scan_bytes", 50 * 1024**3)
@@ -81,9 +93,9 @@ def test_执行时把超时和成本门控传下去(monkeypatch):
 
     df = ds.execute("SELECT 1")
 
-    assert instance.timeout == 42, "超时必须真的传给 wait_for_success"
     assert fake.hints == {"odps.sql.metering.value.max": str(50 * 1024**3)}
     assert len(df) == 1
+    assert instance.stopped is False, "正常结束的查询不该被停"
 
 
 def test_没配成本门控时不传_hints(monkeypatch):
@@ -99,13 +111,56 @@ def test_没配成本门控时不传_hints(monkeypatch):
 def test_超时要掐掉_mc_实例(monkeypatch):
     """客户端放手了，MC 照样跑、照样按扫描量计费——必须显式停掉。"""
     monkeypatch.setattr(get_settings(), "odps_query_timeout_seconds", 1)
+    monkeypatch.setattr(datasource.OdpsDataSource, "_POLL_SECONDS", 0.01)
     instance = _FakeInstance(fail=True)
     ds, _ = _ds_with_instance(instance)
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(TimeoutError):
         ds.execute("SELECT 1")
 
     assert instance.stopped is True, "超时没停实例 = 继续烧钱"
+
+
+def test_取消会掐掉_mc_实例(monkeypatch):
+    """用户关页面之后，**飞行中**的查询必须被停掉。
+
+    这是取消最容易漏的一段：等待查询返回的地方原来是一把阻塞到底的
+    `wait_for_success(timeout=900)`，在它返回之前没有任何机会看一眼
+    "人是不是已经走了"——那 15 分钟里实例照常计费、线程照常被占着。
+    现在等待是轮询的，每一轮都问一次。
+    """
+    monkeypatch.setattr(get_settings(), "odps_query_timeout_seconds", 300)
+    monkeypatch.setattr(datasource.OdpsDataSource, "_POLL_SECONDS", 0.01)
+    instance = _FakeInstance(fail=True)  # 一直不结束，只能靠取消打断
+    ds, _ = _ds_with_instance(instance)
+    calls = {"n": 0}
+
+    def cancelled() -> bool:
+        calls["n"] += 1
+        return calls["n"] > 1  # 第一次先不取消，让轮询真的转一轮
+
+    with pytest.raises(datasource.QueryCancelled):
+        ds.execute("SELECT 1", is_cancelled=cancelled)
+
+    assert instance.stopped is True, "取消没停实例 = 继续烧钱"
+    assert calls["n"] >= 2, "要在等待期间反复问，而不是只在开头查一次"
+
+
+def test_取消不会变成一次重试(monkeypatch):
+    """取消是 fatal，不是"执行报错"。
+
+    当成普通异常的话，上层会带着**同一份参数**再提交一次查询——刚停掉的实例白停，
+    扫描量再计一次，正好是"取消"想避免的事。
+    """
+    monkeypatch.setattr(get_settings(), "odps_query_timeout_seconds", 300)
+    monkeypatch.setattr(datasource.OdpsDataSource, "_POLL_SECONDS", 0.01)
+    instance = _FakeInstance(fail=True)
+    ds, _ = _ds_with_instance(instance)
+
+    with pytest.raises(datasource.QueryCancelled):
+        ds.execute("SELECT 1", is_cancelled=lambda: True)
+
+    assert instance.stopped is True
 
 
 class _FakeTable:

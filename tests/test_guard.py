@@ -815,7 +815,6 @@ def test_没要求粒度时不检查表达式():
 INLINE_CHECKS = (
     "单条语句",
     "只读（SELECT / WITH，含禁 DDL / DML）",
-    "禁 SELECT *",
     "表白名单",
     "禁 ADS / AL",
 )
@@ -1339,3 +1338,128 @@ def test_护栏结果带回被满足的义务():
         ALLOWED,
     )
     assert bare.satisfied == {"partition"}
+
+
+# ---------------------------------------------------------------------------
+# 义务的**方向**与**作用域**：片段在场 ≠ 义务生效
+#
+# 下面这一组全都是"SQL 语法完全合法、长得也正常，但义务已经失效"的形态。
+# 它们此前全部放行，而后果都是最坏的那类：全分区扫描（按扫描量计费）、
+# 或者数字被静默改掉而界面毫无异常。判据见 `guard.py` 的
+# `_mask_negated`（方向）与 `_mask_subqueries`（作用域）。
+# ---------------------------------------------------------------------------
+
+_OBLIGATIONS = dict(
+    required_filters=["status = 'PAID'"],
+    partition_range=("20260925", "20260925"),
+    required_measure="sum(amount) AS payment_amount",
+)
+_TABLE = "sitindw.dwd_trade_payment_di"
+
+
+def _check_model(sql: str):
+    """按"模型写的 SQL"这条最严的档跑一遍（默认档就是它）。"""
+    return check_sql(sql, ALLOWED, **_OBLIGATIONS)
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        # `pt = '20260925'` 作为子串**在场**，可它约束的是"除这一天之外的所有分区"——
+        # 分区裁剪还在，方向反了，扫的是全历史。
+        "NOT pt = '20260925' AND status = 'PAID'",
+        "NOT (pt = '20260925') AND status = 'PAID'",
+    ],
+)
+def test_not_取反的分区条件不算分区裁剪(where):
+    """方向反了的分区条件，比没有更坏。"""
+    result = _check_model(f"SELECT sum(amount) AS payment_amount FROM {_TABLE} WHERE {where}")
+    assert not result.ok, "NOT 取反的分区条件被当成了「写了分区过滤」"
+    assert "缺少" in result.reason or "分区" in result.reason
+
+
+def test_not_取反的口径条件不算满足口径():
+    result = _check_model(
+        f"SELECT sum(amount) AS payment_amount FROM {_TABLE} "
+        f"WHERE pt = '20260925' AND NOT status = 'PAID'"
+    )
+    assert not result.ok, "反过来的口径条件被认成满足口径了"
+
+
+@pytest.mark.parametrize(
+    "sql,why",
+    [
+        (
+            f"SELECT sum(amount) AS payment_amount FROM {_TABLE} "
+            f"WHERE uid IN (SELECT uid FROM {_TABLE} WHERE pt = '20260925') AND status = 'PAID'",
+            "分区条件只在子查询里 → 主表全分区扫描",
+        ),
+        (
+            f"SELECT sum(amount) AS payment_amount FROM {_TABLE} "
+            f"WHERE pt = '20260925' "
+            f"AND uid IN (SELECT uid FROM {_TABLE} WHERE pt = '20260925' AND status = 'PAID')",
+            "口径条件只在子查询里 → 数字被静默放大",
+        ),
+    ],
+)
+def test_条件藏在子查询里不算(sql, why):
+    """子查询里的条件约束的是子查询自己，对最外层要扫的表不生效。"""
+    result = _check_model(sql)
+    assert not result.ok, f"放行了：{why}"
+    assert "子查询" in result.reason, result.reason
+
+
+@pytest.mark.parametrize(
+    "projection",
+    [
+        "sum(amount) AS payment_amount, *",  # 星号在列表后面
+        "*, sum(amount) AS payment_amount",  # 星号在列表前面
+        "sum(amount) AS payment_amount, t.*",  # 限定名的星号
+        "sum(amount) AS payment_amount, * EXCEPT (status)",  # MaxCompute 的语法
+    ],
+)
+def test_投影列表里任意位置的星号都要拦(projection):
+    """**列式存储下扫一列还是扫全列，就是这个星号决定的**（按扫描量计费）。
+
+    以前只认"SELECT 之后紧跟的那个星号"，于是星号写在列表后面就整条放行。
+    """
+    sql = f"SELECT {projection} FROM {_TABLE} WHERE pt = '20260925' AND status = 'PAID'"
+    assert not check_sql(sql, ALLOWED).ok, f"放行了：{projection}"
+
+
+def test_单表下度量带表别名不算改写口径():
+    """`sum(t.amount)` 与 `sum(amount)` 是同一个度量。
+
+    单表加别名完全合法，不认的话模型一起别名就判成"改写了度量口径"——
+    而错误信息只说"不要改写度量口径"，它照不出问题在哪，最坏连烧三次重试。
+    """
+    ok = check_sql(
+        f"SELECT sum(t.amount) AS payment_amount FROM {_TABLE} t "
+        f"WHERE t.pt = '20260925' AND t.status = 'PAID'",
+        ALLOWED,
+        **{**_OBLIGATIONS, "required_filters": ["t.status = 'PAID'"]},
+    )
+    assert ok.ok, ok.reason
+
+
+def test_双引号别名不算改写口径():
+    """`AS "payment_amount"` 在 Hive / MaxCompute 里是合法写法。"""
+    ok = check_sql(
+        f'SELECT sum(amount) AS "payment_amount" FROM {_TABLE} '
+        f"WHERE pt = '20260925' AND status = 'PAID'",
+        ALLOWED,
+        **{**_OBLIGATIONS, "required_filters": []},
+    )
+    assert ok.ok, ok.reason
+
+
+def test_把条件括起来不算写在子查询里():
+    """`(pt = '20260925')` 只是把条件括起来，是合法写法，不许误拦。
+
+    作用域检查只涂**含 SELECT 的括号**，就是为了不误伤这一种。
+    """
+    ok = _check_model(
+        f"SELECT sum(amount) AS payment_amount FROM {_TABLE} "
+        f"WHERE (pt = '20260925') AND (status = 'PAID')"
+    )
+    assert ok.ok, ok.reason

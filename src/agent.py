@@ -228,15 +228,20 @@ def _direct_query(
     budget.count_step()
     result = entry.tool.run({"question": question}, ctx)
     raw = result.raw
+    # **这次调用先记账，不管下面走不走得通**：解析、生成、扫分区都已经真发生过了。
+    # 让路时不记的话，循环那边的配额和 `tool_calls_total` 都少算一次——而让路之后
+    # 循环还会把同一个切片再查一遍（实测两条 SQL 逐字相同），于是同一次提问白扫两遍
+    # 分区，账上却只看得到一遍。
+    budget.count_tool_call(QUERY_METRIC_TOOL)
+    metrics = ctx.metrics
+    metrics["tool_calls_total"] = int(metrics.get("tool_calls_total", 0)) + 1
     if getattr(raw, "data_only", False):
         logger.info("快路径发现这一轮其实是归因，交给循环 keyword=fast_path_handover")
         return None
     if not result.ok and raw is not None and getattr(raw, "card", None) is None:
         logger.info("快路径没能定位到指标卡片，交给循环重新分流 keyword=fast_path_handover")
         return None
-    metrics = ctx.metrics
     metrics.update(loop.budget_metrics(budget))
-    metrics["tool_calls_total"] = int(metrics.get("tool_calls_total", 0)) + 1
     seal(metrics, TR_FINAL_ANSWER if result.ok else TR_TOOL_FAILED)
     log_summary(metrics, question=question, elapsed_ms=int(budget.elapsed_seconds * 1000))
     return loop.AgentResult(

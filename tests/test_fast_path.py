@@ -25,13 +25,11 @@
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from src import agent
 from src.conversation import Conversation, Turn
-from src.harness.base import ToolContext, ToolResult
+from src.harness.base import ToolResult
 from src.harness.registry import ToolEntry, ToolRegistry
 from src.llm import LLMReply, ToolCall
 from src.models import Intent

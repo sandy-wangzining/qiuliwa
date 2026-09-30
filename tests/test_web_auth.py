@@ -218,3 +218,96 @@ def test_output_清理失败不拦启动(monkeypatch, caplog):
     web._prune_output()  # 不抛就是通过
 
     assert "清理 output 产物时出错" in caplog.text, "静默吞异常也不行，要留一条告警"
+
+
+# ---------------------------------------------------------------- 产物页（/output）也要鉴权
+
+
+def _artifact(monkeypatch, tmp_path, content="<html>SQL 原文和经营数字</html>"):
+    """把 OUTPUT_DIR 指到 tmp，并塞一个产物文件进去。"""
+    out = tmp_path / "output"
+    out.mkdir(exist_ok=True)
+    (out / "chart_ab12cd34.html").write_text(content, encoding="utf-8")
+    monkeypatch.setattr(web, "OUTPUT_DIR", out)
+    return out
+
+
+def test_产物页配了令牌后匿名取不到(monkeypatch, tmp_path):
+    """这是这一块最要紧的一条：`/output` 里放的是完整 SQL、真实数字和口径说明。
+
+    以前它挂的是 `app.mount(StaticFiles)`——`mount` 不参与 FastAPI 的依赖解析，
+    `require_token` 根本挂不上去，于是**配了令牌也照样能匿名下载**，
+    `QIULIWA_API_TOKEN` 给的是一份假的安全感。产品设计上这些链接还是拿去分享的。
+    """
+    _artifact(monkeypatch, tmp_path)
+    client = _client(monkeypatch, host="10.1.2.3", api_token="s3cret")
+
+    assert client.get("/output/chart_ab12cd34.html").status_code == 401
+
+    r = client.get("/output/chart_ab12cd34.html", headers={"X-QIULIWA-Token": "s3cret"})
+    assert r.status_code == 200
+    assert "SQL 原文和经营数字" in r.text
+
+
+def test_产物页认_cookie(monkeypatch, tmp_path):
+    """浏览器点「独立页」是开新标签，带不上自定义请求头——那条路只能靠 Cookie。
+
+    前端在设置令牌时同步写一份（同源、SameSite=Lax）；这里钉住后端认它。
+    """
+    _artifact(monkeypatch, tmp_path)
+    client = _client(monkeypatch, host="10.1.2.3", api_token="s3cret")
+    client.cookies.set("qiuliwa_token", "s3cret")
+
+    assert client.get("/output/chart_ab12cd34.html").status_code == 200
+
+
+def test_产物页挡住路径穿越(monkeypatch, tmp_path):
+    """`..` 带不出去：解析之后必须还在 output/ 里，否则 404。"""
+    _artifact(monkeypatch, tmp_path)
+    (tmp_path / "history.db").write_text("别人的历史对话", encoding="utf-8")
+    client = _client(monkeypatch, host="127.0.0.1")
+
+    for name in ("..%2Fhistory.db", "%2e%2e%2fhistory.db", "..%2f..%2fetc%2fpasswd"):
+        assert client.get(f"/output/{name}").status_code == 404, name
+
+
+def test_自动文档已关闭(monkeypatch):
+    """`/docs` 把全部接口形状与请求模型无条件公开——这是个查经营数据的服务，
+    没有任何理由让未授权的人先拿到这张地图。"""
+    client = _client(monkeypatch, host="127.0.0.1")
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(path).status_code == 404, path
+
+
+def test_并发闸_满了就干脆拒绝(monkeypatch):
+    """每次提问都是真金白银 + 有限的工作线程，超限要**直接拒绝**。
+
+    先 200 开流再让人排队是不行的：用户对着一个永远不动的页面等下去，
+    既不知道自己排在第几，也不知道还要等多久。
+    """
+    client = _client(monkeypatch, host="127.0.0.1")
+    taken = [web._ask_slots.acquire(blocking=False) for _ in range(web._MAX_CONCURRENT_ASKS)]
+    assert all(taken), "测试前要先把闸占满"
+    try:
+        r = client.post("/api/ask", json={"question": "昨天的通话收入"})
+        assert r.status_code == 429, r.text[:200]
+        assert "再试" in r.json()["detail"], "要告诉对方怎么办"
+    finally:
+        for _ in taken:
+            web._ask_slots.release()
+
+
+def test_并发闸_用完了会还回去(monkeypatch):
+    """跑完一轮要把槽位还回去，否则跑满 8 次之后服务就再也接不了新提问了。"""
+    client = _client(monkeypatch, host="127.0.0.1")
+    for _ in range(web._MAX_CONCURRENT_ASKS + 2):  # 超过闸门上限若干次
+        r = client.post("/api/ask", json={"question": "昨天的通话收入"})
+        assert r.status_code == 200, r.text[:200]
+
+
+def test_会话_id_有长度上限(monkeypatch):
+    """它进 SQLite 主键、进会话锁表、原样回灌进 SSE 与前端 DOM——
+    和 `question` 是同一类约束，之前只给了 question 一个上限。"""
+    client = _client(monkeypatch, host="127.0.0.1")
+    r = client.post("/api/ask", json={"question": "昨天的通话收入", "conversation_id": "x" * 500})
+    assert r.status_code == 422, r.text[:200]

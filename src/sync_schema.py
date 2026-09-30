@@ -28,10 +28,13 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+import yaml
 
 from src.config import KB_DIR, ROOT
 from src.models import ColumnSchema, PartitionSchema, TableSchema
@@ -187,6 +190,66 @@ def sync_from_odps(project: str, endpoint: str, prefixes: tuple[str, ...] = ALLO
     return cache, []
 
 
+def _partition_text(partition) -> str:
+    """取一个分区的文本形态。
+
+    优先 `partition_spec`（`pt='20260925',hh='10'`）——它的拼法一直没变过；
+    `name` 的拼法在 pyodps 各版本之间变过（`pt=20260925/hour=10`），所以才要
+    两种形态都认。
+    """
+    spec = getattr(partition, "partition_spec", None)
+    if spec:
+        return str(spec)
+    return str(getattr(partition, "name", ""))
+
+
+def parse_partition_spec(spec: str) -> dict[str, str]:
+    """把分区串解析成 {分区键: 值}，键名统一小写。
+
+    两种形态都要认：`pt=20260925/hour=10`（pyodps 按路径拼的 name）和
+    `pt='20260925',hh='10'`（partition_spec，值带引号）。MaxCompute 的分区值里
+    不会出现 `/` 和 `,`（它们是路径和 spec 的分隔符），所以按这两个字符切是安全的。
+    """
+    pairs: dict[str, str] = {}
+    for chunk in re.split(r"[/,]", spec or ""):
+        key, sep, value = chunk.partition("=")
+        if not sep:
+            continue  # 没有 `=` 的整串是裸值，交给调用方兜底
+        pairs[key.strip().strip("`").lower()] = value.strip().strip("'\"")
+    return pairs
+
+
+def latest_partition_value(table, partition_key: str) -> str:
+    """取多级分区表里**第一级**分区的最新值。
+
+    `p.name` 在多级分区下是整条分区路径（`pt=20260925/hour=10`）：
+    `split("=")[-1]` 取到的是最后一级（小时 `10`），拿它去拼 `WHERE pt = '10'`
+    查到的是空分区——业务字典会**静默变成空表**。空字典比报错难查得多：
+    表现是实体解析查不到词，而用户已经说过一遍了。
+    """
+    partitions = list(getattr(table, "partitions", None) or [])
+    if not partitions:
+        name = getattr(table, "name", "") or "这张表"
+        # `max()` 的 "max() arg is an empty sequence" 指不出是哪张表、下一步干什么
+        raise RuntimeError(
+            f"{name} 一个分区都没有（table.partitions 为空），取不到最新快照。"
+            f"先确认表名没写错、以及上游 ETL 今天有没有把分区产出——"
+            f"分区还没产出时表里没有数据，同步出来的业务字典也会是空的。"
+        )
+    wanted = (partition_key or "").strip().lower()
+    values: list[str] = []
+    for p in partitions:
+        text = _partition_text(p)
+        pairs = parse_partition_spec(text)
+        if pairs:
+            # 键名对不上（调用方传错、或表换过分区列）时退到分区定义的第一级，
+            # 也比拿最后一级的值去拼 SQL 强
+            values.append(pairs[wanted] if wanted in pairs else next(iter(pairs.values())))
+        else:
+            values.append(text.strip().strip("'\""))
+    return max(values)
+
+
 def sync_entities_from_odps(
     project: str, endpoint: str, dim_table: str = "dim_pub_app_df", column: str = "app_name"
 ) -> list[dict[str, str]]:
@@ -211,7 +274,7 @@ def sync_entities_from_odps(
     if not partition_key:
         raise RuntimeError(f"{dim_table} 没有分区字段，无法取最新快照")
 
-    latest = max(str(p.name).split("=")[-1].strip("'") for p in table.partitions)
+    latest = latest_partition_value(table, partition_key)
     cols = {c.name.lower() for c in table.table_schema.columns}
     select_cols = [column] + (["platform"] if "platform" in cols else [])
     sql = f"SELECT {', '.join(select_cols)} FROM {dim_table} WHERE {partition_key} = '{latest}'"
@@ -249,7 +312,7 @@ def sync_distinct_values(
         endpoint=endpoint,
     )
     t = o.get_table(table)
-    latest = max(str(p.name).split("=")[-1].strip("'") for p in t.partitions)
+    latest = latest_partition_value(t, partition_key)
     sql = (
         f"SELECT DISTINCT {column} FROM {table} "
         f"WHERE {partition_key} = '{latest}' AND {column} IS NOT NULL"
@@ -265,6 +328,33 @@ def sync_distinct_values(
     return sorted(entries, key=lambda e: e["key"])
 
 
+def _yaml_scalar(value: str) -> str:
+    """把一个值渲染成 YAML 标量，该加引号的加引号。
+
+    渠道名之类的值来自**广告明细表的自由文本**：`Facebook #1` 里的 `#` 会被当成
+    注释（值被静默截成 `Facebook`）、`a: b` 会被读成嵌套映射、`[x]` 直接解析报错、
+    `123` 会被读成数字——而实体解析是**精确匹配**，存错的值等于查不出数据
+    （甚至查出别人的数据）。
+
+    不需要引号的值保持裸标量（`key: Facebook`）：这份文件是给人看、给人改的，
+    全量加引号会让它难读。
+    """
+    if not value:
+        return "''"
+    # 控制字符（含换行、Tab）和首尾空白走双引号风格：单引号风格会把换行折成空格、
+    # 某些解析器还会吃掉首尾空白，值就被改了
+    if any(ord(ch) < 0x20 for ch in value) or value != value.strip():
+        return json.dumps(value, ensure_ascii=False)
+    try:
+        # 用解析器自己跑一遍往返：解析回来不等于原值（被 `#` 截断 / 读成数字、布尔、
+        # 列表、映射）就必须引号。比自己列黑名单可靠——漏掉一个就是又一次静默丢数据。
+        if yaml.safe_load(value) == value:
+            return value
+    except yaml.YAMLError:
+        pass  # 压根解析不了的（`a: b` 之类）走到下面加引号
+    return "'" + value.replace("'", "''") + "'"
+
+
 def write_entities(entries: list[dict[str, str]], kind: str, column: str, path: Path) -> None:
     lines = [
         "# 业务字典：用户怎么说 → 库里哪一列等于什么值。",
@@ -276,9 +366,12 @@ def write_entities(entries: list[dict[str, str]], kind: str, column: str, path: 
         "entries:",
     ]
     for entry in entries:
-        parts = [f"  - key: {entry['key']}", f"    value: {entry['value']}"]
+        parts = [
+            f"  - key: {_yaml_scalar(entry['key'])}",
+            f"    value: {_yaml_scalar(entry['value'])}",
+        ]
         if entry.get("platform"):
-            parts.append(f"    platform: {entry['platform']}")
+            parts.append(f"    platform: {_yaml_scalar(entry['platform'])}")
         lines.append("\n".join(parts))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -414,6 +507,10 @@ def write_cache(cache: dict[str, TableSchema], out_path: Path = SCHEMA_CACHE) ->
     直接 write_text 的话，同步中途被 Ctrl-C / OOM 打断会留下半截 JSON，
     而网页服务是在 **import 期**构造 KnowledgeBase 去读它的——缓存坏了服务直接起不来，
     报错还只是一句 JSON 解析错，看不出是缓存的事。
+
+    临时文件名里带 pid 和随机数：固定名 `.tmp` 只在一个人跑的时候没事，
+    两个人同时同步会往同一个临时文件里写，replace 出来的可能是 A 的前半截 +
+    B 的后半截——一样是一份起不来服务的非法 JSON。
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, object] = {
@@ -424,11 +521,19 @@ def write_cache(cache: dict[str, TableSchema], out_path: Path = SCHEMA_CACHE) ->
         "synced_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "tables": len(cache),
     }
-    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
-    tmp_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    tmp_path = out_path.with_name(
+        f"{out_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     )
-    tmp_path.replace(out_path)
+    try:
+        tmp_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        tmp_path.replace(out_path)
+    except BaseException:
+        # Ctrl-C 也是 BaseException，中途退出同样要清：不然 kb 目录里会攒下
+        # 一个个半截文件，下次排查时还会被当成"缓存"去读
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def sync_ddl_from_odps(project: str, endpoint: str, tables: list[str]) -> dict[str, str]:

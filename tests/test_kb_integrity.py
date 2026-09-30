@@ -18,7 +18,7 @@ import pytest
 
 from src import multitable
 from src.guard import check_sql, required_filter_fragments
-from src.kb import KnowledgeBase, load_entities
+from src.kb import KnowledgeBase, KnowledgeBaseError, load_entities, load_metric_cards
 
 
 @pytest.fixture(scope="module")
@@ -280,6 +280,36 @@ def test_半截卡片不会让知识库变得不可用(tmp_path):
 def _write_entities(path: Path, keys: list[str]) -> None:
     body = "\n".join(f"  - key: {key}\n    value: {key}" for key in keys)
     path.write_text(f"column: app_name\nentries:\n{body}\n", encoding="utf-8")
+
+
+def test_层级写错的卡片文件明确报错而不是悄悄零卡片(tmp_path):
+    """域和指标写反了层级时，那个文件贡献 0 张卡片——静默的话没人知道。
+
+    `load_metric_cards` 是唯一读 .md 卡片的地方，报错要能照着改：
+    说清文件、说清正确的标题层级。旧格式 .yaml 早有对称的保护，这里补齐 .md 这一半。
+    """
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    (metrics / "wrong_level.md").write_text(
+        "# 交易域\n\n## call_revenue 通话收入\n\n```yaml\nmetric: call_revenue\n```\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(KnowledgeBaseError, match="标题层级"):
+        load_metric_cards(metrics)
+
+
+def test_下划线开头的文件不参与加载(tmp_path):
+    """`_模板.md` 里有 `### ` 标题和 yaml 块，但它是给人看的说明，不是卡片。
+
+    跳过归跳过：既不该被当卡片加载，也不该被"有指标的迹象却零卡片"那条检查拦下。
+    """
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    (metrics / "_模板.md").write_text(
+        "# 卡片怎么写\n\n### my_metric 示例\n\n```yaml\nmetric: my_metric\n```\n",
+        encoding="utf-8",
+    )
+    assert load_metric_cards(metrics) == []
 
 
 def test_改了业务字典立即生效(tmp_path):

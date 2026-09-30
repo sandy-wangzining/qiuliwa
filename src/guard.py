@@ -30,7 +30,8 @@ MaxCompute 按扫描量计费，被绕过的代价是真金白银，所以这一
 
   1. 只允许单条语句（防多语句注入）                                       [结构]
   2. 只允许 SELECT / WITH，禁止 DDL / DML                                 [结构]
-  3. 禁止 SELECT *（含 `t.*`、`distinct a.*`、`all *`）                    [结构]
+  3. 投影列表里禁止裸 `*`（含 `t.*`、`distinct a.*`、`all *`、`* EXCEPT (…)`；     [结构]
+     `sum(x) AS y, *` 这种"星号在后面"同样算——列式存储下它扫的是全列）
   4. 必须有分区字面量过滤（成本风险）                                      [partition]
   5. 分区区间必须和代码算出来的一致（写宽多花钱，**写窄数字偏小**）           [partition]
   6. **分区义务必须在每个顶层析取分支里各自成立**（`pt='x' OR 1=1`）         [partition]
@@ -137,6 +138,198 @@ def _skip_literal(sql: str, start: int) -> int:
     return length
 
 
+def _mask_subqueries(sql: str) -> str:
+    """把**子查询**（含 SELECT 的括号段）涂成等长空白，只留最外层查询。
+
+    义务检查问的是"**这条**查询有没有约束住扫描范围"，而子查询里的条件约束的是
+    子查询自己。失守的形态是模型写的这一条：
+
+        SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di
+        WHERE uid IN (SELECT uid FROM dwd_trade_payment_di WHERE pt = '20260925')
+
+    主表上**一个 pt 谓词都没有** → 全分区扫描、按扫描量计费；而分区检查在子查询
+    文本里搜到了 `pt = '20260925'`，判定"写了分区过滤"。同样地，把 `status = 'PAID'`
+    藏进那个子查询也能让口径义务被"认领"——`_where_clauses` 会把子查询的 WHERE
+    也当成一个独立的段，而义务判据是 ∃ 段认领。数字随之被放大而界面毫无异常。
+
+    只涂**含 SELECT 的括号**，不涂所有括号：`(pt = '20260925')` 这种"把条件括起来"
+    的合法写法必须原样保留——涂掉它反而会误拦一条完全正确的 SQL。
+    同样保留 **CTE 定义**（`WITH x AS (SELECT …)`）：它是一段**命名查询**，条件会作用到
+    引用它的地方，`WITH daily AS (SELECT … WHERE pt='x') SELECT … FROM daily` 是合法
+    写法；把定义涂掉会把这条正确 SQL 误拦。把合格条件藏进**用不到**的 CTE 是另一回事，
+    那条由 `_check_unused_cte` 管。
+    `provenance="assembled"`（代码拼的多表 SQL）不调用它：那种 SQL 的过滤本来
+    就在各分量子查询里，涂掉会把每一张多表卡片都误拦。
+
+    替换等长（调用方可能要拿它跟原串对偏移，见 `_mask_literals` 的同款说明）。
+    """
+    # CTE 定义的括号位置。必须用**等长**掩码取位置——`_strip_noise` 会把字面量换成
+    # `''`、长度随之改变，在它上面取到的偏移回不到原串上。
+    cte_parens = {match.end() - 1 for match in _CTE_NAME.finditer(_mask_literals(sql))}
+    out = list(sql)
+    stack: list[int] = []
+    spans: list[tuple[int, int]] = []
+    index = 0
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char == "'":
+            index = _skip_literal(sql, index)
+            continue
+        if char == "(":
+            stack.append(index)
+        elif char == ")" and stack:
+            start = stack.pop()
+            if start not in cte_parens and _SELECT_WORD.search(_strip_noise(sql[start + 1 : index])):
+                spans.append((start, index + 1))
+        index += 1
+    for start, end in spans:
+        out[start:end] = " " * (end - start)
+    return "".join(out)
+
+
+def _main_from_is_derived(sql: str) -> bool:
+    """最外层 `FROM` 的第一项是不是派生表（`FROM (SELECT …) x`）。
+
+    是的话，真正被扫描的表在那个子查询里，分区条件写在它内部才是正常形态——
+    代码拼的多表 SQL 全是这个样子（`FROM (SELECT … WHERE pt='x') a JOIN (…) b`），
+    对它要求"最外层 WHERE 里必须有分区条件"会把每一张多表卡片都误拦。
+    """
+    depth = 0
+    index = 0
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char == "'":
+            index = _skip_literal(sql, index)
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            match = _FROM_WORD.match(sql, index)
+            if match:
+                return sql[match.end() :].lstrip().startswith("(")
+        index += 1
+    return False
+
+
+_NOT_WORD = re.compile(r"not\b", re.IGNORECASE)
+# 一条条件的结束标志（`NOT <条件>` 涂到哪儿为止）
+_CONDITION_END_WORD = re.compile(
+    r"\b(?:and|or|group\s+by|order\s+by|having|limit|union|qualify|window)\b", re.IGNORECASE
+)
+_CONDITION_START_WORDS = frozenset({"and", "or", "where", "having", "on", "when", "case"})
+
+
+def _starts_condition(text: str, position: int) -> bool:
+    """`position` 处是不是"一条条件的起点"（决定这个 NOT 是不是取反整条条件）。"""
+    index = position - 1
+    while index >= 0 and text[index].isspace():
+        index -= 1
+    if index < 0:
+        return True
+    if text[index] == "(":
+        return True
+    end = index + 1
+    while index >= 0 and (text[index].isalnum() or text[index] == "_"):
+        index -= 1
+    return text[index + 1 : end].lower() in _CONDITION_START_WORDS
+
+
+def _negation_end(text: str, start: int) -> int:
+    """`NOT` 之后那条条件的结束位置。"""
+    index = start
+    length = len(text)
+    while index < length and text[index].isspace():
+        index += 1
+    if index < length and text[index] == "(":  # NOT (a = 1 OR b = 2)
+        depth = 0
+        while index < length:
+            char = text[index]
+            if char == "'":
+                index = _skip_literal(text, index)
+                continue
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+            index += 1
+        return length
+    depth = 0
+    in_between = False
+    while index < length:
+        char = text[index]
+        if char == "'":
+            index = _skip_literal(text, index)
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                return index
+            depth -= 1
+        elif depth == 0:
+            match = _CONDITION_END_WORD.match(text, index)
+            if match:
+                # `BETWEEN 'a' AND 'b'` 里那个 AND 是语法的一部分，不是条件的结束
+                if not (in_between and match.group(0).lower() == "and"):
+                    return index
+                in_between = False
+                index = match.end()
+                continue
+            if text.startswith("between", index) and (
+                index + 7 >= length or not (text[index + 7].isalnum() or text[index + 7] == "_")
+            ):
+                in_between = True
+        index += 1
+    return length
+
+
+def _mask_negated(text: str) -> str:
+    """把 `NOT <条件>` 整段涂成等长空白。
+
+    存在性检查认的是"片段在不在"，而 `NOT pt = '20260925'` 里 `pt = '20260925'`
+    **在场**、方向却是反的：它要的是"除了这一天之外的所有分区"，一条 SQL 就把
+    全历史分区扫一遍、按扫描量计费（fixture 上实测：同一张表 1 个分区 → 13 个分区，
+    数字从 4233 变成 62137）。口径侧同理（`NOT status = 'PAID'`），数字被反过来算，
+    而 SQL 跑得通、图照画，界面上看不出任何异常。
+
+    只涂"对**整条条件**取反"的 NOT——即 NOT 前面是 AND / OR / WHERE / ON / `(` / 开头。
+    `IS NOT NULL`（NOT 前面是 IS）和 `col NOT IN (…)`（前面是列名）**不动**：
+    它们不是取反整条条件；而且分区列上的 `<>` / `NOT IN` 早就被 `_PARTITION_SHAPES`
+    排除在"合法裁剪"之外，交给 `extra_filters` 去报。
+
+    涂掉之后 `WHERE NOT pt = '20260925'` 连**分区列**都看不见了，于是
+    `_check_partition` 会报"缺少分区字面量过滤"——那正是它该报的：这条 SQL 确实
+    没有可用的分区裁剪。
+    """
+    out = list(text)
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "'":
+            index = _skip_literal(text, index)
+            continue
+        if text.startswith("--", index):
+            newline = text.find("\n", index)
+            index = length if newline < 0 else newline
+            continue
+        match = _NOT_WORD.match(text, index)
+        if match and _starts_condition(text, index):
+            end = _negation_end(text, match.end())
+            for position in range(index, end):
+                out[position] = " "
+            index = end
+            continue
+        index += 1
+    return "".join(out)
+
+
 def _strip_comments(sql: str) -> str:
     """只去注释、**保留字符串字面量**。分区检查要用它——字面量本身就是要检查的内容。
 
@@ -230,8 +423,11 @@ def _split_top_level_commas(text: str) -> list[str]:
     return [part for part in parts if part.strip()]
 
 
-# 显式别名尾巴：`sum(amount) AS payment_amount`
-_ALIAS_TAIL = re.compile(r"\s+as\s+[`\w]+\s*$", re.IGNORECASE)
+# 显式别名尾巴：`sum(amount) AS payment_amount`。
+# 双引号别名也要认：`AS "payment_amount"` 在 Hive / MaxCompute 里是合法写法，
+# 不认的话度量核对的 token 序列里会多出 `"` 与 `payment_amount"` 两个 token，
+# 一条写法正确的 SQL 被判成"改写了度量口径"——又是一次白烧的重试。
+_ALIAS_TAIL = re.compile(r'\s+as\s+(?:`[^`]+`|"[^"]+"|\w+)\s*$', re.IGNORECASE)
 # 隐式别名尾巴：`sum(amount) total`。要求尾巴前面那段以 `)` / `'` / 标识符字符结尾，
 # 这样 `sum(a) + b` 不会被误剥（`+` 不在那个集合里）。
 _IMPLICIT_ALIAS_TAIL = re.compile(r"^(.*[)'\w])\s+[`\w]+$", re.DOTALL)
@@ -727,7 +923,39 @@ def _check_filters_in_every_branch(
     return ""
 
 
-def _check_measure(sql: str, required_measure: str) -> str:
+# 投影项是不是"裸星号"：`*`、`t.*`、`` `t`.* ``，以及 MaxCompute 的 `* EXCEPT (a, b)`。
+# 别名要能跟在后面（`* AS x` 虽怪但语法合法），所以不锚定结尾。
+_SELECT_ITEM_STAR = re.compile(r"^[\w.`]*\*(\s+except\b.*)?$", re.IGNORECASE | re.DOTALL)
+# 投影项开头的 `ALL` / `DISTINCT` 是限定词，不是表达式的一部分——`SELECT ALL *`
+# 在 Hive / MaxCompute 里合法，剥掉限定词才看得出它是个裸星号。
+_SELECT_ITEM_QUANTIFIER = re.compile(r"^(?:all|distinct)\s+", re.IGNORECASE)
+
+
+def _check_select_star(clean_sql: str) -> str:
+    """投影列表里不许出现裸 `*`（含 `t.*`、`* EXCEPT`）。
+
+    以前只认"SELECT 之后**紧跟**的那个星号"（`_SELECT_STAR`），于是
+
+        SELECT sum(amount) AS payment_amount, * FROM dwd_trade_payment_di WHERE …
+
+    整条放行——而 SQL 语法允许 `*` 出现在投影列表的**任意位置**。列式存储下，
+    写不写这个星号决定的是一列还是全列，直接关系 MaxCompute 的扫描量计费。
+
+    判据从"SELECT 后第一个 token"改成"**逐项**看投影列表"：`count(*)` 是聚合、
+    不是全列展开（它是括号里的一整个 token，不会被 `_split_top_level_commas` 切开）。
+    """
+    projection = _projection(clean_sql)
+    if projection:
+        for item in _split_top_level_commas(projection):
+            item = _SELECT_ITEM_QUANTIFIER.sub("", item.strip())
+            if _SELECT_ITEM_STAR.match(item):
+                return "禁止 SELECT *，必须显式列出需要的字段"
+    elif _SELECT_STAR.search(clean_sql):  # 投影解析不出来时退回旧判据：宁可误拦，不能漏放
+        return "禁止 SELECT *，必须显式列出需要的字段"
+    return ""
+
+
+def _check_measure(sql: str, required_measure: str, *, strip_qualifier: bool = False) -> str:
     """SELECT 里的度量表达式必须与卡片声明的口径**同形**。
 
     这是护栏体系里整块缺失的一层：`required_filters` 管 WHERE、`required_expressions`
@@ -745,10 +973,15 @@ def _check_measure(sql: str, required_measure: str) -> str:
     判据：投影列表里存在一个项，**剥掉别名后**的 token 序列与卡片声明**恰好相等**。
     这一条同时放行空白 / 反引号 / 大小写 / 换行 / 别名不同（别名不是口径），
     而拦住加系数、加减、加去 `distinct`、换字段、多套一层函数。
+
+    `strip_qualifier`（单表时为真）：`sum(t.amount)` 与 `sum(amount)` 是同一个度量，
+    单表下加表别名完全合法。不剥的话模型一给表起别名就会判成"改写了度量口径"，
+    白烧一次重试——而错误信息只说"不要改写度量口径"，它照不出问题在哪，
+    最坏连烧三次后回"重试仍未成功"。多表时不能剥：`a.amount` / `b.amount` 归一后同形。
     """
     if not required_measure:
         return ""
-    wanted = _norm_atom(_strip_alias(required_measure))
+    wanted = _norm_atom(_strip_alias(required_measure), strip_qualifier=strip_qualifier)
     if not wanted:
         return ""
     projection = _projection(sql)
@@ -758,7 +991,7 @@ def _check_measure(sql: str, required_measure: str) -> str:
             "请把查询写成一条平整的 SELECT（不要在 SELECT 里嵌子查询）"
         )
     for item in _split_top_level_commas(projection):
-        if _norm_atom(_strip_alias(item)) == wanted:
+        if _norm_atom(_strip_alias(item), strip_qualifier=strip_qualifier) == wanted:
             return ""
     return (
         f"SELECT 的度量表达式和卡片声明的不一致：卡片要求 `{required_measure}`，"
@@ -1287,12 +1520,39 @@ def check_sql(
     if not re.match(r"^\s*(select|with)\b", clean, re.IGNORECASE):
         return GuardResult(ok=False, reason="只允许 SELECT 或 WITH 开头的查询语句")
 
-    if _SELECT_STAR.search(clean):
-        return GuardResult(ok=False, reason="禁止 SELECT *，必须显式列出需要的字段")
+    select_star_reason = _check_select_star(clean)
+    if select_star_reason:
+        return GuardResult(ok=False, reason=select_star_reason)
 
-    # 分区检查要在"只去注释、保留字面量"的版本上做
-    literal_sql = _strip_comments(body)
-    partition_reason = _check_partition(literal_sql, partition_key)
+    # 分区检查要在"只去注释、保留字面量"的版本上做；被 NOT 取反的条件先涂掉——
+    # 它在场但方向是反的（`NOT pt = 'x'` 要的是"除这一天之外的**所有**分区"）。
+    literal_sql = _mask_negated(_strip_comments(body))
+    strict = provenance == "model"
+    # 严格档（模型写的 SQL）在**最外层查询**上核义务：子查询里的条件约束的是子查询
+    # 自己，主表照样全分区扫描（见 `_mask_subqueries` 里的那段 SQL）。三种情况除外，
+    # 它们的分区条件本来就该在子查询里，缩小作用域只会误拦：
+    #   - 代码拼的多表 SQL（宽松档）；
+    #   - 主 `FROM` 是派生表（`FROM (SELECT …) a`）——被扫描的"表"就是那段子查询；
+    #   - CTE 定义（`_mask_subqueries` 内部已保留，见那里的说明）。
+    narrow_scope = strict and not _main_from_is_derived(literal_sql)
+    scope_sql = _mask_subqueries(literal_sql) if narrow_scope else literal_sql
+
+    # "分区条件只在子查询里"要先单独报：下一行的 `_check_partition` 只会说
+    # "缺少分区字面量过滤"，而模型明明写了——那条错误信息会把它引到错的方向上。
+    if (
+        narrow_scope
+        and not _has_partition_crop(scope_sql, partition_key)
+        and _has_partition_crop(literal_sql, partition_key)
+    ):
+        return GuardResult(
+            ok=False,
+            reason=(
+                f"分区条件写在子查询里了，对最外层要扫描的那张表不生效——它会被全分区扫描"
+                f"（MaxCompute 按扫描量计费）。请把 {partition_key} 条件写在最外层的 WHERE 里"
+            ),
+        )
+
+    partition_reason = _check_partition(scope_sql, partition_key)
     if partition_reason:
         return GuardResult(ok=False, reason=partition_reason)
 
@@ -1300,25 +1560,33 @@ def check_sql(
     if range_reason:
         return GuardResult(ok=False, reason=range_reason)
 
-    strict = provenance == "model"
     tables = extract_tables(clean)
     # 只有"单表 + 模型写的 SQL"才允许去掉表限定前缀：`a.status` / `b.status` 归一后同形，
     # JOIN 下会认错表，多表时不能去。
     strip_qualifier = strict and len(tables) <= 1
 
-    branch_reason = _check_partition_in_every_branch(literal_sql, partition_key, strict=strict)
+    branch_reason = _check_partition_in_every_branch(scope_sql, partition_key, strict=strict)
     if branch_reason:
         return GuardResult(ok=False, reason=branch_reason)
 
     fragments = required_filter_fragments(required_filters)
     filter_reason = _check_required_filters(
-        literal_sql, fragments, strip_qualifier=strip_qualifier
+        scope_sql, fragments, strip_qualifier=strip_qualifier
     )
+    if filter_reason and narrow_scope and not _check_required_filters(
+        literal_sql, fragments, strip_qualifier=strip_qualifier
+    ):
+        # 顶层认领不到、全文能认领到 → 条件被写进了子查询。这比"缺少口径过滤"更该说清楚：
+        # 模型确实写了那个条件，只是位置不对，而后果是数字被放大、界面毫无异常。
+        filter_reason = (
+            "口径过滤写在了子查询里，对最外层要查的数据不生效——数字会变大而看起来正常。"
+            "请把它写在最外层的 WHERE 里"
+        )
     if filter_reason:
         return GuardResult(ok=False, reason=filter_reason)
 
     filter_branch_reason = _check_filters_in_every_branch(
-        literal_sql, fragments, strict=strict, strip_qualifier=strip_qualifier
+        scope_sql, fragments, strict=strict, strip_qualifier=strip_qualifier
     )
     if filter_branch_reason:
         return GuardResult(ok=False, reason=filter_branch_reason)
@@ -1329,7 +1597,10 @@ def check_sql(
     if expression_reason:
         return GuardResult(ok=False, reason=expression_reason)
 
-    measure_reason = _check_measure(literal_sql, required_measure)
+    # 单表就去表限定前缀：`sum(t.amount)` 与 `sum(amount)` 是同一个度量（见 `_check_measure`）
+    measure_reason = _check_measure(
+        literal_sql, required_measure, strip_qualifier=len(tables) <= 1
+    )
     if measure_reason:
         return GuardResult(ok=False, reason=measure_reason)
 
@@ -1380,7 +1651,7 @@ def check_sql(
     # 走到这里说明上面全都过了。记下"这次被断言过的义务"，供下游区分
     # "度量口径已核对"与"这次没核"——`_invented_measures` 的改名豁免靠它。
     satisfied: set[str] = set()
-    if _has_partition_crop(literal_sql, partition_key):
+    if _has_partition_crop(scope_sql, partition_key):
         satisfied.add(OB_PARTITION)
     if fragments:
         satisfied.add(OB_ROW_FILTER)
