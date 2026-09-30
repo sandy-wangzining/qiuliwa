@@ -311,3 +311,121 @@ def test_会话_id_有长度上限(monkeypatch):
     client = _client(monkeypatch, host="127.0.0.1")
     r = client.post("/api/ask", json={"question": "昨天的通话收入", "conversation_id": "x" * 500})
     assert r.status_code == 422, r.text[:200]
+
+
+def test_访问日志里的令牌值被抹掉():
+    """`?token=` 是留给手测的兜底，但它会**原样进访问日志**、浏览器历史和 Referer
+    ——被记下来的令牌就不再是秘密了。
+
+    这一层只管日志：请求本身照常处理（要拦的话会连正常登录一起拦掉）。
+    """
+    import logging
+
+    import run
+
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:52341", "GET", "/api/catalog?token=super_secret_value", "1.1", 200),
+        None,
+    )
+    assert run._RedactQueryToken().filter(record) is True
+
+    rendered = record.getMessage()
+    assert "super_secret_value" not in rendered, "令牌的值进了日志"
+    assert "token=***" in rendered
+    assert "127.0.0.1:52341" in rendered, "别把别的字段一起抹了"
+
+
+def test_没有令牌的访问日志原样保留():
+    """反向：不能因为加了个过滤器就把正常日志改样。"""
+    import logging
+
+    import run
+
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("10.1.2.3:52342", "GET", "/output/chart_ab12.html?x=1&y=2", "1.1", 200),
+        None,
+    )
+    run._RedactQueryToken().filter(record)
+    assert record.getMessage() == '10.1.2.3:52342 - "GET /output/chart_ab12.html?x=1&y=2 HTTP/1.1" 200'
+
+
+def test_api_ask_把交付物完整地送出去(tmp_path, monkeypatch):
+    """网页的**全部交付载荷**都在 `_result_payload` 里组装：图表 option、数据表、
+    口径卡片、SQL、独立页链接。
+
+    这条测试存在的理由很具体：本文件里那个 `agent.ask` 桩返回 `raw=None`，于是
+    `_result_payload` 的 metric 分支**从来没有被执行过**——把整段组装删掉，
+    700 多个测试照样全绿，而网页上这些东西会一起消失（变异测试证实过：
+    删掉 `payload["data"] = …` 那几行，全套件仍绿）。
+    """
+    import json
+
+    from src import pipeline
+    from src.datasource import FixtureDataSource
+    from src.harness.loop import AgentResult
+    from src.kb import KnowledgeBase
+    from tests.test_pipeline import TODAY, StubLLM
+
+    # 先真跑一次取数（fixture 数据源 + 桩 LLM，不碰网络），拿到一个**带完整产物**的
+    # PipelineResult——桩返回 `raw=None` 正是这条链此前不被覆盖的原因。
+    real = pipeline.run(
+        "昨天的通话收入",
+        llm=StubLLM(),
+        kb=KnowledgeBase(),
+        datasource=FixtureDataSource(),
+        today=TODAY,
+        output_dir=tmp_path,
+    )
+    assert real.ok, real.message
+
+    monkeypatch.setattr(
+        web.agent, "ask", lambda *a, **k: AgentResult(ok=True, message=real.message, raw=real)
+    )
+    client = _client(monkeypatch, host="127.0.0.1")
+
+    with client.stream("POST", "/api/ask", json={"question": "昨天的通话收入"}) as response:
+        assert response.status_code == 200
+        body = "".join(response.iter_text())
+
+    events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")]
+    assert events, "SSE 里一个事件都没有"
+    payload = next((e for e in events if e.get("type") == "result"), None)
+    assert payload is not None, f"没有 result 事件：{[e.get('type') for e in events]}"
+
+    assert payload["ok"] is True, payload.get("message")
+    assert payload["sql"], "SQL 是「数字的来历」的一部分"
+    assert payload.get("metric", {}).get("definition"), "指标口径卡片"
+    assert payload.get("data", {}).get("columns"), "数据表"
+    assert payload.get("data", {}).get("rows"), "数据表的行"
+    assert payload.get("option", {}).get("series"), "图表配置"
+    assert payload.get("html_url", "").startswith("/output/"), "独立页链接"
+
+
+def test_启动时会拉起飞书机器人和清理产物(monkeypatch):
+    """`lifespan` 里的两处接线此前没有任何测试。
+
+    这个项目历史上踩过"函数写好了、没人调用"的坑（README 自己记着 `lark.start()`
+    那次），而同一个形状又回到了 `lifespan` 上：把 `start_lark_bot()` 从那里删掉，
+    几百个测试照样全绿，服务起来却不会拉长连接——文档说"双向问答已经好了"，
+    实际是死的。
+    """
+    calls: list[str] = []
+    monkeypatch.setattr(web, "_prune_output", lambda: calls.append("prune"))
+    monkeypatch.setattr(web, "start_lark_bot", lambda: calls.append("lark"))
+
+    # `with TestClient(...)` 才会触发 lifespan（直接 post 不会）
+    with TestClient(web.app) as client:
+        assert client.get("/api/health").status_code == 200
+
+    assert "prune" in calls, "启动时没清理历史产物"
+    assert "lark" in calls, "启动时没尝试拉起飞书机器人"

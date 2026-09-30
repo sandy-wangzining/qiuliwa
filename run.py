@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -51,9 +52,36 @@ except ModuleNotFoundError as exc:  # pragma: no cover - 只在解释器选错�
 # logging 默认写 stderr，而**编辑器和 IDE 普遍把 stderr 整片标红**——
 # 于是一堆正常 INFO 在 PyCharm 里看着像满屏报错。uvicorn 自带的日志也是往
 # stderr 写的，所以下面 uvicorn.run 要显式传 log_config 换到 stdout。
+class _RedactQueryToken(logging.Filter):
+    """把访问日志里的 `?token=…` 抹成 `?token=***`。
+
+    `?token=` 是留给手测的兜底（浏览器里没法手工加请求头），但它会**原样进访问日志**、
+    浏览器历史和 Referer 头——被记下来的令牌就不再是秘密了。这里只管日志，
+    请求本身照常处理：要拦的话会连正常登录一起拦掉。
+    """
+
+    _PATTERN = re.compile(r"(token=)[^&\s\"']+", re.IGNORECASE)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                self._PATTERN.sub(r"\1***", item) if isinstance(item, str) else item
+                for item in record.args
+            )
+        elif isinstance(record.args, dict):
+            record.args = {
+                key: (self._PATTERN.sub(r"\1***", value) if isinstance(value, str) else value)
+                for key, value in record.args.items()
+            }
+        return True
+
+
 LOG_CONFIG: dict = {
     "version": 1,
     "disable_existing_loggers": False,
+    "filters": {
+        "redact_token": {"()": _RedactQueryToken},
+    },
     "formatters": {
         "default": {
             "()": "uvicorn.logging.DefaultFormatter",
@@ -76,11 +104,18 @@ LOG_CONFIG: dict = {
             "class": "logging.StreamHandler",
             "stream": "ext://sys.stdout",
         },
+        # 访问日志单独一个 handler：只有它需要抹掉 `?token=…`（见 `_RedactQueryToken`）
+        "access": {
+            "formatter": "default",
+            "class": "logging.StreamHandler",
+            "stream": "ext://sys.stdout",
+            "filters": ["redact_token"],
+        },
     },
     "loggers": {
         "uvicorn": {"handlers": ["default"], "level": "INFO", "propagate": False},
         "uvicorn.error": {"level": "INFO"},
-        "uvicorn.access": {"handlers": ["default"], "level": "INFO", "propagate": False},
+        "uvicorn.access": {"handlers": ["access"], "level": "INFO", "propagate": False},
         # 本项目的 logger（src.*）沿用可检索的格式，同样走 stdout
         "src": {"handlers": ["app"], "level": "INFO", "propagate": False},
     },

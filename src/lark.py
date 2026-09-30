@@ -653,6 +653,16 @@ def _extract_text(content: str, msg_type: str = "text") -> str:
     return ""
 
 
+# 同时处理的飞书提问上限。每条消息都是一轮**完整取数**（4~6 次 LLM 调用 + 至少
+# 一次 MaxCompute 扫描，真金白银），而网页那条路有 `_ask_slots` 闸着，这里以前
+# 一个都没有：一个人连发 N 条、或者群里几个人同时问，就是 N 路并发——LLM 网关限流、
+# 扫描量飙升、线程数暴涨（每个线程 8MB 栈）。
+# 超了**直接回一句**，不排队：用户至少知道发生了什么，而不是对着一个永远不动的
+# 「正在查询…」等下去。
+_MAX_CONCURRENT_QUESTIONS = 4
+_question_slots = threading.Semaphore(_MAX_CONCURRENT_QUESTIONS)
+
+
 def _on_message(data) -> None:
     try:
         # 机器人自己发的消息不要再当问题处理——否则就是自己回答自己，无限套娃
@@ -692,7 +702,29 @@ def _on_message(data) -> None:
         if text.startswith("/"):  # 斜杠命令留给以后
             logger.info("斜杠命令，先忽略 text=%r", text[:60])
             return
-        threading.Thread(target=handle_question, args=(text, chat_id), daemon=True).start()
+        if not _question_slots.acquire(blocking=False):
+            logger.warning(
+                "飞书提问并发到顶（%d），回绝这条 chat_id=%s keyword=lark_busy",
+                _MAX_CONCURRENT_QUESTIONS,
+                chat_id,
+            )
+            send_card(
+                chat_id,
+                _message_card(
+                    "现在有点忙",
+                    f"同时在处理的提问已经有 {_MAX_CONCURRENT_QUESTIONS} 个。"
+                    f"过一会儿再问一次吧——你刚才那句还没有被处理。",
+                ),
+            )
+            return
+
+        def _run() -> None:
+            try:
+                handle_question(text, chat_id)
+            finally:
+                _question_slots.release()
+
+        threading.Thread(target=_run, daemon=True).start()
     except Exception:
         logger.exception("处理飞书消息失败")
 

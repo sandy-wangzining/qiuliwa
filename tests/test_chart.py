@@ -85,7 +85,9 @@ def test_渲染出的_html_里没有裸的_script_闭合标签(tmp_path):
     html_text = out.read_text(encoding="utf-8")
     # 模板自己有 2 个 </script>（echarts 引入 + 脚本块），不能更多
     assert html_text.count("</script>") == 2
-    assert "alert(1)" in html_text.replace("\\u003c", "<") or "alert(1)" in html_text
+    # 注入的那一段必须被转义成 `\u003c/script\u003e`——不转的话它会把脚本块提前闭合，
+    # 后面那半截就当成 JS 执行了。上面那行的 2 个 `</script>` 是模板自己的。
+    assert "\\u003c/script" in html_text, "注入的 </script> 没被转义"
 
 
 # ---------------------------------------------------------------------------
@@ -302,3 +304,66 @@ def test_meta_带上口径与_sql():
     assert "当日广告投放花费" in meta
     assert "SELECT channel" in meta
     assert "20260925 分区尚未产出" in meta, "分区回退必须出现在图表页上"
+
+
+# ---------------------------------------------------------------------------
+# option 里的 HTML：ECharts 的 formatter / link 是**吃 HTML** 的，
+# 而图表页和主站同源——一段 `<img onerror=…>` 就能读到 localStorage 里的令牌。
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "option,where",
+    [
+        (
+            {"series": [{"data": [10.0]}], "tooltip": {"formatter": "<img src=x onerror=alert(1)>"}},
+            "tooltip.formatter",
+        ),
+        (
+            {"series": [{"data": [10.0]}], "title": {"text": "<script>alert(1)</script>"}},
+            "title.text",
+        ),
+        (
+            {"series": [{"data": [10.0]}], "title": {"link": "javascript:alert(1)"}},
+            "title.link",
+        ),
+        (
+            {"series": [{"data": [10.0], "label": {"formatter": "<iframe src=//evil>"}}]},
+            "series[0].label.formatter（嵌在数组里）",
+        ),
+    ],
+)
+def test_option_里的_html_要拦下(option, where):
+    """正常排版一个尖括号都不需要，所以带标签的字符串整个拦掉。
+
+    覆盖整棵子树而不是只盯 formatter：注入面不止那一个字段，
+    而"只防我想到的那处"是这类修复最常见的失效方式。
+    """
+    reason = validate_option(option, 1)
+    assert reason, f"{where} 里塞的 HTML 没被拦下"
+    assert "HTML" in reason, reason
+
+
+@pytest.mark.parametrize("formatter", ["{b}: {c}", "{b}<br/>{c}", "{value}%", "收入 < 1000"])
+def test_正当的_formatter_不受影响(formatter):
+    """`<br/>` 换行、`{b}`/`{c}` 占位符都是 ECharts 的正当用法，不许误拦。
+
+    `收入 < 1000` 也放行：标签名要**紧贴**尖括号才算（`<a href` 命中、`< 1000` 不命中）。
+    """
+    sample = _sample(channel=["sitin"], ug_spend=[10.0])
+    option = {"series": [{"data": [10.0]}], "tooltip": {"formatter": formatter}}
+    assert validate_option(option, 1, sample=sample) == "", formatter
+
+
+def test_渲染出的独立图表页仍然转义标题和正文(tmp_path):
+    """独立页那一份（`render_html`）也要转义——同一个内容两个通道不能两种安全性。"""
+    out = render_html(
+        title="<img src=x onerror=alert(1)>",
+        option={"series": [{"data": [1]}]},
+        answer="<script>alert(2)</script>",
+        meta_html="<p>口径</p>",
+        out_path=tmp_path / "chart.html",
+    )
+    page = out.read_text(encoding="utf-8")
+    assert "<img src=x" not in page, "标题里的标签没被转义"
+    assert "<script>alert(2)</script>" not in page, "正文里的标签没被转义"

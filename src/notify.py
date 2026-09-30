@@ -293,7 +293,20 @@ def _send_async(
     # start() 必须在**加锁之前**：以前是先 append 再 start，flush 正好在这个窗口里
     # 拿到快照就会 join 一个还没启动的线程 —— RuntimeError: cannot join thread before it is started。
     # 命令行那条路最后是 finally: notify.flush()，这个异常会把真正的退出码和输出盖掉。
-    thread.start()
+    try:
+        thread.start()
+    except BaseException as e:  # noqa: BLE001
+        # 线程起不来（`can't start new thread`：进程的线程数到顶了）。**必须把
+        # `on_done` 补上**：调用方靠它把指标从 `_in_flight` 里摘出来，不调的话
+        # 那个指标在进程剩下的生命里再也不会推任何通知——而日志里只有一条 warning，
+        # 看不出少了什么。
+        logger.warning("通知线程起不来（线程数到顶了？），本次不推 keyword=%s err=%s", keyword, e)
+        if on_done is not None:
+            try:
+                on_done(False)
+            except Exception as inner:  # noqa: BLE001
+                logger.warning("通知发出后的回调失败：%s", inner)
+        return
     with _pending_lock:
         # 顺手清掉已经发完的，别让这个列表随进程运行一直涨
         _pending[:] = [item for item in _pending if item.is_alive()]

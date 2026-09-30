@@ -374,8 +374,6 @@ def run(
                     stop_round = True
                     break
                 continue
-            seen_calls.add(fingerprint)
-            repeat_streak = 0
             cap = budget.tool_exceeded(call.name, limit=tool_cap)
             if cap and entry.counts_in_cap:
                 record_tool_error(ctx.metrics, TR_TOOL_CAP_REACHED, call.name)
@@ -383,6 +381,13 @@ def run(
                     _tool_message(call.id, call.name, budget_hint(cap))
                 )
                 continue
+            # **指纹和打转计数只在这一刻记**：上面那次被额度拦下的调用什么都没查，
+            # 把它记成"见过的口径"会让模型换个参数重试时被判成"在重复查同一个口径"——
+            # 而换个参数重试正是它当时该做的事（错的是额度，不是它在打转）。
+            # 排在这里还有一层：`repeat_streak = 0` 是对"模型这一次没有打转"的确认，
+            # 拿一次没执行成的调用来确认，会把前面真实的打转痕迹抹掉。
+            seen_calls.add(fingerprint)
+            repeat_streak = 0
 
             note(f"调用 {call.name}")
             called.append(call.name)

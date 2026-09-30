@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from pathlib import Path
 
 import yaml
@@ -29,6 +30,12 @@ ENTITIES_DIR = KB_DIR / "entities"
 # 按 (文件, mtime) 缓存。**改文件立即生效**——改完业务字典还得重启服务，
 # 那"知识库随时可改"这句话就是假的。
 _ENTITIES_CACHE: dict[tuple[str, int], tuple[str, list[EntityEntry]]] = {}
+# **这把锁是必须的**：`load_entities` 在每个"带实体的取数"里都会走（README 的第一个
+# 例子就有实体），两个请求同时未命中时，一边在遍历这个 dict 清旧版本、另一边在往里写
+# → `RuntimeError: dictionary changed size during iteration`。它**不是**
+# `KnowledgeBaseError`，`_run_impl` 的分类捕不到，会一路落到最外层兜底，
+# 用户看到"取数过程中出错"——一次本来能成的取数直接报销，而日志里只像一次抖动。
+_ENTITIES_CACHE_LOCK = threading.Lock()
 
 
 class KnowledgeBaseError(LookupError):
@@ -103,8 +110,11 @@ def load_entities(
     except OSError:  # 正好被删/改名，当成未命中
         stamp = 0
     cache_key = (str(path), stamp)
-    if use_cache and cache_key in _ENTITIES_CACHE:
-        return _ENTITIES_CACHE[cache_key]
+    if use_cache:
+        with _ENTITIES_CACHE_LOCK:
+            cached = _ENTITIES_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
 
     # 解析失败要包成 KnowledgeBaseError：YAMLError 不是 ValueError，
     # 以前会一路落到最外层的兜底，用户看到的是"取数过程中出错：…"，
@@ -118,15 +128,28 @@ def load_entities(
         raise KnowledgeBaseError(f"业务字典 {path.name} 里有条目写错了：{e}") from e
     result: tuple[str, list[EntityEntry]] = (str(raw.get("column") or "").strip(), entries)
     if use_cache:
-        # 顺手清掉这个文件的旧版本，别让缓存随改文件一直涨
-        for stale in [key for key in _ENTITIES_CACHE if key[0] == str(path)]:
-            _ENTITIES_CACHE.pop(stale, None)
-        _ENTITIES_CACHE[cache_key] = result
+        with _ENTITIES_CACHE_LOCK:
+            # 顺手清掉这个文件的旧版本，别让缓存随改文件一直涨。
+            # 整段在锁内：遍历期间被别的线程写入就是这个模块最开始的注释说的那个
+            # `RuntimeError`。
+            for stale in [key for key in _ENTITIES_CACHE if key[0] == str(path)]:
+                _ENTITIES_CACHE.pop(stale, None)
+            _ENTITIES_CACHE[cache_key] = result
     return result
 
 
 def _entities_path(kind: str, entities_dir: Path) -> Path | None:
-    for candidate in (f"{kind}.yaml", f"{kind}s.yaml"):
+    """业务字典文件的路径。`kind` 自己归一成小写再找。
+
+    `kind` 来自模型返回的槽位类型（`slot.type`），大小写不可控。而 macOS 的文件系统
+    **不区分大小写**——`APPS.yaml` 能命中 `apps.yaml`，Linux 上不能。于是同一份代码
+    在开发机上一路正常、上了生产就报"没听出是哪个 App"，而两边的代码和知识库完全一样。
+    这种"只在某一端复现"的差异最难查，所以在这一层就把它抹平。
+    """
+    normalized = (kind or "").strip().lower()
+    if not normalized:
+        return None
+    for candidate in (f"{normalized}.yaml", f"{normalized}s.yaml"):
         path = entities_dir / candidate
         if path.exists():
             return path

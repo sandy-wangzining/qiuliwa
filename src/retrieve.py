@@ -87,6 +87,14 @@ def resolve_dimensions(
         column = _normalize_dimension(raw, card)
         if column:
             columns.append(column)
+    # **把对齐结果打一行**：`_normalize_dimension` 是宽松匹配（剥掉「按/各/分」之后
+    # 按子串认），认错的代价是"查出来的数看着正常，但拆的不是你要的那个维度"——
+    # 而这条路径此前一句日志都没有，出问题时只能靠猜。映射错了能看日志，
+    # 模型猜错了才只能看结果。
+    if columns:
+        logger.info(
+            "维度对齐 原话=%s → 字段=%s 卡片=%s", requested, columns, card.qualified
+        )
     return ResolvedDimensions(
         columns=kb.match_metric_for_dimensions(card, columns), time_grains=grains
     )

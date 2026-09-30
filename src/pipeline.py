@@ -57,4 +57,10 @@ def run(
         approve=approve,
     )
     result = _TOOL.run({"question": question}, ctx)
+    # `raw` 在"参数就不合法"那条路径上是 `None`（工具根本没跑，也就没有
+    # PipelineResult）。直接把它交出去，调用方会在下一次属性访问时炸出
+    # `AttributeError: 'NoneType' object has no attribute …`——而真因只是"问题为空"，
+    # 一句话能说清。这里补一个带原话的结果，让所有调用方拿到同一个形状。
+    if result.raw is None:
+        return PipelineResult(ok=False, question=question, message=result.message)
     return result.raw

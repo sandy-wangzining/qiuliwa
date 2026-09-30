@@ -55,6 +55,24 @@ PROMPT = """根据查询结果写一段简短解读（3 句以内，中文）。
 - 只输出解读正文，不要标题，不要 markdown 表格"""
 
 
+def _sum_values(values: list[Any]) -> Any:
+    """求和，**容忍 Decimal 与 float 混在同一列里**。
+
+    pyodps 在 `CASE WHEN … THEN amount ELSE 0 END` 这类写法下会产出 object 列，
+    里面 Decimal 和 float 混着——而 `Decimal + float` 在 Python 里直接抛 TypeError。
+    它会被上面的降级链吞掉，用户看到的是"摘要少了一句"，没人知道为什么。
+
+    只有**全是** Decimal 时才保持精度求和；混着的时候按 float 走：这一刻要的是给人
+    看的合计值，不是过账用的精密账目，而精度在 `format_number` 那层本来就按值决定。
+    """
+    values = [value for value in values if value is not None]
+    if not values:
+        return 0
+    if all(isinstance(value, Decimal) for value in values):
+        return sum(values)
+    return sum(float(value) for value in values)
+
+
 def _significant(value: float | Decimal) -> str:
     """小于 1 的数用有效数字写，不用定点小数。
 
@@ -228,7 +246,7 @@ def build_headline(
             else "比率不跨行相加，逐行如下"
         )
     else:
-        middle = f"合计 {format_number(sum(r[measure] for r in present))}"
+        middle = f"合计 {format_number(_sum_values([r[measure] for r in present]))}"
 
     return (
         f"{definition}：共 {result.row_count} 行，{middle}；"

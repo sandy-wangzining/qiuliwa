@@ -10,12 +10,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -109,10 +111,17 @@ class SqliteConversationStore:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # 网页入口在工作线程里跑取数，连接是主线程建的——关掉线程检查并加锁
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        # 网页入口在工作线程里跑取数，连接是主线程建的——关掉线程检查并加锁。
+        # timeout 调大：默认 5 秒在"另一个进程正持着写锁"时不够（`run.py --reload`
+        # 的 reloader 与工作进程、或将来起了多实例），超时的表现是 `database is locked`
+        # 被上层吞成一条 warning——用户看到答案、历史里却没有，最难查的那种丢数据。
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
+        with self._lock:
+            # WAL：读不挡写、写不挡读。默认的 delete 模式下，一次长读会让所有写请求
+            # 排队等锁，而这张表是"每个请求读一次会话、每个回合写一次"。
+            self._conn.execute("PRAGMA journal_mode=WAL")
         # 每个会话一把锁，防止同一个会话的并发请求互相覆盖（见 lock_for）
         # 按最近使用排序的会话锁表，超过 _max_locks 就淘汰最久没用过的那把
         self._conv_locks: OrderedDict[str, threading.Lock] = OrderedDict()
@@ -153,6 +162,29 @@ class SqliteConversationStore:
         except sqlite3.Error as e:
             logger.warning("会话库补列失败（不影响读写已有历史）：%s", e)
 
+    @contextlib.contextmanager
+    def _write(self) -> Iterator[None]:
+        """写事务：**成功才提交，出错一定回滚**。
+
+        只在成功路径 `commit()` 是不够的：任何一条语句抛异常之后，`with self._lock`
+        会释放锁、**而事务还开着**——那条连接一直持着写锁，别的进程要等到 `timeout`
+        （这里是 30 秒）才失败。会撞上它的有：`run.py --reload` 期间并存的新旧进程、
+        第二个实例、以及 README 明确鼓励的"用户自己拿 sqlite CLI 去看历史"。
+        WAL 只解决"读挡写"，**写者之间仍然互斥**。
+
+        更阴的一层：下一次写入成功时，会把**上一次以为失败了的那批**一起提交——
+        日志说"落库失败"，库里其实有，两边对不上；而进程若在下次写入前退出，
+        那批又真的丢了。
+        """
+        with self._lock:
+            try:
+                yield
+            except BaseException:  # Ctrl-C 也要回滚：半截事务留着比没写更糟
+                self._conn.rollback()
+                raise
+            else:
+                self._conn.commit()
+
     def lock_for(self, conversation_id: str) -> threading.Lock:
         """取该会话的互斥锁。
 
@@ -163,6 +195,14 @@ class SqliteConversationStore:
         字典有上限：会话 id 是**客户端可控的任意字符串**（带 `conversation_id` 就能起
         一个新会话），无上限的字典就是一个外部可控的内存增长点。
         淘汰只挑**当前没被持有**的锁——丢掉别人正持有的锁，会让两个请求同时改同一会话。
+
+        已知的一个窄边界：锁**刚被返回、调用方还没 `acquire`** 的那一瞬，看起来也是
+        "没被持有"，理论上可能被淘汰掉，于是同一会话落到两把锁上。触发要攒够 1024 个
+        会话（`conversation_id` 客户端可任意指定，很容易攒），而淘汰是**从 LRU 最旧
+        往后扫、跳过正被持有的**——所以"被持有的锁越多"反而让扫描走得更远、
+        更容易够到那把刚返回的锁，不是更安全。
+        真到了那个量级该换的是 Redis 锁（见 README「还差什么」），而不是在这里加
+        一层引用计数（那要改 `with` 的调用约定，代价比收益大）。
         """
         with self._locks_guard:
             lock = self._conv_locks.get(conversation_id)
@@ -313,7 +353,7 @@ class SqliteConversationStore:
         """整轮 upsert。按 `turn.seq` 写，所以重复保存同一轮是幂等的，
         也不会因为列表下标变了而把某一轮的正文写到别的行上。"""
         now = time.time()
-        with self._lock:
+        with self._write():
             self._conn.execute(
                 """
                 INSERT INTO conversation (id, title, created_at, updated_at)
@@ -360,10 +400,8 @@ class SqliteConversationStore:
                         now,
                     ),
                 )
-            self._conn.commit()
 
     def delete(self, conversation_id: str) -> None:
-        with self._lock:
+        with self._write():
             self._conn.execute("DELETE FROM turn WHERE conversation_id = ?", (conversation_id,))
             self._conn.execute("DELETE FROM conversation WHERE id = ?", (conversation_id,))
-            self._conn.commit()

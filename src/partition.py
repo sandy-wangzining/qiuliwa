@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import Protocol
 from zoneinfo import ZoneInfo
@@ -94,11 +95,19 @@ def time_grain_sql(grain: str, partition_key: str = "pt") -> tuple[str, str]:
     if grain == "day":
         return key, "stat_date"
     if grain == "week":
+        # ISO 周的**年份**必须单独算，不能拿 `substr(pt,1,4)`（日历年）来拼：
+        # `weekofyear` 给的是 ISO 周号，两者在跨年那一周会打架。`pt='20251229'`
+        # 是个周一、属于 ISO **2026**-W01，按日历年拼出来却是 `2025-W1`——
+        # 读的人以为是一年前那一周，`bucket_bounds` 也正是这么解析的
+        # （于是那一期的"天数"跟着错一年）。
+        day = f"to_date({key}, 'yyyymmdd')"
+        iso_year = (
+            f"case when weekofyear({day}) = 1 and month({day}) = 12 then year({day}) + 1 "
+            f"when weekofyear({day}) >= 52 and month({day}) = 1 then year({day}) - 1 "
+            f"else year({day}) end"
+        )
         return (
-            (
-                f"concat(substr({key}, 1, 4), '-W', "
-                f"cast(weekofyear(to_date({key}, 'yyyymmdd')) as string))"
-            ),
+            f"concat(cast({iso_year} as string), '-W', cast(weekofyear({day}) as string))",
             "stat_week",
         )
     if grain == "month":
@@ -213,7 +222,14 @@ class PartitionCheckUnavailable(RuntimeError):
 class PartitionChecker(Protocol):
     """数据源实现它，用来判断某个分区的数据是否已经产出。"""
 
-    def partition_exists(self, table: str, partition_key: str, value: str) -> bool: ...
+    def partition_exists(
+        self,
+        table: str,
+        partition_key: str,
+        value: str,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> bool: ...
 
 
 _DATE_LITERAL = re.compile(r"'(\d{8})'")
@@ -517,6 +533,7 @@ def resolve_partition_or_raise(
     checker: PartitionChecker,
     partition_key: str = "pt",
     fallback_days: int = 1,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> tuple[str, str, str]:
     """解析分区并检查是否已产出。返回 (起始, 结束, 给用户看的说明)。
 
@@ -538,11 +555,11 @@ def resolve_partition_or_raise(
     # 区间问法一律走下面那条"只从末端往回缩、不越出起点"的路。
     if start == end and not slot.is_range:
         # 单日：向后找最近一个已产出的分区
-        if checker.partition_exists(table, partition_key, end):
+        if checker.partition_exists(table, partition_key, end, is_cancelled=is_cancelled):
             return _single(end, "")
         for offset in range(1, max(0, fallback_days) + 1):
             candidate = format_partition(date.fromisoformat(slot.resolved) - timedelta(days=offset))
-            if checker.partition_exists(table, partition_key, candidate):
+            if checker.partition_exists(table, partition_key, candidate, is_cancelled=is_cancelled):
                 return _single(candidate, f"{end} 分区尚未产出，已回退到 {candidate}")
         raise PartitionNotReady(
             f"{table} 的 {partition_key}={end} 分区还没有数据，"
@@ -553,7 +570,7 @@ def resolve_partition_or_raise(
     # 区间：只从**末端**往回缩，起点保持不变。
     # 不能整体塌成一天——「本月」的末端必然是今天（永远未产出），
     # 塌缩会把 25 天的统计静默变成 1 天，而提示只说"回退了一天"，用户看不出区间被压缩了。
-    if checker.partition_exists(table, partition_key, end):
+    if checker.partition_exists(table, partition_key, end, is_cancelled=is_cancelled):
         return start, end, ""
 
     end_day = date.fromisoformat(slot.range_end)
@@ -561,7 +578,7 @@ def resolve_partition_or_raise(
         candidate = format_partition(end_day - timedelta(days=offset))
         if candidate < start:
             break
-        if checker.partition_exists(table, partition_key, candidate):
+        if checker.partition_exists(table, partition_key, candidate, is_cancelled=is_cancelled):
             return (
                 start,
                 candidate,
@@ -581,6 +598,7 @@ def resolve_partition_multi(
     checker: PartitionChecker,
     partition_key: str = "pt",
     fallback_days: int = 1,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> tuple[str, str, str]:
     """多表指标的分区解析：以第一张表为主，再确认每张分量表在同一个区间上都有数据。
 
@@ -600,11 +618,11 @@ def resolve_partition_multi(
     # 区间起点早于某张表的历史是正常的（「今年」在 fixture 上从 1 月起，而样例只有 9 月），
     # 那种情况不该报错——单表路径也只核对末端。**末端**必须每张表都有，
     # 因为"一边有数、一边没数"最容易发生在新数据刚产出的那一头。
-    start_exists = checker.partition_exists(tables[0], partition_key, start)
+    start_exists = checker.partition_exists(tables[0], partition_key, start, is_cancelled=is_cancelled)
     for table in tables[1:]:
         values = [end] if (start == end or not start_exists) else [start, end]
         for value in dict.fromkeys(values):
-            if not checker.partition_exists(table, partition_key, value):
+            if not checker.partition_exists(table, partition_key, value, is_cancelled=is_cancelled):
                 raise PartitionNotReady(
                     f"{table} 的 {partition_key}={value} 分区还没有数据，"
                     f"而这个指标要在 {tables[0]} 和它之间做关联。"

@@ -314,3 +314,74 @@ def test_rewrite_正常表名压成裸名(monkeypatch):
 
     assert "FROM dwd_x" in out and "JOIN dws_y" in out
     assert loaded == ["dwd_x", "dws_y"]
+
+
+def test_取消会打断分区检查(monkeypatch):
+    """分区检查同样要认取消。
+
+    一次时间跨度解析最多调到这里 4 次（回退一次、区间端点各一次），而每次内部
+    还会重试一次 = 8 次网络往返。用户关掉页面之后，不该还替他把这些走完——
+    归因那一轮更是每查一个切片就再来一遍。
+    """
+    ds, _ = _ds_with_instance(_FakeInstance())
+
+    def _should_not_be_called(name: str):
+        raise AssertionError("取消检查应该排在网络请求**之前**，不该走到这里")
+
+    monkeypatch.setattr(ds, "_table", _should_not_be_called)
+
+    with pytest.raises(datasource.QueryCancelled):
+        ds.partition_exists("t", "pt", "20260925", is_cancelled=lambda: True)
+
+
+def test_没取消时分区检查照常走(monkeypatch):
+    """反向：加了取消检查不能把正常路径也挡掉。"""
+    ds, _ = _ds_with_instance(_FakeInstance())
+    monkeypatch.setattr(ds, "_table", lambda name: type("T", (), {"exist_partition": lambda self, spec: True})())
+
+    assert ds.partition_exists("t", "pt", "20260925", is_cancelled=lambda: False) is True
+
+
+def test_实例结束但没成功要报错(monkeypatch):
+    """`is_terminated()` 为真 **≠ 成功**——MC 侧的失败也是终态。
+
+    不查 `is_successful()` 的话，会拿着一个失败实例去 `open_reader()`，
+    报出来的错和真正的原因（SQL 语义错、资源不足、被限流）差着十万八千里——
+    而错误信息是要回灌给模型当修复线索的。
+    """
+    monkeypatch.setattr(datasource.OdpsDataSource, "_POLL_SECONDS", 0.01)
+
+    class _TerminatedButFailed(_FakeInstance):
+        status = "Terminated"
+
+        def is_terminated(self) -> bool:
+            return True
+
+        def is_successful(self) -> bool:
+            return False
+
+    ds, _ = _ds_with_instance(_TerminatedButFailed())
+
+    with pytest.raises(RuntimeError, match="没有成功"):
+        ds.execute("SELECT 1")
+
+
+def test_下载前的取消会被拦住(monkeypatch):
+    """查询跑完了、结果还没下载时人走了，也不该继续拉——大结果集的下载同样要时间。
+
+    这条路径和轮询循环里的取消是两个检查点，只测一个会漏掉另一个。
+    """
+    monkeypatch.setattr(datasource.OdpsDataSource, "_POLL_SECONDS", 0.01)
+    # 假实例第一次查状态就返回"已结束"，所以走不到轮询循环——这一次检查必然是
+    # "下载之前"那一处
+    ds, _ = _ds_with_instance(_FakeInstance())
+    calls = {"n": 0}
+
+    def cancelled() -> bool:
+        calls["n"] += 1
+        return True
+
+    with pytest.raises(datasource.QueryCancelled, match="不再下载"):
+        ds.execute("SELECT 1", is_cancelled=cancelled)
+
+    assert calls["n"] == 1, "这次检查该发生在轮询之后、下载之前"

@@ -414,10 +414,10 @@ def test_分量表分区没产出时报错而不是给数(kb, ds, out, monkeypat
     """
     real = ds.partition_exists
 
-    def only_payment(table, partition_key, value):
+    def only_payment(table, partition_key, value, *, is_cancelled=None):
         if table.endswith("dwd_trade_refund_di"):
             return False
-        return real(table, partition_key, value)
+        return real(table, partition_key, value, is_cancelled=is_cancelled)
 
     monkeypatch.setattr(ds, "partition_exists", only_payment)
     llm = StubLLM(intent=REFUND_RATE_INTENT)
@@ -935,7 +935,7 @@ def test_查不出分区状态时说的是查不出来而不是没数据(kb, out
     from src.partition import PartitionCheckUnavailable
 
     class _UnavailableDS(FixtureDataSource):
-        def partition_exists(self, table, partition_key, value):
+        def partition_exists(self, table, partition_key, value, *, is_cancelled=None):
             raise PartitionCheckUnavailable(
                 f"查不出分区状态（{table} {partition_key}={value}）：AccessDenied"
             )
@@ -1043,3 +1043,37 @@ def test_没写_limit_时不许无端说截断(kb, ds, out):
 # ---------------------------------------------------------------------------
 
 
+
+
+def test_推送进度失败不影响取数(kb, ds, out):
+    """`emit` 是调用方注入的（网页那条走 `loop.call_soon_threadsafe`），它抛异常不该
+    把这一轮取数一起带走。
+
+    进度推不到前端是小事；已经真金白银查到的数、算好的图和写好的解读丢了是大事——
+    而这条链上的 `note` 有几十处，漏掉任何一处都会从"缺一步进度"升级成"整轮失败"。
+    """
+    llm = StubLLM()
+
+    def boom(step: str, message: str) -> None:
+        raise RuntimeError("推送进度炸了")
+
+    result = pipeline.run(
+        "昨天的通话收入", llm=llm, kb=kb, datasource=ds, emit=boom, today=TODAY, output_dir=out
+    )
+
+    assert result.ok, result.message
+    assert result.result is not None, "数还在"
+    assert result.steps, "步骤记录照样留了一份（它不依赖 emit）"
+
+
+def test_空问题也要给调用方一个结果而不是_None():
+    """工具的 `raw` 在"参数就不合法"那条路径上是 `None`。
+
+    直接把它交出去，调用方会在下一次属性访问时炸出 `AttributeError: 'NoneType'
+    object has no attribute …`——而真因只是"问题为空"，一句话能说清。
+    """
+    result = pipeline.run("   ")
+
+    assert result is not None, "不许返回 None"
+    assert not result.ok
+    assert result.message, "要说清为什么没成"

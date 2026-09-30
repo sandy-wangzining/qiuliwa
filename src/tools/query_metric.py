@@ -1156,8 +1156,18 @@ def _run_impl(
         return PipelineResult(is_followup=is_followup, resolved_time=resolved_time, **kw)
 
     def note(step: str, message: str) -> None:
+        """记一步进度。**绝不抛异常。**
+
+        `emit` 是调用方注入的（网页那条走 `loop.call_soon_threadsafe`），它抛出去
+        不该把这一轮取数一起带走：进度推不到前端是小事，已经真金白银查到的数、
+        算好的图和写好的解读丢了是大事——而这条链上的 `note` 有几十处，
+        漏掉任何一处都会从"缺一步进度"升级成"整轮失败"。
+        """
         steps.append(message)
-        emit(step, message)
+        try:
+            emit(step, message)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("推送进度失败（不影响本次取数）：%s", e)
 
     try:
         # 还没开始就发现客户端走了：连意图解析那一次 LLM 调用都省掉
@@ -1374,6 +1384,7 @@ def _run_impl(
                     datasource,
                     partition_key=partition_key,
                     fallback_days=settings.partition_fallback_days,
+                    is_cancelled=cancelled,
                 )
             else:
                 p_start, p_end, partition_note = resolve_partition_or_raise(
@@ -1382,6 +1393,7 @@ def _run_impl(
                     datasource,
                     partition_key=partition_key,
                     fallback_days=settings.partition_fallback_days,
+                    is_cancelled=cancelled,
                 )
         except (PartitionNotReady, PartitionCheckUnavailable) as e:
             # 「没产出」和「查不出来」都对用户如实说，但**不能混成一句**：

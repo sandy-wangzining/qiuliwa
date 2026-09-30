@@ -18,6 +18,8 @@ import html
 import json
 import logging
 import math
+import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,42 @@ from src.llm import LLMClient, LLMError, extract_json
 from src.models import QueryResult
 
 logger = logging.getLogger(__name__)
+
+# option 里**不许出现**的 HTML 片段。ECharts 的 `tooltip.formatter` / `label.formatter`
+# / `title.link` 这些字段既吃模板字符串、也吃 HTML——模型（或者被数据/问题诱导的模型）
+# 写一段 `<img src=x onerror=…>` 就能在图表页上执行脚本。而图表页与主站**同源**，
+# 那个脚本读得到 localStorage 里的访问令牌。
+#
+# 正常的排版一个尖括号都不需要：formatter 用 `{b}` `{c}` 这类占位符，换行用 `<br/>`
+# （所以 `br` 不在名单里）。标点名**紧贴**尖括号（`<a href` 命中、`< abc` 不命中），
+# 免得把文本里的比较符号误判成标签。
+_HTML_IN_OPTION = re.compile(
+    r"</?(?:script|img|iframe|svg|a|div|span|object|embed|link|style|body|input|form|table|video|audio|source|meta)\b"
+    r"|javascript\s*:",
+    re.IGNORECASE,
+)
+
+
+def _find_html_payload(value: Any, path: str = "option") -> str:
+    """递归找第一个带 HTML 的字符串，返回它的位置（没有就返回空串）。
+
+    覆盖整棵子树而不是只看 formatter：注入面不止那一个字段，而"只防我想到的那处"
+    是这类修复最常见的失效方式。
+    """
+    if isinstance(value, str):
+        return f"{path} = {value[:80]!r}" if _HTML_IN_OPTION.search(value) else ""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found = _find_html_payload(item, f"{path}.{key}")
+            if found:
+                return found
+        return ""
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            found = _find_html_payload(item, f"{path}[{index}]")
+            if found:
+                return found
+    return ""
 
 SYSTEM = "你是数据可视化专家。你只输出一个合法的 ECharts option JSON 对象。"
 
@@ -278,6 +316,14 @@ def validate_option(
     """
     if not isinstance(option, dict):
         return "option 必须是 JSON 对象"
+    payload = _find_html_payload(option)
+    if payload:
+        return (
+            f"option 里带了 HTML 片段（{payload}）。图表配置只用来渲染，"
+            f"里面不需要也不允许出现标签——tooltip / label 的 formatter 用 "
+            f"`{{b}}`、`{{c}}` 这类占位符就够了（换行可以写 `<br/>`）。"
+            f"HTML 会被原样执行，而图表页和主站同源"
+        )
     series = option.get("series")
     if not isinstance(series, list) or not series:
         return "option.series 必须是非空数组"
@@ -416,20 +462,28 @@ def render_html(
     echarts_src: str = "../static/echarts.min.js",
 ) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(
-        HTML_TEMPLATE.format(
-            echarts_src=echarts_src,
-            # 标题和解读里带的是模型生成 + 数据里的文本，直接拼进 HTML 等于把
-            # `<script>` 当标签执行——网页那边（static/index.html）一直老老实实转义，
-            # 独立图表页这份以前没有，同一个内容两个通道两种安全性。
-            title=html.escape(title),
-            answer=html.escape(answer),
-            option=_json_for_script(option),
-            # meta 是渲染好的 HTML（口径 / SQL / 明细表），逐段在 render_meta 里转义
-            meta=meta_html,
-        ),
-        encoding="utf-8",
+    payload = HTML_TEMPLATE.format(
+        echarts_src=echarts_src,
+        # 标题和解读里带的是模型生成 + 数据里的文本，直接拼进 HTML 等于把
+        # `<script>` 当标签执行——网页那边（static/index.html）一直老老实实转义，
+        # 独立图表页这份以前没有，同一个内容两个通道两种安全性。
+        title=html.escape(title),
+        answer=html.escape(answer),
+        option=_json_for_script(option),
+        # meta 是渲染好的 HTML（口径 / SQL / 明细表），逐段在 render_meta 里转义
+        meta=meta_html,
     )
+    # **原子写**：直接 write_text 的话，进程被 SIGKILL / OOM / `--reload` 打断会留下
+    # 半截 HTML，而它和正常产物看起来没区别——`_prune_output` 按 mtime 把它当正常
+    # 产物保留、`/output/{name}` 只判 `is_file()` 就返回，用户拿到的是截断的图表页。
+    # 临时文件 + `replace` 是原子的（`sync_schema.write_cache` 是同一个套路）。
+    tmp_path = out_path.with_name(f"{out_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        tmp_path.replace(out_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return out_path
 
 

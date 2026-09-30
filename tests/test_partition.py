@@ -176,6 +176,30 @@ def test_五种粒度的表达式在本地样例上真能跑(grain, expected):
     assert str(result.iloc[0][alias]) == expected
 
 
+@pytest.mark.parametrize(
+    "pt,expected",
+    [
+        # 2025-12-29 是周一，属于 ISO **2026**-W01。按 `substr(pt,1,4)`（日历年）拼
+        # 会得到 `2025-W1`——读的人以为是一年前那一周。
+        ("20251229", "2026-W1"),
+        ("20260101", "2026-W1"),  # 同一个 ISO 周的两天必须落到同一个标签上
+        ("20230101", "2022-W52"),  # 反向：元旦落在上一个 ISO 年的最后一周
+        ("20260611", "2026-W24"),  # 平常日子不受影响
+    ],
+)
+def test_跨年周的标签用_iso_年(pt, expected):
+    """ISO 周号不能配日历年。
+
+    `weekofyear` 是 ISO 口径、`substr` 是日历口径，混用必然在跨年那一周打架：
+    标签差一年，而 `bucket_bounds` 也照这个标签反解区间，于是那一期的"天数"
+    跟着错一年。每年只影响一周的窗口，**只有恰好问到那一周时才会显形**。
+    """
+    expression, _ = time_grain_sql("week", "pt")
+    # 把列引用换成字面量，就能对任意日期求值（fixture 里没有这些分区）
+    result = FixtureDataSource().execute(f"SELECT {expression.replace('pt', repr(pt))} AS lbl")
+    assert str(result.iloc[0]["lbl"]) == expected
+
+
 def test_粒度表达式只碰分区列():
     """表达式只作用在分区列上，WHERE 里的分区裁剪才不会被破坏（不然就是全表扫描）。"""
     for grain in ("day", "week", "month", "quarter", "year"):
@@ -189,7 +213,9 @@ class FakeChecker:
     def __init__(self, existing: set[str]) -> None:
         self.existing = existing
 
-    def partition_exists(self, table: str, partition_key: str, value: str) -> bool:
+    def partition_exists(
+        self, table: str, partition_key: str, value: str, *, is_cancelled=None
+    ) -> bool:
         return value in self.existing
 
 

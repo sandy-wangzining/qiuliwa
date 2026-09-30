@@ -17,6 +17,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 from typing import Protocol
 
@@ -66,7 +67,14 @@ class DataSource(Protocol):
         self, sql: str, *, is_cancelled: Callable[[], bool] | None = None
     ) -> pd.DataFrame: ...
 
-    def partition_exists(self, table: str, partition_key: str, value: str) -> bool: ...
+    def partition_exists(
+        self,
+        table: str,
+        partition_key: str,
+        value: str,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> bool: ...
 
 
 # ---------------------------------------------------------------------------
@@ -90,17 +98,36 @@ def _sqlite_to_date(value: object, fmt: object = None) -> str:
     return text
 
 
+def _fixture_date(value: object) -> date:
+    """把 fixture 里的日期取值解析成 `date`。
+
+    **不能直接依赖 `date.fromisoformat`**：它认 8 位纯数字（`20260925`）是从
+    Python 3.11 才开始的，而 `pyproject.toml` 声明支持 3.10——在那儿会抛
+    `ValueError: Invalid isoformat string`。而且它只在"SQL 直接对分区列调
+    weekofyear/quarter"这种形状下才触发（经 `to_date` 的那条路产出的是 ISO 格式），
+    本地一路跑得好好的，换台 3.10 的机器才炸。
+    """
+    text = str(value or "").strip()
+    if len(text) == 8 and text.isdigit():
+        return date(int(text[:4]), int(text[4:6]), int(text[6:]))
+    return date.fromisoformat(text)
+
+
 def _sqlite_weekofyear(value: object) -> int:
     """ISO 周号（周一起算、第 1 周含 1 月 4 日），与 MaxCompute 的 weekofyear 一致。"""
-    from datetime import date as _date
-
-    return _date.fromisoformat(str(value)).isocalendar()[1]
+    return _fixture_date(value).isocalendar()[1]
 
 
 def _sqlite_quarter(value: object) -> int:
-    from datetime import date as _date
+    return (_fixture_date(value).month - 1) // 3 + 1
 
-    return (_date.fromisoformat(str(value)).month - 1) // 3 + 1
+
+def _sqlite_year(value: object) -> int:
+    return _fixture_date(value).year
+
+
+def _sqlite_month(value: object) -> int:
+    return _fixture_date(value).month
 
 
 class FixtureDataSource:
@@ -127,6 +154,9 @@ class FixtureDataSource:
         self._conn.create_function("to_date", 2, _sqlite_to_date)
         self._conn.create_function("weekofyear", 1, _sqlite_weekofyear)
         self._conn.create_function("quarter", 1, _sqlite_quarter)
+        # `year` / `month` 是 ISO 周标签那个 `case when` 用的（见 `partition.time_grain_sql`）
+        self._conn.create_function("year", 1, _sqlite_year)
+        self._conn.create_function("month", 1, _sqlite_month)
         self._loaded: set[str] = set()
         self._partitions: dict[str, list[str]] = {}
         self._load_partitions()
@@ -186,7 +216,15 @@ class FixtureDataSource:
         with self._lock:
             return pd.read_sql_query(self._rewrite(sql), self._conn)
 
-    def partition_exists(self, table: str, partition_key: str, value: str) -> bool:
+    def partition_exists(
+        self,
+        table: str,
+        partition_key: str,
+        value: str,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> bool:
+        # fixture 查的是内存里的一个集合，没有"飞行中"可言——参数只为对齐接口
         bare = table.split(".")[-1]
         declared = self._partitions.get(bare)
         if declared is None:
@@ -292,7 +330,14 @@ class OdpsDataSource:
         with instance.open_reader() as reader:
             return reader.to_pandas()
 
-    def partition_exists(self, table: str, partition_key: str, value: str) -> bool:
+    def partition_exists(
+        self,
+        table: str,
+        partition_key: str,
+        value: str,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> bool:
         """分区是否已产出。
 
         **只有"确实不存在"才返回 False。** 以前这里是 `except Exception: return False`，
@@ -301,8 +346,13 @@ class OdpsDataSource:
         而真实原因只在服务端日志里。
         """
         spec = f"{partition_key}={value}"
+        cancelled = is_cancelled or (lambda: False)
         last: Exception | None = None
         for attempt in range(2):  # 网络抖动重试一次
+            # 取消检查放在**每次网络往返之前**：一次时间跨度解析最多调到这里 4 次，
+            # 一次重试就是 8 次往返——用户关掉页面之后不该还替他把这些走完。
+            if cancelled():
+                raise QueryCancelled("这一轮已经取消，不再查分区产出")
             try:
                 return bool(self._table(table).exist_partition(spec))
             except Exception as e:  # noqa: BLE001

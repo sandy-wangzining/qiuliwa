@@ -374,6 +374,39 @@ def _strip_noise(sql: str) -> str:
     return _NOISE.sub(lambda m: "''" if m.group(0)[0] == "'" else " ", sql)
 
 
+def _has_statement_separator(sql: str) -> bool:
+    """去噪之后还剩不剩分号——用来判"是不是多条语句"。
+
+    比 `";" in _strip_noise(sql)` 多跳开一样东西：**反引号标识符**。
+    `` SELECT `a;b` FROM t `` 里的分号是列名的一部分，不是语句分隔符；用 `_strip_noise`
+    判会把这条完全合法的 SQL 拦下来，而错误信息说的是"不要提交多条语句"——
+    模型看不出问题在哪，只会把这条改写一遍再撞一次。
+    """
+    index = 0
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char == "'":
+            index = _skip_literal(sql, index)
+            continue
+        if char == "`":
+            close = sql.find("`", index + 1)
+            index = length if close < 0 else close + 1
+            continue
+        if sql.startswith("--", index):
+            newline = sql.find("\n", index)
+            index = length if newline < 0 else newline
+            continue
+        if sql.startswith("/*", index):
+            close = sql.find("*/", index + 2)
+            index = length if close < 0 else close + 2
+            continue
+        if char == ";":
+            return True
+        index += 1
+    return False
+
+
 def _mask_literals(sql: str) -> str:
     """把字面量和注释换成**等长**空白。
 
@@ -1112,36 +1145,59 @@ _LEADING_COMPARE = re.compile(
 _PARTITION_SHAPES = {"=", ">=", "<=", ">", "<", "BETWEEN", "IN"}
 
 
+_BOOL_TOKEN = re.compile(r"(?:AND|OR|BETWEEN)\b", re.IGNORECASE)
+
+
 def _split_top_level(segment: str, on: tuple[str, ...] = ("AND", "OR")) -> list[str]:
     """按**括号外层**的 AND / OR 切条件。`on` 限定切哪几个（默认两个都切）。
 
-    两处不能切：
+    三处不能切：
     - 括号里的 `AND`（`a IN ('x','y')` 不算），切开每一半都缺语义；
     - `BETWEEN x AND y` 里那个 `AND` 是语法的一部分，切开会得到两个都不含比较符的碎片，
-      于是整条过滤被当成"不是过滤条件"静默丢掉。
+      于是整条过滤被当成"不是过滤条件"静默丢掉；
+    - **字符串字面量里的**（`WHERE note = 'a OR b' AND pt = 'x'`）。那是个值不是连接词，
+      切开之后前半段没有分区条件，一条完全正确的 SQL 会被判成"分区条件被 OR 架空"——
+      假警报，而这一列的全部价值就在"报了就是真的"。
+
+    所以是逐字符扫（要跳过字面量），不是一条正则在整段上 finditer。
 
     `on` 是给 DNF 展开用的：算析取分支时只切 OR（`on=("OR",)`），算合取项时只切 AND。
     `BETWEEN` 的跟踪只在 AND 参与切分时才有意义。
     """
     split_on = {token.upper() for token in on}
     parts: list[str] = []
+    index = 0
+    length = len(segment)
     depth = 0
     start = 0
     in_between = False
-    for match in re.finditer(r"[()]|\b(?:AND|OR|BETWEEN)\b", segment, re.IGNORECASE):
-        token = match.group(0).upper()
-        if token == "(":
+    while index < length:
+        char = segment[index]
+        if char == "'":
+            index = _skip_literal(segment, index)
+            continue
+        if char == "(":
             depth += 1
-        elif token == ")":
+            index += 1
+            continue
+        if char == ")":
             depth = max(0, depth - 1)
-        elif depth == 0:
-            if token == "BETWEEN":
-                in_between = True
-            elif token in split_on and not in_between:
-                parts.append(segment[start : match.start()])
-                start = match.end()
-            else:
-                in_between = False
+            index += 1
+            continue
+        if depth == 0:
+            match = _BOOL_TOKEN.match(segment, index)
+            if match:
+                token = match.group(0).upper()
+                if token == "BETWEEN":
+                    in_between = True
+                elif token in split_on and not in_between:
+                    parts.append(segment[start:index])
+                    start = match.end()
+                else:
+                    in_between = False
+                index = match.end()
+                continue
+        index += 1
     parts.append(segment[start:])
     return parts
 
@@ -1506,7 +1562,7 @@ def check_sql(
 
     # 去掉结尾分号后不应再有分号，防止多语句注入
     body = statement.rstrip().rstrip(";")
-    if ";" in _strip_noise(body):
+    if _has_statement_separator(body):
         return GuardResult(ok=False, reason="只允许提交单条 SQL，检测到多条语句")
 
     clean = _strip_noise(body)
@@ -1633,7 +1689,12 @@ def check_sql(
 
     # 这两条要拿到表清单才能判：多表的每张表都要有分区过滤；没被引用的 CTE 不算数。
     # 放在表白名单校验**之后**：表名本身不合法更根本，先报那条更有用
-    binding_reason = _check_partition_binding(literal_sql, partition_key, tables)
+    # 用 `scope_sql` 而不是 `literal_sql`：这条检查只数条数，而条数是能凑的——
+    # `a.pt = '…'` 一处 + 子查询里一处 = 2 处，于是两表 JOIN 被判成"都覆盖了"，
+    # 而第二张表其实一个分区条件都没有（它会全分区扫描）。严格档下 `scope_sql`
+    # 已经把子查询涂掉，凑数的那一份自然不算；代码拼的多表 SQL 走宽松档、
+    # 仍然是原文（它的分区条件本来就该在各分量子查询里）。
+    binding_reason = _check_partition_binding(scope_sql, partition_key, tables)
     if binding_reason:
         return GuardResult(ok=False, reason=binding_reason)
 

@@ -24,8 +24,11 @@ from src.config import get_settings
 class _Receiver:
     """收 webhook 的小服务。"""
 
-    def __init__(self) -> None:
+    def __init__(self, reply: bytes = b'{"code":0}') -> None:
         self.received: list[dict] = []
+        # 飞书即使业务失败也回 200，所以"成没成"要看 body 里的 code——
+        # 这一项可配置，是为了能造出"HTTP 200 + code=19001"这种最常见的失败形态
+        self.reply = reply
         receiver = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -34,7 +37,7 @@ class _Receiver:
                 receiver.received.append(json.loads(self.rfile.read(length).decode("utf-8")))
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"code":0}')
+                self.wfile.write(receiver.reply)
 
             def log_message(self, *args):
                 pass
@@ -411,3 +414,31 @@ def test_推送还在路上时不重复推(lark, ledger, monkeypatch):
     notify.flush(timeout=5)
 
     assert len(received) == 1, "同一指标在路上时不该重复推"
+
+
+def test_飞书回_200_但业务失败也算失败(lark):
+    """**这是飞书最常见的失败形态**：HTTP 200 + body 里 `code != 0`。
+
+    不看 code 的话会把它当成功——于是"标记这一小时推过了"，而维护者什么也没收到；
+    下次再有人问同一个指标时被节流跳过，那个缺口就从台账上消失了。
+    """
+    bad = _Receiver(reply=b'{"code":19001,"msg":"param invalid"}')
+    lark(lark_webhook=bad.url)
+    try:
+        notify.notify_missing_metric("付费率", "昨天的付费率")
+        bad.wait(1)
+        assert bad.received, "请求应该发出去了"
+
+        # 发送失败**不该**消耗节流窗口：再问一次要还能推
+        assert notify.gaps.get_ledger().should_notify("付费率"), (
+            "业务失败被当成成功了——这一小时的节流窗口白吃掉，维护者收不到通知"
+        )
+    finally:
+        bad.stop()
+
+
+def test_app_通道的令牌失败不阻塞主流程(lark):
+    """换 tenant_access_token 失败时，通知发不出去，但**绝不能让取数跟着挂**。"""
+    lark(lark_app_id="cli_x", lark_app_secret="secret", lark_notify_to="ou_x", lark_webhook="")
+    # 不 mock 网络：真实网络在这个环境里不通，正好走到"发送失败"那一条
+    notify.notify_missing_metric("付费率", "昨天的付费率")  # 不抛就是通过
