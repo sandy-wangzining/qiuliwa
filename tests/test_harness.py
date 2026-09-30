@@ -295,7 +295,7 @@ def test_追问继承来的归因轮也要放宽步数上限():
     """
     tool = SpyTool("q", ToolResult(ok=True, message="数据", raw=_DataOnlyResult()))
     llm = StubLLM([_call("q", n=index) for index in range(14)])
-    result = loop.run(
+    loop.run(
         "那9月12到9月20呢",
         registry=_registry(tool),
         ctx=ToolContext(),

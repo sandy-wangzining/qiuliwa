@@ -15,6 +15,8 @@ import logging
 import re
 import sqlite3
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
@@ -51,8 +53,18 @@ def _mask_literals(sql: str) -> str:
     return _NOISE.sub(lambda m: " " * (m.end() - m.start()), sql)
 
 
+class QueryCancelled(RuntimeError):
+    """用户在查询飞行途中离开了（关页面 / 断连）。
+
+    单独一个类型，是为了让上层能把"人走了"和"查询真的失败了"分开：
+    前者不该被记成工具失败，也不该重试——重试只会再烧一次扫描量。
+    """
+
+
 class DataSource(Protocol):
-    def execute(self, sql: str) -> pd.DataFrame: ...
+    def execute(
+        self, sql: str, *, is_cancelled: Callable[[], bool] | None = None
+    ) -> pd.DataFrame: ...
 
     def partition_exists(self, table: str, partition_key: str, value: str) -> bool: ...
 
@@ -166,7 +178,11 @@ class FixtureDataSource:
         pieces.append(sql[cursor:])
         return "".join(pieces)
 
-    def execute(self, sql: str) -> pd.DataFrame:
+    def execute(
+        self, sql: str, *, is_cancelled: Callable[[], bool] | None = None
+    ) -> pd.DataFrame:
+        # fixture 在内存 SQLite 上跑，毫秒级返回——没有"飞行中"可言。参数留着
+        # 只是为了和 odps 那条路对齐，调用方不必分数据源写两套。
         with self._lock:
             return pd.read_sql_query(self._rewrite(sql), self._conn)
 
@@ -224,30 +240,55 @@ class OdpsDataSource:
                 self._tables[name] = self._client.get_table(name)
             return self._tables[name]
 
-    def execute(self, sql: str) -> pd.DataFrame:
-        """提交并等待查询。**带超时，超时就掐掉 MC 侧实例。**
+    # 轮询间隔。1 秒就是 pyodps 自己 `wait_for_success` 的默认值——查得更密只是
+    # 多打几次状态接口，并不会让查询更快完成。
+    _POLL_SECONDS = 1.0
+
+    def execute(
+        self, sql: str, *, is_cancelled: Callable[[], bool] | None = None
+    ) -> pd.DataFrame:
+        """提交并等待查询。**超时或被取消，都掐掉 MC 侧实例。**
 
         为什么要掐：MaxCompute 按扫描量计费，客户端放弃了查询它照样跑、照样计费；
-        而一个挂住的查询还会一直占着工作线程。以前这里既没有超时也没有取消，
-        线程断开（用户关页面）之后这事就没人管了。
+        而一个挂住的查询还会一直占着工作线程。
+
+        **等待是轮询的，不是 `wait_for_success(timeout=…)` 阻塞到底**：那种写法在
+        返回之前没有任何机会看一眼"用户是不是已经走了"，于是一个关掉页面的查询会
+        一直跑到超时（默认 900 秒）才停——那 15 分钟里它照常计费、照常占着线程，
+        而归因那一轮最多会这样开 12 个窗口。
         """
         settings = get_settings()
+        cancelled = is_cancelled or (lambda: False)
         hints: dict[str, str] = {}
         if settings.odps_max_scan_bytes > 0:
             # 执行前的成本硬门控：预估扫描量超阈值时 MC 直接拒绝执行。
             # 默认 0 = 不限（见 config.py 的说明），要用就显式配。
             hints["odps.sql.metering.value.max"] = str(settings.odps_max_scan_bytes)
         instance = self._client.execute_sql(sql, hints=hints or None)
+        deadline = time.monotonic() + settings.odps_query_timeout_seconds
         try:
-            instance.wait_for_success(timeout=settings.odps_query_timeout_seconds)
-        except Exception as e:
-            # 超时/异常都要把 MC 侧的实例停掉，别让它继续跑着烧钱
+            while not instance.is_terminated():
+                if cancelled():
+                    raise QueryCancelled("这一轮已经取消（用户离开或换了问题），不再等这次查询")
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"查询超过 {settings.odps_query_timeout_seconds} 秒仍未完成"
+                    )
+                time.sleep(self._POLL_SECONDS)
+            if not instance.is_successful():
+                raise RuntimeError(f"MaxCompute 查询没有成功（状态 {instance.status}）")
+        except BaseException:
+            # 取消 / 超时 / 任何异常：都把 MC 侧的实例停掉，别让它继续跑着烧钱。
+            # 捕 `BaseException` 是故意的——Ctrl-C 也走这条路，客户端都撒手了，
+            # 服务端不该还在按扫描量计费。
             try:
                 instance.stop()
-                logger.warning("查询超过 %s 秒，已请求停止 MC 实例：%s", settings.odps_query_timeout_seconds, e)
+                logger.warning("已请求停止 MC 实例 sql_len=%s", len(sql))
             except Exception as stop_error:  # noqa: BLE001
                 logger.warning("停止 MC 实例也失败了（查询可能还在跑）：%s", stop_error)
             raise
+        if cancelled():  # 结果下载同样可能很慢，别为一个已经没人要的结果继续拉
+            raise QueryCancelled("这一轮已经取消，结果不再下载")
         with instance.open_reader() as reader:
             return reader.to_pandas()
 

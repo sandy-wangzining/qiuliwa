@@ -121,13 +121,44 @@ def parse_followup(
     )
     data = complete_json(llm, system=FOLLOWUP_SYSTEM, user=user, model=model, max_tokens=800)
     is_followup = bool(data.get("is_followup", True))
-    intent = _to_intent(data, fallback_metric=previous.metric if is_followup else "")
+    # **三个槽位都要有兜底，不能只有 metric。** 模型把"用户没改的槽位"漏掉不填是常事
+    # （提示词里的规则 1 说了要继承，它没照做），而漏填的下场是**静默换口径**：
+    # `time.expr` 空串被 `resolve_time("")` 当成"没指定"默认到昨天，entity 为空则
+    # 不加任何过滤——用户以为还在看 haven 的近 7 天，拿到的却是全平台、昨天的数，
+    # 而返回的消息里没有任何提示。`_entity_filter_error` 那条硬拦截只覆盖
+    # "实体落不到卡片上"，覆盖不到这里。
+    intent = _to_intent(
+        data,
+        fallback_metric=previous.metric if is_followup else "",
+        fallback_entity=_entity_to_inherit(question, previous) if is_followup else None,
+        fallback_time=previous.time if is_followup else None,
+    )
     intent.explain = bool(data.get("explain", previous.explain if is_followup else False))
     # 归因意图跟着上一轮走（"9月为什么跌" → "那8月呢" 还是要归因）
     intent.attribution = bool(
         data.get("attribution", previous.attribution if is_followup else False)
     )
     return intent, is_followup
+
+
+#: 用户明确"不要实体"的说法。命中时**不继承**上一轮的实体。
+#:
+#: 为什么需要这串词：用户说「那总的呢」时模型会把 entity 清成 null，而模型漏填
+#: （没照规则 1 继承）时**也是 null**——JSON 里长得一模一样，只能靠原话把
+#: "这一句压根不想要实体"和"这一句没提实体"分开（FOLLOWUP_SYSTEM 规则 8 说的
+#: 就是前一种情形）。混起来的后果是静默错数：用户要全平台总数，拿到的却是上一轮
+#: 那个 app 的数，而消息里看不出区别。
+#: 只在模型**没给出**实体时才查这串词，所以误伤面很小。
+_NO_ENTITY_MARKERS = ("总的", "整体", "全部", "所有", "不分", "不拆", "都算", "总共", "一共")
+
+
+def _entity_to_inherit(question: str, previous: Intent) -> EntitySlot | None:
+    """追问时可以从上一轮继承的实体；没有可继承的、或用户明确不要实体时返回 None。"""
+    if previous.entity is None:
+        return None
+    if any(marker in question for marker in _NO_ENTITY_MARKERS):
+        return None
+    return previous.entity
 
 
 def _metric_hint(cards) -> str:
@@ -154,7 +185,18 @@ def _clean_slot(value: object) -> str:
     return "" if text.lower() in ("none", "null") else text
 
 
-def _to_intent(data: dict, fallback_metric: str = "") -> Intent:
+def _to_intent(
+    data: dict,
+    fallback_metric: str = "",
+    fallback_entity: EntitySlot | None = None,
+    fallback_time: TimeSlot | None = None,
+) -> Intent:
+    """`fallback_*` 是追问的槽位兜底：模型没给出这个槽位时继承上一轮。
+
+    只在模型**确实没给出**时才兜（`_clean_slot` 把 None / 空串 / "null" 归一成
+    "没给"）——用户这一句明说了"昨天"，就不能被上一轮的"近7天"盖掉。
+    `parse_intent` 不传这三个参数，行为与以前完全一致。
+    """
     entity_raw = data.get("entity") or {}
     entity = None
     if isinstance(entity_raw, dict):
@@ -167,11 +209,18 @@ def _to_intent(data: dict, fallback_metric: str = "") -> Intent:
         value = _clean_slot(entity_raw)
         if value:
             entity = EntitySlot(type="app", value=value)
+    if entity is None and fallback_entity is not None:
+        # copy 一份：两个 Intent 共享同一个槽位对象的话，下游谁改了都会串到另一轮
+        entity = fallback_entity.model_copy()
 
     time_raw = data.get("time") or {}
-    time_slot = TimeSlot(
-        expr=_clean_slot(time_raw.get("expr") if isinstance(time_raw, dict) else time_raw)
-    )
+    expr = _clean_slot(time_raw.get("expr") if isinstance(time_raw, dict) else time_raw)
+    if not expr and fallback_time is not None:
+        # **只继承表达式，不带上一轮算好的 resolved 日期**——"昨天"是相对当天的，
+        # 每一次都要按当前时间重新解析，继承了日期就等于把时间冻在上一轮（见
+        # conversation.py 开头的第 1 条）。
+        expr = fallback_time.expr
+    time_slot = TimeSlot(expr=expr)
 
     intent = Intent(
         metric=_clean_slot(data.get("metric")) or fallback_metric,

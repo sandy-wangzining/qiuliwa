@@ -192,12 +192,20 @@ def load_metric_block(title: str, content: str, *, name: str) -> dict:
         if target == "note":
             notes.append(sub_content)
         elif target == "upstream":
-            data["upstream"] = sub_content
+            # **空小节不覆盖**：在 `#### 坑` 下留了空行、而 caveats 写在 yaml 里时，
+            # 一个空字符串就能把 yaml 的值清掉——卡片还在、内容没了，界面上看不出差别。
+            # 文件头的原则是"宁可位置不完美，也不能让写下的东西悄悄消失"。
+            if sub_content:
+                data["upstream"] = sub_content
         elif target == "reference_sql":
-            data["reference_sql"] = _strip_sql_fence(sub_content)
+            sql_text = _strip_sql_fence(sub_content)
+            if sql_text:
+                data["reference_sql"] = sql_text
         elif target == "caveats":
             # 正文里写了坑，就以正文为准——那是人刚写的、最新的
-            data["caveats"] = bullet_items(sub_content)
+            items = bullet_items(sub_content)
+            if items:
+                data["caveats"] = items
 
     # 没写小标题、直接在指标块里写散文的也算口径说明，别丢
     leftover = prose.split("#### ", 1)[0].strip()
@@ -212,6 +220,43 @@ def load_metric_block(title: str, content: str, *, name: str) -> dict:
         data["compute"]["note"] = "\n\n".join([existing, *notes]) if existing else "\n\n".join(notes)
 
     return data
+
+
+def _metric_file_sign(text: str) -> str:
+    """文件里"有指标"的迹象，返回一句给错误信息用的话；看不出来返回空串。
+
+    只认 `### ` 标题和 ```yaml 代码块——这两样是指标块的构成要件。
+    不含它们的文件就是没有指标可加载（空文件、纯散文的说明文件），静默放过。
+    """
+    lines = text.splitlines()
+    if any(line.startswith("### ") for line in lines):
+        return "有「### 」标题"
+    if any(line.strip() in _FENCE_START for line in lines):
+        return "有 yaml 代码块"
+    return ""
+
+
+def _raise_if_silently_empty(path: Path, text: str, cards: list[dict]) -> None:
+    """有指标的迹象却一张卡片都没解析出来 → 报错，不要静默返回空列表。
+
+    为什么这是一条硬检查：`[]` 是个**成功**的返回值，上层只会认为"这个文件没有指标"。
+    层级写错正是这么发生的——域写成 `# 交易域`、指标跟着写成 `## pay_count`（或干脆
+    忘了写 `### `），`split_domains` 有结果时只遍历域的内容，于是文件里一个 `### `
+    都不剩，整份内容被丢掉而没有一处报错：卡片文件还在、内容也在，用户问起来收到的
+    却是「「X」还没有录入知识库」，两边都不知道发生了什么。旧格式 .yaml 有对称的保护
+    （见 kb.load_metric_cards），这里补上。
+    """
+    if cards:
+        return
+    sign = _metric_file_sign(text)
+    if not sign:
+        return
+    raise ValueError(
+        f"{path} {sign}，却一张卡片都没解析出来——这些内容会被静默丢掉。"
+        f"检查标题层级：域用「## 域名称」、指标用「### 指标名」"
+        f"（`# ` 一级标题是文件说明，不是域），指标的字段写在指标名下面的 "
+        f"```yaml 块里，照 knowledge/metrics/_模板.md 写"
+    )
 
 
 def load_cards(path: Path) -> list[dict]:
@@ -230,4 +275,5 @@ def load_cards(path: Path) -> list[dict]:
         for title, content in split_metrics(scope):
             if content.strip():
                 cards.append(load_metric_block(title, content, name=path.name))
+    _raise_if_silently_empty(path, text, cards)
     return cards

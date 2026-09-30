@@ -315,6 +315,14 @@
   tr:last-child td { border-bottom: 0; }
   .caveat { color: var(--warn); margin: 6px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.7; }
   .caveat li { margin: 2px 0; }
+  /* 样例数据模式的横幅。存在的理由只有一个：那时候界面上的数字**全是假的**，
+     而它们看起来和真的没有任何区别。所以它要显眼到没法忽略。 */
+  .fixture-bar {
+    position: sticky; top: 0; z-index: 99;
+    padding: 8px 16px; text-align: center;
+    background: var(--warn, #b45309); color: #fff;
+    font-size: 13px; font-weight: 600; letter-spacing: .01em;
+  }
 </style>
 </head>
 <body>
@@ -412,10 +420,23 @@ function startNew() {
 // 后端未配置 QIULIWA_API_TOKEN 时只放行本机来源，空串照常通过。
 // 远程部署（配了令牌）时，先在控制台执行：
 //   localStorage.setItem('qiuliwa_token', '<令牌>')  然后刷新。
+let _tokenSynced = false;
+function authToken() {
+  const token = localStorage.getItem('qiuliwa_token') || '';
+  // 同步写一份 Cookie：图表「独立页」是 <a href="/output/…"> 开的新标签，
+  // 浏览器不会给它带自定义请求头——后端只认请求头的话那个页面永远是 401。
+  // 值本来就存在 localStorage（XSS 读得到的它一样读得到），所以这一步不扩大暴露面。
+  if (token && !_tokenSynced) {
+    document.cookie = 'qiuliwa_token=' + encodeURIComponent(token) + '; path=/; SameSite=Lax';
+    _tokenSynced = true;
+  }
+  return token;
+}
+
 function apiFetch(url, opts) {
   const options = Object.assign({}, opts);
   options.headers = Object.assign(
-    {'X-QIULIWA-Token': localStorage.getItem('qiuliwa_token') || ''},
+    {'X-QIULIWA-Token': authToken()},
     options.headers || {}
   );
   return fetch(url, options);
@@ -425,6 +446,17 @@ function apiFetch(url, opts) {
 async function loadCatalog() {
   let data;
   try { data = await (await apiFetch('/api/catalog')).json(); } catch (e) { return; }
+
+  // 样例数据模式要**显眼**：这时候查出来的数字格式完全正常、内容全是假的。
+  // 后端早就把这个字段返回了，前端却从来没人读它——部署时漏改
+  // QIULIWA_DATASOURCE，就会拿假数字一本正经地回答真实问题，而界面上
+  // 看不出任何异常。这正是项目第一原则里说的那种失败。
+  if (data.datasource === 'fixture') {
+    const bar = document.createElement('div');
+    bar.className = 'fixture-bar';
+    bar.textContent = '⚠ 样例数据模式（QIULIWA_DATASOURCE=fixture）：下面查到的数字都是本地假数据，不代表真实业务';
+    document.body.insertBefore(bar, document.body.firstChild);
+  }
 
   const mc = $('metricChips');
   mc.innerHTML = '';

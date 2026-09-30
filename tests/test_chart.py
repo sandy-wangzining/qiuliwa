@@ -1,12 +1,18 @@
 """图表：option 是模型出的，所以它进 HTML 前必须过一遍代码。
 
-这个模块以前一条测试都没有，两个真实问题因此活了下来：
+这个模块以前一条测试都没有，几个真实问题因此活了下来：
   1. option 里的字符串（模型写的标题、**数据里的渠道名**）直接拼进 <script>，
      带 `</script>` 就能提前闭合脚本块——图表页落在公开的 /output/ 下
   2. 结果超过 200 行时，只画前 200 行却对外说"共 200 行"，图和明细表两套口径
+  3. 校验只比点数不比数值——长度对、数全是自己编的 series 一路画到用户面前，
+     图上每个数字都和查出来的对不上，而用户最容易相信图
 """
 
 from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
 
 from src.chart import (
     _CHART_ROW_LIMIT,
@@ -16,6 +22,7 @@ from src.chart import (
     render_meta,
     validate_option,
 )
+from src.llm import LLMError
 from src.models import QueryResult
 
 
@@ -82,8 +89,13 @@ def test_渲染出的_html_里没有裸的_script_闭合标签(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# option 校验：画的点数必须和给它的行数一致
+# option 校验：画的点数和数值都必须来自查询结果
 # ---------------------------------------------------------------------------
+
+
+def _sample(**columns) -> list[dict]:
+    """make_option 送进 prompt 的那份样本（列名 → 值）——数值校验拿它当基准。"""
+    return [dict(zip(columns, row)) for row in zip(*columns.values())]
 
 
 def test_数据点数对不上要拦下():
@@ -96,6 +108,156 @@ def test_x轴刻度对不上也要拦下():
     assert "xAxis" in validate_option(option, 2)
 
 
+def test_数值编造的_series_要拦下():
+    """长度对、值全编——最危险的一种：图看着完全正常，每个数都和查出来的对不上。"""
+    sample = _sample(channel=["sitin", "haven", "romi"], ug_spend=[10.0, 20.0, 30.0])
+
+    reason = validate_option({"series": [{"type": "bar", "data": [100.0, 200.0, 300.0]}]}, 3, sample=sample)
+
+    assert reason, "编的数必须拦下"
+    assert "第 1 个点" in reason, "要说清是第几个点"
+    assert "100.0" in reason and "10.0" in reason, "要说清实际值和期望值"
+
+
+def test_只改其中一个点也要拦下():
+    """逐点比对的意义：只比长度的话，这种图会一路画到用户面前。"""
+    sample = _sample(channel=["sitin", "haven", "romi"], ug_spend=[10.0, 20.0, 30.0])
+
+    reason = validate_option({"series": [{"type": "bar", "data": [10.0, 999.0, 30.0]}]}, 3, sample=sample)
+
+    assert "第 2 个点" in reason and "999.0" in reason and "20.0" in reason
+
+
+def test_数值正确就放行():
+    sample = _sample(channel=["sitin", "haven", "romi"], ug_spend=[10.0, 20.0, 30.0])
+    option = {"series": [{"type": "bar", "data": [10.0, 20.0, 30.0]}]}
+    assert validate_option(option, 3, sample=sample) == ""
+
+
+def test_浮点表示差异放行_截成整数不放行():
+    """Decimal → JSON（default=str）→ 模型照抄回来，中间隔着字符串和浮点两跳，
+    少抄两位小数也只是表示差异。**但截成整数已经是另一个数了**——
+    这个项目的金额是 DECIMAL(19,4)，容差宽到"分"这一级就等于放行静默错数。"""
+    sample = _sample(channel=["a", "b"], amount=[Decimal("4233.8536"), Decimal("0.0212345678")])
+
+    # 字符串形态：Decimal 在 prompt 里本来就是 `"4233.8536"`
+    assert validate_option({"series": [{"data": ["4233.8536", "0.0212345678"]}]}, 2, sample=sample) == ""
+    # 浮点形态
+    assert validate_option({"series": [{"data": [4233.8536, 0.0212345678]}]}, 2, sample=sample) == ""
+    # 少抄两位小数：相对差 8.5e-7，还在 1e-6 里
+    assert validate_option({"series": [{"data": [4233.85, 0.0212345678]}]}, 2, sample=sample) == ""
+    # 截成整数：相对差 2e-4，那是编的
+    assert validate_option({"series": [{"data": [4233, 0.0212345678]}]}, 2, sample=sample)
+
+
+def test_空值不能用_0_顶替():
+    """结果里是 NULL 时模型爱写 0——0 会被读成"这个值就是 0"，
+    而分母为 0 的比率真实含义是"算不出来"。interpret 对同一种情况也是这个态度
+    （报"全是空值"，不顺手回一个 0）。反向同理：结果是 0 就不能写成空。"""
+    sample = _sample(channel=["sitin", "haven"], refund_rate=[None, 0.5])
+    assert validate_option({"series": [{"data": [None, 0.5]}]}, 2, sample=sample) == ""
+    reason = validate_option({"series": [{"data": [0, 0.5]}]}, 2, sample=sample)
+    assert reason and "null" in reason
+
+    sample_zero = _sample(channel=["sitin", "haven"], refund_rate=[0.0, 0.5])
+    assert validate_option({"series": [{"data": [None, 0.5]}]}, 2, sample=sample_zero)
+
+
+def test_饼图的_name_和_value_都要来自结果():
+    sample = _sample(channel=["sitin", "haven"], ug_spend=[10.0, 20.0])
+    ok = {
+        "series": [
+            {"type": "pie", "data": [{"name": "sitin", "value": 10.0}, {"name": "haven", "value": 20.0}]}
+        ]
+    }
+    assert validate_option(ok, 2, sample=sample) == ""
+
+    # value 编的
+    bad_value = {
+        "series": [
+            {"type": "pie", "data": [{"name": "sitin", "value": 50.0}, {"name": "haven", "value": 20.0}]}
+        ]
+    }
+    assert validate_option(bad_value, 2, sample=sample)
+
+    # name 编的：图例上写着"华东"，那一行却是 sitin。用户读饼图读的就是这个标签
+    bad_name = {
+        "series": [
+            {"type": "pie", "data": [{"name": "华东", "value": 10.0}, {"name": "haven", "value": 20.0}]}
+        ]
+    }
+    reason = validate_option(bad_name, 2, sample=sample)
+    assert "name" in reason and "华东" in reason
+
+
+def test_多_series_各自对一列():
+    """多表卡片的结果里不止一个数值列（退款率会带出分子分母），一个 series 对一列。"""
+    sample = _sample(stat_month=[202607, 202608], payment_amount=[100.0, 200.0], refund=[10.0, 20.0])
+    ok = {
+        "series": [
+            {"name": "payment_amount", "data": [100.0, 200.0]},
+            {"name": "refund", "data": [10.0, 20.0]},
+        ]
+    }
+    assert validate_option(ok, 2, sample=sample) == ""
+
+    bad = {
+        "series": [
+            {"name": "payment_amount", "data": [100.0, 200.0]},
+            {"name": "refund", "data": [1.0, 2.0]},
+        ]
+    }
+    reason = validate_option(bad, 2, sample=sample)
+    assert "refund" in reason, "报错要说清是哪一列对不上"
+
+
+def test_时间粒度列不会被误当成要画的度量列():
+    """按月/按天汇总时结果里会多出 stat_month 这种数值列，它该在 xAxis 上而不是 series 里。
+    校验只要求"这一串点等于结果里的某一列"，不按列序硬认——否则这种合法图会被拦掉。"""
+    sample = _sample(stat_month=[202607, 202608], payment_amount=[100.0, 200.0])
+    option = {"series": [{"data": [100.0, 200.0]}], "xAxis": {"data": ["2026-07", "2026-08"]}}
+    assert validate_option(option, 2, sample=sample) == ""
+
+
+def test_成对写法的点也要比数值():
+    """xAxis.type = 'time' 时模型常写 [[时间, 值]]，取出来比的是那个值。"""
+    sample = _sample(stat_date=["2026-07-01", "2026-07-02"], payment_amount=[100.0, 200.0])
+    ok = {"series": [{"data": [["2026-07-01", 100.0], ["2026-07-02", 200.0]]}]}
+    assert validate_option(ok, 2, sample=sample) == ""
+    assert validate_option({"series": [{"data": [[1, 100.0], [2, 999.0]]}]}, 2, sample=sample)
+
+
+def test_没有样本时只做形状校验():
+    """老签名还在用（pipeline 那条集成用例直接调它）。不传样本就只核结构，
+    不能装作核过数值——所以要调用方显式把样本交进来。"""
+    assert validate_option({"series": [{"data": [1, 2, 3]}]}, 3) == ""
+
+
+def test_校验失败要带着第几个点和期望值回灌给模型():
+    """错误信息是写给模型看的：说不清"第几个点、期望多少"，它改不回来。"""
+    result = _result(3)
+    llm = _StubLLM(
+        [
+            '{"series": [{"data": [7, 8, 9]}]}',  # 长度对、数全是编的
+            '{"series": [{"data": [0.0, 1.0, 2.0]}]}',  # 照抄结果（ug_spend 是 0.0/1.0/2.0）
+        ]
+    )
+    option = make_option("各渠道花费", result, llm, "m")
+
+    assert option["series"][0]["data"] == [0.0, 1.0, 2.0]
+    feedback = llm.prompts[-1]
+    assert "【上次失败】" in feedback
+    assert "第 1 个点" in feedback and "7" in feedback and "0.0" in feedback
+
+
+def test_一直编数就出不了图():
+    """宁可没有图，也不给一张数不对的图——连续失败后抛错，由调用方降级成"只给数据"。"""
+    result = _result(2)
+    llm = _StubLLM(['{"series": [{"data": [7, 8]}]}'] * 3)
+    with pytest.raises(LLMError):
+        make_option("各渠道花费", result, llm, "m")
+
+
 # ---------------------------------------------------------------------------
 # 截断：图只画前 N 行时，必须说出来
 # ---------------------------------------------------------------------------
@@ -103,7 +265,9 @@ def test_x轴刻度对不上也要拦下():
 
 def test_超过样本上限时_prompt_要说明这是样本():
     result = _result(_CHART_ROW_LIMIT + 50)
-    llm = _StubLLM([f'{{"series": [{{"data": [{", ".join(["1"] * _CHART_ROW_LIMIT)}]}}]}}'])
+    # 点数对了还不够——校验会逐点比数值，所以这里照抄前 200 行的 ug_spend（0.0…199.0）
+    real = ", ".join(str(float(i)) for i in range(_CHART_ROW_LIMIT))
+    llm = _StubLLM([f'{{"series": [{{"data": [{real}]}}]}}'])
     make_option("各渠道花费", result, llm, "m")
 
     prompt = llm.prompts[0]
@@ -113,7 +277,7 @@ def test_超过样本上限时_prompt_要说明这是样本():
 
 def test_没超过上限时不说样本():
     result = _result(5)
-    llm = _StubLLM(['{"series": [{"data": [1, 2, 3, 4, 5]}]}'])
+    llm = _StubLLM(['{"series": [{"data": [0.0, 1.0, 2.0, 3.0, 4.0]}]}'])
     make_option("各渠道花费", result, llm, "m")
     assert "样本" not in llm.prompts[0]
 

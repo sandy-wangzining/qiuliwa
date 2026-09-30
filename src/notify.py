@@ -360,13 +360,12 @@ def notify_missing_metric(
         就白吃掉一小时的节流窗口，维护者收不到"该补这张卡片"的通知。
         失败时不标记，下次有人再问还会重试。
         """
+        if sent and ledger is not None:
+            try:
+                ledger.mark_notified(metric)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("标记已推送失败：%s", e)
         with _in_flight_lock:
             _in_flight.discard(key)
-        if not sent or ledger is None:
-            return
-        try:
-            ledger.mark_notified(metric)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("标记已推送失败：%s", e)
 
     _send_async(_card(metric, question, hits, entry, backlog), on_done=_on_done)

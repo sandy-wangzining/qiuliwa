@@ -25,11 +25,13 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src import pipeline
-from src.config import get_settings
-from src.datasource import FixtureDataSource, build_datasource
-from src.kb import KnowledgeBase
-from src.llm import build_llm
+# 导入必须排在 `sys.path` 那两行之后——这个脚本要能在没装包的情况下直接跑起来，
+# 所以它得先把仓库根塞进 path 才能 import src（E402 是这里唯一正确的写法）
+from src import pipeline  # noqa: E402
+from src.config import get_settings  # noqa: E402
+from src.datasource import FixtureDataSource, build_datasource  # noqa: E402
+from src.kb import KnowledgeBase  # noqa: E402
+from src.llm import build_llm  # noqa: E402
 
 QUESTIONS: list[tuple[str, str]] = [
     # (问题, 人工判断要点)
@@ -56,6 +58,16 @@ def main() -> int:
     kb = KnowledgeBase()
     fixture = FixtureDataSource()
     prod = build_datasource() if args.execute else None
+    if isinstance(prod, FixtureDataSource):
+        # 这条命令的全部价值是"上生产前确认 SQL 在**生产语法**下也过"。而在开发机上
+        # `QIULIWA_DATASOURCE` 通常就是 fixture，于是它会一本正经地打印
+        # "✓ 生产执行通过"——跑的却是**同一个内存 SQLite**。假绿灯比没有灯更坏：
+        # 人会拿着这句话以为生产验证过了。
+        print(
+            "！--execute 拿到的仍然是 fixture 数据源（QIULIWA_DATASOURCE 没设成 odps），"
+            "下面不会有\"生产执行通过\"这一行。要真验：设 QIULIWA_DATASOURCE=odps 并配好 AK。\n"
+        )
+        prod = None
 
     print(f"模型 {settings.model_sql}｜知识库 {len(kb.cards)} 张卡片 / {len(kb.schema)} 张表\n")
 
@@ -82,10 +94,10 @@ def main() -> int:
             df = fixture.execute(sql)
             print(f"    ✓ fixture 执行通过，{len(df)} 行")
             passed += 1
-            if prod is not None:
+            if prod is not None:  # 只有真拿到 odps 数据源时才有这一段（见上面的检查）
                 try:
                     pdf = prod.execute(sql)
-                    print(f"    ✓ 生产执行通过，{len(pdf)} 行")
+                    print(f"    ✓ 生产（odps）执行通过，{len(pdf)} 行")
                 except Exception as e:  # noqa: BLE001
                     print(f"    ✗ 生产执行失败：{str(e)[:200]}")
         except Exception as e:  # noqa: BLE001

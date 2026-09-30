@@ -276,8 +276,12 @@ def render_reference_sql(sql: str, partition_clause: str) -> str:
 
 
 def format_partition(day: date, fmt: str = DEFAULT_PARTITION_FORMAT) -> str:
-    if fmt.lower() in ("yyyymmdd", "yyyy-mm-dd"):
-        return day.strftime("%Y%m%d")
+    """分区值一律是 8 位数字（`yyyyMMdd`）。
+
+    `fmt` 留着只是为了让调用点不必改，但**只有一种合法取值**——别的取值已经被
+    `PartitionSpec` 的校验器挡在卡片加载阶段了（见 `src/models.py` 里的说明：
+    以前这里两个分支返回同一个东西，卡片写 `yyyy-MM-dd` 会静默查空）。
+    """
     return day.strftime("%Y%m%d")
 
 

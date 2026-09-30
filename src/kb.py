@@ -159,12 +159,28 @@ class KnowledgeBase:
         # 显式传进来的部分不参与自动刷新——测试里的桩数据被"刷新"掉就是灾难
         self._reload_cards = cards is None
         self._reload_schema = schema is None
-        self.cards = cards if cards is not None else load_metric_cards(self._metrics_dir)
-        self.schema = schema if schema is not None else load_schema_cache()
+        # **成对存**：`cards` 和 `schema` 必须同时换掉（见 `refresh_if_changed`）。
+        # 拆成两个属性分别赋值的话，热更新时另一个线程可能读到"新卡片 + 旧 schema"
+        # 的中间态——而 `refresh_if_changed` 在**每个请求**里都被调用，护栏会在这个
+        # 窗口里随机拦或放。单次属性赋值是原子的，读到的永远是一对。
+        self._pair: tuple[list[MetricCard], dict[str, TableSchema]] = (
+            cards if cards is not None else load_metric_cards(self._metrics_dir),
+            schema if schema is not None else load_schema_cache(),
+        )
         self._stamp = self._snapshot()
         self.reloads = 0
         # 连续加载失败次数：一次是手滑，连续三次就是"服务在用旧口径回答"
         self.reload_failures = 0
+
+    @property
+    def cards(self) -> list[MetricCard]:
+        """指标卡片。与 `schema` 成对替换，读到的永远是一致的那一份。"""
+        return self._pair[0]
+
+    @property
+    def schema(self) -> dict[str, TableSchema]:
+        """表结构。与 `cards` 成对替换，读到的永远是一致的那一份。"""
+        return self._pair[1]
 
     # ---- 热更新 ----
 
@@ -225,7 +241,9 @@ class KnowledgeBase:
                     e,
                 )
             return False
-        self.cards, self.schema = cards, schema
+        # 一次赋值换掉两个：另一个线程读到的永远是一致的一对，
+        # 不会撞见"新卡片 + 旧 schema"（见 `__init__` 里 `_pair` 的说明）
+        self._pair = (cards, schema)
         self._stamp = current
         self.reloads += 1
         self.reload_failures = 0

@@ -18,7 +18,7 @@ from src import pipeline
 from src.conversation import Conversation, ConversationStore, Turn
 from src.datasource import FixtureDataSource
 from src.kb import KnowledgeBase
-from src.models import Intent
+from src.models import EntitySlot, Intent, TimeSlot
 
 TODAY = date(2026, 9, 26)
 
@@ -44,6 +44,20 @@ FROM sitindw.dws_ug_level_stat_di
 WHERE pt = '20260925' AND level = 'account'
 GROUP BY channel
 ORDER BY ug_spend DESC
+"""
+# 实体过滤（app_name = 'haven'）也写在 SQL 里：护栏会核对它真的出现了——
+# 漏了的话用户问的是 haven 的数、拿到的是全平台的数，界面上看不出区别
+PAYMENT_SQL = """
+SELECT sum(amount) AS payment_amount
+FROM sitindw.dwd_trade_payment_di
+WHERE pt >= '20260919' AND pt <= '20260925' AND app_name = 'haven'
+"""
+PAYMENT_CHANNEL_SQL = """
+SELECT channel, sum(amount) AS payment_amount
+FROM sitindw.dwd_trade_payment_di
+WHERE pt >= '20260919' AND pt <= '20260925' AND app_name = 'haven'
+GROUP BY channel
+ORDER BY payment_amount DESC
 """
 # 问「近 7 天」的桩必须给区间：给单天会被护栏按"区间写窄"拦下——
 # 写窄不会多花钱，但数字会小 7 倍而界面看不出来，拦得对
@@ -293,6 +307,84 @@ def test_inherited_dimension_dropped_when_metric_changes(kb, ds, tmp_path):
     assert "app_name" not in second.sql
 
 
+def test_追问里漏填的槽位在_sql_上真的兜住了(kb, ds, tmp_path):
+    """上一轮「haven 近7天的支付金额」，这一句「那按渠道拆一下」——模型把 entity 和
+    time 都留空，代码得把两个都接上。断言落在 SQL 上：实体过滤和区间都在，
+    才算没静默换成"全平台、昨天"。
+    """
+    llm = FollowupStubLLM(
+        first_intent={
+            "metric": "payment_amount",
+            "entity": {"type": "app", "value": "haven"},
+            "time": {"expr": "近7天"},
+            "dimensions": [],
+            "explain": False,
+        },
+        followups=[
+            {
+                "is_followup": True,
+                "metric": "payment_amount",
+                "entity": None,
+                "time": {"expr": ""},
+                "dimensions": ["渠道"],
+                "explain": False,
+            }
+        ],
+        sqls=[PAYMENT_SQL, PAYMENT_CHANNEL_SQL],
+    )
+    conversation = Conversation()
+    first = _run("haven 近7天的支付金额", llm, kb, ds, tmp_path, conversation)
+    assert first.ok, first.message
+
+    second = _run("那按渠道拆一下", llm, kb, ds, tmp_path, conversation)
+    assert second.ok, second.message
+    assert second.is_followup
+    assert second.intent.entity.value == "haven", "实体应继承上一轮，而不是静默变成全平台"
+    assert second.intent.time.expr == "近7天", "时间应继承上一轮，而不是默认到昨天"
+    assert "app_name = 'haven'" in second.sql, "继承来的实体必须真的落进 SQL"
+    assert "20260919" in second.sql and "20260925" in second.sql, (
+        "时间应继承上一轮的近7天，而不是默认到昨天"
+    )
+    assert "channel" in second.sql, "这一句要的维度不能丢"
+
+
+def test_继承的实体在新卡片上落不下时明确报错(kb, ds, tmp_path):
+    """换了指标的追问里，上一轮的实体可能不适用（两张卡片允许的实体不同）。
+
+    这时要**明确报错**，不能把实体悄悄丢掉——丢了就是"haven 的投放花费"变成
+    全平台的投放花费，数字全变而界面上看不出区别（`_entity_filter_error` 管的正是这条）。
+    """
+    llm = FollowupStubLLM(
+        first_intent={
+            "metric": "payment_amount",
+            "entity": {"type": "app", "value": "haven"},
+            "time": {"expr": "近7天"},
+            "dimensions": [],
+            "explain": False,
+        },
+        followups=[
+            {
+                "is_followup": True,
+                "metric": "ug_spend",
+                "entity": None,
+                "time": {"expr": ""},
+                "dimensions": [],
+                "explain": False,
+            }
+        ],
+        sqls=[PAYMENT_SQL, SPEND_RANGE_SQL],
+    )
+    conversation = Conversation()
+    first = _run("haven 近7天的支付金额", llm, kb, ds, tmp_path, conversation)
+    assert first.ok, first.message
+
+    # 投放表（dws_ug_level_stat_di）里没有 app_name 列，继承来的 haven 落不下
+    second = _run("换成投放花费呢", llm, kb, ds, tmp_path, conversation)
+    assert not second.ok
+    assert "app_name" in second.message and "haven" in second.message
+    assert "dws_ug_level_stat_di" in second.message
+
+
 def test_time_expression_is_not_frozen_across_turns(kb, ds, tmp_path):
     """存的是时间表达式而不是算好的日期——用户后天再问"昨天"指的是另一天。"""
     llm = FollowupStubLLM(
@@ -419,6 +511,103 @@ def test_没填的时间表达式不会被当成_None_这个时间(kb):
     intent = _to_intent(
         {"metric": "call_revenue", "entity": None, "time": {"expr": None}, "dimensions": []}
     )
+    assert intent.time.expr == ""
+
+
+def _prev_intent() -> Intent:
+    """上一轮：「haven 近7天的支付金额」。"""
+    return Intent(
+        metric="payment_amount",
+        entity=EntitySlot(type="app", value="haven"),
+        time=TimeSlot(expr="近7天"),
+    )
+
+
+def test_追问时模型漏填的实体和时间由上一轮兜底(kb):
+    """模型把"用户没改的槽位"漏掉不填是常事，代码必须兜住——metric 一直有兜底，
+    entity 和 time 以前完全交给模型。
+
+    漏填的下场是**静默换口径**：`resolve_time("")` 当成"没指定"默认到昨天、
+    entity 为空则不加任何过滤——用户以为还在看 haven 的近 7 天，拿到的却是
+    全平台、昨天的数，而消息里没有任何提示。
+    """
+    from src.parse import parse_followup
+
+    llm = _parse_only_stub(
+        {
+            "is_followup": True,
+            "metric": "payment_amount",
+            "entity": None,
+            "time": {"expr": ""},
+            "dimensions": ["渠道"],
+            "explain": False,
+        }
+    )
+    intent, is_followup = parse_followup("那按渠道拆一下", _prev_intent(), llm, "stub", kb.cards)
+    assert is_followup is True
+    assert intent.entity is not None and intent.entity.value == "haven"
+    assert intent.time.expr == "近7天"
+
+
+def test_追问里用户说了时间就不继承上一轮的时间(kb):
+    """用户这一句明确说"昨天"时，不能被上一轮的"近7天"盖掉——继承只在模型确实没给时生效。"""
+    from src.parse import parse_followup
+
+    llm = _parse_only_stub(
+        {
+            "is_followup": True,
+            "metric": "payment_amount",
+            "entity": None,
+            "time": {"expr": "昨天"},
+            "dimensions": [],
+            "explain": False,
+        }
+    )
+    intent, _ = parse_followup("那昨天呢", _prev_intent(), llm, "stub", kb.cards)
+    assert intent.time.expr == "昨天"
+
+
+def test_用户说总的时不继承上一轮的实体(kb):
+    """「那总的呢」是"用户不要实体"，和"模型漏填"在 JSON 里都是 null。
+
+    两者混起来是静默错数：用户要全平台总数，拿到的却是上一轮那个 app 的数，
+    界面上看不出区别——代码只能靠原话（"总的 / 全部"这些词）把两件事分开。
+    """
+    from src.parse import parse_followup
+
+    llm = _parse_only_stub(
+        {
+            "is_followup": True,
+            "metric": "payment_amount",
+            "entity": None,
+            "time": {"expr": ""},
+            "dimensions": [],
+            "explain": False,
+        }
+    )
+    intent, _ = parse_followup("那总的呢", _prev_intent(), llm, "stub", kb.cards)
+    assert intent.entity is None
+    # 时间没被清，照常继承——"总的"说的是实体，不是时间
+    assert intent.time.expr == "近7天"
+
+
+def test_换了话题就什么都不继承(kb):
+    """is_followup=false 时当作全新问题解析，上一轮的实体和时间都不能带过来。"""
+    from src.parse import parse_followup
+
+    llm = _parse_only_stub(
+        {
+            "is_followup": False,
+            "metric": "ug_spend",
+            "entity": None,
+            "time": {"expr": ""},
+            "dimensions": [],
+            "explain": False,
+        }
+    )
+    intent, is_followup = parse_followup("投放花费呢", _prev_intent(), llm, "stub", kb.cards)
+    assert is_followup is False
+    assert intent.entity is None
     assert intent.time.expr == ""
 
 

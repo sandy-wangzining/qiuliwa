@@ -73,6 +73,59 @@ def test_yaml_块没闭合也报错():
 
 
 # ---------------------------------------------------------------------------
+# 文件级加载：有指标的迹象却读不出卡片
+#
+# 这一段的失败方式和"丢一段散文"不同——它丢的是**整个文件**：返回空列表是"成功"，
+# 上层只当这个文件没有指标，用户问起来收到的是「还没有录入知识库」。
+# ---------------------------------------------------------------------------
+
+
+def test_标题层级写错时报错而不是悄悄零卡片(tmp_path):
+    """域写成 `#`、指标跟着写成 `##` 时，文件里一个指标都读不出来。
+
+    `## pay_count` 会被当成域、而域的内容里没有 `### `，于是 0 张卡片，
+    整份内容静默丢掉。报错要能照着改：说清文件路径和正确的标题层级。
+    """
+    path = tmp_path / "wrong_level.md"
+    path.write_text(
+        "# 交易域\n\n## pay_count 付费笔数\n\n```yaml\nmetric: pay_count\n```\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="标题层级") as err:
+        cardfile.load_cards(path)
+    assert str(path) in str(err.value), "报错要指出是哪个文件"
+
+
+def test_忘了写指标标题但有_yaml_块也报错(tmp_path):
+    """只写了域和 yaml 块、忘了 `### 指标名`，同样一张卡片都读不出来。"""
+    path = tmp_path / "no_heading.md"
+    path.write_text("## 交易域\n\n```yaml\nmetric: pay_count\n```\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="标题层级"):
+        cardfile.load_cards(path)
+
+
+def test_没有指标的文件不该被这条拦下(tmp_path):
+    """空文件和纯说明文件本来就该返回空列表——报错会把它们误伤成"坏文件"。"""
+    empty = tmp_path / "empty.md"
+    empty.write_text("", encoding="utf-8")
+    assert cardfile.load_cards(empty) == []
+
+    prose = tmp_path / "readme.md"
+    prose.write_text("# 说明\n\n这个文件只是给人看的，没有指标。\n", encoding="utf-8")
+    assert cardfile.load_cards(prose) == []
+
+
+def test_层级正确的文件照常加载(tmp_path):
+    """这条检查不能把正常的文件也拦下——域 + 指标都在时，卡片照出。"""
+    path = tmp_path / "ok.md"
+    path.write_text(
+        "# 文件说明\n\n## 交易域\n\n### a 甲\n\n```yaml\nmetric: a\n```\n",
+        encoding="utf-8",
+    )
+    assert [c["metric"] for c in cardfile.load_cards(path)] == ["a"]
+
+
+# ---------------------------------------------------------------------------
 # 章节归类
 # ---------------------------------------------------------------------------
 
@@ -145,6 +198,25 @@ def test_正文的坑覆盖_yaml_里的():
     """正文是人刚写的、最新的，以它为准。"""
     data = _block("a", "metric: a\ncaveats: [旧的坑]", "#### 坑\n\n- 新的坑\n")
     assert data["caveats"] == ["新的坑"]
+
+
+def test_空的小节不覆盖_yaml_里的字段():
+    """小节标题写了、内容还空着时，不能拿空值去覆盖 yaml 里已经写好的字段。
+
+    这正是文件头那条原则说的场景："宁可位置不完美，也不能让写下的东西悄悄消失"——
+    覆盖之后卡片还在、指标还查得到，只是 caveats / upstream 空了，界面上看不出差别。
+    """
+    data = _block(
+        "a",
+        "metric: a\nupstream: yaml 里的上游\ncaveats: [yaml 里的坑]",
+        "#### 坑\n\n#### 上游\n\n#### 参考 SQL\n\n",
+    )
+    assert data["caveats"] == ["yaml 里的坑"]
+    assert data["upstream"] == "yaml 里的上游"
+    assert "reference_sql" not in data
+
+    # yaml 里本来就没写的字段，也别凭空多出一个空值
+    assert "caveats" not in _block("b", "metric: b", "#### 坑\n\n")
 
 
 # ---------------------------------------------------------------------------

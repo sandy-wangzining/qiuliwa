@@ -139,6 +139,14 @@ def _bucket_days(grain: str, label: object, p_start: str, p_end: str) -> int | N
     return (last - first).days + 1
 
 
+# 贴给模型的行数上限。`interpret` 那条路只取 50 行，这里放宽得多——归因材料是模型
+# 写报告的**唯一依据**，砍太狠会让报告缺依据；但也不能不封顶：结果集上限
+# `row_limit` 默认 10000，一条高基数维度 × 30 天的切片能贴出几十 KB，
+# 而这份材料**每轮都要重发**（归因轮往返十几次），最坏是上下文超窗、provider 直接
+# 报错、整轮白跑。截断时材料里会写明"只列了前 N 行"，模型能向用户交代这个限制。
+_MATERIAL_ROW_LIMIT = 500
+
+
 def render_rows(
     result: Any,
     text_columns: set[str] | None = None,
@@ -171,7 +179,15 @@ def render_rows(
     header = list(columns) + (["天数"] if with_days else [])
     lines = [" | ".join(header)]
     lines.append(" | ".join("---" for _ in header))
-    for row in result.rows:
+    body_rows = list(result.rows)
+    truncated_note = ""
+    if len(body_rows) > _MATERIAL_ROW_LIMIT:
+        truncated_note = (
+            f"\n\n（上面只列了前 {_MATERIAL_ROW_LIMIT} 行，这次查询实际返回 {len(body_rows)} 行。"
+            f"要看清其中某一段，换一个更窄的切片再查一次）"
+        )
+        body_rows = body_rows[:_MATERIAL_ROW_LIMIT]
+    for row in body_rows:
         cells = []
         for index, value in enumerate(row):
             name = columns[index] if index < len(columns) else ""
@@ -188,7 +204,7 @@ def render_rows(
             days = _bucket_days(grain, label, p_start, p_end)
             cells.append(str(days) if days is not None else "?")
         lines.append(" | ".join(cells))
-    return "\n".join(lines)
+    return "\n".join(lines) + truncated_note
 
 
 def build_material(

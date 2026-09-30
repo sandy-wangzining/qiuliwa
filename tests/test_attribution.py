@@ -97,12 +97,17 @@ class AttrLLM:
             return json.dumps(item, ensure_ascii=False)
         if "可视化专家" in system:
             rows = int(re.search(r"共 (\d+) 行", user).group(1))
+            # 图上的点要逐点等于查询结果（chart.validate_option 现在核数值），桩也得照抄
+            # prompt 里的数据——编的数会被拦下、图降级成"只给数据"，图就进不了历史了
+            payload = json.loads(re.search(r"^(\[.*\])$", user, re.M).group(1))
+            hint = re.search(r"【要画的指标】(\S+?)（", user)
+            key = hint.group(1) if hint else list(payload[0])[-1]  # 没给提示就取最后一列
             return json.dumps(
                 {
                     "title": "t",
                     "xAxis": {"type": "category", "data": [f"c{i}" for i in range(rows)]},
                     "yAxis": {"type": "value"},
-                    "series": [{"type": "bar", "data": [1] * rows}]},
+                    "series": [{"type": "bar", "data": [row[key] for row in payload]}]},
                 ensure_ascii=False,
             )
         if "数据分析师" in system:
@@ -687,6 +692,35 @@ def test_归因轮最后一次切片失败时_报告不能被失败话术顶掉(
     # 任何维度时如实说明）。逐字相等会把这句如实说明也算成"报告被换掉了"。
     assert conversation.turns[0].answer.startswith(REPORT)
     assert len(conversation.turns[0].queries) == len(result.raw.queries)
+
+
+def test_快路径碰到归因意图时_材料不进历史(kb, ds, out):
+    """两边判据不一致的那条缝：`_looks_like_attribution` 说"不是归因"（那句话里一个
+    归因词都没有），解析层却判出了归因意图。
+
+    快路径直连工具 → 工具按归因回了**材料** → 让路交回循环。此时"材料记不记进会话"
+    必须按**实际走的分支**算，不能按轮次标志：快路径上 `attribution_mode` 是 False，
+    照它判就会把材料写进历史——而 `agent.ask` 的兜底是"工具没记过我才记"，
+    于是模型随后写的那份真报告**永远进不了历史**，用户重开会话看到的是一坨
+    模板占位符和维度菜单。
+    """
+    conversation = Conversation()
+    llm = AttrLLM(
+        [
+            _call("2026-09-12到2026-09-25各产品名称的通话订单数"),
+            LLMReply(text=REPORT),
+        ],
+        _intent("2026-09-12到2026-09-25", dimensions=["产品名称"]),
+    )
+    # 「9月收入跌了」不含归因词（正则判"不是归因"）→ 走快路径；
+    # 而解析层（桩 LLM）判出了 attribution=True → 工具进归因分支
+    result = _ask("9月收入跌了", llm, kb, ds, out, conversation=conversation)
+
+    assert result.ok, result.message
+    assert len(conversation.turns) == 1, "一轮问答应恰好记一次"
+    turn = conversation.turns[0]
+    assert turn.answer.startswith(REPORT), "存下去的必须是模型写的报告"
+    assert "【统计范围】" not in turn.answer, "材料（给模型看的那份）不许进历史"
 
 
 def test_一次都没取到数时_失败原因仍然是答案(kb, ds, out):

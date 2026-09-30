@@ -29,6 +29,7 @@ from src.conversation import Conversation
 from src.datasource import build_datasource
 from src.history import SqliteConversationStore
 from src.kb import KnowledgeBase
+from src.llm import public_error_text
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +145,16 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="qiuliwa", description="自助取数：自然语言 → SQL → 图表", lifespan=lifespan)
+app = FastAPI(
+    title="qiuliwa",
+    description="自助取数：自然语言 → SQL → 图表",
+    lifespan=lifespan,
+    # 关掉自动文档。它把全部接口形状、请求模型、字段约束无条件公开，
+    # 而这是个查经营数据的内网服务——没有任何理由让未授权的人先拿到这张地图。
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 _kb = KnowledgeBase()
 _datasource = build_datasource()
@@ -154,12 +164,24 @@ _conversations = SqliteConversationStore(get_settings().data_dir / "history.db")
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-app.mount("/output", StaticFiles(directory=str(OUTPUT_DIR)), name="output")
+# `/output` **不能用 mount**：`app.mount` 不参与 FastAPI 的依赖解析，`require_token`
+# 挂不到它上面——于是配了令牌也照样能匿名取回，而这里放的正是完整 SQL 原文、
+# 真实经营数字和口径说明（产品设计上这些链接还就是拿去分享的）。
+# 改成带鉴权的路由，见文件末尾的 `output_artifact`。
 
 
 # 本机来源。未配置令牌时只放行这些 host——服务默认绑 127.0.0.1，但如果有人手动
 # 绑了 0.0.0.0 又忘了配令牌，这个判断就是最后一道闸。
 _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+# 同时在跑的提问上限。每次提问都是**真金白银**（LLM 调用 + MaxCompute 扫描量，
+# 单轮预算 300 秒），而工作线程是有限的（默认线程池 min(32, cpu+4)）。
+# 没有这道闸时，一个持令牌的人脚本化并发打进来，后面的人只会看到流开在那里、
+# 一直转圈——既不知道自己排在第几，也不知道还要等多久。
+#
+# 超限**直接拒绝**（429）而不是排队：排队意味着"用户以为在跑"，而它其实还没开始。
+_MAX_CONCURRENT_ASKS = 8
+_ask_slots = threading.Semaphore(_MAX_CONCURRENT_ASKS)
 
 
 def require_token(request: Request) -> None:
@@ -179,6 +201,10 @@ def require_token(request: Request) -> None:
     if token:
         supplied = (
             request.headers.get("X-QIULIWA-Token")
+            # Cookie 是给**浏览器直接打开产物页**用的：`<a href="/output/x.html">`
+            # 开新标签不会带自定义请求头，只认头的话那个页面必然 401。
+            # 前端在设置令牌时同步写一份（同源、SameSite=Lax）。
+            or request.cookies.get("qiuliwa_token")
             or request.query_params.get("token")
             or ""
         )
@@ -211,8 +237,10 @@ class AskRequest(BaseModel):
     # 长度上限：问题会进 LLM 上下文、进会话库、进侧边栏标题、进飞书通知卡片。
     # 不设上限时，200 万字符的问题会被原样受理（实测），一次就能把通知卡片撑爆。
     question: str = Field(min_length=1, max_length=2000)
-    # 带上它就能接着上一轮问（"近7天呢"）；不带就是新会话
-    conversation_id: str | None = None
+    # 带上它就能接着上一轮问（"近7天呢"）；不带就是新会话。
+    # 长度上限：它进 SQLite 主键、进会话锁表、原样回灌进 SSE 和前端 DOM——
+    # 与 `question` 是同一类约束，之前只给了 question。
+    conversation_id: str | None = Field(default=None, max_length=64)
 
 
 def _result_payload(result: agent.loop.AgentResult, conversation_id: str = "") -> dict:
@@ -290,6 +318,13 @@ async def health() -> dict:
 
 @app.post("/api/ask", dependencies=[Depends(require_token)])
 async def ask(req: AskRequest, request: Request) -> StreamingResponse:
+    # 并发闸放在**开流之前**：超限时给一个干脆的 429，而不是先 200 开流、
+    # 再让用户对着一个永远不动的页面等下去。
+    if not _ask_slots.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429,
+            detail=f"同时进行的取数已经有 {_MAX_CONCURRENT_ASKS} 个，请过一会儿再试",
+        )
     loop = asyncio.get_running_loop()
     queue: Queue = Queue()
     # 客户端断开时置位：后台线程不再继续花钱（LLM 调用 + MaxCompute 扫描量）
@@ -326,13 +361,26 @@ async def ask(req: AskRequest, request: Request) -> StreamingResponse:
             )
         except Exception as e:  # 兜底：任何未捕获异常都要如实告诉用户，不能静默
             logger.exception("取数失败")
+            # **这句话也要过一遍净化**：链路上其它地方都做了（`loop` / 取数工具），
+            # 唯独这层兜底没有——而它捕的是漏网异常，可能是 pyodps/驱动抛的，
+            # 正文里带内网 endpoint、project、SQL 片段。完整堆栈进服务端日志，
+            # 给用户的那句只留净化后的摘要。
             loop.call_soon_threadsafe(
-                queue.put_nowait, {"type": "result", "ok": False, "message": f"系统出错：{e}"}
+                queue.put_nowait,
+                {"type": "result", "ok": False, "message": f"系统出错：{public_error_text(e)}"},
             )
         finally:
+            # 槽位在这里还（不是 ask 里）：提问真正结束才释放，否则"线程池里排着队"
+            # 的那几个请求会一起挤进闸门，闸就没意义了
+            _ask_slots.release()
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
-    asyncio.get_running_loop().run_in_executor(None, work)
+    try:
+        asyncio.get_running_loop().run_in_executor(None, work)
+    except BaseException:
+        # 提交失败（极少：事件循环正在关闭）也要把槽位还回去，否则每失败一次就少一个
+        _ask_slots.release()
+        raise
 
     async def events():
         last_beat = time.monotonic()
@@ -459,6 +507,23 @@ async def delete_conversation(conversation_id: str) -> dict:
     """
     _conversations.delete(conversation_id)
     return {"deleted": True, "id": conversation_id}
+
+
+@app.get("/output/{name}", dependencies=[Depends(require_token)])
+async def output_artifact(name: str) -> FileResponse:
+    """取数产物的独立页（图表 HTML）。
+
+    **这里装的是最该保护的东西**：完整 SQL 原文（含工程名、表名、过滤条件）、
+    数据表、口径与来源说明。以前它挂在 `StaticFiles` 上是裸的——配没配令牌都能
+    匿名取回，而产品设计上这些链接本来就是拿去分享的（前端那个「独立页」按钮）。
+    """
+    target = (OUTPUT_DIR / name).resolve()
+    # 路径穿越（`%2e%2e%2f` 之类）用 resolve 之后判前缀挡掉，符号链接一并覆盖——
+    # `StaticFiles` 内部也是这么做的。另外 `{name}` 这个路径参数本身不匹配 `/`，
+    # 带斜杠的请求根本到不了这里，两层是叠加的。
+    if not target.is_relative_to(OUTPUT_DIR.resolve()) or not target.is_file():
+        raise HTTPException(status_code=404, detail="产物不存在，或已被保留策略清理")
+    return FileResponse(target, media_type="text/html")
 
 
 @app.get("/")

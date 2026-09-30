@@ -2,8 +2,9 @@
 
 比"让模型写整页 HTML"强的地方有两个：
   1. option 是 JSON，能 json.loads 直接检出错误并重试；模型写整页 HTML 经常漏标签
-  2. option 的结构能校验——series 的数据点数必须等于结果行数，
-     这条能拦住模型编数、截断、或多吐几个点
+  2. option 的结构和数值都能校验——series 的数据点数必须等于结果行数，
+     而且每个点必须**逐点等于**查询结果里的那一行。只比点数拦不住
+     "长度对、数全是自己编的"那张图：它看着完全正常，数字却和查出来的对不上
 
 echarts.min.js 引本地路径，不用 CDN：内网环境 CDN 大概率不通，图会是一片空白。
 路径是 `../static/echarts.min.js`——HTML 落在 `output/`，**HTTP 访问和 file:// 打开
@@ -16,9 +17,11 @@ from __future__ import annotations
 import html
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
+from src import interpret
 from src.llm import LLMClient, LLMError, extract_json
 from src.models import QueryResult
 
@@ -68,10 +71,210 @@ def _json_for_script(value: Any) -> str:
     )
 
 
-def validate_option(option: dict[str, Any], row_count: int) -> str:
-    """校验 option 的结构。返回空字符串表示通过，否则返回可直接回灌模型的错误原因。
+#: 数值比对的相对容差。**只吸收"表示差异"，不吸收"编数"**：
+#: 结果里的 Decimal 是经 `json.dumps(default=str)` 写进 prompt 的，模型照抄回来
+#: 中间隔了字符串和浮点两跳；它也可能少抄几位小数（4233.8536 → 4233.85）。
+#: 1e-6 容得下这些，容不下 4233.8536 → 4233（差 2e-4）。
+#: 不能放到 1e-2 那种量级：这个项目的金额是 DECIMAL(19,4)，interpret 专门用
+#: Decimal 保精度——容差宽到"分"这一级，等于放行一个静默错数。
+_REL_TOLERANCE = 1e-6
 
-    重点校验数据点数——模型最危险的失败不是画得丑，是画的数和查出来的数对不上。
+#: 取不出数值的点（形状不认识）。用它而不是 None：None 是"空值"，有含义
+_UNSUPPORTED = object()
+
+
+def _as_number(value: Any) -> float | None:
+    """把结果里的值或模型写的点转成 float 用于比对；不是数返回 None。
+
+    字符串要收：度量列里的 Decimal 在 prompt 里就是字符串形态（见 `_REL_TOLERANCE`），
+    模型照着抄回来就是 `"4233.8536"`。`True`/`False` 不收——JSON 里它们是布尔。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _same_number(actual: Any, expected: Any) -> bool:
+    """一个点是不是"就是结果里的那个数"。
+
+    空值只跟空值相等：结果里是 NULL 而模型用 0 顶替，要拦下。比率的分母为 0 时
+    整列都是 null，写成 0 会被读成"这个值就是 0"，而它的真实含义是"算不出来"——
+    interpret.build_headline 对同一种情况也是这个态度（报"全是空值"，不顺手回个 0）。
+    """
+    if expected is None or actual is None:
+        return expected is None and actual is None
+    left, right = _as_number(actual), _as_number(expected)
+    if left is None or right is None:
+        # 一边不是数。候选列都是数值列，正常走不到这里
+        return False
+    if math.isnan(left) and math.isnan(right):
+        return True
+    if left == right:
+        return True
+    if math.isinf(left) or math.isinf(right):
+        return False
+    # 相对容差：金额和比率量级能差十几个数量级，绝对容差没法同时容下两侧
+    return abs(left - right) <= _REL_TOLERANCE * max(abs(left), abs(right))
+
+
+def _point_value(point: Any) -> Any:
+    """从一个数据点里取出"要跟结果表逐点比的那个数"；取不出来返回 `_UNSUPPORTED`。
+
+    ECharts 的点有好几种写法，模型都可能写：
+      1. 裸数值——柱 / 折线最常见的写法
+      2. `{name, value}`——饼图（name 是维度、value 是度量），给单个点加样式也是这个形状
+      3. `[时间, 值]` 这种成对写法——xAxis.type = 'time' 时常见
+    **不能默默跳过认不出的形状**：那等于给"编数"留了一个绕开校验的后门。
+    """
+    if isinstance(point, dict):
+        if "value" not in point:
+            return _UNSUPPORTED
+        return _point_value(point["value"])
+    if isinstance(point, (list, tuple)):
+        if not point:
+            return _UNSUPPORTED
+        return _point_value(point[-1])
+    return point
+
+
+def _numeric_columns(sample: list[dict[str, Any]]) -> list[str]:
+    """样本里哪些列是数值列——图上的点只能来自这些列。
+
+    判据用 interpret.is_number（它认识 Decimal 和 numpy 标量）：MaxCompute 的
+    DECIMAL 列经 pandas 过来就是 Decimal，自己写个 isinstance(v, (int, float))
+    会把金额类指标一个点都认不出来，反过来把所有图都判成"编数"。
+    """
+    columns: list[str] = []
+    for name in sample[0]:
+        present = [row.get(name) for row in sample if row.get(name) is not None]
+        if present and all(interpret.is_number(value) for value in present):
+            columns.append(name)
+    return columns
+
+
+def _matches_column(points: list[Any], column: str, sample: list[dict[str, Any]]) -> bool:
+    return all(_same_number(actual, row.get(column)) for actual, row in zip(points, sample))
+
+
+def _target_column(
+    index: int, item: dict[str, Any], candidates: list[str], measure_name: str
+) -> str:
+    """报错时该说"期望值是多少"的那一列。
+
+    只用来措辞：认列的顺序是 series.name（prompt 里给了字段名，模型常直接拿它当
+    legend 名）→ 卡片声明的度量列 → 按列序。**判定通不通过不依赖它**（见
+    `_check_series_values`）。
+    """
+    name = item.get("name")
+    if isinstance(name, str) and name.strip():
+        for column in candidates:
+            if column.lower() == name.strip().lower():
+                return column
+    if measure_name:
+        for column in candidates:
+            if column.lower() == measure_name.lower():
+                return column
+    return candidates[min(index, len(candidates) - 1)]
+
+
+def _show(value: Any) -> str:
+    """错误信息里怎么写一个值：JSON 形态最好认——模型自己写的就是 JSON。"""
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _point_error(index: int, row: int, column: str, expected: Any, actual: Any) -> str:
+    return (
+        f"series[{index}].data 第 {row} 个点是 {_show(actual)}，"
+        f"但查询结果第 {row} 行 {column} 列是 {_show(expected)}。"
+        f"图上的每个点都必须逐点照抄查询结果，不能自己编，也不能只改其中几个点"
+    )
+
+
+def _dimension_values(sample: list[dict[str, Any]], row: int, numeric: set[str]) -> list[Any]:
+    """这一行里非数值列的值——饼图的 name 只能来自它们。
+
+    图例上写着"华东"而那一行是"华南"，同样是"图上的东西和查出来的对不上"：
+    用户读饼图读的就是标签和它的占比。
+    """
+    return [
+        value
+        for column, value in sample[row].items()
+        if column not in numeric and value is not None
+    ]
+
+
+def _check_series_values(
+    index: int,
+    item: dict[str, Any],
+    sample: list[dict[str, Any]],
+    candidates: list[str],
+    measure_name: str,
+) -> str:
+    """series[index].data 必须逐点等于结果里的某一行。返回空串表示通过。"""
+    numeric = set(candidates)
+    points: list[Any] = []
+    for position, point in enumerate(item["data"], start=1):
+        value = _point_value(point)
+        if value is _UNSUPPORTED:
+            return (
+                f"series[{index}].data 第 {position} 个点的形状看不懂：{_show(point)}。"
+                f"每个点要么是数值，要么是 {{name, value}}（饼图），要么是 [时间, 值]"
+            )
+        points.append(value)
+        if isinstance(point, dict) and "name" in point:
+            labels = _dimension_values(sample, position - 1, numeric)
+            # 这一行的维度值全是空（或维度列本身也是数值列）时无从比对，放过；
+            # 编一个标签出来在那种结果上也没有意义
+            if labels and not any(
+                point["name"] == label or str(point["name"]) == str(label) for label in labels
+            ):
+                return (
+                    f"series[{index}].data 第 {position} 个点的 name 是 "
+                    f"{_show(point['name'])}，但查询结果第 {position} 行的维度值是 "
+                    f"{_show(labels)}。饼图的 name 必须逐点来自查询结果的维度列"
+                )
+
+    target = _target_column(index, item, candidates, measure_name)
+    if _matches_column(points, target, sample):
+        return ""
+    if any(_matches_column(points, column, sample) for column in candidates if column != target):
+        # 对上了结果里的另一列。**这不算编数**：值是真的、逐点都对得上，
+        # 只是没画在我们猜的那一列上。硬按列序认会误伤——结果里常常还有时间粒度列
+        # （stat_month 就是数值列），它该在 xAxis 上，series 对的是度量列；
+        # 模型给度量列换个别名也是被允许的（见 query_metric._invented_measures）。
+        # "画的到底是不是用户要的那个指标"由 prompt 的 measure_hint 管，这里只管数对不对。
+        return ""
+    # 一列都对不上 → 报首选那一列的第一个不符点，模型照着改得回来
+    for row, (actual, expected_row) in enumerate(zip(points, sample), start=1):
+        if not _same_number(actual, expected_row.get(target)):
+            return _point_error(index, row, target, expected_row.get(target), actual)
+    return ""  # 到不了：上面刚确认过没有任何一列逐点对得上
+
+
+def validate_option(
+    option: dict[str, Any],
+    row_count: int,
+    *,
+    sample: list[dict[str, Any]] | None = None,
+    measure_name: str = "",
+) -> str:
+    """校验 option 的结构与数值。返回空字符串表示通过，否则返回可直接回灌模型的错误原因。
+
+    重点校验数据——模型最危险的失败不是画得丑，是画的数和查出来的数对不上。
+    形状（点数 / 刻度数）之外还要**逐点比数值**：只比点数拦不住"长度对、数全是
+    自己编的"或者"只改了其中几个点"的那张图。`sample` 就是送进 prompt 的那份数据
+    （列名 → 值），逐点比对拿它当基准；不传就只做形状校验（历史调用点还在用这个签名）。
+
+    已知边界：样本里一列数值列都没有时（比如度量列被 cast 成了字符串）没有可比的对象，
+    这一层跳过——此时行为与升级前一致。
     """
     if not isinstance(option, dict):
         return "option 必须是 JSON 对象"
@@ -102,6 +305,18 @@ def validate_option(option: dict[str, Any], row_count: int) -> str:
             return (
                 f"xAxis.data 有 {len(axis_data)} 个刻度，但查询结果有 {row_count} 行，两者必须一致"
             )
+    if not sample or not isinstance(sample[0], dict):
+        return ""
+    candidates = _numeric_columns(sample)
+    if not candidates:
+        return ""
+    for index, item in enumerate(series):
+        # 行数对不上是调用方给的样本不对（形状那一步已经核过点数），别拿它当基准
+        if len(item["data"]) != len(sample):
+            continue
+        reason = _check_series_values(index, item, sample, candidates, measure_name)
+        if reason:
+            return reason
     return ""
 
 
@@ -145,7 +360,8 @@ def make_option(
             last_error = str(e)
             logger.warning("图表 option 解析失败，第 %d 次重试：%s", attempt + 1, e)
             continue
-        reason = validate_option(option, len(payload))
+        # 把送给模型的那份样本一起给它：校验要逐点比数值，只比点数拦不住编的数
+        reason = validate_option(option, len(payload), sample=payload, measure_name=measure_name)
         if not reason:
             return option
         last_error = reason

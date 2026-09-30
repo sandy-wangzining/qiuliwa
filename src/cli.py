@@ -150,7 +150,8 @@ def main(argv: list[str] | None = None) -> int:
     settings = load_settings()
     if args.dry_run:
         # dry-run 停在生成环节，用一个永远拒绝的执行钩子实现
-        approver = lambda sql: False
+        def approver(_sql: str) -> bool:
+            return False
     else:
         approver = _make_approver(args.yes)
 
