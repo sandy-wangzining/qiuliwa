@@ -367,3 +367,19 @@ def test_渲染出的独立图表页仍然转义标题和正文(tmp_path):
     page = out.read_text(encoding="utf-8")
     assert "<img src=x" not in page, "标题里的标签没被转义"
     assert "<script>alert(2)</script>" not in page, "正文里的标签没被转义"
+
+
+def test_option_不是_JSON_时也会重试():
+    """模型吐的不是 JSON 时同样要重试。
+
+    它和"校验没过"是**两条分支**（`extract_json` 抛错 vs `validate_option` 返回理由），
+    只测后一条会漏掉前一条——而"多写一句解释""少半个括号"恰恰是最常见的两种形态。
+    """
+    llm = _StubLLM(["这是一段解释，不是 JSON", '{"series": [{"data": [0.0]}]}'])
+    result = _result(1)  # 唯一的 ug_spend 是 0.0
+
+    option = make_option("昨天的投放花费", result, llm, model="stub", measure_name="ug_spend")
+
+    assert option is not None, "第二次给了合法 JSON，应该拿到 option"
+    assert len(llm.prompts) == 2, "第一次解析失败后要带着错误重试"
+    assert "【上次失败】" in llm.prompts[1], "要把错在哪告诉模型"

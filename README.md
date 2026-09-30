@@ -268,7 +268,7 @@ qiuliwa/
 | `QIULIWA_DATASOURCE` | `fixture` | `fixture`（本地样例库，真跑 SQL）或 `odps`（生产） | 生产用 `odps` |
 | `QIULIWA_FIXTURE_DIR` | `./tests/fixtures` | fixture 模式的 CSV 目录 | 换样例数据 |
 | `QIULIWA_ODPS_QUERY_TIMEOUT_SECONDS` | `900` | 单次 MC 查询的墙钟上限；超时会 `instance.stop()` 掐掉实例 | 查询普遍快时调小，尽早失败 |
-| `QIULIWA_ODPS_MAX_SCAN_BYTES` | `0`（不限） | 预估扫描量的硬门控（映射 `odps.sql.metering.value.max`），超了由 MC 直接拒绝执行 | 观察几天真实分布后再设，别一上来就卡紧 |
+| `QIULIWA_ODPS_MAX_SCAN_BYTES` | `53687091200`（50GB） | 预估扫描量的硬门控（映射 `odps.sql.metering.value.max`），超了由 MC 直接拒绝执行**且不计费** | 护栏之外**唯一**的成本防线。正常查询有分区裁剪、远在 1GB 内；被挡了会明确报错，调大或设 0 即可 |
 
 ### 链路与预算
 
@@ -866,7 +866,9 @@ class DataSource(Protocol):
 **执行成本的两个闸（都只在 odps 这条路上生效）**：
 
 - **查询超时 + 主动掐断**：`QIULIWA_ODPS_QUERY_TIMEOUT_SECONDS`（默认 900 秒）。超时后调 `instance.stop()` 停掉 MC 侧实例——按扫描量计费，客户端放手了它照样跑、照样计费，挂着的查询还会一直占着工作线程。
-- **执行前的成本硬门控**：`QIULIWA_ODPS_MAX_SCAN_BYTES`（默认 0 = 不限）映射到 MC 的 `odps.sql.metering.value.max`，预估扫描量超阈值时**由 MC 直接拒绝执行**。先用 `COST SQL` 观察几天真实分布再定这个值，别一上来就卡紧。
+- **执行前的成本硬门控**：`QIULIWA_ODPS_MAX_SCAN_BYTES`（默认 **50GB**）映射到 MC 的 `odps.sql.metering.value.max`，预估扫描量超阈值时**由 MC 直接拒绝执行、且不计费**。
+  它是「兜底」不是「精确控制」：正常取数有护栏强制分区裁剪，单日查询远在 1GB 以内；它要挡的是**某一环失效导致扫了整张历史表**——那一次就是几百 GB 到 TB。
+  被挡住时**报错是明确的**（不是静默给错数），调大或设 0 关掉即可；想收窄就先观察几天 `COST SQL` 的真实分布。
 
 **分区检查是三态，不是两态**：
 
@@ -1282,7 +1284,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 - [ ] 多实例部署前把"同会话并发"换成跨进程锁（`lock_for` 只在单进程内有效）
 - [ ] 编排层保证 SIGTERM 后等待 ≥ `timeout_graceful_shutdown`（600 秒），否则在途 SSE 被硬掐
 - [ ] 按机器能力调预算：`MAX_AGENT_SECONDS` / `MAX_DIALOGUE_TOKENS` / `MAX_TOOL_CALLS_PER_TOOL`
-- [ ] 给 `output/` 加保留策略（现在不清理是有意为之）
+- [x] 给 `output/` 加保留策略（`QIULIWA_OUTPUT_KEEP`，默认 500；产物页现在也要凭证才能取）
 - [ ] 15 张卡片的**口径由 owner 点头**（算法是从线上 ETL 抄的、数字在生产库跑通过，但业务确认没走完）
 - [ ] 加成本护栏第二层：扫描量预估（`EXPLAIN` 或 MC 成本接口），现在只拦"没写分区字面量"
 
@@ -1406,7 +1408,7 @@ QIULIWA_LARK_NOTIFY_ID_TYPE=open_id    # open_id | user_id | email | chat_id
 | **分区时区仍有一处没坐实** | 投放表的北京时间有硬证据（ETL 里有显式的 `Asia/Shanghai` 换算）；交易/社交表的美东是**推断**（依据是 AF 表和结算表的注释）。要坐实得看调度配置的 bizdate 偏移 |
 | **还没有「按人可见范围」** | 共享令牌闸已经加上了（`QIULIWA_API_TOKEN`；未设令牌时非本机请求一律 403，服务默认只监听 `127.0.0.1`），所以"谁能打开网页谁就能查全部数据"这条已经不成立。**但按人 / 按业务线限可见范围还没有**：要接 auth-manager，并给会话表加 `owner_id` 列（现在 `history.py` 的 `conversation` 表没有 owner 字段，这是前置阻塞） |
 | **没有查询审计** | 谁在什么时候查了什么，没落库。生产取数系统这条通常要求必备 |
-| **成本护栏缺扫描量预估** | 分区义务已经升到"每个 OR 分支各自成立"（`pt='x' OR 1=1` 这类架空的写法现在拦得住），但**仍然缺扫描量预估**（`EXPLAIN` 或 MC 的成本接口）：一条按分区写对、却扫了整个区间的大查询，现在拦不住 |
+| **成本护栏仍缺「事前」预估** | 执行**时**的硬门控已经配上（`QIULIWA_ODPS_MAX_SCAN_BYTES` 默认 50GB，由 MC 直接拒绝且不计费），分区义务也升到了"每个 OR 分支各自成立"。但**事前**的扫描量预估还没有（`EXPLAIN` 或 MC 成本接口）：一条按分区写对、却扫了整个区间的大查询，要等提交到 MC 才被门控拦下 |
 | **同一会话的并发没做跨进程协调** | 数据在 SQLite 里、单进程内按会话加了锁；多实例同时收到同一会话的两个请求时仍可能互相覆盖，要换 Redis 锁或做乐观并发 |
 | **反馈闭环** | 用户说"数不对"只能靠人排查。缺一个"这条结论有问题"的按钮，把失败案例收集起来反哺知识库 |
 | **图表产物已加保留策略** | `output/` 下每次取数一个 HTML（文件名带随机后缀，防猜测）。启动时按 `QIULIWA_OUTPUT_KEEP`（默认 500）保留最新、只删 `*.html`、不递归；设 0 不清理。整个目录仍是公开静态资源——被清理掉的老链接会 404，这是预期的 |
