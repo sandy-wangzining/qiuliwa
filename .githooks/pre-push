@@ -1,0 +1,37 @@
+#!/bin/sh
+# 拒绝直接推送到 main。
+#
+# 为什么要有它：GitHub 的**分支保护是付费功能**——私有仓库要 GitHub Pro，
+# Rulesets 也一样（两个 API 都试过，返回 "Upgrade to GitHub Pro or make this
+# repository public"）。仓库里有经营数据，不能为了这个改成公开；于是"别直接推
+# main"这条只能落在客户端。
+#
+# 它防的是**失误**（在 main 上提交完顺手 push），不是恶意——绕过它只要
+# `git push --no-verify`。真正的强制得靠升级 Pro 后在 GitHub 上开保护。
+#
+# 启用：git config core.hooksPath .githooks
+#
+# pre-push 从 stdin 拿到每个要推的 ref，一行一条：
+#   <local ref> <local sha> <remote ref> <remote sha>
+# 删除远程分支时 local ref 是 `(delete)`，而 remote ref 仍然是要删的那个
+# ——所以这一条同时也挡住了"删掉 main"。
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    case "$remote_ref" in
+        refs/heads/main)
+            echo "" >&2
+            echo "✗ 拒绝直接推送到 main。" >&2
+            echo "" >&2
+            echo "  main 只接受 PR 合入。请这样走：" >&2
+            echo "    git switch sandy-wangzining          # 切到工作分支" >&2
+            echo "    git push -u origin sandy-wangzining  # 推它" >&2
+            echo "    gh pr create --base main             # 开 PR" >&2
+            echo "" >&2
+            echo "  （确实需要强推时：git push --no-verify …）" >&2
+            echo "" >&2
+            exit 1
+            ;;
+    esac
+done
+
+exit 0

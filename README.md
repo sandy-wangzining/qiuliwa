@@ -1266,6 +1266,21 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 | 重新生成样例数据 | `python tests/fixtures/make_fixtures.py` | 不用 |
 | 全套自检 | `ruff check src tests scripts run.py` → `pytest` →（改了前端或要发版时）起 fixture 服务跑 `python tests/web_smoke.py` →（要真模型时）`python tests/probe_retrieval.py`、`python tests/acceptance_sql.py` | — |
 | 重建 venv | `uv venv --python 3.12 && uv pip install -e ".[dev]"` | **要** |
+| 启用「别直接推 main」的拦截 | `git config core.hooksPath .githooks`（**每个 clone 各配一次**：Git 的 hook 配置不进版本控制） | — |
+
+> **分支约定**：`main` 只接受 PR 合入。日常在 `sandy-wangzining` 分支上提交 →
+> `git push -u origin sandy-wangzining` → `gh pr create --base main`。
+>
+> 这条**在 GitHub 上强制不了**：分支保护和 Rulesets 都是付费功能（私有仓库要 GitHub Pro，
+> 两个 API 都试过，返回 "Upgrade to GitHub Pro or make this repository public"）。
+> 仓库里有经营数据，不能为了这个改成公开——所以它落在 `.githooks/pre-push` 上。
+> 客户端 hook 防的是**失误**（在 main 上提交完顺手 push），绕过只要 `--no-verify`；
+> 真要强制执行得升级 Pro 之后在网页上开保护。
+>
+> **CI**：`.github/workflows/tests.yml` 在指向 main 的 PR 和 main 的合并上跑
+> `ruff` + `pytest`，Python **3.10 和 3.12** 两个版本——3.10 是 `pyproject.toml` 里
+> 声明的最低版本，而开发机跑的是更新的版本，只在 3.10 上炸的坑（比如
+> `date.fromisoformat` 认 8 位数字是 3.11 才开始的）只有在那里照得出来。
 
 > **装依赖时的一个坑**（踩过）：`lark-oapi` 要求 `websockets<16`，而 `uvicorn[standard]`
 > 装的是 17.x，所以安装过程要把 `websockets` **降级**——这要替换

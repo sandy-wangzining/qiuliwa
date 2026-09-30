@@ -1,0 +1,40 @@
+name: tests
+
+# 只在 main 的**合并**和指向 main 的 PR 上跑。
+# 平时往工作分支推不触发——那会白烧 Actions 额度（私有仓库的免费额度是 2000 分钟/月），
+# 而 PR 一开就会跑一次，够用了。
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # 3.10 是 `pyproject.toml` 里声明的最低版本。它不只是"顺便测一下"：
+        # 项目里有过一处只在 3.10 上炸的坑（`date.fromisoformat` 认 8 位数字
+        # 是 3.11 才开始的），而开发机跑的是 3.14——那种差异只有在这里才照得出来。
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: 装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # 顺序有讲究：静态检查先跑，它几秒钟就出结果，测试要半分钟
+      - name: 静态检查
+        run: ruff check src tests scripts run.py
+
+      - name: 测试
+        # 这套测试不依赖网络和 LLM（fixture 数据源是本地 SQLite 真跑 SQL），
+        # 所以这里不需要任何密钥
+        run: python -m pytest -q
