@@ -14,10 +14,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -66,15 +68,37 @@ class GapLedger:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # check_same_thread=False：通知在守护线程里发，连接可能在主线程建
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        # check_same_thread=False：通知在守护线程里发，连接可能在主线程建。
+        # timeout 调大 + WAL，与 `history.py` 同一套理由：默认的 5 秒在
+        # "另一个进程持着写锁"时不够，而超时会被这一层吞成一条 warning——
+        # 台账丢了几笔，排"先补哪个指标"的时候就少算了几票，没人会注意到。
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(SCHEMA)
             self._conn.commit()
 
     # ---- 写 ----
+
+    @contextlib.contextmanager
+    def _write(self) -> Iterator[None]:
+        """写事务：**成功才提交，出错一定回滚**（与 `history.py` 同一套理由）。
+
+        只在成功路径 commit 的话，一条语句抛异常之后锁会释放、**事务却还开着**：
+        连接一直持着写锁，别的进程要等到 `timeout`（30 秒）才失败。
+        而且下一次写入成功时会把上一次以为失败的那批一起提交——
+        "记账失败"的日志和库里的实际内容对不上。
+        """
+        with self._lock:
+            try:
+                yield
+            except BaseException:
+                self._conn.rollback()
+                raise
+            else:
+                self._conn.commit()
 
     def record(self, metric: str, question: str = "") -> int:
         """记一次"没录入"，返回累计被问次数。"""
@@ -82,7 +106,7 @@ class GapLedger:
         if not key:
             return 0
         now = time.time()
-        with self._lock:
+        with self._write():
             self._conn.execute(
                 """
                 INSERT INTO missing_metric (metric, hits, first_seen, last_seen, last_question)
@@ -94,7 +118,6 @@ class GapLedger:
                 """,
                 (key, now, now, question[:500]),
             )
-            self._conn.commit()
             row = self._conn.execute(
                 "SELECT hits FROM missing_metric WHERE metric = ?", (key,)
             ).fetchone()
@@ -102,12 +125,11 @@ class GapLedger:
 
     def mark_notified(self, metric: str, at: float | None = None) -> None:
         """记下"推过了"。`at` 可以指定时间——测试要模拟"一小时前推过"。"""
-        with self._lock:
+        with self._write():
             self._conn.execute(
                 "UPDATE missing_metric SET last_notified = ? WHERE metric = ?",
                 (time.time() if at is None else at, _normalize(metric)),
             )
-            self._conn.commit()
 
     # ---- 读 ----
 
@@ -148,9 +170,8 @@ class GapLedger:
         什么时候该用：调试、跑测试、或者换了一批指标要重新开始攒。
         清的是**全部**记录，包括计数和历史——补过的卡片本来就不该还挂在这里。
         """
-        with self._lock:
+        with self._write():
             cursor = self._conn.execute("DELETE FROM missing_metric")
-            self._conn.commit()
         return cursor.rowcount
 
     def close(self) -> None:

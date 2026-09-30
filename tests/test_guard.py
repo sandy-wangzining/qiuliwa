@@ -837,10 +837,18 @@ def test_每个_check_函数都真的接线了():
     执行器从来没接线。护栏这边尤其不能这样——一个不跑的检查给的是"已经检查过了"
     的错觉，比没有检查更危险。
     """
-    import inspect
+    import types
 
-    body = inspect.getsource(guard.check_sql)
-    unwired = [name for name in _check_functions() if f"{name}(" not in body]
+    # **扫已加载模块的字节码，不读磁盘源码**：`inspect.getsource` 读的是文件当前内容，
+    # 而跑测试时文件可能正被编辑保存——那一刻它会假红（实测撞到过一次）。
+    # `co_names` 是这次真正被调用到的名字，模块加载完就固定了。
+    names: set[str] = set()
+    stack = [guard.check_sql.__code__]
+    while stack:
+        code = stack.pop()
+        names.update(code.co_names)
+        stack.extend(item for item in code.co_consts if isinstance(item, types.CodeType))
+    unwired = [name for name in _check_functions() if name not in names]
     assert not unwired, f"这些检查定义了但 check_sql 里没调用：{unwired}"
 
 
@@ -1453,6 +1461,40 @@ def test_双引号别名不算改写口径():
     assert ok.ok, ok.reason
 
 
+def test_分区条件藏进子查询不能给别的表充数():
+    """「每张表都要有分区过滤」是**计数**式的，而条数是能凑的。
+
+    `a.pt = '…'` 一处、子查询里再写一处 = 两处，两表 JOIN 就被判成"两张都覆盖了"——
+    而第二张表 b 一个分区条件都没有，会被全分区扫描（按扫描量计费）。
+    凑数这条路必须堵死，否则这条检查形同虚设。
+    """
+    sql = (
+        "SELECT a.app_name, b.amount AS payment_amount "
+        "FROM dwd_social_call_di a JOIN dwd_trade_payment_di b ON a.uid = b.uid "
+        "WHERE a.pt = '20260925' AND b.status = 'PAID' "
+        "AND (SELECT pt FROM dwd_social_call_di WHERE pt = '20260925') = a.pt"
+    )
+    result = check_sql(sql, ALLOWED, partition_range=("20260925", "20260925"))
+    assert not result.ok, "两表 JOIN 只有一处分区过滤，却被子查询里那处凑够了数"
+    assert "分区过滤" in result.reason, result.reason
+
+
+def test_字面量里的_or_不算分支():
+    """`WHERE note = 'a OR b'` 里的 OR 是个**值**，不是布尔连接词。
+
+    按它切分支的后果：前半段没有分区条件，一条完全正确的 SQL 被判成"分区条件被
+    OR 架空"。假警报比不报更坏——它训练使用者忽略这一列，而这一列是发现真问题的
+    唯一入口。
+    """
+    ok = check_sql(
+        f"SELECT sum(amount) AS payment_amount FROM {_TABLE} "
+        f"WHERE note = 'a OR b' AND pt = '20260925' AND status = 'PAID'",
+        ALLOWED,
+        **{**_OBLIGATIONS, "required_filters": ["status = 'PAID'"]},
+    )
+    assert ok.ok, ok.reason
+
+
 def test_把条件括起来不算写在子查询里():
     """`(pt = '20260925')` 只是把条件括起来，是合法写法，不许误拦。
 
@@ -1463,3 +1505,27 @@ def test_把条件括起来不算写在子查询里():
         f"WHERE (pt = '20260925') AND (status = 'PAID')"
     )
     assert ok.ok, ok.reason
+
+
+def test_反引号里的分号不算多条语句():
+    """`` SELECT `a;b` FROM t `` 里的分号是标识符的一部分。
+
+    用 `";" in _strip_noise(sql)` 判会把它拦下来，而错误信息说的是"不要提交多条
+    语句"——模型看不出问题在哪，只会把这条改写一遍再撞一次。
+    """
+    ok = check_sql(
+        "SELECT `a;b` FROM sitindw.dwd_social_call_di WHERE pt = '20260925'",
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+    )
+    assert ok.ok, ok.reason
+
+
+def test_真的多条语句还是要拦():
+    """反向：跳开反引号不等于不再检查分号。"""
+    result = check_sql(
+        "SELECT a FROM sitindw.dwd_social_call_di WHERE pt = '20260925'; DROP TABLE x",
+        ALLOWED,
+    )
+    assert not result.ok
+    assert "多条语句" in result.reason or "非只读" in result.reason

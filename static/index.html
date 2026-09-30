@@ -371,8 +371,10 @@ let cancelledByUser = false; // 用户主动取消（区别于连接断了）—
 const charts = [];
 
 function esc(s) {
-  return String(s == null ? '' : s).replace(/[&<>"]/g, c =>
-    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  // 单引号也要转。当前每一处属性都用双引号包着，所以还没被利用；
+  // 但只要有一个人写成 attr='…'，不转单引号就是一条现成的注入路径。
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 function scrollDown() { thread.scrollTop = thread.scrollHeight; }
 function chip(text, cls) {

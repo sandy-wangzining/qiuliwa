@@ -28,7 +28,7 @@ class ExplodingDataSource:
     def execute(self, sql):
         raise AssertionError(f"查知识库不该执行 SQL：{sql}")
 
-    def partition_exists(self, table, partition_key, value):
+    def partition_exists(self, table, partition_key, value, *, is_cancelled=None):
         raise AssertionError("查知识库不该检查分区")
 
 

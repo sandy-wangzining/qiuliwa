@@ -326,3 +326,39 @@ def test_survives_corrupt_intent(store):
     # 退化成空槽位：下一轮照着"没有可继承的东西"处理，而不是崩掉
     assert previous is not None
     assert previous.metric == "", "解析不出来就当空槽位，不要拿半截数据去继承"
+
+
+def test_写事务出错要回滚(tmp_path):
+    """`_write` 的契约：**成功才提交，出错一定回滚**。
+
+    只在成功路径 commit 的话，一条语句抛异常之后锁会释放、而**事务还开着**——
+    那条连接一直持着写锁，别的进程要等到 timeout（30 秒）才失败，撞上它的是
+    `run.py --reload` 期间并存的新旧进程、第二个实例、以及用户自己拿 sqlite CLI
+    看历史。更阴的是下一次写入成功时会把上一次以为失败的那批一起提交：
+    日志说"落库失败"，库里其实有。
+    """
+    store = SqliteConversationStore(tmp_path / "history.db")
+
+    class _Boom(RuntimeError):
+        pass
+
+    with pytest.raises(_Boom):
+        with store._write():
+            store._conn.execute(
+                "INSERT INTO conversation (id, title, created_at, updated_at) "
+                "VALUES ('half', '写了一半', 1, 1)"
+            )
+            raise _Boom("模拟中途失败（磁盘满 / 序列化炸了）")
+
+    assert store.meta("half") is None, "失败的那批不该留在库里"
+    assert not store._conn.in_transaction, "事务还开着 = 写锁没放，别的进程要等到超时"
+
+
+def test_写事务成功要提交(tmp_path):
+    """反向：正常路径不能因为加了 rollback 就不提交了。"""
+    store = SqliteConversationStore(tmp_path / "history.db")
+    with store._write():
+        store._conn.execute(
+            "INSERT INTO conversation (id, title, created_at, updated_at) VALUES ('ok', '正常', 1, 1)"
+        )
+    assert store.meta("ok") is not None

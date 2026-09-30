@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from src import interpret
 from src.interpret import build_headline, format_number
 from src.models import QueryResult
 
@@ -41,7 +42,9 @@ def test_multi_row_gives_total_and_extremes():
     )
     assert "共 3 行" in headline
     assert "450.50" in headline, "合计要代码算出来"
-    assert "300.50" in headline and "a" not in headline.split("最高")[1].split("）")[0].replace("b", "")
+    extremes = headline.split("最高")[1].split("）")[0]
+    assert "300.50" in extremes, "最高值要是 b 那一行的 300.50"
+    assert "b" in extremes, "最高的那行标签是 b（不是 a）"
     assert "最高" in headline and "最低" in headline
 
 
@@ -281,3 +284,18 @@ def test_NaN_和_无穷大不会把格式化炸掉():
     assert format_number(Decimal("NaN")) == "NaN"
     assert format_number(Decimal("Infinity")) == "Infinity"
     assert format_number(Decimal("-Infinity")) == "-Infinity"
+
+
+def test_同一列里_decimal_和_float_混着也能求和():
+    """pyodps 在 `CASE WHEN … THEN amount ELSE 0 END` 这类写法下会产出 object 列，
+    里面 Decimal 和 float 混着——而 `Decimal + float` 在 Python 里直接抛 TypeError。
+
+    它会被降级链吞成"只给数字"，用户看到的是摘要少了一句，没人知道为什么。
+    """
+    from decimal import Decimal
+
+    assert interpret._sum_values([Decimal("1.5"), 2.5, Decimal("3")]) == 7.0
+    # 全是 Decimal 时保持精度（金额是 DECIMAL(19,4)，不能自作主张变成 float）
+    assert interpret._sum_values([Decimal("1.5"), Decimal("2.5")]) == Decimal("4.0")
+    assert interpret._sum_values([]) == 0
+    assert interpret._sum_values([None, Decimal("2")]) == Decimal("2")

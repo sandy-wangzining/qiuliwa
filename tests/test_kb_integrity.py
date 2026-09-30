@@ -324,3 +324,60 @@ def test_改了业务字典立即生效(tmp_path):
     _stamp(path, 2_000)
     _, entries = load_entities("app", entities_dir=tmp_path)
     assert [e.key for e in entries] == ["haven", "omigo"], "改了文件就该看到新条目"
+
+
+def test_业务字典缓存并发载入不抛异常():
+    """并发载入不同文件的业务字典（冒烟）。
+
+    **这个用例并不去复现那个具体竞态**：`dictionary changed size during iteration`
+    的窗口只有几微秒，在新版 CPython 上把切换间隔调到 1e-6、跑几百轮也撞不上
+    （试过，一次没触发）。所以那把锁是**结构性**的防护——它保证"遍历 + 写入"
+    这一对操作不会交错，而不是等测试撞出来才修。
+
+    它的作用只是冒烟：将来真有人把锁拆了、又引入了更宽的窗口时，这里有机会抓到。
+    别把它当成"这条路径已经验过了"。
+    """
+    import threading
+
+    from src import kb
+
+    errors: list[BaseException] = []
+
+    def worker(kind: str) -> None:
+        try:
+            for _ in range(80):
+                # 清空缓存，逼出「未命中 → 遍历清理 → 写入」这条完整路径
+                with kb._ENTITIES_CACHE_LOCK:
+                    kb._ENTITIES_CACHE.clear()
+                load_entities(kind)
+        except BaseException as e:  # noqa: BLE001 — 要抓住任何异常，包括 RuntimeError
+            errors.append(e)
+
+    threads = [
+        threading.Thread(target=worker, args=(kind,))
+        for kind in ("app", "channel", "app", "channel")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert not errors, f"并发载入业务字典炸了：{errors[:3]}"
+
+
+def test_业务字典的类型大小写不敏感():
+    """`kind` 来自模型返回的槽位类型（`slot.type`），大小写不可控。
+
+    而 macOS 的文件系统**不区分大小写**——`APPS.yaml` 能命中 `apps.yaml`，Linux 上
+    不能。于是同一份代码在开发机上一路正常、上了生产就报"没听出是哪个 App"，
+    两边的代码和知识库还完全一样，这种差异最难查。
+    """
+    from src.kb import ENTITIES_DIR, _entities_path
+
+    for kind in ("app", "App", "APP", "apps", "APPS", "  App  "):
+        path = _entities_path(kind, ENTITIES_DIR)
+        assert path is not None, f"{kind!r} 没找到业务字典"
+        assert path.name == "apps.yaml", f"{kind!r} 找到的是 {path.name}"
+
+    assert _entities_path("", ENTITIES_DIR) is None
+    assert _entities_path("no_such_kind", ENTITIES_DIR) is None

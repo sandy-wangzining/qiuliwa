@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -10,6 +14,21 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+# **在任何测试模块 import `src.*` 之前**把数据目录拨到临时目录。必须是模块级、
+# 不能做成 fixture——`tests/test_web_auth.py` 是在**导入期**就 `from src import web`，
+# 而 `src/web.py` 的模块级代码会构造 `SqliteConversationStore(data_dir/history.db)`
+# 并对它跑建表 + 补列。
+#
+# 后果很具体：服务正跑着的时候跑 pytest，两个进程会同时改**同一个真实的库**——
+# 轻则测试进程被 `database is locked` 挡在导入期（整个套件起不来，看着像代码坏了），
+# 重则替用户做了一次 schema 变更。
+#
+# 用环境变量而不是改配置：`src.config` 的 `load_dotenv` 默认**不覆盖**已存在的
+# 环境变量，所以这里设的值不会被用户的 .env 顶掉。
+_TEST_DATA_DIR = Path(tempfile.mkdtemp(prefix="qiuliwa-tests-"))
+os.environ["QIULIWA_DATA_DIR"] = str(_TEST_DATA_DIR)
+atexit.register(shutil.rmtree, _TEST_DATA_DIR, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)

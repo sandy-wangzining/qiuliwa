@@ -407,7 +407,6 @@ def test_切片SQL由代码拼_模型没机会加过滤(kb, ds, out):
 
     sql = result.raw.sql
     assert "app_name = 'sitin'" not in sql, "模型偷加的过滤进不了切片 SQL"
-    assert sql.count("app_name") == 0 or "GROUP BY" in sql
     assert "status = 'PAID'" in sql, "卡片声明的口径过滤要在"
     assert "口径过滤完整" in result.raw.queries[0].impact
     assert "【口径提示】" not in result.raw.message

@@ -325,13 +325,21 @@ async def ask(req: AskRequest, request: Request) -> StreamingResponse:
             status_code=429,
             detail=f"同时进行的取数已经有 {_MAX_CONCURRENT_ASKS} 个，请过一会儿再试",
         )
+    # **槽位拿到之后的所有事都在 try 里**：这几行现在都不会抛，但将来谁把
+    # `get_or_create` 之类挪上来，一次异常就永久少一个槽位——攒够 8 次之后
+    # 服务对新请求全部 429，只能重启。
+    try:
+        return _start_ask(req, request, conversation_id=req.conversation_id or Conversation().id)
+    except BaseException:
+        _ask_slots.release()
+        raise
+
+
+def _start_ask(req: AskRequest, request: Request, *, conversation_id: str) -> StreamingResponse:
     loop = asyncio.get_running_loop()
     queue: Queue = Queue()
     # 客户端断开时置位：后台线程不再继续花钱（LLM 调用 + MaxCompute 扫描量）
     cancel = threading.Event()
-    # 会话 id 先在主线程定下来：锁是按会话 id 拿的，而"没带 id"时要先造一个，
-    # 否则两个并发的"新会话"请求谁也锁不住谁
-    conversation_id = req.conversation_id or Conversation().id
 
     def emit(step: str, message: str) -> None:
         loop.call_soon_threadsafe(
@@ -375,12 +383,10 @@ async def ask(req: AskRequest, request: Request) -> StreamingResponse:
             _ask_slots.release()
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
-    try:
-        asyncio.get_running_loop().run_in_executor(None, work)
-    except BaseException:
-        # 提交失败（极少：事件循环正在关闭）也要把槽位还回去，否则每失败一次就少一个
-        _ask_slots.release()
-        raise
+    # 提交给线程池。**这里不再自己释放槽位**：`work` 的 finally 会释放，
+    # 而"提交之前就抛"的那些路径由调用方（`ask` 的 try）兜——两处都释放会多还一个，
+    # 闸门越跑越松。
+    asyncio.get_running_loop().run_in_executor(None, work)
 
     async def events():
         last_beat = time.monotonic()
@@ -458,8 +464,13 @@ async def catalog() -> dict:
     }
 
 
+# 定义成**同步**函数：这三个都要拿 SQLite 的锁，而 `save()` 可能正持有它
+# （它内部还要等 SQLite 写锁）。写成 `async def` 的话这段同步等待会**阻塞事件
+# 循环**——所有 SSE 心跳停摆、所有请求排队，最长能到 30 秒（connect 的 timeout），
+# 而中间层的 proxy_read_timeout 默认 60 秒，心跳一停就有被掐断的危险。
+# FastAPI 会把同步路由自动丢进线程池，这里什么都不用做。
 @app.get("/api/conversations", dependencies=[Depends(require_token)])
-async def list_conversations(limit: int = Query(50, ge=1, le=200)) -> dict:
+def list_conversations(limit: int = Query(50, ge=1, le=200)) -> dict:
     """左侧历史列表。
 
     `limit` 有上下界：以前传负数等于不限量（SQLite 的 `LIMIT -1`），
@@ -480,7 +491,7 @@ async def list_conversations(limit: int = Query(50, ge=1, le=200)) -> dict:
 
 
 @app.get("/api/conversations/{conversation_id}", dependencies=[Depends(require_token)])
-async def get_conversation(conversation_id: str) -> dict:
+def get_conversation(conversation_id: str) -> dict:
     """打开一个旧对话：返回它的全部轮次，前端直接渲染。
 
     意图槽位也在库里，所以接着这个会话继续问时，多轮继承照常工作。
@@ -499,7 +510,7 @@ async def get_conversation(conversation_id: str) -> dict:
 
 
 @app.delete("/api/conversations/{conversation_id}", dependencies=[Depends(require_token)])
-async def delete_conversation(conversation_id: str) -> dict:
+def delete_conversation(conversation_id: str) -> dict:
     """删除一个会话。
 
     这是**破坏性**操作：以前它无鉴权，局域网上任何人能删任何人的历史。现在挂在
