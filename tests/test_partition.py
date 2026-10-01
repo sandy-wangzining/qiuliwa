@@ -76,19 +76,21 @@ def test_不带年的端点是继承上一个端点的年_而不是今天(today)
     assert (slot.range_start, slot.range_end) == ("2026-01-01", "2026-03-31"), today
 
 
-def test_跨年的区间要写年份_不替用户猜():
-    """「2025年12月到2月」的「2月」按继承算出来是 2025-02，早于起点 → 按契约报错。
+def test_跨年的区间写不写年份结果要一致():
+    """「2025年12月到2月」与「2025年12月到2026年2月」必须解析成**同一个**区间。
 
-    这里**故意不**自动滚到次年：滚一下会把「9月15日到9月1日」这种真写反的区间
-    悄悄变成跨年的一年区间——宁可让用户补个年份重说一次，也不要给一个
-    看着正常的错区间（`resolve_time` 写着"不猜时间，猜错的时间比缺时间更糟"）。
+    以前这条判据是"没写年份就报错、让用户补年份"——理由是"自动滚次年会把真写反的
+    区间变成一年的大区间"。那个担心是对的，但**修法可以更窄**：只在"末段月份
+    小于起点月份"时才推次年（月份比起点小，本身就说明它落在后一年），
+    同月反向的（`9月15日到9月1日`）仍然报错——见 `test_真写反的区间仍然报错而不是猜成跨年`。
     """
-    with pytest.raises(ValueError, match="起点晚于终点"):
-        resolve_time("2025年12月到2月", today=date(2027, 1, 10))
-
-    # 补上年份就对了
-    slot = resolve_time("2025年12月到2026年2月", today=date(2027, 1, 10))
-    assert (slot.range_start, slot.range_end) == ("2025-12-01", "2026-02-28")
+    inferred = resolve_time("2025年12月到2月", today=date(2027, 1, 10))
+    explicit = resolve_time("2025年12月到2026年2月", today=date(2027, 1, 10))
+    assert (inferred.range_start, inferred.range_end) == ("2025-12-01", "2026-02-28")
+    assert (inferred.range_start, inferred.range_end) == (
+        explicit.range_start,
+        explicit.range_end,
+    )
 
 
 @pytest.mark.parametrize(
@@ -394,3 +396,69 @@ def test_没被替换时不要多话():
     assert resolve_time("昨天", today=date(2026, 9, 15)).note == ""
     # 显式区间拿不到"上一个周期"的定义，不许瞎退，也不该编说明
     assert resolve_time("2027年1月到2027年3月", today=date(2026, 9, 27)).note == ""
+
+
+@pytest.mark.parametrize(
+    "expr,today,expected",
+    [
+        # 末段没写年、月份又比起点小 → 跨年（这是**正常写法**）
+        ("2025年12月到2月", date(2027, 1, 10), ("2025-12-01", "2026-02-28")),
+        ("12月到2月", date(2026, 6, 1), ("2026-12-01", "2027-02-28")),
+        ("12月25日到1月5日", date(2026, 6, 1), ("2026-12-25", "2027-01-05")),
+        # 同年的区间照旧（回归）
+        ("2026年1月到3月", date(2027, 5, 1), ("2026-01-01", "2026-03-31")),
+        ("9月1日到9月15日", date(2026, 6, 1), ("2026-09-01", "2026-09-15")),
+    ],
+)
+def test_跨年区间要读成次年而不是判成写反(expr, today, expected):
+    """「2025年12月到2月」是正常写法：末段落在**次年**。
+
+    上一版把末端年份一律继承成起点年份 → 2025-02 早于起点 → 报「起点晚于终点，
+    把顺序调一下」，而"调顺序"根本表达不出原意。修法是"末端没写年、且月份比起点小"
+    时把年份 +1——条件刻意收窄，见下一条。
+    """
+    slot = resolve_time(expr, today=today)
+    assert (slot.range_start, slot.range_end) == expected
+
+
+@pytest.mark.parametrize(
+    "expr,today",
+    [
+        # 同月、日反了：**真写反**，不能猜成跨年（那会变成一年的区间）
+        ("9月15日到9月1日", date(2026, 6, 1)),
+        # 年份是显式写的、还写反了：用户说了年份，不许替他改
+        ("2025年12月到2025年2月", date(2027, 1, 10)),
+    ],
+)
+def test_真写反的区间仍然报错而不是猜成跨年(expr, today):
+    """跨年那条修法的边界：**只有"末段月份 < 起点月份"才推次年**。
+
+    放宽成"end < start 就 +1 年"的话，「9月15日到9月1日」会被悄悄读成
+    2026-09-15 ~ 2027-09-01——区间写宽是这个项目明确列为成本事故的形态
+    （数字错 + 扫描量按区间线性放大），宁可让用户重说一次。
+    """
+    with pytest.raises(ValueError, match="起点晚于终点"):
+        resolve_time(expr, today=today)
+
+
+def test_跨年推断要说出来():
+    """推断出来的年份必须写进 `note`——「替换了就要说出来」是这个项目自己的约定。
+
+    不说的话，用户在正文里只看到一串分区字面量，得自己比对日期才知道系统按什么读的。
+    更要紧的是「12月到11月」：起点月恰好比终点月大 1，读出来是 **12 个月**的区间，
+    和"真写反"长得一模一样、判据分不开——那种更要说出来。
+    """
+    slot = resolve_time("2025年12月到2月", today=date(2027, 1, 10))
+    assert "跨到次年" in slot.note and "2026-02-28" in slot.note, slot.note
+
+    # 这句话要**跟着数走**（串进 partition_note，而后者进回答正文和图表页）
+    _start, _end, note = resolve_partition_or_raise(slot, "t", _always_exists(), is_cancelled=None)
+    assert "跨到次年" in note
+
+    # 歧义写法（起点月 = 终点月 + 1）同样要说
+    ambiguous = resolve_time("12月到11月", today=date(2026, 6, 1))
+    assert ambiguous.note, "读成 12 个月却一声不吭"
+
+    # 反向：**没推断就没有 note**（多一句话也是噪音）
+    assert resolve_time("2026年1月到3月", today=date(2027, 5, 1)).note == ""
+    assert resolve_time("9月1日到9月15日", today=date(2026, 6, 1)).note == ""

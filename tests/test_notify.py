@@ -49,7 +49,10 @@ class _Receiver:
     def stop(self) -> None:
         self._server.shutdown()
 
-    def wait(self, count: int, timeout: float = 3.0) -> None:
+    # `count` 是**等几条**消息，不是秒数（`wait(1)` = 等 1 条，超时仍是默认值）。
+    # 超时给 5 秒：本机往返正常是毫秒级，但全量测试/CI 跑在忙的机器上时，
+    # 3 秒偶发不够——而偶发变红的用例等于没有用例。
+    def wait(self, count: int, timeout: float = 5.0) -> None:
         deadline = time.time() + timeout
         while len(self.received) < count and time.time() < deadline:
             time.sleep(0.05)
@@ -106,7 +109,7 @@ def receiver(lark):
     r.stop()
 
 
-def _wait(predicate, timeout: float = 3.0) -> None:
+def _wait(predicate, timeout: float = 5.0) -> None:
     deadline = time.time() + timeout
     while not predicate() and time.time() < deadline:
         time.sleep(0.05)
