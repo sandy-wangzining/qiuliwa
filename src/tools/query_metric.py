@@ -787,6 +787,11 @@ def _widen_for_series(slot, grain: str):
         is_range=True,
         range_start=start.isoformat(),
         range_end=end.isoformat(),
+        # **`note` 要跟着走**：它是"这段时间被代码改过"的说明（换过周期、推断过跨年），
+        # 会串进回答正文和图表页。新建 TimeSlot 时不带上，那句说明就在这条路上静默消失。
+        # 今天走不到（扩窗只在窗口 ≤1 天时触发，而带 note 的两种区间都 ≥2 天），
+        # 但少写这一行就是给以后埋雷。
+        note=slot.note,
     )
     return widened, (
         f"你问的这一段在按{GRAIN_LABELS.get(grain, grain)}看时只有一期，没有可比对象——"
@@ -958,7 +963,9 @@ def _run_attribution(
     )
     window_label, _ = _partition_label(p_start, p_end)
     if pnote:
-        note("partition", f"分区回退：{pnote}")
+        # 前缀按事实说：`pnote` 现在也会承载**跨年推断**那类说明（不只是回退），
+        # 一律写"分区回退"会把日志里的因果说错。
+        note("partition", f"时间说明：{pnote}")
     if widen_note:
         note("attribution", widen_note)
 
