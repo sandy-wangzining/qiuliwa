@@ -894,12 +894,10 @@ def _check_partition_in_every_branch(
         # 报错里仍回显**分支自己的文本**（`piece`）：展开后的正文拼进去会读成
         # 一条不存在的串行 SQL。
         texts = _resolve_ctes(piece, bodies) if _is_union_branch(label) else [piece]
-        # 不扫真表的分支跳过：时间脊柱那种 `SELECT 1 AS pt UNION ALL SELECT 2`、
-        # 以及展开之后仍读不到真表的那一块。
-        if not any(
-            {t.split(".")[-1].lower() for t in extract_tables(text)} & allowed_tables
-            for text in texts
-        ):
+        # 不扫东西的块跳过：时间脊柱那种 `SELECT 1 AS pt UNION ALL SELECT 2`。
+        # **判据是真表或还没展开到的 CTE**（见 `_scannable`）：只看真表的话，
+        # 读 CTE 的分支在展开没完成时会被整支跳过。
+        if not _scannable(texts, set(bodies), allowed_tables):
             continue
         # **只认 WHERE 段**：`HAVING` 在分组之后才过滤，它不减少扫描量——
         # 对它要求分区裁剪会误拦一条正确的 SQL（实测：`WHERE pt='x' GROUP BY pt
@@ -1013,10 +1011,7 @@ def _check_filters_in_every_branch(
         if not _is_union_branch(label):
             continue
         texts = _resolve_ctes(text, bodies)
-        if any(
-            {n.split(".")[-1].lower() for n in extract_tables(one)} & allowed_tables
-            for one in texts
-        ):
+        if _scannable(texts, set(bodies), allowed_tables):
             branches.append((label, texts))
     for fragment in fragments:
         # 判据一：整句里 ∃ 一个段，该段的每个 OR 分支都认领（OR 稀释用的就是这条）。
@@ -1564,6 +1559,9 @@ def _main_from_name(text: str) -> str:
     """这一块的**主 `FROM`** 后面那个名字（小写裸名）；没有则空串。
 
     只看括号外层：子查询里的 `FROM` 不是这一块的主表。
+    **主 FROM 是派生表时往括号里看一层**（`FROM (SELECT … FROM base) z` → `base`）：
+    不看穿的话，只多包一层派生表就解析不到 CTE 了，整支会被当成"不扫真表"跳过——
+    而它可能正是全分区扫描、或者把口径换成 REFUNDED 的那一支（实测两种都放行过）。
     """
     depth = 0
     index = 0
@@ -1584,11 +1582,37 @@ def _main_from_name(text: str) -> str:
         elif depth == 0:
             match = _FROM_WORD.match(text, index)
             if match:
-                rest = text[match.end() :].lstrip()
-                token = rest.split(None, 1)[0] if rest else ""
+                rest = text[match.end() :]
+                stripped = rest.lstrip()
+                if stripped.startswith("("):
+                    # 偏移按**剩余那段**算：`rest` 去掉前导空白之后就是 `(`
+                    open_at = match.end() + (len(rest) - len(stripped))
+                    close_at = _matching_paren(text, open_at)
+                    if close_at > open_at:
+                        return _main_from_name(text[open_at + 1 : close_at])
+                    return ""
+                token = stripped.split(None, 1)[0] if stripped else ""
                 return token.strip("`").split(".")[-1].lower()
         index += 1
     return ""
+
+
+def _scannable(texts: list[str], cte_names: set[str], allowed_tables: set[str]) -> bool:
+    """这几段文本里**有没有可扫的东西**：真表，或者还没展开到的 CTE。
+
+    只按"解析到真表"判的话，读 CTE 的分支会在展开没能完成时（主 FROM 是派生表、
+    或 CTE 链触到层数上限）被**整支跳过**——而那一支可能正是全分区扫描、或者把口径
+    换成 REFUNDED 的那一支（实测两种都放行过）。时间脊柱那种（`SELECT 1 AS pt`）
+    两边都没有，照旧跳过。
+    """
+    for text in texts:
+        names = {
+            raw.split(".")[-1].strip("`").lower()
+            for _, _, raw in _table_matches(_strip_noise(text))
+        }
+        if names & allowed_tables or names & cte_names:
+            return True
+    return False
 
 
 #: 展开 CTE 的最大层数。真实卡片生成的 SQL 是一两层，触不到它；这一条防的是
@@ -1598,7 +1622,7 @@ def _main_from_name(text: str) -> str:
 #: （指数爆炸那一半由"只并**主 `FROM`** 的 CTE"挡掉了：`c_i` 同时引用 `c_{i-1}` 与
 #:   `c_{i-2}` 的 DAG 现在只沿一条链走；钉住它的是
 #:   `test_畸形_cte_dag_不会把展开撑爆`。）
-_MAX_CTE_DEPTH = 5
+_MAX_CTE_DEPTH = 32
 
 
 def _resolve_ctes(

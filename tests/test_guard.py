@@ -2070,3 +2070,74 @@ def test_畸形_cte_dag_不会把展开撑爆():
     _check_model(sql)
     elapsed = time.monotonic() - started
     assert elapsed < 2.0, f"一次校验跑了 {elapsed:.1f} 秒——展开没封顶"
+
+
+def test_主_from_包一层派生表也要能追到_cte():
+    """`FROM (SELECT … FROM base) z` 只多包一层派生表——不能因此整支跳过。
+
+    跳过的话，全分区扫描、或者显式换成 REFUNDED 的那一支就没人管了
+    （实测两种都放行过）。主 FROM 要能往括号里看一层。
+    """
+    from src.guard import _main_from_name
+
+    assert (
+        _main_from_name("ALL SELECT sum(amount) AS payment_amount FROM (SELECT uid FROM base) z")
+        == "base"
+    )
+
+    result = _check_model(
+        f"WITH base AS (SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925') "
+        f"{_GOOD} UNION ALL SELECT sum(amount) AS payment_amount "
+        f"FROM (SELECT uid, amount, pt, status FROM base) z "
+        f"WHERE z.pt = '20260925' AND z.status = 'REFUNDED'"
+    )
+    assert not result.ok, "包一层派生表就把这一支放过去了"
+    assert "口径" in result.reason, result.reason
+
+    # 反向：CTE 正文里带过滤时，包不包派生表都该放行
+    ok = _check_model(
+        f"WITH base AS (SELECT uid, amount, pt, status FROM {_TABLE} "
+        f"WHERE pt = '20260925' AND status = 'PAID') "
+        f"SELECT sum(amount) AS payment_amount FROM base WHERE pt = '20260925' "
+        f"UNION ALL SELECT sum(amount) AS payment_amount "
+        f"FROM (SELECT uid, amount, pt, status FROM base) z WHERE z.pt = '20260925'"
+    )
+    assert ok.ok, ok.reason
+
+
+def test_长_cte_链不能把分支变成法外之地():
+    """CTE 链超过展开层数上限时，那一支**仍然要被检查**。
+
+    只按"解析到真表"决定跳不跳的话，链一长就解析不到真表，整支被静默跳过——
+    实测 6 层就绕过去了。判据改成"引用了 CTE 就得检查"，链再长也躲不掉。
+    """
+    def chain(layers: int) -> str:
+        ctes = [f"c0 AS (SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925')"]
+        for i in range(1, layers):
+            ctes.append(f"c{i} AS (SELECT uid, amount, pt, status FROM c{i - 1})")
+        return (
+            f"WITH {', '.join(ctes)} "
+            f"SELECT sum(amount) AS payment_amount FROM c{layers - 1} "
+            f"WHERE pt = '20260925' AND status = 'PAID' "
+            f"UNION ALL SELECT sum(amount) AS payment_amount FROM c{layers - 1} "
+            f"WHERE pt = '20260925' AND status = 'REFUNDED'"
+        )
+
+    for layers in (6, 8, 12):
+        result = _check_model(chain(layers))
+        assert not result.ok, f"{layers} 层链的第二支换了口径，却被放行"
+        assert "口径" in result.reason, result.reason
+
+
+def test_长_cte_链里口径写在最底层要放行():
+    """反向：链路再长，只要口径在最底层 CTE 里写着，读它的分支就算带上了。"""
+    ctes = [f"c0 AS (SELECT uid, amount, pt, status FROM {_TABLE} "
+            f"WHERE pt = '20260925' AND status = 'PAID')"]
+    for i in range(1, 6):
+        ctes.append(f"c{i} AS (SELECT uid, amount, pt, status FROM c{i - 1})")
+    ok = _check_model(
+        f"WITH {', '.join(ctes)} {_GOOD} "
+        f"UNION ALL SELECT sum(a.amount) AS payment_amount FROM c5 a "
+        f"JOIN {_TABLE} b ON a.uid = b.uid WHERE b.pt = '20260925'"
+    )
+    assert ok.ok, ok.reason
