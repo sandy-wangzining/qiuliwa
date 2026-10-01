@@ -28,6 +28,7 @@ from src.harness.metrics import (
     ERR_PROVIDER,
     ERR_RATE_LIMITED,
     ERR_TIMEOUT,
+    ERR_TOOL_CAP,
     ERR_TOOL_FAILED,
     ERR_UNKNOWN_TOOL,
     M_ATTRIBUTION_MENU,
@@ -39,7 +40,6 @@ from src.harness.metrics import (
     TR_FINAL_ANSWER,
     TR_PROVIDER_NO_STOP_EVENT,
     TR_REPEAT_DETECTED,
-    TR_TOOL_CAP_REACHED,
     TR_TOOL_EXECUTION_DISABLED,
     TR_TOOL_NOT_CALLED,
     TR_TOOL_PARSE_ERROR,
@@ -476,7 +476,10 @@ def run(
                 continue
             cap = budget.tool_exceeded(call.name, limit=tool_cap)
             if cap and entry.counts_in_cap:
-                record_tool_error(ctx.metrics, TR_TOOL_CAP_REACHED, call.name)
+                # 记**错误分桶**而不是终止原因：这次调用被挡下了，但这一轮还没结束
+                # （模型可以换个工具、或拿已有数据作答），终止原因由真正结束它的那条
+                # 路径写。用终止枚举当分桶键会让两个命名空间在大盘上搅在一起。
+                record_tool_error(ctx.metrics, ERR_TOOL_CAP, call.name)
                 messages.append(
                     _tool_message(call.id, call.name, budget_hint(cap))
                 )

@@ -257,6 +257,39 @@ def test_维度名的人话壳子要能对上字段(kb, spoken, expected):
     assert retrieve.resolve_dimensions(card, [spoken], kb).columns == expected
 
 
+@pytest.mark.parametrize(
+    "spoken,expected",
+    [
+        # 反向包含（"用户说的话里有这个字段名"）必须走**词边界**：裸子串的话
+        # `os` ⊂ cos**t**、`id` ⊂ 很多词，静默映射到错的拆解维度——
+        # 数字看着正常，但拆的不是你要的那个维度。
+        ("按 cost 拆", "cost"),
+        ("按 os 拆", "os"),
+        ("成本", "cost"),  # 中文描述那一轮不受影响
+        ("新老用户（is_new_user）", "is_new_user"),
+    ],
+)
+def test_维度名反向包含要按词边界(spoken, expected):
+    """`cost` 里的 `os` 不能命中 `os` 这一维——两字符列名最容易中招。"""
+    from src import retrieve
+    from src.models import EntityColumn, MetricCard
+
+    card = MetricCard(
+        metric="payment_amount",
+        domain="sitin",
+        definition="一句话口径",
+        layer="DWD",
+        source_table="sitindw.dwd_trade_payment_di",
+        compute={"expression": "sum(amount)"},
+        entity_columns=[
+            EntityColumn(name="os", desc="操作系统"),
+            EntityColumn(name="cost", desc="成本"),
+            EntityColumn(name="is_new_user", desc="是否新用户"),
+        ],
+    )
+    assert retrieve._normalize_dimension(spoken, card) == expected
+
+
 @pytest.mark.parametrize("spoken", ["用户等级", "不存在的维度", "各用户等级"])
 def test_真的没声明的维度仍然被拒(kb, spoken):
     """放宽的只是"说得不一样"，不是"可以瞎编"——白名单那条必须还守得住。"""
@@ -550,11 +583,12 @@ def test_追问里用户说了时间就不继承上一轮的时间(kb):
     assert intent.time.expr == "昨天"
 
 
-def test_用户说总的时不继承上一轮的实体(kb):
-    """「那总的呢」是"用户不要实体"，和"模型漏填"在 JSON 里都是 null。
+@pytest.mark.parametrize("question", ["那总的呢", "那全平台呢", "所有渠道加一起呢"])
+def test_用户说总的时不继承上一轮的实体(kb, question):
+    """「那总的呢」「那全平台呢」是"用户不要实体"，和"模型漏填"在 JSON 里都是 null。
 
     两者混起来是静默错数：用户要全平台总数，拿到的却是上一轮那个 app 的数，
-    界面上看不出区别——代码只能靠原话（"总的 / 全部"这些词）把两件事分开。
+    界面上看不出区别——代码只能靠原话（"总的 / 全部 / 全平台"这些词）把两件事分开。
     """
     from src.parse import parse_followup
 
@@ -567,7 +601,7 @@ def test_用户说总的时不继承上一轮的实体(kb):
             "dimensions": [],
         }
     )
-    intent, _ = parse_followup("那总的呢", _prev_intent(), llm, "stub", kb.cards)
+    intent, _ = parse_followup(question, _prev_intent(), llm, "stub", kb.cards)
     assert intent.entity is None
     # 时间没被清，照常继承——"总的"说的是实体，不是时间
     assert intent.time.expr == "近7天"

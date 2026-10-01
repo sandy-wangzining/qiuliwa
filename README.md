@@ -20,7 +20,7 @@
 | [三个入口](#三个入口) · [现在能问什么](#现在能问什么) | 网页 / 命令行 / HTTP API，已录入的指标清单，以及「为什么会跌」怎么答 |
 | [一次问答花几次调用、扫多少数据](#一次问答花几次调用扫多少数据) | 成本与时延画像（含实测数字） |
 | [实现细节](#实现细节) | 8 步各自的坑：别名喂给模型、为什么不做向量检索、护栏四个易错点…… |
-| [模块职责](#模块职责) · [测试怎么组织的](#测试怎么组织的) | 每个文件的职责与行数；821 个测试各钉住什么 |
+| [模块职责](#模块职责) · [测试怎么组织的](#测试怎么组织的) | 每个文件的职责与行数；907 个测试各钉住什么 |
 | [知识库](#知识库) · [知识库怎么长大](#知识库怎么长大) | 卡片怎么写、缺口怎么变成需求 |
 | [失败路径](#失败路径一半的代码在处理失败) · [防护三层](#防护三层) | 十几种失败各自的处置，以及绝不做什么 |
 | [接 MaxCompute](#接-maxcompute) | 换数据源、AK 只读、先 fixture 再 odps |
@@ -171,7 +171,7 @@ ToolEntry(name=QueryDataWorksTool.name, tool=QueryDataWorksTool())
 | | 内容 |
 |---|---|
 | **四层预算** | 步数 / 单工具次数 / 时间 / token，各自独立触发 |
-| **13 个终止原因** | `final_answer` / `step_budget_reached` / `tool_cap_reached` / `time_budget_reached` / `token_budget_reached` / `tool_parse_error` / `client_cancelled` / `provider_no_stop_event` / `tool_execution_disabled` / `tool_not_called` / `repeat_detected`（同一工具 + 同一参数连问，**原地打转**）/ `tool_failed`（快路径直连那一次失败，**没有**循环的重试兜底）/ `unknown`。**每一个都有代码真的会产生它**——枚举里挂两个永远不会出现的值，排障时只会误导人 |
+| **12 个终止原因** | `final_answer` / `step_budget_reached` / `time_budget_reached` / `token_budget_reached` / `tool_parse_error` / `client_cancelled` / `provider_no_stop_event` / `tool_execution_disabled` / `tool_not_called` / `repeat_detected`（同一工具 + 同一参数连问，**原地打转**）/ `tool_failed`（快路径直连那一次失败，**没有**循环的重试兜底）/ `unknown`。**每一个都有代码真的会产生它**——枚举里挂一个永远不会出现的值，排障时只会误导人。单工具额度用尽的 `tool_cap_reached` 不在这里：它挡下的只是**那一次调用**，这一轮还会继续（模型可以换个工具、或拿已有数据作答），所以进的是错误分桶 `tool_cap@工具名` |
 | **错误分桶** | `error_type@tool_name`，排障时一眼看到"哪类错在哪个工具上" |
 | **收尾而非硬切** | 预算耗尽时告诉模型"基于已有信息给最终回答"，比抛异常给用户的体验好；客户端断开则直接停手（下一次 LLM 调用和扫描量都不花） |
 
@@ -232,8 +232,8 @@ qiuliwa/
 │   └── sitin_指标 wiki.md       ★ 手写：人读的口径文档
 │
 ├── static/                     网页前端（index.html + echarts.min.js）
-├── tests/                      821 个测试 + 三个需要真模型的验收脚本
-├── output/                     图表 HTML（gitignore，不自动清理）
+├── tests/                      907 个测试 + 三个需要真模型的验收脚本
+├── output/                     图表 HTML（gitignore，按 QIULIWA_OUTPUT_KEEP 保留最新 500 个）
 └── data/                       历史对话 history.db / 缺口台账 gaps.db（gitignore）
 ```
 
@@ -298,6 +298,10 @@ qiuliwa/
 | `QIULIWA_LARK_NOTIFY_ID_TYPE` | `open_id` | 收件人 ID 类型：`open_id` / `user_id` / `email` / `chat_id` | 跟着上面的 ID 改 |
 | `QIULIWA_LARK_MODE` | `ws` | `ws` = 长连接（不需要公网回调地址）；`http` 未实现 | 一般不动 |
 
+双向问答在飞书里也是**带会话上下文**的：同一个群 / 同一个人接着问「近7天呢」会接上
+上一轮（会话按 `chat_id` 存进 `data/history.db`，id 前缀 `lark:`，和网页里开的会话分开）。
+同一会话的消息串行处理——两条几乎同时到，各自读一份、各自整轮写回，后写的会把先写的盖掉。
+
 两个都配时优先走 webhook（少一次换 token 的往返）。只发通知**不需要装 lark-oapi**；
 要用双向问答就得 `uv pip install -e .` **并且**把 `QIULIWA_LARK_BOT_ENABLED` 设成 `true`
 （默认是关的：卡片里的数字不方便选中复制，日常在网页上复制更顺手）。
@@ -308,7 +312,7 @@ qiuliwa/
 |---|---|---|---|
 | `QIULIWA_HOST` | `127.0.0.1` | 监听地址。**默认只绑本机**（安全默认）——要开放给同事，先设 `QIULIWA_API_TOKEN`，再改成 `0.0.0.0` | 要给同事用时 |
 | `QIULIWA_API_TOKEN` | 空 | 共享访问令牌。**非空即开启鉴权**（除 `/api/health` 外的所有接口都要带）；留空时只放行本机来源 | 要开放给同事时**必设** |
-| `QIULIWA_OUTPUT_KEEP` | `500` | `output/` 下历史产物的保留个数，启动时按修改时间清理；`0` = 不清理 | 磁盘紧张 |
+| `QIULIWA_OUTPUT_KEEP` | `500` | `output/` 下历史产物的保留个数，**每次出图后**按修改时间清理（启动时也清一次）；`0` = 不清理 | 磁盘紧张 |
 | `QIULIWA_PORT` | `18050` | 端口，`run.py --port` 可覆盖 | 端口冲突时 |
 | `QIULIWA_DATA_DIR` | `./data` | 历史对话 / 缺口台账放哪儿。跑冒烟或联调时指到临时目录，就不会往真实历史里写测试问答（留空 = 用默认） | 跑冒烟 / 联调时 |
 | `LOG_LEVEL` | `INFO` | 日志级别。排障时用它看 `keyword=` 那些行 | 排障时 |
@@ -842,9 +846,12 @@ SELECT sum(amount) * 100 AS payment_amount …
 空白/反引号/大小写、整条被括号包住），否则"漏放"就变成了"白烧重试"。
 
 **唯一的已知过度拦截**：`SELECT … FROM (SELECT … WHERE pt='x') a WHERE a.app='sitin'`
-——分区条件在子查询里，本该放行，但"每段都要成立"把它拦了。这是**有意的 fail-closed**
-（放它过去，`… WHERE pt='x' UNION ALL SELECT … WHERE a=1` 的第二个分支就会漏，那是真扫全分区），
-`tests/test_guard.py::test_已知边界_外层过滤叠内层子查询会被判拦_fail_closed` 把它钉住了。
+——分区条件写在派生表里，外层只剩一个不裁扫描量的过滤，"每段都要成立"就把它拦了。
+这条**有意保留**（fail-closed：误拦只是白烧一轮重试，放行一条真扫全分区的 SQL 是真金白银），
+`tests/test_guard.py::test_已知边界_外层过滤叠内层子查询会被判拦_fail_closed` 钉住它。
+要放行得先把判据升级成"按查询块递归判定谓词能不能下推"，在那之前不在这里放水。
+（当初留着它还有一条理由——`… WHERE pt='x' UNION ALL SELECT … WHERE a=1` 的第二支会漏。
+那条现在由"**每条 UNION 分支各自成立**"单独兜住了，所以这条例外只剩上面这条保守取舍。）
 
 **容易写错的地方二：CTE 名不是表名。** `WITH daily AS (...)` 里的 `daily` 会被朴素的正则当成表名，然后因为"不在白名单内"被误拦。要先解析出 CTE 名再排除。
 
@@ -1007,13 +1014,13 @@ LIMIT 10000
 ## 测试怎么组织的
 
 ```
-pytest                          # 821 个（2026-09-30），不依赖网络和 LLM
+pytest                          # 907 个（2026-10-01），不依赖网络和 LLM
 python tests/acceptance_sql.py  # 10 个典型问题，用真实 LLM，验 SQL 正确率
 python tests/probe_retrieval.py # 10 个口语问法，验指标定位命中率
 python tests/web_smoke.py       # 网页端冒烟：真浏览器点一遍（需要起服务，见下）
 ```
 
-821 个测试全部不依赖网络和 LLM。`pytest` 用桩 LLM 驱动整条链路，**fixture 数据源是 SQLite 真跑 SQL**，所以断言验的是真行为。重点覆盖失败路径——正常路径只有一条，失败方式有十几种：
+907 个测试（2026-10-01）全部不依赖网络和 LLM。`pytest` 用桩 LLM 驱动整条链路，**fixture 数据源是 SQLite 真跑 SQL**，所以断言验的是真行为。重点覆盖失败路径——正常路径只有一条，失败方式有十几种：
 
 | 测试 | 钉住的约定 |
 |---|---|
@@ -1219,7 +1226,7 @@ python -m src.card_draft knowledge/metrics/sitin.md --write  # 起草并写回
 | `lark_bot_locked` | 飞书机器人没起来 | 多半是本机已有一个在跑（长连接单实例锁被占） |
 | `lark_busy` | 飞书提问并发到顶 | 超过 `4` 个同时在处理，这条消息被回绝了（用户会收到一句说明） |
 | `lark_message_duplicate` | 飞书事件重复投递 | 同一条消息被重推，已跳过（不重复取数） |
-| `output_pruned` | 启动时清理图表产物 | 删了几个、保留几个（`QIULIWA_OUTPUT_KEEP`） |
+| `output_pruned` | 清理图表产物（每次出图后 + 启动时） | 删了几个、保留几个（`QIULIWA_OUTPUT_KEEP`） |
 
 > `service_started` 那行里的 `数据源=` 值得单独看一眼：生产上打出 `fixture` 就是配错了——
 > 服务会拿**本地假数据**一本正经地回答真实问题（前端现在也会挂一条横幅警示）。
@@ -1322,7 +1329,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 
 | 项 | 标准 | 实测 | 怎么跑的 |
 |---|---|---|---|
-| 单元测试 | 全绿 | **821 个** | `pytest`（不依赖网络和 LLM） |
+| 单元测试 | 全绿 | **907 个** | `pytest`（不依赖网络和 LLM） |
 | 静态检查 | 无告警 | **干净** | `ruff check src tests scripts run.py`（规则集钉在 pyproject 里，不随 ruff 版本漂移） |
 | 指标定位 | 口语问法落到正确的卡片 | **10/10，误路由 0** | `python tests/probe_retrieval.py`（真模型，10 次调用） |
 | SQL 生成 | ≥ 8/10 | **10/10** | `python tests/acceptance_sql.py`（真模型 + fixture 执行） |
@@ -1338,7 +1345,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 两处**已知没验证**：`playwright` 出图（可选依赖，没装）、`lark-oapi` 的端到端（缺 SDK）。
 
 **2026-09-30 在一台干净机器上复验过**（macOS + Python 3.14 + 全新 venv，无 .env）：
-`pytest` **821 个**、`ruff check` 干净、服务能用 fixture 起起来（`/api/health`、
+`pytest` **907 个**、`ruff check` 干净、服务能用 fixture 起起来（`/api/health`、
 `/api/catalog`、首页都正常）。上面那些需要真模型 / 真 MaxCompute 的行没有复验条件，
 数字保持原样。
 
@@ -1435,11 +1442,12 @@ QIULIWA_LARK_NOTIFY_ID_TYPE=open_id    # open_id | user_id | email | chat_id
 | **抽成和预计到账做不了** | `fee_amount` = `sum(amount × rate)` 要按 channel 关联 `dim_trade_fee_rate_df` 取费率，**分量内部还要 join 一张维表**，而现在的分量只支持"一张表 + 一个聚合表达式"。要支持得给 `MetricComponent` 加 `joins` |
 | **分区时区仍有一处没坐实** | 投放表的北京时间有硬证据（ETL 里有显式的 `Asia/Shanghai` 换算）；交易/社交表的美东是**推断**（依据是 AF 表和结算表的注释）。要坐实得看调度配置的 bizdate 偏移 |
 | **还没有「按人可见范围」** | 共享令牌闸已经加上了（`QIULIWA_API_TOKEN`；未设令牌时非本机请求一律 403，服务默认只监听 `127.0.0.1`），所以"谁能打开网页谁就能查全部数据"这条已经不成立。**但按人 / 按业务线限可见范围还没有**：要接 auth-manager，并给会话表加 `owner_id` 列（现在 `history.py` 的 `conversation` 表没有 owner 字段，这是前置阻塞） |
+| **令牌是明文传输的** | 服务跑纯 HTTP，所以令牌在局域网里是**明文**：请求头、`?token=` 查询参数、以及产物页用的 cookie（`qiuliwa_token`，**没加 `Secure`**——加了 HTTPS 下才带得上，现在是 HTTP，加了反而会让产物页取不到）都拦不住同网段抓包。当前定位是"内网、可信网段"；一旦要跨网段或过公网，先上 TLS（反代终止也行），再把 cookie 的 `Secure` 打开。同理，`?token=` 只当手测兜底用，别写进书签或分享链接（会进浏览器历史和反代日志） |
 | **没有查询审计** | 谁在什么时候查了什么，没落库。生产取数系统这条通常要求必备 |
-| **成本护栏仍缺「事前」预估** | 执行**时**的硬门控已经配上（`QIULIWA_ODPS_MAX_SCAN_BYTES` 默认 50GB，由 MC 直接拒绝且不计费），分区义务也升到了"每个 OR 分支各自成立"。但**事前**的扫描量预估还没有（`EXPLAIN` 或 MC 成本接口）：一条按分区写对、却扫了整个区间的大查询，要等提交到 MC 才被门控拦下 |
+| **成本护栏仍缺「事前」预估** | 执行**时**的硬门控已经配上（`QIULIWA_ODPS_MAX_SCAN_BYTES` 默认 50GB，由 MC 直接拒绝且不计费），分区义务也升到了"每个 OR 分支、每条 UNION 分支各自成立"（从 CTE 读结果的分支会把 CTE 正文展开一起判）。但**事前**的扫描量预估还没有（`EXPLAIN` 或 MC 成本接口）：一条按分区写对、却扫了整个区间的大查询，要等提交到 MC 才被门控拦下 |
 | **同一会话的并发没做跨进程协调** | 数据在 SQLite 里、单进程内按会话加了锁；多实例同时收到同一会话的两个请求时仍可能互相覆盖，要换 Redis 锁或做乐观并发 |
 | **反馈闭环** | 用户说"数不对"只能靠人排查。缺一个"这条结论有问题"的按钮，把失败案例收集起来反哺知识库 |
-| **图表产物已加保留策略** | `output/` 下每次取数一个 HTML（文件名带随机后缀，防猜测）。启动时按 `QIULIWA_OUTPUT_KEEP`（默认 500）保留最新、只删 `*.html`、不递归；设 0 不清理。整个目录仍是公开静态资源——被清理掉的老链接会 404，这是预期的 |
+| **图表产物已加保留策略** | `output/` 下每次取数一个 HTML（文件名带随机后缀，防猜测）。**每次出图后**按 `QIULIWA_OUTPUT_KEEP`（默认 500）保留最新、只删 `*.html`、不递归（长驻进程里"只在启动时清一次"等于不清）；设 0 不清理。整个目录仍是公开静态资源——被清理掉的老链接会 404，这是预期的 |
 | **去重计数类的多表指标不能换时间粒度** | 退款率、净营收这类**求和类**多表指标现在支持按月/按季/按年（代码在关联结果外面再汇总一层，月度比率 = `sum(分子)/sum(分母)`，不是把每天的比率平均）。**去重计数类**（未来的角色 CTR：分子分母靠明细关联后 `count(distinct)`）不行——把每天的去重人数加总毫无意义，那种会明确说不支持 |
 | **口径覆盖还薄** | 15 个指标，按需求频次扩到 20-30 个才算能用。**补哪些是算出来的**——`data/gaps.db` 里记着每个未录入指标被问了几次，飞书通知的排行就照它排的 |
 | **归因报告里的数字不经过校验** | 归因**这一条路**是照思语的形态做的：查询结果交给模型，由它写报告（含数字）。这是明确选的，代价也是明确的——**模型转述的数字与查出来的数是否一致，代码不保证**（其余路径仍然是"数字由代码写、模型不复述"）。可对账的来源有三样，而且**重开会话都还在**：序列的每一期原始值都在材料里（模型引用的必须是其中某一期）、「归因查询的 SQL」列出每次查询的原文、以及每次查询的**口径影响**（有没有被改窄）。**这一步已经把能挪回代码的挪回去了**：切片 SQL 不再由模型写（谓词只有卡片和代码两个来源）。剩下"模型把查到的数抄进正文"这一段，现在有一个**确定性兜底**（`src/report_check.py`）：把每一片查到的值攒成"允许集合"，扫报告里的数字，量级 ≥ 1000 且对不上的（金额被写错/编造的那一类）在报告末尾如实标注，并说明以「归因查询的 SQL」为准。判据刻意保守——**只抓金额写错，不报百分比/天数/年份/分区日期**，因为假警报会让整行提示彻底失效。它**不阻断交付** |

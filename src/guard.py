@@ -64,11 +64,6 @@ _FORBIDDEN = re.compile(
     r"unload|msck|analyze|set|use|add|describe|show)\b",
     re.IGNORECASE,
 )
-# 也要拦带别名/前缀的写法：SELECT t.* / SELECT DISTINCT a.* ——
-# 模型在带别名的 SQL 里写 t.* 很常见，只拦裸的 SELECT * 等于没拦。
-# `ALL` 也要认：它在 Hive / MaxCompute 里是合法关键字（`SELECT ALL *`），
-# 只写 `distinct` 的话那次"补别名写法"的修复就漏了这一种形状。
-_SELECT_STAR = re.compile(r"\bselect\s+(?:all\s+|distinct\s+)?[\w.]*\*", re.IGNORECASE)
 # 逗号隐式 join（FROM a, b）也要抓——只认 from/join 关键字的话，
 # 第二张表既不进白名单也不做 ADS/AL 前缀校验，等于开了个口子。
 # 但它不能并进这条正则：`SELECT t1.a, t2.b FROM ...` 里 SELECT 的逗号后面
@@ -138,6 +133,14 @@ def _skip_literal(sql: str, start: int) -> int:
     return length
 
 
+#: 子查询前面紧跟着的 `FROM` / `JOIN` / `UNION [ALL|DISTINCT]` —— 说明它在"扫表的位置"
+#: （派生表、UNION 的独立一支），而不是 WHERE 里的子查询。前边界要与 `_FROM_WORD` 一致：
+#: 不写的话 `f_from(SELECT …)` / `arr_join(SELECT …)` 会被当成 FROM 位而不涂掉。
+_FROM_POSITION = re.compile(
+    r"(?<![A-Za-z0-9_])(?:from|join|union(?:\s+(?:all|distinct))?)\s*$", re.IGNORECASE
+)
+
+
 def _mask_subqueries(sql: str) -> str:
     """把**子查询**（含 SELECT 的括号段）涂成等长空白，只留最外层查询。
 
@@ -154,10 +157,15 @@ def _mask_subqueries(sql: str) -> str:
 
     只涂**含 SELECT 的括号**，不涂所有括号：`(pt = '20260925')` 这种"把条件括起来"
     的合法写法必须原样保留——涂掉它反而会误拦一条完全正确的 SQL。
-    同样保留 **CTE 定义**（`WITH x AS (SELECT …)`）：它是一段**命名查询**，条件会作用到
-    引用它的地方，`WITH daily AS (SELECT … WHERE pt='x') SELECT … FROM daily` 是合法
-    写法；把定义涂掉会把这条正确 SQL 误拦。把合格条件藏进**用不到**的 CTE 是另一回事，
-    那条由 `_check_unused_cte` 管。
+    同样保留这三类**条件真的会生效**的括号：
+      - **CTE 定义**（`WITH x AS (SELECT …)`）：它是一段命名查询，条件会作用到引用它的
+        地方，`WITH daily AS (SELECT … WHERE pt='x') SELECT … FROM daily` 是合法写法；
+        把合格条件藏进**用不到**的 CTE 是另一回事，那条由 `_check_unused_cte` 管；
+      - **FROM / JOIN 位的派生表**（`JOIN (SELECT … WHERE pt='x') bb`）：那次扫描真的
+        被裁了，涂掉会让分区义务少算一处、把完全合法的写法误拦；
+      - **UNION [ALL] 后面那一支**（`… UNION ALL (SELECT …)`）：它是独立的一次扫描，
+        涂掉的话整支从检查里消失，"这一支没写分区条件"就永远问不到。
+    区分靠**位置**（`_FROM_POSITION`），不是"是不是子查询"。
     `provenance="assembled"`（代码拼的多表 SQL）不调用它：那种 SQL 的过滤本来
     就在各分量子查询里，涂掉会把每一张多表卡片都误拦。
 
@@ -180,39 +188,25 @@ def _mask_subqueries(sql: str) -> str:
             stack.append(index)
         elif char == ")" and stack:
             start = stack.pop()
-            if start not in cte_parens and _SELECT_WORD.search(_strip_noise(sql[start + 1 : index])):
+            if start in cte_parens:
+                continue
+            # **FROM / JOIN / UNION 位的括号不涂**：那些是"扫表的位置"（派生表、
+            # UNION 的独立一支），里面的过滤真的裁了那次扫描。
+            # 「子查询里的条件不算数」针对的是写在 WHERE 里的那些
+            # （`uid IN (SELECT … WHERE pt='x')`）——它们不减少扫描量。
+            # 两者只能靠**位置**区分：只看"是不是子查询"的话，
+            # `JOIN (SELECT uid FROM b WHERE pt='x') bb` 这种完全合法的写法会被误拦
+            # （分区义务那条计数就少一处），模型白烧一轮重试；
+            # 而 `UNION ALL (SELECT … )` 那种写法则会**整支消失**，
+            # "这一支没写分区条件"就永远问不到（实测放行过）。
+            if _FROM_POSITION.search(sql[:start]):
+                continue
+            if _SELECT_WORD.search(_strip_noise(sql[start + 1 : index])):
                 spans.append((start, index + 1))
         index += 1
     for start, end in spans:
         out[start:end] = " " * (end - start)
     return "".join(out)
-
-
-def _main_from_is_derived(sql: str) -> bool:
-    """最外层 `FROM` 的第一项是不是派生表（`FROM (SELECT …) x`）。
-
-    是的话，真正被扫描的表在那个子查询里，分区条件写在它内部才是正常形态——
-    代码拼的多表 SQL 全是这个样子（`FROM (SELECT … WHERE pt='x') a JOIN (…) b`），
-    对它要求"最外层 WHERE 里必须有分区条件"会把每一张多表卡片都误拦。
-    """
-    depth = 0
-    index = 0
-    length = len(sql)
-    while index < length:
-        char = sql[index]
-        if char == "'":
-            index = _skip_literal(sql, index)
-            continue
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            match = _FROM_WORD.match(sql, index)
-            if match:
-                return sql[match.end() :].lstrip().startswith("(")
-        index += 1
-    return False
 
 
 _NOT_WORD = re.compile(r"not\b", re.IGNORECASE)
@@ -866,9 +860,9 @@ def _check_partition_range(
 
 
 def _check_partition_in_every_branch(
-    literal_sql: str, partition_key: str, *, strict: bool
+    literal_sql: str, partition_key: str, *, strict: bool, allowed_tables: set[str]
 ) -> str:
-    """分区义务必须在**每个顶层析取分支**里各自成立。
+    """分区义务必须在**每个 UNION 块、每个顶层析取分支**里各自成立。
 
     存在性检查（`_check_partition`）只问"分区列上有没有 8 位字面量"，于是
     `pt = '20260925' OR 1 = 1` 过关——分区裁剪失效、全表扫描，而字面量确实在场。
@@ -883,47 +877,83 @@ def _check_partition_in_every_branch(
     注意是 ∀（每个分支）而不是 ∃（存在某个分支）：只写 ∃ 会被
     `(a=1 AND b=2) OR c` 绕过——第一个分支确实带着条件，第二个什么都没有。
 
+    **UNION 的每一块也要各自成立**：`… WHERE pt='x' UNION ALL SELECT … FROM t`
+    的第二个分支压根没有 WHERE，于是连"段"都不存在、∀ 问不到它——而那一支是真扫全分区。
+    所以遍历的单位是（UNION 块 × WHERE 段）：块里没有 WHERE 段就直接拦。
+
     `strict=False`（代码拼装的 SQL）直接放行：多表 SQL 的过滤在**各分量子查询**里，
     对整条语句做 ∀ 会把每一张多表卡片都误拦。
     """
     if not strict:
         return ""
-    for segment_index, clause in enumerate(_where_clauses(literal_sql), start=1):
-        branches = _split_top_level(clause, on=("OR",))
-        if all(_has_partition_crop(b, partition_key) for b in branches):
+    bodies = _cte_bodies(literal_sql)
+    for label, piece, _, _ in _union_pieces(literal_sql):
+        # **从 CTE 读结果的分支也要展开**（见 `_resolve_ctes`）：不展开的话
+        # `WITH base AS (…) … UNION ALL SELECT … FROM base` 里那支扫的"表"是 CTE，
+        # 一眼看不出它有没有分区条件，问不出来（实测放行过）。
+        piece = _resolve_ctes(piece, bodies) if _is_union_branch(label) else piece
+        # 不扫真表的分支跳过：时间脊柱那种 `SELECT 1 AS pt UNION ALL SELECT 2`、
+        # 以及展开之后仍读不到真表的那一块。
+        if not {t.split(".")[-1].lower() for t in extract_tables(piece)} & allowed_tables:
             continue
-        shown_all = " ".join(clause.split())[:120]
-        # **措辞要分清"被 OR 架空"和"压根没写"**：两者都拦，但让模型去改的地方
-        # 完全不同。只有一个分支、或哪个分支都没有分区裁剪时，说"被 OR 架空"
-        # 会把模型引去改 OR——而那条 SQL 里可能连 OR 都没有。
-        # （实测的形状：分区条件只写在 HAVING 里、只写在投影里、只写在 JOIN 的 ON 里，
-        #   三条都被这里拦下，而报错当时都指向 OR 分支。）
-        if len(branches) == 1 or not any(
-            _has_partition_crop(b, partition_key) for b in branches
-        ):
+        # **只认 WHERE 段**：`HAVING` 在分组之后才过滤，它不减少扫描量——
+        # 对它要求分区裁剪会误拦一条正确的 SQL（实测：`WHERE pt='x' GROUP BY pt
+        # HAVING sum(amount) > 0` 被判成"这一段里没有分区裁剪"）。
+        where_only = [t for k, t in _filter_clause_segments(piece) if k == "WHERE"]
+        # **这条只对 UNION 分支提**：分支各自扫各自的表，没有 WHERE 就是真扫全分区；
+        # 而派生表 / CTE 正文那种块，过滤可以由外层给（谓词会下推进去）——
+        # 实测过的假阳性：`FROM (SELECT uid, amount, pt, status FROM t) x
+        # WHERE pt='…' AND status='PAID'` 被判成"子查询块里没有分区裁剪"。
+        if not where_only and _is_union_branch(label):
+            shown = " ".join(piece.split())[:120]
             return (
-                f"第 {segment_index} 段（WHERE / HAVING）里没有分区裁剪（`{shown_all}`）——"
-                f"这条路径会扫全分区，而 MaxCompute 按扫描量计费。"
-                f"请在这一段里写上 {partition_key} 的字面量过滤（分区条件只在子查询、"
-                f"HAVING、投影或 JOIN 的 ON 里都不算数，那些位置不减少扫描量）。"
+                f"{label}里没有分区裁剪（`{shown}`）——"
+                f"每一条分支各自扫各自的表，只给其中一支写分区条件，另一支照样全分区扫描，"
+                f"而 MaxCompute 按扫描量计费。请给**每条**分支都写上 {partition_key} 的字面量过滤"
             )
-        branch_index = next(
-            i
-            for i, b in enumerate(branches, start=1)
-            if not _has_partition_crop(b, partition_key)
-        )
-        shown = " ".join(branches[branch_index - 1].split())[:120]
-        return (
-            f"分区条件被 OR 架空了：WHERE 第 {segment_index} 段的第 {branch_index} 个"
-            f"分支里没有分区裁剪（`{shown}`）——走那条路径会扫全分区，"
-            f"而 MaxCompute 按扫描量计费。请让**每个** OR 分支各自带上 "
-            f"{partition_key} 条件，或者拆成两条查询分别取。"
-        )
+        for segment_index, clause in enumerate(where_only, start=1):
+            branches = _split_top_level(clause, on=("OR",))
+            if all(_has_partition_crop(b, partition_key) for b in branches):
+                continue
+            shown_all = " ".join(clause.split())[:120]
+            # **措辞要分清"被 OR 架空"和"压根没写"**：两者都拦，但让模型去改的地方
+            # 完全不同。只有一个分支、或哪个分支都没有分区裁剪时，说"被 OR 架空"
+            # 会把模型引去改 OR——而那条 SQL 里可能连 OR 都没有。
+            # （实测的形状：分区条件只写在 HAVING 里、只写在投影里、只写在 JOIN 的 ON 里，
+            #   三条都被这里拦下，而报错当时都指向 OR 分支。）
+            if len(branches) == 1 or not any(
+                _has_partition_crop(b, partition_key) for b in branches
+            ):
+                return (
+                    f"{label}的第 {segment_index} 段（WHERE）里没有分区裁剪"
+                    f"（`{shown_all}`）——"
+                    f"这条路径会扫全分区，而 MaxCompute 按扫描量计费。"
+                    f"请在这一段里写上 {partition_key} 的字面量过滤（分区条件写在 WHERE 位的"
+                    f"子查询里、HAVING、投影或 JOIN 的 ON 里都不算数，那些位置不减少扫描量；"
+                    f"写在 FROM / JOIN 位的派生表里、或 UNION 的某一支里才算数）。"
+                )
+            branch_index = next(
+                i
+                for i, b in enumerate(branches, start=1)
+                if not _has_partition_crop(b, partition_key)
+            )
+            shown = " ".join(branches[branch_index - 1].split())[:120]
+            return (
+                f"分区条件被 OR 架空了：{label}的 WHERE 第 {segment_index} 段的第 {branch_index} 个"
+                f"分支里没有分区裁剪（`{shown}`）——走那条路径会扫全分区，"
+                f"而 MaxCompute 按扫描量计费。请让**每个** OR 分支各自带上 "
+                f"{partition_key} 条件，或者拆成两条查询分别取。"
+            )
     return ""
 
 
 def _check_filters_in_every_branch(
-    literal_sql: str, fragments: list[str], *, strict: bool, strip_qualifier: bool
+    literal_sql: str,
+    fragments: list[str],
+    *,
+    strict: bool,
+    strip_qualifier: bool,
+    allowed_tables: set[str],
 ) -> str:
     """口径义务必须在某个 `WHERE` 段的**每个顶层析取分支**里各自成立。
 
@@ -942,39 +972,134 @@ def _check_filters_in_every_branch(
     WHERE a.app_name = 'sitin'` 是合法且常见的形状，要求"每一段都带口径"会把它误拦。
     而"∀ 分支"必须保住：只在 OR 的一支上写、另一支不写，就是口径被架空的形状。
 
+    在它之上再加一条：**UNION 的每条分支各自认领**。
+    `… WHERE status='PAID' UNION ALL SELECT … WHERE status='REFUNDED'` 里，第一支的
+    认领让整句的 ∃ 成立，而第二支把退款也算进来了——数字被污染、界面上看不出来。
+    实测过的两种逃逸：第二支换个口径、第二支多 JOIN 一张表（表集合变了，按表分组
+    就漏了），所以这里按**分支**逐个问，不看表。
+
+    只对"自己扫真表"的分支提这个要求：从 CTE 读结果的那一支，口径在 CTE 正文里
+    已经加过（`WITH c AS (… WHERE status='PAID') SELECT … FROM c UNION ALL …` 是
+    合法形状）；时间脊柱那种不扫表的分支更不该要求。
+
+    一条**豁免**：外层对整个 UNION 的结果再过滤一遍时，数字是对的（实测的合法形状：
+    CTE 里 union、外层统一 WHERE），所以"分支认领不了"要看**分支之外**有没有人认领
+    （见 `_outside_union`）。顶层 UNION 没有外层块，豁免自然不成立——那种形状下
+    分支漏口径就是真漏。
+
     `strip_qualifier` 只在**单表** SQL 上为真：`t.status` 要去掉前缀才认得出是同一列，
     而 `a.status` / `b.status` 在 JOIN 下归一后同形，多表时不能去。
     """
     if not strict or not fragments:
         return ""
-    clauses = _where_clauses(literal_sql)
+    pieces = _union_pieces(literal_sql)
+    bodies = _cte_bodies(literal_sql)
+    # **从 CTE 读结果的分支要把 CTE 正文并进来看**（见 `_resolve_ctes`）：
+    # `SELECT … FROM base WHERE status='REFUNDED'` 里的 `base` 是张 CTE 名，
+    # 不展开的话这一支既不算"扫真表"、也认不出正文里的条件——而它可能把口径整个换掉。
+    branch_spans = [(s, e) for label, _, s, e in pieces if _is_union_branch(label)]
+    branches = [
+        (label, _resolve_ctes(text, bodies))
+        for label, text, _, _ in pieces
+        if _is_union_branch(label)
+        and {n.split(".")[-1].lower() for n in extract_tables(_resolve_ctes(text, bodies))}
+        & allowed_tables
+    ]
     for fragment in fragments:
-        failure = ""
-        for segment_index, clause in enumerate(clauses, start=1):
-            branches = _split_top_level(clause, on=("OR",))
-            unclaimed = [
-                (index, branch)
-                for index, branch in enumerate(branches, start=1)
-                if not _claims(branch, fragment, strip_qualifier=strip_qualifier)
-            ]
-            if not unclaimed:
-                failure = ""
-                break
-            if not failure:
-                index, branch = unclaimed[0]
-                shown = " ".join(branch.split())[:120]
-                failure = (
-                    f"WHERE 第 {segment_index} 段的第 {index} 个分支里没有可认领的 "
-                    f"`{fragment}`（`{shown}`）"
-                )
+        # 判据一：整句里 ∃ 一个段，该段的每个 OR 分支都认领（OR 稀释用的就是这条）。
+        failure = _unclaimed_reason(literal_sql, fragment, "", strip_qualifier=strip_qualifier)
         if failure:
-            return (
-                f"口径过滤被架空了：{failure}。\n"
-                f"这个条件是卡片声明的口径，必须在**每个** OR 分支里各自成立——"
-                f"写在 OR 的一条分支上、用 NOT 取反、或者被 `(A OR B)` 稀释，"
-                f"都会让数字变掉而看起来完全正常。"
+            return _diluted(failure)
+        # 判据二：每条 UNION 分支各自认领——第一支认领了，第二支不能蒙混过关。
+        outside = _outside_union(literal_sql, pieces, branch_spans)
+        for label, piece in branches:
+            failure = _unclaimed_reason(
+                piece, fragment, f"{label}的 ", strip_qualifier=strip_qualifier
             )
+            if not failure:
+                continue
+            # 分支之外（祖先块）认领了就不算漏：那是"对合并结果再过滤一遍"的写法。
+            if not _unclaimed_reason(outside, fragment, "", strip_qualifier=strip_qualifier):
+                continue
+            return _diluted(failure, union_branch=True)
     return ""
+
+
+def _outside_union(
+    sql: str, pieces: list[tuple[str, str, int, int]], branch_spans: list[tuple[int, int]]
+) -> str:
+    """把"与 UNION 分支无关的括号正文"和分支自身涂掉，剩下的就是能兜住它们的文本。
+
+    用途：分支认领不了口径时，先看**分支之外**有没有人认领（那是"对合并结果再过滤
+    一遍"的写法，数字是对的）。但"之外"必须限定在**祖先**上——只留包含这批分支的
+    那条括号链（外层 WHERE 就在链上），把旁支整个涂掉。不限定的话，同一句里另一个
+    CTE 的条件（比如 `WITH paid AS (… status='PAID'), d AS (… UNION ALL …)` 里的
+    `paid`）会替分支背书——那个 CTE 只是被 JOIN 了一下，挡不住退款行，而 sum 已经
+    把 REFUNDED 算进去了（实测放行过）。
+
+    顶层 UNION 没有祖先括号，涂完只剩 UNION 关键字——"外层兜住"永远不成立，
+    分支必须自己认领（这正是要的）。
+    """
+    if not branch_spans:
+        return sql
+    low = min(start for start, _ in branch_spans)
+    high = max(end for _, end in branch_spans)
+    blank = list(branch_spans)
+    for label, _, start, end in pieces:
+        # 旁支的括号正文：不包含这批分支的那些整块涂掉
+        if label == "子查询块" and not (start <= low and high <= end):
+            blank.append((start, end))
+    out = list(sql)
+    for start, end in blank:
+        for index in range(max(0, start), min(end, len(out))):
+            out[index] = " "
+    return "".join(out)
+
+
+def _diluted(failure: str, *, union_branch: bool = False) -> str:
+    """把"哪一块哪一段没认领"拼成给模型看的口径报错。"""
+    fix = ""
+    if union_branch:
+        fix = (
+            "\n每条 UNION 分支各自扫各自的表，请在每一支的 WHERE 里各写一遍"
+            "（外层对合并结果再过滤一遍不算）。"
+        )
+    return (
+        f"口径过滤被架空了：{failure}。\n"
+        f"这个条件是卡片声明的口径，必须在**每个** OR 分支、**每条** UNION 分支里"
+        f"各自成立——写在 OR 的一条分支上、只写在 UNION 的一支上、用 NOT 取反、"
+        f"或者被 `(A OR B)` 稀释，都会让数字变掉而看起来完全正常。" + fix
+    )
+
+
+def _unclaimed_reason(
+    sql: str, fragment: str, label: str, *, strip_qualifier: bool
+) -> str:
+    """这块 SQL 里**有没有**一段的每个 OR 分支都认领该口径；有则空串。
+
+    返回的是"某个段的某个 OR 分支认不出来"的描述，`label` 是给报错加的定位前缀。
+    """
+    clauses = _where_clauses(sql)
+    if not clauses:
+        return f"{label}里没有任何 WHERE 段能认领 `{fragment}`"
+    failure = ""
+    for segment_index, clause in enumerate(clauses, start=1):
+        branches = _split_top_level(clause, on=("OR",))
+        unclaimed = [
+            (index, branch)
+            for index, branch in enumerate(branches, start=1)
+            if not _claims(branch, fragment, strip_qualifier=strip_qualifier)
+        ]
+        if not unclaimed:
+            return ""
+        if not failure:
+            index, branch = unclaimed[0]
+            shown = " ".join(branch.split())[:120]
+            failure = (
+                f"{label}WHERE 第 {segment_index} 段的第 {index} 个分支里"
+                f"没有可认领的 `{fragment}`（`{shown}`）"
+            )
+    return failure
 
 
 # 投影项是不是"裸星号"：`*`、`t.*`、`` `t`.* ``，以及 MaxCompute 的 `* EXCEPT (a, b)`。
@@ -983,6 +1108,17 @@ _SELECT_ITEM_STAR = re.compile(r"^[\w.`]*\*(\s+except\b.*)?$", re.IGNORECASE | r
 # 投影项开头的 `ALL` / `DISTINCT` 是限定词，不是表达式的一部分——`SELECT ALL *`
 # 在 Hive / MaxCompute 里合法，剥掉限定词才看得出它是个裸星号。
 _SELECT_ITEM_QUANTIFIER = re.compile(r"^(?:all|distinct)\s+", re.IGNORECASE)
+# **任意嵌套层**里的裸星号（`*` 或 `t.*`）。顶层用逐项判据（`_SELECT_ITEM_STAR`），
+# 这条补的是 CTE / 子查询里的：
+#     WITH x AS (SELECT * FROM t WHERE pt='…') SELECT uid FROM x WHERE pt='…'
+# 列式存储下那次扫描同样是全列展开。
+# 只认"投影项形态"：星号必须在 `SELECT` 之后、或在逗号之后的**项开头**
+# （可选一个 `t.` 限定名）。不这么写的话 `SELECT amount * rate AS x` 这种算术
+# 会被误判成星号——那是**误拦一条正确 SQL**，比漏放更伤。
+_NESTED_STAR_ITEM = re.compile(
+    r"(?:\bselect\s+(?:all\s+|distinct\s+)?|,)\s*(?:[`\w]+\.)*\*(?=\s|,|$|\))",
+    re.IGNORECASE,
+)
 
 
 def _check_select_star(clean_sql: str) -> str:
@@ -995,17 +1131,23 @@ def _check_select_star(clean_sql: str) -> str:
     整条放行——而 SQL 语法允许 `*` 出现在投影列表的**任意位置**。列式存储下，
     写不写这个星号决定的是一列还是全列，直接关系 MaxCompute 的扫描量计费。
 
-    判据从"SELECT 后第一个 token"改成"**逐项**看投影列表"：`count(*)` 是聚合、
-    不是全列展开（它是括号里的一整个 token，不会被 `_split_top_level_commas` 切开）。
+    判据一**逐项**看投影列表：`count(*)` 是聚合、不是全列展开（它是括号里的一整个
+    token，不会被 `_split_top_level_commas` 切开）。
+
+    判据二是整句扫（`_NESTED_STAR_ITEM`），管**任意嵌套层**里星号——CTE 定义、
+    派生表、`UNION` 的每一支。以前只有判据一，`WITH x AS (SELECT * …) SELECT …`
+    与 `SELECT a FROM (SELECT * …) c` 都放行（不是回归，是一直没管过：那两处的星号
+    同样是全列展开，列式存储下扫的列数由它决定）。
     """
+    reason = "禁止 SELECT *，必须显式列出需要的字段"
     projection = _projection(clean_sql)
     if projection:
         for item in _split_top_level_commas(projection):
             item = _SELECT_ITEM_QUANTIFIER.sub("", item.strip())
             if _SELECT_ITEM_STAR.match(item):
-                return "禁止 SELECT *，必须显式列出需要的字段"
-    elif _SELECT_STAR.search(clean_sql):  # 投影解析不出来时退回旧判据：宁可误拦，不能漏放
-        return "禁止 SELECT *，必须显式列出需要的字段"
+                return reason
+    if _NESTED_STAR_ITEM.search(clean_sql):
+        return reason
     return ""
 
 
@@ -1100,7 +1242,18 @@ def _where_clauses(sql: str) -> list[str]:
       甚至第二个段的别名全卷进来，于是 `status = 'PAID'` 后面跟着一串垃圾 token，
       认领失败——一条完全正确的 SQL 被判成"口径过滤被架空"。
     """
-    clauses: list[str] = []
+    return [text for _, text in _filter_clause_segments(sql)]
+
+
+def _filter_clause_segments(sql: str) -> list[tuple[str, str]]:
+    """同上，但带上**关键字**：`[("WHERE"|"HAVING", 段文本)]`。
+
+    分区义务那条只认 `WHERE`：`HAVING` 在分组**之后**才过滤，它不减少扫描量——
+    对它要求"有分区裁剪"是**误拦一条正确的 SQL**（实测：`WHERE pt='x' GROUP BY pt
+    HAVING sum(amount) > 0` 被判成"这一段里没有分区裁剪"）。
+    口径义务两条都认（`HAVING` 里改写口径同样改数字）。
+    """
+    clauses: list[tuple[str, str]] = []
     for match in _WHERE_CLAUSE.finditer(sql):
         depth = 0
         index = match.end()
@@ -1123,7 +1276,7 @@ def _where_clauses(sql: str) -> list[str]:
             if depth == 0 and _WHERE_END.match(sql, index):
                 break
             index += 1
-        clauses.append(sql[match.end():index])
+        clauses.append((match.group(0).upper(), sql[match.end():index]))
     return clauses
 
 
@@ -1251,6 +1404,167 @@ def _unwrap(text: str) -> str:
             break
         text = text[1:-1].strip()
     return text
+
+
+#: `UNION` / `UNION ALL` / `UNION DISTINCT` 的分支起点。
+_UNION_TOKEN = re.compile(r"(?<![A-Za-z0-9_])union\b", re.IGNORECASE)
+
+
+def _union_pieces(sql: str) -> list[tuple[str, str, int, int]]:
+    """把 SQL 拆成"各自扫表的查询块"：按 `UNION` 切，且**在同一嵌套层内**切。
+
+    两件事都得做：
+    - **按 `UNION` 切**：每块各自扫各自的表，义务必须逐块成立。不切的话漏的是最贵的
+      形态——`… WHERE pt='x' UNION ALL SELECT … FROM t`（第二支压根没写 WHERE，
+      于是连"段"都不存在，两道 ∀ 都问不到它）。
+    - **按层切**：`WITH d AS (A UNION ALL B) SELECT … FROM d` 里 A、B 是 d 的两条分支，
+      末尾那段 SELECT 属于**外层**。不按层切的话 B 会和外层黏成一块，"这块里没有
+      WHERE"那类判据就问不到 B（实测：B 没写分区条件、外层写了，于是照常放行）。
+
+    切出来的块**互相重叠**（外层块仍包含内层块的正文）：外层块的义务本来就该把它扫的
+    一切条件都算上，内层块再单独看一遍是为了问"内层自己有没有"。
+    只有**含 SELECT 的括号段**算查询块：`WHERE (a = 1 OR b = 2) AND pt = 'x'`
+    那种括号必须留在原块里——拆出去会让原块少一个 OR 分支，一条正确的 SQL 会被判成
+    "分区条件被架空"。
+
+    不在字符串字面量、反引号标识符里切：`WHERE note = 'a UNION b'` 与 `` `union` ``
+    分别是值和一个列名。**调用方要先去注释**（`check_sql` 就是这么调的）——这里不认
+    注释，`-- UNION` 会被当成分隔符。
+
+    返回 `[(标签, 文本, 起点, 终点)]`：标签进报错，要能说准是**哪一类位置**
+    （`最外层` / `子查询块` / `UNION 第 N 条分支`）——**块数不等于分支数**（一条没有 UNION 的 CTE 也会切出好几块），
+    把"第 2 块"说成"UNION 第 2 条分支"会让模型去数不存在的分支。两个子查询里各有一段
+    UNION 时标签会重名（都是"子查询里的 UNION 第 1 条分支"），定位靠报错里带的原文片段。
+    """
+    pieces: list[tuple[str, str, int, int]] = []
+    starts = [0]  # 各层的"当前这块"起点
+    cuts = [0]  # 各层已经切出几条分支（进报错用）
+    index = 0
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char == "'":
+            index = _skip_literal(sql, index)
+            continue
+        if char == "`":
+            end = sql.find("`", index + 1)
+            index = length if end < 0 else end + 1
+            continue
+        if char == "(":
+            starts.append(index + 1)
+            cuts.append(0)
+        elif char == ")":
+            if len(starts) > 1:
+                start = starts.pop()
+                # 这一层里切过 UNION，说明剩下的这段是**最后一条分支**而不是"一整块"：
+                # `(A UNION ALL B)` 的 B 也要按分支对待（"这块没有 WHERE"那类判据
+                # 只对分支提要求，标成"子查询块"就漏了）。
+                made = cuts.pop()
+                body = sql[start:index]
+                if _SELECT_WORD.search(_strip_noise(body)):
+                    label = (
+                        f"子查询里的 UNION 第 {made + 1} 条分支" if made else "子查询块"
+                    )
+                    pieces.append((label, body, start, index))
+        else:
+            match = _UNION_TOKEN.match(sql, index)
+            if match:
+                depth = len(starts) - 1
+                cuts[depth] += 1
+                label = (
+                    f"UNION 第 {cuts[depth]} 条分支"
+                    if depth == 0
+                    else f"子查询里的 UNION 第 {cuts[depth]} 条分支"
+                )
+                pieces.append((label, sql[starts[depth] : index], starts[depth], index))
+                starts[depth] = match.end()
+                index = match.end()
+                continue
+        index += 1
+    tail = sql[starts[0] :]
+    if tail.strip():
+        # 顶层被 UNION 切过的话，剩下的这段本身就是最后一条分支（`starts[0]` 已经推到
+        # UNION 之后）；没切过才是"整条语句"。
+        if starts[0] != 0:
+            cuts[0] += 1
+            pieces.append((f"UNION 第 {cuts[0]} 条分支", tail, starts[0], len(sql)))
+        else:
+            pieces.append(("最外层", tail, starts[0], len(sql)))
+    return pieces
+
+
+def _is_union_branch(label: str) -> bool:
+    """这块是 UNION 切出来的**分支**，还是 `最外层` / `子查询块` 那种容器。
+
+    两者的义务范围不一样：UNION 的分支各自扫各自的表、各自出各自的行，
+    义务必须逐支成立；而派生表 / CTE 正文那种块，它的过滤可以由外层提供
+    （`FROM (SELECT uid, amount FROM t) x WHERE pt='…'` 是合法且常见的写法，
+    谓词会下推进去），拿"你自己得带 WHERE"去要求它是误拦。
+    """
+    return label.startswith(("UNION", "子查询里的 UNION"))
+
+
+def _matching_paren(text: str, start: int) -> int:
+    """`text[start]` 是 `(` 时，配对的 `)` 的下标；配不上返回 `-1`。"""
+    depth = 0
+    index = start
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "'":
+            index = _skip_literal(text, index)
+            continue
+        if char == "`":
+            end = text.find("`", index + 1)
+            index = length if end < 0 else end + 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return -1
+
+
+def _cte_bodies(sql: str) -> dict[str, str]:
+    """`WITH 名字 AS (正文)` 的正文，按小写名字索引。"""
+    bodies: dict[str, str] = {}
+    masked = _mask_literals(sql)  # 等长掩码，位置可直接回原串用
+    for match in _CTE_NAME.finditer(masked):
+        open_at = match.end() - 1
+        close_at = _matching_paren(masked, open_at)
+        if close_at > open_at:
+            bodies[match.group(1).strip("`").lower()] = sql[open_at + 1 : close_at]
+    return bodies
+
+
+def _resolve_ctes(text: str, bodies: dict[str, str], *, seen: frozenset[str] = frozenset()) -> str:
+    """把这一块 `FROM` 到的 CTE 正文并进来（逐层展开，带环保护）。
+
+    为什么要展开：`WITH base AS (…) SELECT … FROM base UNION ALL SELECT … FROM base`
+    里分支扫的"表"其实是 CTE——不展开的话 `& allowed_tables` 直接把它滤掉，
+    「这一支有没有分区条件、有没有认领口径」两个问题都问不出来，而那一支可能是
+    全分区扫描、或者把口径整个换掉（实测两种都放行过）。
+
+    只给**分支**用（容器语义不动）：展开之后正文里的条件会被当成这一支自己的条件——
+    CTE 正文里写了 `pt` / `status`，各分支就都算带上了（这是对的：那份过滤确实作用在
+    它们头上）。`seen` 防自引用（`WITH a AS (SELECT … FROM a)`）死循环。
+    """
+    if not bodies:
+        return text
+    referenced = {
+        raw.strip("`").lower()
+        for _, _, raw in _table_matches(_strip_noise(text))
+        if raw.strip("`").lower() in bodies and raw.strip("`").lower() not in seen
+    }
+    if not referenced:
+        return text
+    extra = " ".join(
+        _resolve_ctes(bodies[name], bodies, seen=seen | {name}) for name in sorted(referenced)
+    )
+    return f"{text} {extra}"
 
 
 def _norm_atom(text: str, *, strip_qualifier: bool = False) -> tuple[str, ...]:
@@ -1479,10 +1793,35 @@ def _check_partition(clean_sql: str, partition_key: str) -> str:
     return f"缺少 {partition_key} 分区字面量过滤（MaxCompute 按扫描量计费，这是成本风险）"
 
 
+def _count_table_scans(sql: str, allowed_tables: set[str]) -> int:
+    """数"扫了几次真表"：每个 `FROM / JOIN <真表>` 算一次，**同表扫两次算两次**。
+
+    不能用 `extract_tables` 的**去重**结果当分母：`FROM T a JOIN (SELECT … FROM T
+    WHERE pt='x') c JOIN S b` 里 T 出现两次、去重后只剩 2 张表，而实际有 **3 次扫描**
+    ——"T 在派生表里带了分区条件"于是替 "S b 没带"顶了名额，第三张表照样全分区扫描
+    （实测放行过）。
+
+    两个容易数错的地方：
+      - **CTE 名不算**：`WITH dwd_trade_payment_di AS (…) SELECT … FROM dwd_trade_payment_di`
+        里那个名字是临时的，按真表数会让分母虚高、把一条正确的 SQL 拦下（实测过）；
+      - 传进来的 SQL 必须是**没掩码过的**：掩码会把 WHERE 子查询整个涂成空白，
+        那里面有几次扫描就数不出来了——而分母偏小会让整条检查被跳过（`scans <= 1`），
+        子查询里那张全分区扫描的表就没人管了（实测放行过，这条是本轮引入的回归）。
+    """
+    clean = _strip_noise(sql)
+    cte_names = {m.group(1).strip("`").lower() for m in _CTE_NAME.finditer(clean)}
+    count = 0
+    for _, _, raw in _table_matches(clean):
+        name = raw.split(".")[-1].strip("`").lower()
+        if name and name in allowed_tables and name not in cte_names:
+            count += 1
+    return count
+
+
 def _check_partition_binding(
-    literal_sql: str, partition_key: str, tables: list[str]
+    literal_sql: str, partition_key: str, tables: list[str], scans: int
 ) -> str:
-    """多表时，**每张表都要有分区过滤**。
+    """多表时，**每次扫表都要有分区过滤**。
 
     为什么需要：`WHERE a.pt = '20260925' AND a.status = 'PAID'` 就把 JOIN 的第二张表放过去了——
     那张表会被全分区扫描，按扫描量计费，而这正是这条护栏存在的理由。单表时不需要它
@@ -1490,14 +1829,19 @@ def _check_partition_binding(
 
     判据是**计数**而不是真解析：把"绑在该分区列上的过滤"按限定名分组——带别名的
     （`a.pt = ...`）每组算一个，不带限定名的（`pt = ...`）每出现一次算一个——
-    然后要求条数 ≥ 表数。足够挡住"一张表被漏掉"，又不会误伤代码拼出来的多表 SQL
-    （它每个分量子查询里各带一条无条件 `pt = ...`）。
+    然后要求条数 ≥ **扫描次数**（`scans`，见 `_count_table_scans`）。足够挡住
+    "一张表被漏掉"，又不会误伤代码拼出来的多表 SQL（它每个分量子查询里各带一条
+    无条件 `pt = ...`）。
+
+    分母用扫描次数而不是去重表数，是因为**条数能凑**：派生表里的分区条件会被算进来，
+    拿它去顶另一张表的名额就漏了（实测：`FROM T a JOIN (SELECT … FROM T WHERE pt='x') c
+    JOIN S b` 会被判成"都覆盖了"，而 `S b` 一个分区条件都没有）。
 
     启发式的边界说清楚：一条不带限定名的 `pt = '...'` 同时约束两张表（join on pt）时
     会被判成"只覆盖一张"，需要模型写明 `a.pt = ... AND b.pt = ...`。这个方向是故意的——
     误拦一次只是白烧一次重试，漏放是真的扫全表。
     """
-    if len(tables) <= 1:
+    if scans <= 1:
         return ""
     # 分区列要用 `_partition_key` 带上**标识符前边界**：不带的话 `a.receipt = '20260925'`
     # 里的 `pt` 会被计成一处分区过滤，于是"第二张表根本没写分区条件"被判成写好了——
@@ -1518,11 +1862,12 @@ def _check_partition_binding(
         else:
             bare += 1
     covered = len(qualifiers) + bare
-    if covered >= len(tables):
+    if covered >= scans:
         return ""
     return (
-        f"JOIN 了 {len(tables)} 张表（{'、'.join(tables)}），但只有 {covered} 处分区过滤。"
-        f"每张表都要有自己的分区条件，否则那张表会被全分区扫描（按扫描量计费）。"
+        f"扫了 {scans} 次表（{'、'.join(tables)}），但只有 {covered} 处分区过滤。"
+        f"每张表都要有自己的分区条件（同一张表被扫两次就写两处），"
+        f"否则那张表会被全分区扫描（按扫描量计费）。"
         f"请写成 {partition_key} 带表别名的形式，例如 a.{partition_key} = '20260925' "
         f"AND b.{partition_key} = '20260925'"
     )
@@ -1610,19 +1955,20 @@ def check_sql(
     # 它在场但方向是反的（`NOT pt = 'x'` 要的是"除这一天之外的**所有**分区"）。
     literal_sql = _mask_negated(_strip_comments(body))
     strict = provenance == "model"
-    # 严格档（模型写的 SQL）在**最外层查询**上核义务：子查询里的条件约束的是子查询
-    # 自己，主表照样全分区扫描（见 `_mask_subqueries` 里的那段 SQL）。三种情况除外，
-    # 它们的分区条件本来就该在子查询里，缩小作用域只会误拦：
-    #   - 代码拼的多表 SQL（宽松档）；
-    #   - 主 `FROM` 是派生表（`FROM (SELECT …) a`）——被扫描的"表"就是那段子查询；
-    #   - CTE 定义（`_mask_subqueries` 内部已保留，见那里的说明）。
-    narrow_scope = strict and not _main_from_is_derived(literal_sql)
-    scope_sql = _mask_subqueries(literal_sql) if narrow_scope else literal_sql
+    # 严格档（模型写的 SQL）在**真正要扫的那段查询**上核义务：`_mask_subqueries` 把
+    # WHERE 位的子查询涂掉（`uid IN (SELECT … WHERE pt='…')` 里的条件不裁扫描量，
+    # 却能被"在场"判据认领），**保留"扫表位置"的括号**——FROM / JOIN 位的派生表、
+    # UNION 的独立一支、CTE 定义（它们的过滤真的作用在那次扫描上）。
+    # 代码拼的多表 SQL（宽松档）不掩码：过滤本来就在各分量子查询里，原样核。
+    # 「条件只写在子查询里」那两条提示只在掩过码的前提下成立：掩码之后顶层认领不到、
+    # 原文却认领得到，才说明是位置问题。
+    masked = strict
+    scope_sql = _mask_subqueries(literal_sql) if strict else literal_sql
 
     # "分区条件只在子查询里"要先单独报：下一行的 `_check_partition` 只会说
     # "缺少分区字面量过滤"，而模型明明写了——那条错误信息会把它引到错的方向上。
     if (
-        narrow_scope
+        masked
         and not _has_partition_crop(scope_sql, partition_key)
         and _has_partition_crop(literal_sql, partition_key)
     ):
@@ -1638,7 +1984,12 @@ def check_sql(
     if partition_reason:
         return GuardResult(ok=False, reason=partition_reason)
 
-    range_reason = _check_partition_range(literal_sql, partition_key, partition_range)
+    # 用 `scope_sql` 而不是 `literal_sql`：区间核的是"**要扫的那些表**上绑的区间"，
+    # 而子查询里的字面量不约束外层的扫描范围。读原文的话，
+    # `WHERE pt='20260925' AND uid IN (SELECT uid FROM t WHERE pt>='20260901' AND pt<='20260925')`
+    # 会拿子查询的两个端点把外层那一天的区间"凑齐"，判成通过了——
+    # 而外层只扫了一天、用户以为查的是整段（数字偏小，界面上看不出来）。
+    range_reason = _check_partition_range(scope_sql, partition_key, partition_range)
     if range_reason:
         return GuardResult(ok=False, reason=range_reason)
 
@@ -1647,7 +1998,9 @@ def check_sql(
     # JOIN 下会认错表，多表时不能去。
     strip_qualifier = strict and len(tables) <= 1
 
-    branch_reason = _check_partition_in_every_branch(scope_sql, partition_key, strict=strict)
+    branch_reason = _check_partition_in_every_branch(
+        scope_sql, partition_key, strict=strict, allowed_tables=allowed_tables
+    )
     if branch_reason:
         return GuardResult(ok=False, reason=branch_reason)
 
@@ -1655,7 +2008,7 @@ def check_sql(
     filter_reason = _check_required_filters(
         scope_sql, fragments, strip_qualifier=strip_qualifier
     )
-    if filter_reason and narrow_scope and not _check_required_filters(
+    if filter_reason and masked and not _check_required_filters(
         literal_sql, fragments, strip_qualifier=strip_qualifier
     ):
         # 顶层认领不到、全文能认领到 → 条件被写进了子查询。这比"缺少口径过滤"更该说清楚：
@@ -1668,7 +2021,11 @@ def check_sql(
         return GuardResult(ok=False, reason=filter_reason)
 
     filter_branch_reason = _check_filters_in_every_branch(
-        scope_sql, fragments, strict=strict, strip_qualifier=strip_qualifier
+        scope_sql,
+        fragments,
+        strict=strict,
+        strip_qualifier=strip_qualifier,
+        allowed_tables=allowed_tables,
     )
     if filter_branch_reason:
         return GuardResult(ok=False, reason=filter_branch_reason)
@@ -1713,14 +2070,16 @@ def check_sql(
             ),
         )
 
-    # 这两条要拿到表清单才能判：多表的每张表都要有分区过滤；没被引用的 CTE 不算数。
-    # 放在表白名单校验**之后**：表名本身不合法更根本，先报那条更有用
-    # 用 `scope_sql` 而不是 `literal_sql`：这条检查只数条数，而条数是能凑的——
-    # `a.pt = '…'` 一处 + 子查询里一处 = 2 处，于是两表 JOIN 被判成"都覆盖了"，
-    # 而第二张表其实一个分区条件都没有（它会全分区扫描）。严格档下 `scope_sql`
-    # 已经把子查询涂掉，凑数的那一份自然不算；代码拼的多表 SQL 走宽松档、
-    # 仍然是原文（它的分区条件本来就该在各分量子查询里）。
-    binding_reason = _check_partition_binding(scope_sql, partition_key, tables)
+    # 这两条要拿到表清单才能判：每次扫表都要有分区过滤；没被引用的 CTE 不算数。
+    # 放在表白名单校验**之后**：表名本身不合法更根本，先报那条更有用。
+    # **用 `literal_sql`（未掩码）**：分子（分区条件的条数）和分母（扫描次数）必须在
+    # 同一个世界里。拿掩码后的文本当分母会数漏 WHERE 子查询里的表（掩码把它们涂成空白），
+    # 于是 `scans <= 1` 让整条检查被跳过——子查询里那张全分区扫描的表就没人管了
+    # （实测放行过）。而掩码后当分子又会漏掉派生表里那些**真的生效**的分区条件
+    # （代码拼的多表 SQL 全靠它）。
+    binding_reason = _check_partition_binding(
+        literal_sql, partition_key, tables, _count_table_scans(literal_sql, allowed_tables)
+    )
     if binding_reason:
         return GuardResult(ok=False, reason=binding_reason)
 

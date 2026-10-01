@@ -113,6 +113,36 @@ def _loads_dict(text: str, what: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+class _ConversationLock:
+    """会话锁的**租约**：`with` 出去时还掉，租期内不允许被淘汰。
+
+    为什么不直接把 `threading.Lock` 交出去：淘汰 LRU 时只能看 `locked()`，而"刚返回、
+    调用方还没 acquire"的那一瞬看起来也是没被持有——那一瞬被淘汰掉，同一会话就会落到
+    **两把不同的锁**上，两个请求同时改同一份历史、后写的把先写的整轮盖掉。
+    租约在 `lock_for` 里就登记（早于返回），调用方 `with` 结束时还掉。
+
+    只实现 `with` 需要的那两个方法：全仓只有一处调用（`web.py` 的 `work`），
+    多写的 API 没人用就会被当成"支持"。
+    """
+
+    __slots__ = ("_store", "_conversation_id", "_lock")
+
+    def __init__(
+        self, store: SqliteConversationStore, conversation_id: str, lock: threading.Lock
+    ) -> None:
+        self._store = store
+        self._conversation_id = conversation_id
+        self._lock = lock
+
+    def __enter__(self) -> _ConversationLock:
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._lock.release()
+        self._store._release_lease(self._conversation_id)
+
+
 class SqliteConversationStore:
     """会话的持久化。按 id 取回时会连着历史轮次一起恢复。"""
 
@@ -133,6 +163,8 @@ class SqliteConversationStore:
         # 每个会话一把锁，防止同一个会话的并发请求互相覆盖（见 lock_for）
         # 按最近使用排序的会话锁表，超过 _max_locks 就淘汰最久没用过的那把
         self._conv_locks: OrderedDict[str, threading.Lock] = OrderedDict()
+        # 已租出、还没还的会话（计数：同一会话可能有两个请求同时在等/在跑）
+        self._leases: dict[str, int] = {}
         self._max_locks = 1024
         self._locks_guard = threading.Lock()
         with self._lock:
@@ -193,8 +225,8 @@ class SqliteConversationStore:
             else:
                 self._conn.commit()
 
-    def lock_for(self, conversation_id: str) -> threading.Lock:
-        """取该会话的互斥锁。
+    def lock_for(self, conversation_id: str) -> _ConversationLock:
+        """取该会话的互斥锁（拿到的是**租约**，用 `with` 用）。
 
         同一个会话的两个请求会各自从库里读出一份 `Conversation`，改完再整轮写回——
         后写的把先写的盖掉，用户看到的是"我上一句白问了"。锁按会话分，不按全局：
@@ -202,29 +234,43 @@ class SqliteConversationStore:
 
         字典有上限：会话 id 是**客户端可控的任意字符串**（带 `conversation_id` 就能起
         一个新会话），无上限的字典就是一个外部可控的内存增长点。
-        淘汰只挑**当前没被持有**的锁——丢掉别人正持有的锁，会让两个请求同时改同一会话。
+        淘汰跳过两类：**正被持有**的、以及**已租出还没还**的（见 `_ConversationLock`）。
+        都跳过的理由是同一个——被淘汰的锁，下一次会以**另一把**锁的身份回来，
+        同一会话于是能有两个请求同时改同一份历史，后写的把先写的整轮盖掉。
 
-        已知的一个窄边界：锁**刚被返回、调用方还没 `acquire`** 的那一瞬，看起来也是
-        "没被持有"，理论上可能被淘汰掉，于是同一会话落到两把锁上。触发要攒够 1024 个
-        会话（`conversation_id` 客户端可任意指定，很容易攒），而淘汰是**从 LRU 最旧
-        往后扫、跳过正被持有的**——所以"被持有的锁越多"反而让扫描走得更远、
-        更容易够到那把刚返回的锁，不是更安全。
-        真到了那个量级该换的是 Redis 锁（见 README「还差什么」），而不是在这里加
-        一层引用计数（那要改 `with` 的调用约定，代价比收益大）。
+        一个都淘汰不掉时**照常插入**（字典短暂超出上限）：宁可多占一点内存，
+        也不能让同一会话落到两把锁上——那是不可逆的数据丢失。
+        真到了那个量级该换的是 Redis 锁（见 README「还差什么」）。
         """
         with self._locks_guard:
             lock = self._conv_locks.get(conversation_id)
-            if lock is not None:
+            if lock is None:
+                if len(self._conv_locks) >= self._max_locks:
+                    self._evict_locked_out(conversation_id)
+                lock = self._conv_locks[conversation_id] = threading.Lock()
+            else:
                 self._conv_locks.move_to_end(conversation_id)
-                return lock
-            if len(self._conv_locks) >= self._max_locks:
-                for key in list(self._conv_locks):
-                    if key != conversation_id and not self._conv_locks[key].locked():
-                        del self._conv_locks[key]
-                        if len(self._conv_locks) < self._max_locks:
-                            break
-            lock = self._conv_locks[conversation_id] = threading.Lock()
-            return lock
+            # **租约从这一刻起生效**（不是等调用方 acquire）：淘汰是在 `locked()` 上
+            # 判断"有没有人在用"的，而"刚返回、还没 acquire"的那一瞬看起来也是没人用。
+            self._leases[conversation_id] = self._leases.get(conversation_id, 0) + 1
+            return _ConversationLock(self, conversation_id, lock)
+
+    def _evict_locked_out(self, keep: str) -> None:
+        """按 LRU 淘汰，跳过正被持有与已租出的。调用方持 `_locks_guard`。"""
+        for key in list(self._conv_locks):
+            if len(self._conv_locks) < self._max_locks:
+                return
+            if key == keep or self._leases.get(key) or self._conv_locks[key].locked():
+                continue
+            del self._conv_locks[key]
+
+    def _release_lease(self, conversation_id: str) -> None:
+        with self._locks_guard:
+            remaining = self._leases.get(conversation_id, 0) - 1
+            if remaining > 0:
+                self._leases[conversation_id] = remaining
+            else:
+                self._leases.pop(conversation_id, None)
 
     # ---- 读 ----
 

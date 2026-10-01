@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from src import web
+from src import chart, web
 from src.harness.loop import AgentResult
 from src.history import SqliteConversationStore
 
@@ -165,8 +165,8 @@ def test_output_清理只删最老的_html(monkeypatch, tmp_path, caplog):
     keep.write_text("别动我", encoding="utf-8")
 
     monkeypatch.setattr(web, "OUTPUT_DIR", out)
-    monkeypatch.setattr(web, "get_settings", lambda: SimpleNamespace(output_keep=2))
-    caplog.set_level(logging.INFO, logger="src.web")
+    monkeypatch.setattr(chart, "get_settings", lambda: SimpleNamespace(output_keep=2))
+    caplog.set_level(logging.INFO, logger="src.chart")
 
     web._prune_output()
 
@@ -182,7 +182,7 @@ def test_output_keep为零时一个不删(monkeypatch, tmp_path):
         _make_html(out, f"c{i}.html", 1000 + i)
 
     monkeypatch.setattr(web, "OUTPUT_DIR", out)
-    monkeypatch.setattr(web, "get_settings", lambda: SimpleNamespace(output_keep=0))
+    monkeypatch.setattr(chart, "get_settings", lambda: SimpleNamespace(output_keep=0))
 
     web._prune_output()
 
@@ -198,7 +198,7 @@ def test_output_不递归子目录(monkeypatch, tmp_path):
         _make_html(sub, f"s{i}.html", 1000 + i)
 
     monkeypatch.setattr(web, "OUTPUT_DIR", out)
-    monkeypatch.setattr(web, "get_settings", lambda: SimpleNamespace(output_keep=1))
+    monkeypatch.setattr(chart, "get_settings", lambda: SimpleNamespace(output_keep=1))
 
     web._prune_output()
 
@@ -212,7 +212,7 @@ def test_output_清理失败不拦启动(monkeypatch, caplog):
     def boom():
         raise RuntimeError("配置读不出来")
 
-    monkeypatch.setattr(web, "get_settings", boom)
+    monkeypatch.setattr(chart, "get_settings", boom)
     caplog.set_level(logging.WARNING, logger="src.web")
 
     web._prune_output()  # 不抛就是通过
@@ -257,6 +257,20 @@ def test_产物页认_cookie(monkeypatch, tmp_path):
     _artifact(monkeypatch, tmp_path)
     client = _client(monkeypatch, host="10.1.2.3", api_token="s3cret")
     client.cookies.set("qiuliwa_token", "s3cret")
+
+    assert client.get("/output/chart_ab12cd34.html").status_code == 200
+
+
+def test_产物页认_转义过的_cookie(monkeypatch, tmp_path):
+    """前端写 cookie 时做了 `encodeURIComponent`（令牌里可能有 `;` `,` 这类
+    会破坏 cookie 语法的字符），而 Starlette 读 cookie 是原样给的、**不解码**。
+
+    服务端不解码的话，含 `+` `/` `=` 的令牌永远对不上——表现是"设了令牌之后
+    产物页一直 401"，而首页（走请求头）一切正常，最难查的那种。
+    """
+    _artifact(monkeypatch, tmp_path)
+    client = _client(monkeypatch, host="10.1.2.3", api_token="a+b/c=d")
+    client.cookies.set("qiuliwa_token", "a%2Bb%2Fc%3Dd")  # encodeURIComponent 的结果
 
     assert client.get("/output/chart_ab12cd34.html").status_code == 200
 

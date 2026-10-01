@@ -458,3 +458,33 @@ def test_增量写不能漏掉轮次(store):
         conv.add(_turn(f"第{i}问"))
         store.save(conv)
         assert len(store.messages(conv.id)) == i + 1, f"第{i}轮没落库"
+
+
+def test_租出的会话锁不会被淘汰(store):
+    """"刚返回、还没 acquire"的锁被 LRU 淘汰掉，同一会话就会落到**两把锁**上——
+    两个请求同时改同一份历史，后写的把先写的整轮盖掉（用户："我上一句白问了"）。
+
+    触发条件是把字典塞满（会话 id 客户端可任意指定，很容易攒），淘汰从 LRU 最旧往后扫，
+    跳过正被持有的——"被持有的越多"反而更容易够到那把刚返回的锁。
+    """
+    import threading
+
+    store._max_locks = 4
+    # 塞满，并且都租出去（模拟"刚返回、还没进 with"的那一瞬）
+    held = [store.lock_for(f"c{i}") for i in range(4)]
+    assert len(store._conv_locks) == 4
+    c0_lock = store._conv_locks["c0"]
+
+    # 再要一个新的：一把都淘汰不掉（全在租期内），于是宁可超上限
+    extra = store.lock_for("c-new")
+    assert len(store._conv_locks) == 5, "把租出去的锁淘汰了——同一会话会拿到两把锁"
+    assert store._conv_locks["c0"] is c0_lock, "已租出的锁被换成了另一把"
+    assert extra is not None
+    assert threading.Lock is not type(held[0]), "拿到的应该是租约对象，不是裸锁"
+
+    # 还掉租约之后就能淘汰了
+    for lock in held:
+        with lock:
+            pass
+    store.lock_for("c-another")
+    assert len(store._conv_locks) <= 4, "租约还掉之后应当恢复淘汰"

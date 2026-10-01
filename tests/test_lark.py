@@ -930,3 +930,72 @@ def test_取数出错时不能把原始异常发进群(monkeypatch):
     # `public_error_text` 的职责是**抹密钥形态的片段**，错误原因本身是有意保留的
     # （用户要能判断"是网络问题还是我写错了"），所以这里只断言密钥那一条
     assert "sk-abcdef1234567890" not in joined, "密钥形态的片段漏进群了"
+
+
+def test_http_模式不算启动成功_而且要把锁还回去(monkeypatch, caplog):
+    """`lark_mode=http` 分支什么都没起（只有一行"未实现"的告警）。
+
+    两件事都要对：① 不报"已启动"（`acquired` 不 set，否则网页服务会打一行假的
+    「飞书双向机器人已启动」）；② 锁要还回去——不还的话这一进程此后任何一次
+    `start()` 都会被「已经有一个在跑了」挡住，而那个"它"就是它自己。
+    """
+    import threading
+    from types import SimpleNamespace
+
+    port = 18095  # 本机可能真跑着机器人（它占默认端口），换一个只给测试用
+    real_acquire = lark._acquire_single_instance
+    monkeypatch.setattr(lark, "is_configured", lambda: True)
+    monkeypatch.setattr(
+        lark,
+        "get_settings",
+        lambda: SimpleNamespace(lark_app_id="cli_x", lark_app_secret="secret", lark_mode="http"),
+    )
+    monkeypatch.setattr(lark, "_acquire_single_instance", lambda *a, **k: real_acquire(port=port))
+    monkeypatch.setitem(sys.modules, "lark_oapi", _fake_lark_sdk(on_start=None))
+    caplog.set_level(logging.WARNING, logger="src.lark")
+
+    acquired = threading.Event()
+    lark.start(force=True, acquired=acquired)
+
+    assert not acquired.is_set(), "http 模式什么都没起，不能报成启动成功"
+    assert "未实现" in caplog.text
+    assert lark._INSTANCE_GUARD == [], "这条路径没起任何连接，锁要还回去"
+
+    probe = real_acquire(port=port)
+    assert probe is not None, "锁没还：同进程里再也起不了机器人"
+    probe.close()
+
+
+def test_飞书也要带会话上下文(monkeypatch):
+    """飞书里接着问「近7天呢」必须能接上上一轮。
+
+    以前这条通道调 `pipeline.run` **没传 conversation**，于是追问必然得到
+    「没听出你要查哪个指标」——而网页和命令行两条路都带上下文，模块开头还写着
+    "和网页调同一个 pipeline，差别只在呈现"。这条测试钉住"真的传了"。
+    """
+    seen: list[object] = []
+    monkeypatch.setattr(lark, "_resources", lambda: ("kb", "ds"))
+    monkeypatch.setattr(lark, "send_card", lambda chat_id, card: "om_card")
+    monkeypatch.setattr(lark, "update_card", lambda mid, card: True)
+    monkeypatch.setattr(lark.notify, "flush", lambda: None)
+
+    class FakeResult:
+        ok = True
+        message = "通话收入：42"
+        card = None
+        result = None
+        sql = "SELECT 1"
+        html_path = None
+
+    def fake_run(question, **kw):
+        seen.append(kw.get("conversation"))
+        return FakeResult()
+
+    monkeypatch.setattr(lark.pipeline, "run", fake_run)
+
+    lark.handle_question("昨天通话收入", "chat-ctx")
+
+    assert seen and seen[0] is not None, "飞书通道没传会话上下文，追问接不上"
+    # 落库也走同一个 store：重开（新进程）时这条会话要能读回来
+    store = lark._history_store()
+    assert store.load(lark._chat_conversation_id("chat-ctx")) is not None, "飞书会话没落库"

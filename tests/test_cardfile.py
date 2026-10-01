@@ -288,3 +288,41 @@ def test_卡片里拼错的字段要在加载时报错():
 
     # 老会话记录里的已删字段不该让历史打不开
     assert Intent.model_validate({"metric": "x", "premise": "down"}).metric == "x"
+
+
+def test_域标题之前写的指标也要加载(tmp_path):
+    """文件说明下面直接写指标、域标题在它下面，是常见排版。
+
+    那段以前被**静默丢掉**——`split_domains` 有结果时只遍历域的内容。而
+    `_raise_if_silently_empty` 的判据是"一张都没解析出来"，只丢一部分照不到：
+    卡片文件里明明写着，用户问起来收到的却是「还没有录入知识库」。
+    """
+    path = tmp_path / "sitin.md"
+    path.write_text(
+        "# 说明：本文件的指标\n"
+        "\n"
+        "### 写在域前面\n"
+        "\n"
+        "```yaml\n"
+        "metric: before_domain\n"
+        "definition: 一句话口径\n"
+        "layer: DWD\n"
+        "compute:\n"
+        "  expression: sum(amount)\n"
+        "```\n"
+        "\n"
+        "## 交易域\n"
+        "\n"
+        "### 写在域里面\n"
+        "\n"
+        "```yaml\n"
+        "metric: inside_domain\n"
+        "definition: 一句话口径\n"
+        "layer: DWD\n"
+        "compute:\n"
+        "  expression: sum(amount)\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    metrics = [card["metric"] for card in cardfile.load_cards(path)]
+    assert metrics == ["before_domain", "inside_domain"], metrics

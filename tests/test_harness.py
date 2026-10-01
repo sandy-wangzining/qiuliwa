@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from src.harness import loop
@@ -13,10 +15,19 @@ from src.harness.base import ToolContext, ToolResult
 from src.harness.budget import Budget, count_tokens_approx
 from src.harness.metrics import (
     ALL_TERMINATION_REASONS,
+    ERR_TOOL_CAP,
+    TR_CLIENT_CANCELLED,
     TR_FINAL_ANSWER,
+    TR_PROVIDER_NO_STOP_EVENT,
     TR_REPEAT_DETECTED,
     TR_STEP_BUDGET_REACHED,
+    TR_TIME_BUDGET_REACHED,
+    TR_TOKEN_BUDGET_REACHED,
     TR_TOOL_CAP_REACHED,
+    TR_TOOL_EXECUTION_DISABLED,
+    TR_TOOL_FAILED,
+    TR_TOOL_NOT_CALLED,
+    TR_TOOL_PARSE_ERROR,
     TR_UNKNOWN,
     record_tool_error,
     seal,
@@ -122,6 +133,52 @@ def test_budget_triggers_on_tokens():
 
 
 # ---------------------------------------------------------------- metrics
+
+
+#: 每个终止原因**在代码里的产生点**，以及那里必须出现的那句话。
+#: 手工维护是有意的：要拦的是"往枚举里加了个值、却没有任何代码会产生它"——
+#: README 与 `metrics.py` 都宣称"每一个都有代码真的会产生它"，
+#: 枚举里挂一个永远不出现的值，排障时只会把人引到错的方向。
+#: 下面那条断言既要求**这张表覆盖枚举**（加了没登记 → 红），
+#: 也要求**每句话真的在源码里**（产生点被删掉 → 红）。
+_PRODUCED_AT = {
+    TR_FINAL_ANSWER: ("harness/loop.py", "termination = TR_FINAL_ANSWER"),
+    TR_STEP_BUDGET_REACHED: ("harness/budget.py", "return TR_STEP_BUDGET_REACHED"),
+    TR_TIME_BUDGET_REACHED: ("harness/budget.py", "return TR_TIME_BUDGET_REACHED"),
+    TR_TOKEN_BUDGET_REACHED: ("harness/budget.py", "return TR_TOKEN_BUDGET_REACHED"),
+    TR_TOOL_PARSE_ERROR: ("harness/loop.py", "termination = TR_TOOL_PARSE_ERROR"),
+    TR_CLIENT_CANCELLED: ("harness/loop.py", "termination = TR_CLIENT_CANCELLED"),
+    TR_PROVIDER_NO_STOP_EVENT: ("harness/loop.py", "termination = TR_PROVIDER_NO_STOP_EVENT"),
+    TR_TOOL_EXECUTION_DISABLED: ("harness/loop.py", "TR_TOOL_EXECUTION_DISABLED)"),
+    TR_TOOL_NOT_CALLED: ("harness/loop.py", "termination = TR_TOOL_NOT_CALLED"),
+    TR_REPEAT_DETECTED: ("harness/loop.py", "termination = TR_REPEAT_DETECTED"),
+    TR_TOOL_FAILED: ("agent.py", "else TR_TOOL_FAILED"),
+    TR_UNKNOWN: ("harness/metrics.py", "reason = TR_UNKNOWN"),
+}
+
+
+def test_每个终止原因都有代码真的会产生它():
+    """枚举与实际产生点必须一一对应（README 里那句话的守卫）。
+
+    `tool_cap_reached` **故意不在枚举语义里**：它挡下的只是那一次调用，这一轮还会
+    继续（模型可以换个工具、或拿已有数据作答），所以它进的是错误分桶
+    （`ERR_TOOL_CAP`）。这条断言同时反向钉住这一点——别哪天顺手把它写成终止原因。
+    """
+    root = Path(__file__).resolve().parent.parent
+    assert set(_PRODUCED_AT) == set(ALL_TERMINATION_REASONS), (
+        "枚举里的终止原因和「有没有代码会产生它」这张表对不上："
+        f"枚举多出来 {set(ALL_TERMINATION_REASONS) - set(_PRODUCED_AT)}，"
+        f"表里多出来 {set(_PRODUCED_AT) - set(ALL_TERMINATION_REASONS)}"
+    )
+    for reason, (relative, needle) in _PRODUCED_AT.items():
+        source = (root / "src" / relative).read_text("utf-8")
+        assert needle in source, f"{reason} 的产生点没了：{relative} 里找不到 `{needle}`"
+
+    loop_source = (root / "src" / "harness" / "loop.py").read_text("utf-8")
+    assert "termination = TR_TOOL_CAP_REACHED" not in loop_source, (
+        "工具额度是错误分桶、不是终止原因——这一轮还会继续"
+    )
+    assert "record_tool_error(ctx.metrics, ERR_TOOL_CAP" in loop_source
 
 
 def test_seal_rejects_unknown_reason():
@@ -237,9 +294,11 @@ def test_loop_enforces_per_tool_cap():
         budget=Budget(max_steps=10, max_tool_calls_per_tool=2),
     )
     assert len(tool.calls) == 2, "超过上限后不该再执行工具"
-    assert any(
-        TR_TOOL_CAP_REACHED in k for k in result.metrics.get("tool_error_type_tool_counts", {})
-    )
+    # 记的是**错误分桶**（`tool_cap@q`），不是终止原因——被挡下的那次调用不影响
+    # 这一轮怎么结束，两个命名空间不能混（见 `metrics.TR_TOOL_CAP_REACHED` 的说明）。
+    assert f"{ERR_TOOL_CAP}@q" in result.metrics.get("tool_error_type_tool_counts", {})
+    assert result.metrics["termination_reason"] not in (TR_TOOL_CAP_REACHED,)
+    assert result.metrics["termination_reason"] in ALL_TERMINATION_REASONS
 
 
 class _DataOnlyResult:

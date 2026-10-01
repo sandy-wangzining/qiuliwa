@@ -466,8 +466,8 @@ def write_entities(entries: list[dict[str, str]], kind: str, column: str, path: 
         if entry.get("platform"):
             parts.append(f"    platform: {_yaml_scalar(entry['platform'])}")
         lines.append("\n".join(parts))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    # 原子写：这份字典被截断的话，**所有带实体的取数全挂**（见 write_text_atomic）
+    write_text_atomic(path, "\n".join(lines) + "\n")
 
 
 def collect_nodes(fetch_page, *, page_size: int = 100, max_pages: int = 50) -> list[dict]:
@@ -591,21 +591,39 @@ def write_etl(etl_map: dict[str, str], out_dir: Path, project: str = "sitindw") 
             f"**不要手工编辑**。\n"
             f"-- 这是口径的权威来源：表结构说字段怎么存，这里说字段怎么算出来的。\n\n"
         )
-        (out_dir / filename).write_text(header + code + "\n", encoding="utf-8")
+        write_text_atomic(out_dir / filename, header + code + "\n")
 
 
-def write_cache(cache: dict[str, TableSchema], out_path: Path = SCHEMA_CACHE) -> None:
-    """写缓存。**原子写**：先写临时文件再 replace。
+def write_text_atomic(path: Path, text: str) -> None:
+    """原子写文本：先写临时文件再 `replace`（同一个目录内，`replace` 是原子的）。
 
-    直接 write_text 的话，同步中途被 Ctrl-C / OOM 打断会留下半截 JSON，
-    而网页服务是在 **import 期**构造 KnowledgeBase 去读它的——缓存坏了服务直接起不来，
-    报错还只是一句 JSON 解析错，看不出是缓存的事。
+    直接 `write_text` 的话，中途被 Ctrl-C / OOM 打断会留下**截断的文件**，
+    后果按文件不同：缓存坏了服务直接起不来（它是在 import 期被读的）；
+    `apps.yaml` 被截断 → `load_entities` 抛错 → **所有带实体的取数全挂**；
+    截在行边界上最阴——静默少几个条目，用户收到「业务字典里没有「haven」」
+    而字典其实还在。
 
     临时文件名里带 pid 和随机数：固定名 `.tmp` 只在一个人跑的时候没事，
     两个人同时同步会往同一个临时文件里写，replace 出来的可能是 A 的前半截 +
-    B 的后半截——一样是一份起不来服务的非法 JSON。
+    B 的后半截。
     """
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        tmp_path.replace(path)
+    except BaseException:
+        # Ctrl-C 也是 BaseException，中途退出同样要清：不然知识库目录里会攒下
+        # 一个个半截文件，下次排查时还会被当成正常产物去读
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def write_cache(cache: dict[str, TableSchema], out_path: Path = SCHEMA_CACHE) -> None:
+    """写缓存。**原子写**（见 `write_text_atomic`）：同步中途被 Ctrl-C / OOM 打断
+    会留下半截 JSON，而网页服务是在 **import 期**构造 KnowledgeBase 去读它的——
+    缓存坏了服务直接起不来，报错还只是一句 JSON 解析错，看不出是缓存的事。
+    """
     payload: dict[str, object] = {
         name: schema.model_dump() for name, schema in sorted(cache.items())
     }
@@ -614,19 +632,9 @@ def write_cache(cache: dict[str, TableSchema], out_path: Path = SCHEMA_CACHE) ->
         "synced_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "tables": len(cache),
     }
-    tmp_path = out_path.with_name(
-        f"{out_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    write_text_atomic(
+        out_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     )
-    try:
-        tmp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        tmp_path.replace(out_path)
-    except BaseException:
-        # Ctrl-C 也是 BaseException，中途退出同样要清：不然 kb 目录里会攒下
-        # 一个个半截文件，下次排查时还会被当成"缓存"去读
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def sync_ddl_from_odps(project: str, endpoint: str, tables: list[str]) -> dict[str, str]:
@@ -721,9 +729,7 @@ def write_ddl(ddl_map: dict[str, str], out_dir: Path = DDL_DIR, project: str = "
             f"-- 改表结构请改数仓再重新同步；字段注释是取数 agent 的能力上限，值得写全。\n"
             f"-- 下面只是把单行 DDL 拆成一行一个字段便于阅读，内容与 SHOW CREATE TABLE 一致。\n\n"
         )
-        (out_dir / f"{name}.sql").write_text(
-            header + format_ddl(ddl) + "\n", encoding="utf-8"
-        )
+        write_text_atomic(out_dir / f"{name}.sql", header + format_ddl(ddl) + "\n")
 
 
 def render_markdown(cache: dict[str, TableSchema], project: str = "") -> str:
@@ -959,9 +965,8 @@ def main(argv: list[str] | None = None) -> int:
 
     write_cache(cache, args.out)
     if args.markdown:
-        args.markdown.parent.mkdir(parents=True, exist_ok=True)
-        args.markdown.write_text(
-            render_markdown(cache, project=args.project or ""), encoding="utf-8"
+        write_text_atomic(
+            args.markdown, render_markdown(cache, project=args.project or "")
         )
         print(f"表结构文档 → {args.markdown}")
     total_cols = sum(len(s.columns) for s in cache.values())

@@ -26,15 +26,40 @@ from pathlib import Path
 
 from src import interpret, notify, pipeline
 from src.config import get_settings
-from src.llm import public_error_text
 from src.datasource import build_datasource
+from src.history import SqliteConversationStore
 from src.kb import KnowledgeBase
+from src.llm import public_error_text
 
 logger = logging.getLogger(__name__)
 
 _kb: KnowledgeBase | None = None
 _datasource = None
 _lock = threading.Lock()
+_conversations: SqliteConversationStore | None = None
+
+
+def _history_store() -> SqliteConversationStore:
+    """飞书会话也落库（和网页共用 `data/history.db`）。
+
+    和 `_resources()` 一样懒建：`python -m src.lark` 与网页服务两条路都会 import
+    这个模块，import 期就建连接会拖慢启动、也会在没有 data 目录时炸。
+    """
+    global _conversations
+    with _lock:
+        if _conversations is None:
+            _conversations = SqliteConversationStore(get_settings().data_dir / "history.db")
+    return _conversations
+
+
+def _chat_conversation_id(chat_id: str) -> str:
+    """飞书的会话 id 加前缀，和网页里的会话分开。
+
+    不加的话：用户在网页里随手开的会话 id 可能是个 UUID，而飞书这边是 `oc_…`，
+    两边都往同一张 `conversation` 表里写——现在就撞不上，将来改 id 规则就难说。
+    """
+    return f"lark:{chat_id}"
+
 
 # 单实例锁占用的本地端口。只绑 127.0.0.1，不对外。
 _INSTANCE_LOCK_PORT = 18099
@@ -626,7 +651,22 @@ def handle_question(question: str, chat_id: str) -> None:
                 update_card(card_id, progress_card(question, steps))
 
         kb, datasource = _resources()
-        result = pipeline.run(question, kb=kb, datasource=datasource, emit=emit)
+        # **带上会话上下文**：飞书里接着问「近7天呢」以前必然得到一句
+        # 「没听出你要查哪个指标」——因为这条通道根本没传 `conversation`，
+        # 而网页和命令行两条路都传了（模块开头写着"和网页调同一个 pipeline，
+        # 差别只在呈现"，这里曾经不是）。
+        # 同一会话串行：两条消息几乎同时到，各自读一份、各自整轮写回，
+        # 后写的会把先写的盖掉（和网页那条路是同一个理由，`lock_for` 也是同一个）。
+        store = _history_store()
+        with store.lock_for(_chat_conversation_id(chat_id)):
+            conversation = store.get_or_create(_chat_conversation_id(chat_id))
+            result = pipeline.run(
+                question, kb=kb, datasource=datasource, emit=emit, conversation=conversation
+            )
+            try:
+                store.save(conversation)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("飞书会话落库失败（不影响本次结果）：%s", e)
 
         # 3) 出图 + 出结果：把图表嵌进同一张卡片，再把卡片换成答案
         #    （口径 / 表格 / 图表 / SQL）。换不成再补发一张。
@@ -886,9 +926,6 @@ def start(*, force: bool = False, acquired: threading.Event | None = None) -> No
         )
         return
     _INSTANCE_GUARD.append(guard)
-    if acquired is not None:
-        # 锁到手了才报信：调用方靠这个决定要不要打"已启动"
-        acquired.set()
 
     settings = get_settings()
     handler = (
@@ -906,6 +943,12 @@ def start(*, force: bool = False, acquired: threading.Event | None = None) -> No
             settings.lark_app_id, settings.lark_app_secret, event_handler=handler, log_level=lark.LogLevel.INFO
         )
         logger.info("飞书机器人以长连接方式启动")
+        if acquired is not None:
+            # **报信放在这里**（不是拿到锁就报）：调用方拿它决定要不要打"已启动"。
+            # 放在分支外面的话，http 模式那条"未实现"的路径也会报成启动成功——
+            # 而且它返回时锁还占着，同进程此后任何一次 `start()` 都会被
+            # 「已经有一个在跑了」挡住，而那个"它"就是它自己。
+            acquired.set()
         try:
             client.start()
         except Exception:
@@ -919,6 +962,9 @@ def start(*, force: bool = False, acquired: threading.Event | None = None) -> No
             _release_single_instance(guard)
     else:
         logger.warning("lark_mode=http 需要自己把事件回调接到 FastAPI 路由上，当前未实现")
+        # 这条路**什么都没起**：锁要还回去，否则同进程里再也起不了机器人
+        # （下一次 `start()` 会被"已经有一个在跑了"挡住，而那个"它"就是它自己）。
+        _release_single_instance(guard)
 
 
 def main() -> int:

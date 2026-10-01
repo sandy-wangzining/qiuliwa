@@ -155,12 +155,19 @@ def _post_json(url: str, payload: dict, headers: dict[str, str] | None = None) -
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        return {}
+        # **不能静默返回空 dict**：`_check` 拿不到 `code` 就没法判成没成功，
+        # 而"判成成功"的后果是——节流窗口记上"这一小时推过了"，
+        # 维护者一条都没收到。网关 / 反代回 HTML 就是这个形态（HTTP 200 + 非 JSON）。
+        raise RuntimeError(f"飞书接口返回的不是 JSON：{text[:200]!r}") from None
 
 
 def _check(result: dict, what: str) -> None:
-    """飞书即使业务失败也返回 200，所以要看 body 里的 code。"""
-    if result.get("code") not in (0, None):
+    """飞书即使业务失败也返回 200，所以要看 body 里的 code。
+
+    **必须显式 `code == 0` 才算成功**：缺 code（返回体不是飞书的格式）按失败处理。
+    反过来写（`code not in (0, None)` 把缺失当成功）的话，网关一变脸就静默丢通知。
+    """
+    if result.get("code") != 0:
         raise RuntimeError(f"{what}失败 code={result.get('code')} msg={result.get('msg')}")
 
 

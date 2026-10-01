@@ -200,7 +200,11 @@ class FixtureDataSource:
         cursor = 0
         for match in _TABLE_REF.finditer(masked):
             keyword, raw = match.group(1), match.group(2).strip("`")
-            bare = raw.split(".")[-1]
+            # **每段都去反引号**：`\`sitindw\`.\`dwd_x\`` 这种写法在 MaxCompute 里合法，
+            # 只 strip 整串的话切出来的是 `` `dwd_x ``（前面挂着半个反引号），
+            # 样例数据里当然没有这张"表"——fixture 模式整条跑不通，而报错指向的是
+            # 一个不存在的表名，跟模板写错毫无关系。
+            bare = raw.split(".")[-1].strip("`")
             if bare.lower() in cte_names:
                 continue
             self._ensure_loaded(bare)
@@ -232,8 +236,9 @@ class FixtureDataSource:
         *,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> bool:
-        # fixture 查的是内存里的一个集合，没有"飞行中"可言——参数只为对齐接口
-        bare = table.split(".")[-1]
+        # fixture 查的是内存里的一个集合，没有"飞行中"可言——参数只为对齐接口。
+        # 同样**每段都去反引号**：表名可能是模型写的（`` `proj`.`tbl` ``）。
+        bare = table.split(".")[-1].strip("`")
         declared = self._partitions.get(bare)
         if declared is None:
             # 没有声明就按"数据都在"处理，避免 fixture 模式处处报未产出

@@ -110,24 +110,31 @@ class AnthropicClient:
         max_tokens: int = 2000,
         tool_choice: str = "auto",
     ) -> LLMReply:
-        resp = self._client.messages.create(
-            model=model,
-            max_tokens=max_tokens,
+        request: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens,
             # 同 `complete`：系统提示词是逐字不变的那一段，标上缓存标记能省约 9 成
             # 输入计费（这一条路上它更长——归因那轮的规则 + 报告模板）
-            system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
-            messages=_to_anthropic_messages(messages),
+            "system": [
+                {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
+            ],
+            "messages": _to_anthropic_messages(messages),
+        }
+        # 空工具集时 `tools` / `tool_choice` 都不传：兼容网关对 `tools: []` 的宽容度
+        # 不一致，而收尾那一问（`_ask_final`）就是空列表（见 OpenAI 那条同款说明）。
+        if tools:
             # Anthropic 用 "any" 表示"必须调一个工具"
-            **({"tool_choice": {"type": "any"}} if tool_choice == "required" else {}),
-            tools=[
+            if tool_choice == "required":
+                request["tool_choice"] = {"type": "any"}
+            request["tools"] = [
                 {
                     "name": t["name"],
                     "description": t.get("description", ""),
                     "input_schema": t.get("parameters") or {"type": "object", "properties": {}},
                 }
                 for t in tools
-            ],
-        )
+            ]
+        resp = self._client.messages.create(**request)
         text_parts: list[str] = []
         calls: list[ToolCall] = []
         for block in resp.content:
@@ -186,11 +193,17 @@ class OpenAICompatibleClient:
     ) -> LLMReply:
         payload = [{"role": "system", "content": system}]
         payload += [_to_openai_message(m) for m in messages]
-        resp = self._client.chat.completions.create(
-            model=model,
-            max_tokens=max_tokens,
-            messages=payload,
-            tools=[
+        request: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "messages": payload,
+        }
+        # **空工具集不能照发 `tools: []` + `tool_choice`**：有的兼容端点把它当数组校验
+        # （`minItems: 1`），空数组直接 400——而"不带工具再问一次"（预算耗尽时的收尾）
+        # 正是用空列表表达"这次别调工具"。400 又被上层吞成空字符串，
+        # 于是收尾回答**永远是空的**，用户只看到一句预算提示。
+        if tools:
+            request["tools"] = [
                 {
                     "type": "function",
                     "function": {
@@ -200,9 +213,9 @@ class OpenAICompatibleClient:
                     },
                 }
                 for t in tools
-            ],
-            tool_choice=tool_choice,
-        )
+            ]
+            request["tool_choice"] = tool_choice
+        resp = self._client.chat.completions.create(**request)
         message = resp.choices[0].message
         calls: list[ToolCall] = []
         for call in message.tool_calls or []:

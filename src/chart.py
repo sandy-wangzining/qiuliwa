@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from src import interpret
+from src.config import get_settings
 from src.llm import LLMClient, LLMError, extract_json
 from src.models import QueryResult
 
@@ -470,6 +471,46 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
+def prune_artifacts(directory: Path, keep: int | None = None) -> int:
+    """清 `directory` 里的历史 HTML 产物，只留最新的 `keep` 个（0 = 不清理）。
+
+    **写在产物写完之后调用**（`render_html` 自己调）：只在服务启动时扫一遍的话，
+    长驻进程两次重启之间 `output_keep` 完全不生效——而这些产物每次取数新增一个、
+    从不过期（实测 49 个 / ~292KB 起，只增不减）。
+
+    严格有界，绝不误删：
+      - 只 `*.html`，**不做递归**——临时文件（`.tmp` 后缀）与子目录一律不碰；
+      - 按 mtime 从新到旧，保留前 `keep` 个，其余 `unlink()`；
+      - 取 mtime 时被并发删掉的文件直接跳过，不放弃整次清理。
+    """
+    if keep is None:
+        keep = get_settings().output_keep
+    if keep <= 0:
+        return 0
+    stamped: list[tuple[float, Path]] = []
+    for path in directory.glob("*.html"):
+        try:
+            stamped.append((path.stat().st_mtime, path))
+        except OSError:
+            # glob 与 stat 之间被别的请求删掉了（清理是热路径，会并发）：
+            # 那个文件本来就不该留，跳过它继续，而不是把整次清理放弃掉
+            continue
+    stamped.sort(reverse=True)
+    removed = 0
+    for _, path in stamped[keep:]:
+        try:
+            path.unlink()
+            removed += 1
+            logger.info("清理 output 产物 %s", path.name)
+        except OSError as e:  # 单个文件删不掉（被占用等）不该影响其余文件
+            logger.warning("清理 output 产物失败（跳过）%s：%s", path.name, e)
+    if removed:
+        logger.info(
+            "清理 output 产物 %d 个（保留最新 %d 个）keyword=output_pruned", removed, keep
+        )
+    return removed
+
+
 def render_html(
     title: str,
     option: dict[str, Any],
@@ -501,6 +542,12 @@ def render_html(
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+    # 写完顺手清一次（保留上限见 `output_keep`）。清理失败绝不能影响这次取数：
+    # 图已经落盘了，用户要的东西是拿到了的。
+    try:
+        prune_artifacts(out_path.parent)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("清理 output 产物时出错（已忽略，不影响本次取数）：%s", e)
     return out_path
 
 

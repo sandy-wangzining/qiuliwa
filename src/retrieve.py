@@ -133,7 +133,13 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     stripped = re.sub(r"(拆|拆分)$", "", stripped.strip()).strip()
     for column in card.entity_columns:
         name = column.name.lower()
-        if name in needle or name in stripped:
+        # 「括号里就写着字段名」这一种（`新老用户（is_new_user）`）要走**词边界**匹配，
+        # 不能用裸子串：`os` / `ct` / `id` 这种两字母列名会被 `cost`、`posts` 命中，
+        # 静默映射到错误的拆解维度——数字看着正常，维度不是你问的那个。
+        # 边界写法与 `kb.resolve_entity` 同款（那边防的是 `af` ⊂ `afterpay`）。
+        if re.search(rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", needle) or re.search(
+            rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", stripped
+        ):
             return column.name
         desc = column.desc.strip().lower()
         if desc and (desc in stripped or stripped in desc):
