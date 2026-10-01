@@ -1972,3 +1972,101 @@ def test_扫描次数要在未掩码的原文上数():
         f"WHERE b.pt = '20260925' AND status = 'PAID'"
     )
     assert ok.ok, ok.reason
+
+
+def test_join_进来的_cte_口径不能替分支认领():
+    """被 JOIN 的 CTE **不裁这一支的行**，它的条件不能算这一支认领了口径。
+
+    实测的形状：第二支 `FROM T b LEFT JOIN paid p ON b.uid = p.uid`，
+    `paid` 正文里的 `status='PAID'` 替 `b` 认领了口径——而 `b` 的所有 status
+    都被 sum 进来了（LEFT JOIN 连行都不裁）。逗号 join 同理。
+    """
+    prefix = (
+        f"WITH paid AS (SELECT uid, pt, status FROM {_TABLE} "
+        f"WHERE pt = '20260925' AND status = 'PAID') "
+        f"{_GOOD} UNION ALL "
+    )
+    joined = _check_model(
+        f"{prefix}SELECT sum(b.amount) AS payment_amount FROM {_TABLE} b "
+        f"LEFT JOIN paid p ON b.uid = p.uid WHERE b.pt = '20260925'"
+    )
+    assert not joined.ok, "JOIN 进来的 CTE 替分支认领了口径"
+    assert "口径" in joined.reason, joined.reason
+
+    comma = _check_model(
+        f"{prefix}SELECT sum(b.amount) AS payment_amount FROM {_TABLE} b, paid p "
+        f"WHERE b.uid = p.uid AND b.pt = '20260925'"
+    )
+    assert not comma.ok, "逗号 join 进来的 CTE 替分支认领了口径"
+
+    # 反向：**主 FROM** 就是 CTE 时正文算数（那份过滤确实作用在它们头上）
+    ok = _check_model(
+        f"WITH base AS (SELECT uid, amount, pt, status FROM {_TABLE} "
+        f"WHERE pt = '20260925' AND status = 'PAID') "
+        f"SELECT sum(amount) AS payment_amount FROM base WHERE pt = '20260925' "
+        f"UNION ALL SELECT sum(amount) AS payment_amount FROM base WHERE pt = '20260925'"
+    )
+    assert ok.ok, ok.reason
+
+
+def test_报错要指向出错的那条分支():
+    """分支读 CTE 时，展开的正文不能把前一个 WHERE 段的边界吃掉。
+
+    两段文本首尾相接的话，前一段最后一个 WHERE 段会一直吃到后一段末尾——
+    `_claims` 拿到的是一条被污染的合取式，**本来认领了口径的那一支被判成没认领**，
+    报错于是指向错的分支（模型照着改会把对的改坏）。
+    """
+    result = _check_model(
+        f"WITH base AS (SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925') "
+        f"SELECT sum(amount) AS payment_amount FROM base "
+        f"WHERE pt = '20260925' AND status = 'PAID' "
+        f"UNION ALL SELECT sum(amount) AS payment_amount FROM base "
+        f"WHERE pt = '20260925' AND status = 'REFUNDED'"
+    )
+    assert not result.ok
+    assert "UNION 第 2 条分支" in result.reason, f"指错了分支：{result.reason}"
+
+
+def test_cte_名与真表同名时正文里的扫描要算数():
+    """`WITH dwd_x AS (SELECT … FROM sitindw.dwd_x)`：正文里那次是**真扫描**。
+
+    按名字排除 CTE 会把正文里那次扫描一起扣掉，分母于是偏小——
+    `scans <= 1` 会让整条"每张表都要有分区条件"的检查被跳过。
+    """
+    from src.guard import _count_table_scans
+
+    sql = (
+        f"WITH dwd_trade_payment_di AS (SELECT uid, pt FROM {_TABLE}) "
+        f"SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di a "
+        f"JOIN sitindw.dws_ug_level_stat_di b ON a.uid = b.uid "
+        f"WHERE a.pt = '20260925' AND b.pt = '20260925'"
+    )
+    scans = _count_table_scans(sql, {"dwd_trade_payment_di", "dws_ug_level_stat_di"})
+    assert scans == 2, f"正文里那次真表扫描被当成 CTE 引用扣掉了（scans={scans}）"
+
+
+def test_畸形_cte_dag_不会把展开撑爆():
+    """`c_i` 同时引用 `c_{i-1}` 与 `c_{i-2}` 时，展开文本按斐波那契增长。
+
+    实测过：12 层、1400 字符的输入要跑 53 秒（而 `check_sql` 每个分支还要展开两遍）。
+    真实卡片生成的 SQL 是一两层，这里钉的是"畸形输入不许把一次校验拖到分钟级"。
+    """
+    import time
+
+    ctes = [f"c0 AS (SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925')"]
+    for i in range(1, 14):
+        first = "c0" if i == 1 else f"c{i - 1}"
+        second = "c0" if i <= 2 else f"c{i - 2}"
+        ctes.append(
+            f"c{i} AS (SELECT a.uid, a.amount, a.pt, a.status FROM {first} a "
+            f"JOIN {second} b ON a.uid = b.uid WHERE a.pt = '20260925')"
+        )
+    sql = (
+        f"WITH {', '.join(ctes)} SELECT sum(amount) AS payment_amount FROM c13 "
+        f"WHERE pt = '20260925' AND status = 'PAID' "
+        f"UNION ALL SELECT sum(amount) AS payment_amount FROM c13 WHERE pt = '20260925'"
+    )
+    started = time.monotonic()
+    _check_model(sql)
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0, f"一次校验跑了 {elapsed:.1f} 秒——展开没封顶"

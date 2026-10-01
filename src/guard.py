@@ -891,15 +891,25 @@ def _check_partition_in_every_branch(
         # **从 CTE 读结果的分支也要展开**（见 `_resolve_ctes`）：不展开的话
         # `WITH base AS (…) … UNION ALL SELECT … FROM base` 里那支扫的"表"是 CTE，
         # 一眼看不出它有没有分区条件，问不出来（实测放行过）。
-        piece = _resolve_ctes(piece, bodies) if _is_union_branch(label) else piece
+        # 报错里仍回显**分支自己的文本**（`piece`）：展开后的正文拼进去会读成
+        # 一条不存在的串行 SQL。
+        texts = _resolve_ctes(piece, bodies) if _is_union_branch(label) else [piece]
         # 不扫真表的分支跳过：时间脊柱那种 `SELECT 1 AS pt UNION ALL SELECT 2`、
         # 以及展开之后仍读不到真表的那一块。
-        if not {t.split(".")[-1].lower() for t in extract_tables(piece)} & allowed_tables:
+        if not any(
+            {t.split(".")[-1].lower() for t in extract_tables(text)} & allowed_tables
+            for text in texts
+        ):
             continue
         # **只认 WHERE 段**：`HAVING` 在分组之后才过滤，它不减少扫描量——
         # 对它要求分区裁剪会误拦一条正确的 SQL（实测：`WHERE pt='x' GROUP BY pt
         # HAVING sum(amount) > 0` 被判成"这一段里没有分区裁剪"）。
-        where_only = [t for k, t in _filter_clause_segments(piece) if k == "WHERE"]
+        where_only = [
+            clause
+            for text in texts
+            for kind, clause in _filter_clause_segments(text)
+            if kind == "WHERE"
+        ]
         # **这条只对 UNION 分支提**：分支各自扫各自的表，没有 WHERE 就是真扫全分区；
         # 而派生表 / CTE 正文那种块，过滤可以由外层给（谓词会下推进去）——
         # 实测过的假阳性：`FROM (SELECT uid, amount, pt, status FROM t) x
@@ -994,32 +1004,39 @@ def _check_filters_in_every_branch(
         return ""
     pieces = _union_pieces(literal_sql)
     bodies = _cte_bodies(literal_sql)
-    # **从 CTE 读结果的分支要把 CTE 正文并进来看**（见 `_resolve_ctes`）：
+    # **从 CTE 读结果的分支要把 CTE 正文一起看**（见 `_resolve_ctes`）：
     # `SELECT … FROM base WHERE status='REFUNDED'` 里的 `base` 是张 CTE 名，
     # 不展开的话这一支既不算"扫真表"、也认不出正文里的条件——而它可能把口径整个换掉。
     branch_spans = [(s, e) for label, _, s, e in pieces if _is_union_branch(label)]
-    branches = [
-        (label, _resolve_ctes(text, bodies))
-        for label, text, _, _ in pieces
-        if _is_union_branch(label)
-        and {n.split(".")[-1].lower() for n in extract_tables(_resolve_ctes(text, bodies))}
-        & allowed_tables
-    ]
+    branches: list[tuple[str, list[str]]] = []
+    for label, text, _, _ in pieces:
+        if not _is_union_branch(label):
+            continue
+        texts = _resolve_ctes(text, bodies)
+        if any(
+            {n.split(".")[-1].lower() for n in extract_tables(one)} & allowed_tables
+            for one in texts
+        ):
+            branches.append((label, texts))
     for fragment in fragments:
         # 判据一：整句里 ∃ 一个段，该段的每个 OR 分支都认领（OR 稀释用的就是这条）。
-        failure = _unclaimed_reason(literal_sql, fragment, "", strip_qualifier=strip_qualifier)
+        failure = _unclaimed_reason(
+            [literal_sql], fragment, "", strip_qualifier=strip_qualifier
+        )
         if failure:
             return _diluted(failure)
         # 判据二：每条 UNION 分支各自认领——第一支认领了，第二支不能蒙混过关。
         outside = _outside_union(literal_sql, pieces, branch_spans)
-        for label, piece in branches:
+        for label, texts in branches:
             failure = _unclaimed_reason(
-                piece, fragment, f"{label}的 ", strip_qualifier=strip_qualifier
+                texts, fragment, f"{label}的 ", strip_qualifier=strip_qualifier
             )
             if not failure:
                 continue
             # 分支之外（祖先块）认领了就不算漏：那是"对合并结果再过滤一遍"的写法。
-            if not _unclaimed_reason(outside, fragment, "", strip_qualifier=strip_qualifier):
+            if not _unclaimed_reason(
+                [outside], fragment, "", strip_qualifier=strip_qualifier
+            ):
                 continue
             return _diluted(failure, union_branch=True)
     return ""
@@ -1073,13 +1090,16 @@ def _diluted(failure: str, *, union_branch: bool = False) -> str:
 
 
 def _unclaimed_reason(
-    sql: str, fragment: str, label: str, *, strip_qualifier: bool
+    texts: list[str], fragment: str, label: str, *, strip_qualifier: bool
 ) -> str:
-    """这块 SQL 里**有没有**一段的每个 OR 分支都认领该口径；有则空串。
+    """这几段文本里**有没有**一段的每个 OR 分支都认领该口径；有则空串。
+
+    收列表而不是一整段：分支的文本和它读的 CTE 正文是**两段互不相干**的查询，
+    拼起来会让前一段最后一个 WHERE 段的边界消失（见 `_resolve_ctes`）。
 
     返回的是"某个段的某个 OR 分支认不出来"的描述，`label` 是给报错加的定位前缀。
     """
-    clauses = _where_clauses(sql)
+    clauses = [clause for text in texts for clause in _where_clauses(text)]
     if not clauses:
         return f"{label}里没有任何 WHERE 段能认领 `{fragment}`"
     failure = ""
@@ -1540,31 +1560,79 @@ def _cte_bodies(sql: str) -> dict[str, str]:
     return bodies
 
 
-def _resolve_ctes(text: str, bodies: dict[str, str], *, seen: frozenset[str] = frozenset()) -> str:
-    """把这一块 `FROM` 到的 CTE 正文并进来（逐层展开，带环保护）。
+def _main_from_name(text: str) -> str:
+    """这一块的**主 `FROM`** 后面那个名字（小写裸名）；没有则空串。
+
+    只看括号外层：子查询里的 `FROM` 不是这一块的主表。
+    """
+    depth = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "'":
+            index = _skip_literal(text, index)
+            continue
+        if char == "`":
+            end = text.find("`", index + 1)
+            index = length if end < 0 else end + 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            match = _FROM_WORD.match(text, index)
+            if match:
+                rest = text[match.end() :].lstrip()
+                token = rest.split(None, 1)[0] if rest else ""
+                return token.strip("`").split(".")[-1].lower()
+        index += 1
+    return ""
+
+
+#: 展开 CTE 的最大层数。真实卡片生成的 SQL 是一两层，触不到它；这一条防的是
+#: **畸形/恶意**输入：一长串 `c_i AS (… FROM c_{i-1})` 链会把展开文本一路撑大
+#: （每次 `check_sql` 还要为两个分支各展开两遍），而校验跑在那条 SQL 的关键路径上。
+#: 触到上限只是少并几层、判据更保守（宁可多报）。
+#: （指数爆炸那一半由"只并**主 `FROM`** 的 CTE"挡掉了：`c_i` 同时引用 `c_{i-1}` 与
+#:   `c_{i-2}` 的 DAG 现在只沿一条链走；钉住它的是
+#:   `test_畸形_cte_dag_不会把展开撑爆`。）
+_MAX_CTE_DEPTH = 5
+
+
+def _resolve_ctes(
+    text: str, bodies: dict[str, str], *, seen: frozenset[str] = frozenset(), depth: int = 0
+) -> list[str]:
+    """这一块**实际生效的文本**：它自己，加上它**主 `FROM` 到的** CTE 正文（逐层）。
 
     为什么要展开：`WITH base AS (…) SELECT … FROM base UNION ALL SELECT … FROM base`
     里分支扫的"表"其实是 CTE——不展开的话 `& allowed_tables` 直接把它滤掉，
     「这一支有没有分区条件、有没有认领口径」两个问题都问不出来，而那一支可能是
     全分区扫描、或者把口径整个换掉（实测两种都放行过）。
 
-    只给**分支**用（容器语义不动）：展开之后正文里的条件会被当成这一支自己的条件——
-    CTE 正文里写了 `pt` / `status`，各分支就都算带上了（这是对的：那份过滤确实作用在
-    它们头上）。`seen` 防自引用（`WITH a AS (SELECT … FROM a)`）死循环。
+    **只并主 `FROM` 那个 CTE**（`JOIN` / 逗号 join 进来的不算）：被 JOIN 的 CTE
+    并不裁这一支的行，把它的条件算成"这一支认领了口径"是错的——实测的形状：
+    第二支 `FROM T b LEFT JOIN paid p ON b.uid=p.uid`，`paid` 正文里的 `status='PAID'`
+    替 `b` 这一支认领了口径，而 `b` 的所有 status 都被 sum 进来了。
+
+    **返回文本列表，不拼成一段**：首尾相接之后前一段最后一个 WHERE 段的边界就没了，
+    它会一直吃到后一段末尾，`_claims` 拿到的是一条被污染的合取式——本该认领的口径
+    判成"没认领"（实测：分支读 CTE 的合法形状被误拦）。所以调用方按列表逐段判。
+
+    只给**分支**用（容器语义不动）：正文里的条件会被当成这一支自己的条件——
+    CTE 正文里写了 `pt` / `status`，读它的各分支就都算带上了（这是对的：那份过滤确实
+    作用在它们头上）。`seen` 防自引用（`WITH a AS (SELECT … FROM a)`）死循环，
+    `_MAX_CTE_DEPTH` 防畸形 DAG 把展开文本撑爆。
     """
-    if not bodies:
-        return text
-    referenced = {
-        raw.strip("`").lower()
-        for _, _, raw in _table_matches(_strip_noise(text))
-        if raw.strip("`").lower() in bodies and raw.strip("`").lower() not in seen
-    }
-    if not referenced:
-        return text
-    extra = " ".join(
-        _resolve_ctes(bodies[name], bodies, seen=seen | {name}) for name in sorted(referenced)
+    if not bodies or depth >= _MAX_CTE_DEPTH:
+        return [text]
+    name = _main_from_name(text)
+    if name not in bodies or name in seen:
+        return [text]
+    return [text] + _resolve_ctes(
+        bodies[name], bodies, seen=seen | {name}, depth=depth + 1
     )
-    return f"{text} {extra}"
 
 
 def _norm_atom(text: str, *, strip_qualifier: bool = False) -> tuple[str, ...]:
@@ -1810,11 +1878,25 @@ def _count_table_scans(sql: str, allowed_tables: set[str]) -> int:
     """
     clean = _strip_noise(sql)
     cte_names = {m.group(1).strip("`").lower() for m in _CTE_NAME.finditer(clean)}
+    # CTE 正文的区间：**正文里的 `FROM 真表` 是一次真扫描**，不能因为名字跟 CTE 撞了
+    # 就扣掉（`WITH dwd_x AS (SELECT … FROM dwd_x)` 这种同名写法实测过）。要排除的是
+    # 正文**之外**对 CTE 名的引用。
+    bodies: list[tuple[int, int]] = []
+    masked = _mask_literals(sql)
+    for match in _CTE_NAME.finditer(masked):
+        open_at = match.end() - 1
+        close_at = _matching_paren(masked, open_at)
+        if close_at > open_at:
+            bodies.append((open_at, close_at))
     count = 0
-    for _, _, raw in _table_matches(clean):
+    for start, _, raw in _table_matches(clean):
         name = raw.split(".")[-1].strip("`").lower()
-        if name and name in allowed_tables and name not in cte_names:
-            count += 1
+        if not name or name not in allowed_tables:
+            continue
+        # 名字落在某个 CTE 正文**之外**、又恰好是 CTE 名 → 那是引用，不是扫描
+        if name in cte_names and not any(s <= start < e for s, e in bodies):
+            continue
+        count += 1
     return count
 
 
