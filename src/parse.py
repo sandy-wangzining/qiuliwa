@@ -107,6 +107,11 @@ def parse_followup(
         "entity": previous.entity.model_dump() if previous.entity else None,
         "time": {"expr": previous.time.expr},
         "dimensions": previous.dimensions,
+        # 上一轮是不是在问原因。`FOLLOWUP_SYSTEM` 要求"接着上一轮的归因"，
+        # 但上一轮的 attribution **从来没喂给它**——模型只能猜。不带上它的话，
+        # 「那9月12到9月20呢」这种既没有归因词、又看不出上一轮在问什么的追问，
+        # 会被判成普通取数（工具回一个数字，而不是接着分析）。
+        "attribution": previous.attribution,
     }
     import json as _json
 
@@ -117,7 +122,9 @@ def parse_followup(
         + "\n\n只输出 JSON，不要解释文字，不要 markdown 代码块。"
     )
     data = complete_json(llm, system=FOLLOWUP_SYSTEM, user=user, model=model, max_tokens=800)
-    is_followup = bool(data.get("is_followup", True))
+    # 模型把布尔写成字符串时 `bool("false")` 是 True —— 会被强制继承上一轮的
+    # 指标/实体/时间，而用户明明换话题了。走 `_truthy` 读对。
+    is_followup = _truthy(data.get("is_followup", True))
     # **三个槽位都要有兜底，不能只有 metric。** 模型把"用户没改的槽位"漏掉不填是常事
     # （提示词里的规则 1 说了要继承，它没照做），而漏填的下场是**静默换口径**：
     # `time.expr` 空串被 `resolve_time("")` 当成"没指定"默认到昨天，entity 为空则
@@ -131,7 +138,7 @@ def parse_followup(
         fallback_time=previous.time if is_followup else None,
     )
     # 归因意图跟着上一轮走（"9月为什么跌" → "那8月呢" 还是要归因）
-    intent.attribution = bool(
+    intent.attribution = _truthy(
         data.get("attribution", previous.attribution if is_followup else False)
     )
     return intent, is_followup
@@ -181,6 +188,26 @@ def _clean_slot(value: object) -> str:
     return "" if text.lower() in ("none", "null") else text
 
 
+def _truthy(value: object) -> bool:
+    """把模型给的"布尔"读对。
+
+    `bool(data.get("is_followup", True))` 在模型把布尔写成**字符串**时会读反：
+    `bool("false") is True`。两个后果都是实打实的：
+
+    - `is_followup` 被强制成真 → 继承上一轮的指标 / 实体 / 时间，**用户明明换话题了**；
+    - `attribution` 被误开 → 走归因分支，多跑若干条真金白银的 SQL。
+
+    这里只认真正为真的形状；"false"/"0"/"no"/空串一律为假。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "y", "是")
+    return bool(value)
+
+
 def _to_intent(
     data: dict,
     fallback_metric: str = "",
@@ -223,7 +250,7 @@ def _to_intent(
         entity=entity,
         time=time_slot,
         dimensions=data.get("dimensions") or [],
-        attribution=bool(data.get("attribution")),
+        attribution=_truthy(data.get("attribution")),
     )
     if not intent.metric:
         intent.missing.append("metric")

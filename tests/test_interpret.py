@@ -30,6 +30,59 @@ def test_single_value_is_formatted_by_code():
     assert "11" not in headline.replace("96,819.16", "")
 
 
+def test_比率的分子分母混着_Decimal_和_float_也算得出来():
+    """pyodps 在 `CASE WHEN … THEN amount ELSE 0 END` 下会产出 Decimal/float 混列。
+
+    `_sum_values` 的 docstring 写的就是这件事，合计分支早就用它了——**只有比率分支
+    漏了**，两处都用裸 `sum()`。抛在这里的后果比"少一句摘要"重：`build_headline`
+    整条降级链会走到最后一层，用户看到「查询成功（N 行），但本次没能生成可读的摘要」
+    ——**数已经查到，一个都没交付**。
+
+    求和与除法两处都要挡：分子列全 Decimal、分母列混着时，`Decimal / float`
+    **同样**抛 TypeError（只修 sum 不修除法，照样炸——所以四种组合都钉住）。
+    """
+    for numerator, denominator in [
+        (Decimal("1.5"), Decimal("100")),
+        (Decimal("1.5"), 100.0),
+        (1.5, 100.0),
+        (1.5, Decimal("100")),
+    ]:
+        value = interpret._overall_ratio(
+            _result(["refund", "payment", "refund_rate"], [[numerator, denominator, None]]),
+            ["refund", "payment"],
+        )
+        assert value is not None, (numerator, denominator)
+        assert float(value) == 0.015, (numerator, denominator, value)
+
+    # 同一列**内部**就混着 Decimal 和 float（两行类型不同）：这时候裸 `sum()`
+    # 自己就会炸，只把除法改成 float 是挡不住的——求和那步必须走 `_sum_values`
+    value = interpret._overall_ratio(
+        _result(
+            ["refund", "payment", "refund_rate"],
+            [[Decimal("1.5"), 100.0, None], [2.5, 200.0, None]],
+        ),
+        ["refund", "payment"],
+    )
+    assert float(value) == 0.013333333333333334
+
+    # None 跳过、分母为 0 不给比率——这两条是原有契约，别被改动碰掉
+    value = interpret._overall_ratio(
+        _result(
+            ["refund", "payment", "refund_rate"],
+            [[Decimal("3"), 0.0, None], [None, 300.0, None]],
+        ),
+        ["refund", "payment"],
+    )
+    assert float(value) == 0.01
+    assert (
+        interpret._overall_ratio(
+            _result(["refund", "payment", "refund_rate"], [[Decimal("3"), 0.0, None]]),
+            ["refund", "payment"],
+        )
+        is None
+    )
+
+
 def test_single_value_keeps_decimals():
     """不能把 0.99 这种小数抹成整数——金额场景抹掉就是错的。"""
     headline = build_headline(_result(["amt"], [[0.99]]), "金额")

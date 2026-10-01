@@ -889,15 +889,36 @@ def _check_partition_in_every_branch(
     if not strict:
         return ""
     for segment_index, clause in enumerate(_where_clauses(literal_sql), start=1):
-        for branch_index, branch in enumerate(_split_top_level(clause, on=("OR",)), start=1):
-            if not _has_partition_crop(branch, partition_key):
-                shown = " ".join(branch.split())[:120]
-                return (
-                    f"分区条件被 OR 架空了：WHERE 第 {segment_index} 段的第 {branch_index} 个"
-                    f"分支里没有分区裁剪（`{shown}`）——走那条路径会扫全分区，"
-                    f"而 MaxCompute 按扫描量计费。请让**每个** OR 分支各自带上 "
-                    f"{partition_key} 条件，或者拆成两条查询分别取。"
-                )
+        branches = _split_top_level(clause, on=("OR",))
+        if all(_has_partition_crop(b, partition_key) for b in branches):
+            continue
+        shown_all = " ".join(clause.split())[:120]
+        # **措辞要分清"被 OR 架空"和"压根没写"**：两者都拦，但让模型去改的地方
+        # 完全不同。只有一个分支、或哪个分支都没有分区裁剪时，说"被 OR 架空"
+        # 会把模型引去改 OR——而那条 SQL 里可能连 OR 都没有。
+        # （实测的形状：分区条件只写在 HAVING 里、只写在投影里、只写在 JOIN 的 ON 里，
+        #   三条都被这里拦下，而报错当时都指向 OR 分支。）
+        if len(branches) == 1 or not any(
+            _has_partition_crop(b, partition_key) for b in branches
+        ):
+            return (
+                f"第 {segment_index} 段（WHERE / HAVING）里没有分区裁剪（`{shown_all}`）——"
+                f"这条路径会扫全分区，而 MaxCompute 按扫描量计费。"
+                f"请在这一段里写上 {partition_key} 的字面量过滤（分区条件只在子查询、"
+                f"HAVING、投影或 JOIN 的 ON 里都不算数，那些位置不减少扫描量）。"
+            )
+        branch_index = next(
+            i
+            for i, b in enumerate(branches, start=1)
+            if not _has_partition_crop(b, partition_key)
+        )
+        shown = " ".join(branches[branch_index - 1].split())[:120]
+        return (
+            f"分区条件被 OR 架空了：WHERE 第 {segment_index} 段的第 {branch_index} 个"
+            f"分支里没有分区裁剪（`{shown}`）——走那条路径会扫全分区，"
+            f"而 MaxCompute 按扫描量计费。请让**每个** OR 分支各自带上 "
+            f"{partition_key} 条件，或者拆成两条查询分别取。"
+        )
     return ""
 
 
@@ -1145,7 +1166,12 @@ _LEADING_COMPARE = re.compile(
 _PARTITION_SHAPES = {"=", ">=", "<=", ">", "<", "BETWEEN", "IN"}
 
 
-_BOOL_TOKEN = re.compile(r"(?:AND|OR|BETWEEN)\b", re.IGNORECASE)
+# 左边界的否定环视**不能少**：`_split_top_level` 是逐字符 `.match()` 扫的，
+# 只写右边界的话，标识符里嵌的 `and`/`or` 会被当成连接词从中间切开——
+# `device_brand = 'apple'` 会被切成 `device_br` 和 `= 'apple'`，
+# 于是护栏报「分区条件被 OR 架空了（`= 'apple'`）」把一条正确的 SQL 拦下，
+# 白烧 3 次重试；`extra_filters` 同理会返回一个假的"多写的过滤"。
+_BOOL_TOKEN = re.compile(r"(?<![A-Za-z0-9_])(?:AND|OR|BETWEEN)\b", re.IGNORECASE)
 
 
 def _split_top_level(segment: str, on: tuple[str, ...] = ("AND", "OR")) -> list[str]:

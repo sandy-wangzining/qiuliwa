@@ -186,7 +186,10 @@ _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
 # "页面在转、一条进度都没有"，正是这道闸想避免的那种体验。
 #
 # 上限仍是 8（那是**成本**约束，不随大机器放开），下限 2（至少能同时跑两个）。
-_MAX_CONCURRENT_ASKS = max(2, min(8, (os.cpu_count() or 4) + 4))
+# `or 4` 与 asyncio 默认 executor 的 `or 1` 对不齐：cpu_count() 返回 None 时
+# 两边算出来是 4 和 1，闸放到 8 而 executor 只有 5，第 6~8 个请求会"先 200 开流、
+# 再在 executor 排队"——正是这段注释想消除的那种体验。跟 executor 用同一个基数。
+_MAX_CONCURRENT_ASKS = max(2, min(8, (os.cpu_count() or 1) + 4))
 _ask_slots = threading.Semaphore(_MAX_CONCURRENT_ASKS)
 
 

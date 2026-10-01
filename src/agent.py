@@ -155,6 +155,12 @@ def ask(
     )
     result = None
     if settings.fast_path and not _needs_loop(question, conversation):
+        # **快路径也要设墙钟截止时刻。** `loop.run` 会自己设（`_sync_deadline`），
+        # 但快路径不跑循环——不设的话 `ctx.deadline` 停在默认的 0.0，于是
+        # `datasource.execute` 拿不到剩余预算、直接按 `odps_query_timeout_seconds`
+        # （默认 900 秒）当 MC 侧超时，`budget.exceeded()` 也**一次都不会被检查**。
+        # 而快路径正是绝大多数取数请求走的那条：四层预算里最要紧的那一层在这里等于没有。
+        loop._sync_deadline(ctx, turn_budget)
         result = _direct_query(question, tools, ctx, turn_budget)
         if result is not None:
             logger.info("走快路径（直连取数工具）keyword=fast_path")
@@ -188,10 +194,20 @@ def ask(
         # 拿它判的话，一条**被拒的试探 SQL** 会被当成"实际执行的 SQL"写进历史
         # （而对账区里另有准确的一条，同一件事出现两个说法）。
         attribution_turn = bool(metric and metric.attribution)
+        # **落库的意图要按"这一轮是怎么走的"写，不能照抄最后一条切片的解析结果。**
+        # `metric` 是 `best_raw`——归因轮里那是模型**自己写的切片问句**（「9月各产品的
+        # 通话订单数」）的产物，它的 `intent.attribution` 来自切片问句、通常是 False。
+        # 而下一轮要不要走循环，判据之一正是 `previous.attribution`
+        # （`_needs_loop` 第三条）：落错的话，「那9月12到9月20呢」这种追问不再被判成
+        # "上一轮是归因"，于是走快路径、工具在 `attribution_mode=False` 下回一个
+        # **普通数字**而不是分析报告，界面上完全看不出判错。
+        turn_intent = (metric.intent if metric and metric.intent else Intent()).model_copy()
+        if attribution_turn:
+            turn_intent.attribution = True
         conversation.add(
             Turn(
                 question=question,
-                intent=metric.intent if metric and metric.intent else Intent(),
+                intent=turn_intent,
                 metric=metric.card.metric if metric and metric.card else "",
                 metric_name=metric.card.qualified if metric and metric.card else "",
                 partition_clause="" if attribution_turn else (metric.result.partition if metric and metric.result else ""),

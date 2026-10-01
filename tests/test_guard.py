@@ -1421,6 +1421,42 @@ def test_条件藏在子查询里不算(sql, why):
 
 
 @pytest.mark.parametrize(
+    "sql,where_is_it",
+    [
+        # 分区字面量"在场"，但都不在 WHERE 里——扫的还是全分区。
+        # 这几条以前也能拦住，**但报错说"被 OR 架空了"**，而 SQL 里根本没有 OR：
+        # 模型照着去改 OR 分支，改完还是被拦（实测踩过这个措辞）。
+        (
+            f"SELECT sum(amount) AS payment_amount FROM {_TABLE} "
+            f"WHERE status = 'PAID' GROUP BY pt HAVING pt = '20260925'",
+            "HAVING",
+        ),
+        (
+            f"SELECT (pt = '20260925') AS flag, sum(amount) AS payment_amount "
+            f"FROM {_TABLE} WHERE status = 'PAID'",
+            "投影",
+        ),
+        (
+            f"SELECT sum(a.amount) AS payment_amount FROM {_TABLE} a JOIN {_TABLE} b "
+            f"ON a.uid = b.uid AND b.pt = '20260925' WHERE a.status = 'PAID'",
+            "JOIN 的 ON",
+        ),
+    ],
+)
+def test_分区条件不在_WHERE_里_报错要说准(sql, where_is_it):
+    """拦是拦住了，**报错别把模型引到错的地方去**。
+
+    这三种形状里没有 OR，说"分区条件被 OR 架空"会让模型去改 OR 分支——改完还是被拦。
+    "压根没写"和"被 OR 架空"是两回事，措辞必须分开。
+    """
+    result = _check_model(sql)
+    assert not result.ok, f"{where_is_it} 里的分区条件被当成分区裁剪了"
+    assert "架空" not in result.reason, f"报错说是 OR 的问题，可这条 SQL 里没有 OR：{result.reason}"
+    assert "没有分区裁剪" in result.reason, result.reason
+    assert "pt" in result.reason
+
+
+@pytest.mark.parametrize(
     "projection",
     [
         "sum(amount) AS payment_amount, *",  # 星号在列表后面
@@ -1532,3 +1568,43 @@ def test_真的多条语句还是要拦():
     )
     assert not result.ok
     assert "多条语句" in result.reason or "非只读" in result.reason
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        "device_brand",  # 里面有 `and`
+        "color",  # 里面有 `or`
+        "brand",
+        "order_note",
+        "android_version",
+    ],
+)
+def test_标识符里嵌的_and_or_不能被当成连接词(column):
+    """列名里就有 `and`/`or`，而切分器是逐字符 `.match()` 扫的——只写右边界的话
+    会从标识符中间切开：`device_brand = 'apple'` 变成 `device_br` + `= 'apple'`，
+    于是护栏报「分区条件被 OR 架空了（`= 'apple'`）」**把一条正确的 SQL 拦下**，
+    白烧 3 次重试；`extra_filters` 同理会返回一个假的"多写的过滤"。
+
+    假阳性比漏拦更坏：它教人忽略这一列，而这一列是发现真问题的唯一入口。
+    """
+    from src.guard import _split_top_level
+
+    parts = _split_top_level(f"pt = 'x' AND {column} = 'v'")
+    assert len(parts) == 2, parts
+    assert column in parts[1], f"列名被从中间切开了：{parts}"
+
+    sql = (
+        f"SELECT sum(amount) AS payment_amount FROM {_TABLE} "
+        f"WHERE pt = '20260925' AND {column} = 'v' AND status = 'PAID'"
+    )
+    assert _check_model(sql).ok, f"{column} 那条正确的 SQL 被拦了"
+
+
+def test_连接词本身还是要切():
+    """反向：真正的 AND / OR 照切，BETWEEN 里的 AND 不切（改了边界别把功能弄丢）。"""
+    from src.guard import _split_top_level
+
+    assert len(_split_top_level("a = 1 AND b = 2")) == 2
+    assert len(_split_top_level("a = 1 OR b = 2")) == 2
+    assert _split_top_level("pt BETWEEN '1' AND '2'") == ["pt BETWEEN '1' AND '2'"]

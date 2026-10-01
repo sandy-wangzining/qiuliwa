@@ -270,11 +270,7 @@ def run(
     # 告诉工具"这一轮是归因轮"：模型随后拆的每个切片都算归因的一部分，
     # 都要回数据而不是成品回答（`ctx` 是这一轮的对象，run() 每轮调一次）
     ctx.attribution_mode = attribution_turn
-    # 墙钟截止时刻也一起给下去：执行层要用它当 MC 侧的超时，
-    # 否则"300 秒预算"在一次 900 秒的查询面前是句空话
-    import time as _time
-
-    ctx.deadline = _time.monotonic() + budget.max_seconds
+    _sync_deadline(ctx, budget)
     if not specs:
         return AgentResult(ok=False, message="没有可用的工具", metrics=seal(budget_metrics(budget), TR_TOOL_EXECUTION_DISABLED))
 
@@ -490,13 +486,19 @@ def run(
             # 而换个参数重试正是它当时该做的事（错的是额度，不是它在打转）。
             # 排在这里还有一层：`repeat_streak = 0` 是对"模型这一次没有打转"的确认，
             # 拿一次没执行成的调用来确认，会把前面真实的打转痕迹抹掉。
-            seen_calls.add(fingerprint)
-            repeat_streak = 0
-
+            # **指纹与打转计数只在"这一次真的执行成功了"之后记**（见下面那段）。
             note(f"调用 {call.name}")
             called.append(call.name)
             record_tool_call(budget, ctx.metrics, entry)
             result = _safe_run(entry.tool, call.arguments, ctx)
+            if result.ok:
+                # 失败的那次不能算"见过的口径"：它可能是超时/抖动，而**原样重试**
+                # 正是模型当时该做的事。记了的话，重试会被拦下并收到一句
+                # 「这个口径刚刚已经查过了，结果就在上面那条工具结果里」——
+                # 而"上面"其实是一条报错。`repeat_streak = 0` 同理：拿一次没执行成的
+                # 调用来确认"没在打转"，会把前面真实的打转痕迹抹掉。
+                seen_calls.add(fingerprint)
+                repeat_streak = 0
             # **工具比循环更清楚"这一轮是不是归因"**：循环只看用户这句话里有没有
             # 归因词，而工具看的是解析出来的意图——追问会继承上一轮的归因意图
             # （「那9月12到9月20呢」一个归因词都没有，但 `intent.attribution` 是 True）。
@@ -517,6 +519,11 @@ def run(
                 # 报告少一节（这正是本函数开头那段注释描述的失败，只是换了个触发形状）。
                 budget = _widen_for_attribution(budget)
                 tool_cap = budget.attribution_tool_calls
+                # **截止时刻必须跟着重算**：执行层拿它当 MC 侧超时、预算用完就
+                # 直接不提交查询。只放宽 `budget` 不动 `ctx.deadline` 的话，
+                # 循环这边以为还有一半时间，执行层已经拒绝提交了——
+                # 和上面那条"只抬工具次数不抬步数"是同一个错法（放宽了一半）。
+                _sync_deadline(ctx, budget)
             if not result.ok and result.error_type:
                 record_tool_error(ctx.metrics, result.error_type, call.name)
             budget.count_tokens(count_tokens_approx(result.message))
@@ -641,6 +648,26 @@ def _widen_for_attribution(budget: Budget) -> Budget:
         max_steps=max(budget.max_steps, budget.attribution_tool_calls + 1),
         max_seconds=max(budget.max_seconds, budget.max_seconds * 2),
     )
+
+
+def _sync_deadline(ctx: ToolContext, budget: Budget) -> None:
+    """把这一轮的墙钟截止时刻对齐到**当前**预算。
+
+    执行层要用它当 MC 侧超时（`datasource.execute` 取 `min(配置超时, 剩余预算)`，
+    预算用完就不提交查询），否则"300 秒预算"在一次 900 秒的查询面前是句空话。
+
+    **凡是改过 `budget.max_seconds` 的地方都要再调一次**——目前有两处
+    （一进门就是归因轮、循环中途被纠正成归因轮）。漏掉后者的症状很隐蔽：
+    循环以为还有一半时间，执行层已经按旧截止时刻拒绝了提交，切片半路失败、
+    报告少一节，而日志里看不出是"预算的两半没对齐"。
+
+    用 `started_at + max_seconds` 而不是 `now + max_seconds`：`Budget.exceeded()`
+    量的是前者（`elapsed_seconds >= max_seconds`），两个判据必须同源——
+    不同源的话"循环什么时候收尾"和"执行层什么时候拒绝提交"会在时间上错开，
+    而那正是这一处要消灭的不一致。`started_at` 是 `time.monotonic()` 下的绝对时刻，
+    不受系统时钟调整影响。
+    """
+    ctx.deadline = budget.started_at + budget.max_seconds
 
 
 def _looks_like_data_question(question: str) -> bool:

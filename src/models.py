@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # 知识库：表结构（sync_schema.py 生成）
@@ -16,18 +16,33 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class ColumnSchema(BaseModel):
+    # 字段拼错要**报错**，不能静默丢掉。实跑过：`MetricCard(..., totally_typo_field=123)`
+    # 在默认配置下通过、字段被丢弃。而 `join.pre_aggregate` 写成 `preaggregate`
+    # 会回落默认值 → 求和类指标按明细关联 → 金额按匹配行数翻倍，正是这个项目
+    # 最怕的那类静默错数，而且加载卡片时一声不吭。
+    model_config = ConfigDict(extra="forbid")
     name: str
     type: str
     comment: str = ""
 
 
 class PartitionSchema(BaseModel):
+    # 字段拼错要**报错**，不能静默丢掉。实跑过：`MetricCard(..., totally_typo_field=123)`
+    # 在默认配置下通过、字段被丢弃。而 `join.pre_aggregate` 写成 `preaggregate`
+    # 会回落默认值 → 求和类指标按明细关联 → 金额按匹配行数翻倍，正是这个项目
+    # 最怕的那类静默错数，而且加载卡片时一声不吭。
+    model_config = ConfigDict(extra="forbid")
     name: str
     type: str = "string"
     comment: str = ""
 
 
 class TableSchema(BaseModel):
+    # 字段拼错要**报错**，不能静默丢掉。实跑过：`MetricCard(..., totally_typo_field=123)`
+    # 在默认配置下通过、字段被丢弃。而 `join.pre_aggregate` 写成 `preaggregate`
+    # 会回落默认值 → 求和类指标按明细关联 → 金额按匹配行数翻倍，正是这个项目
+    # 最怕的那类静默错数，而且加载卡片时一声不吭。
+    model_config = ConfigDict(extra="forbid")
     name: str
     comment: str = ""
     columns: list[ColumnSchema] = Field(default_factory=list)
@@ -60,6 +75,11 @@ class TableSchema(BaseModel):
 
 
 class PartitionSpec(BaseModel):
+    # 字段拼错要**报错**，不能静默丢掉。实跑过：`MetricCard(..., totally_typo_field=123)`
+    # 在默认配置下通过、字段被丢弃。而 `join.pre_aggregate` 写成 `preaggregate`
+    # 会回落默认值 → 求和类指标按明细关联 → 金额按匹配行数翻倍，正是这个项目
+    # 最怕的那类静默错数，而且加载卡片时一声不吭。
+    model_config = ConfigDict(extra="forbid")
     key: str = "pt"
     format: str = "yyyymmdd"
     # 分区按哪个时区切。**默认美东**——sitindw 里除了投放表（北京时间），其余都是美东。
@@ -88,6 +108,11 @@ class PartitionSpec(BaseModel):
 
 
 class ComputeSpec(BaseModel):
+    # 字段拼错要**报错**，不能静默丢掉。实跑过：`MetricCard(..., totally_typo_field=123)`
+    # 在默认配置下通过、字段被丢弃。而 `join.pre_aggregate` 写成 `preaggregate`
+    # 会回落默认值 → 求和类指标按明细关联 → 金额按匹配行数翻倍，正是这个项目
+    # 最怕的那类静默错数，而且加载卡片时一声不吭。
+    model_config = ConfigDict(extra="forbid")
     expression: str
     note: str = ""
     # 这个指标是不是比率（分子/分母）？比率**不能跨行相加**——
@@ -97,6 +122,11 @@ class ComputeSpec(BaseModel):
 
 
 class EntityColumn(BaseModel):
+    # 字段拼错要**报错**，不能静默丢掉。实跑过：`MetricCard(..., totally_typo_field=123)`
+    # 在默认配置下通过、字段被丢弃。而 `join.pre_aggregate` 写成 `preaggregate`
+    # 会回落默认值 → 求和类指标按明细关联 → 金额按匹配行数翻倍，正是这个项目
+    # 最怕的那类静默错数，而且加载卡片时一声不吭。
+    model_config = ConfigDict(extra="forbid")
     name: str
     desc: str = ""
 
@@ -107,6 +137,11 @@ class MetricComponent(BaseModel):
     对应指标 wiki 里「分子 / 分母分别怎么算」。每个分量有自己的来源表和过滤条件——
     同一张表可以出两个分量（角色CTR 的曝光和进入页面都来自埋点表，靠 filter 区分事件）。
     """
+    # 字段拼错要**报错**，不能静默丢掉。实跑过：`MetricCard(..., totally_typo_field=123)`
+    # 在默认配置下通过、字段被丢弃。而 `join.pre_aggregate` 写成 `preaggregate`
+    # 会回落默认值 → 求和类指标按明细关联 → 金额按匹配行数翻倍，正是这个项目
+    # 最怕的那类静默错数，而且加载卡片时一声不吭。
+    model_config = ConfigDict(extra="forbid")
 
     key: str  # 分量标识，供 compute.expression 引用，如 refund / payment
     table: str
@@ -131,6 +166,11 @@ class JoinSpec(BaseModel):
     关联键 dt + agent_id + uid 一个都不能少——漏一个就退化成多对多匹配，
     人数虚高几倍，而结果看起来完全正常。所以这块由代码执行，不交给模型。
     """
+    # 字段拼错要**报错**，不能静默丢掉。实跑过：`MetricCard(..., totally_typo_field=123)`
+    # 在默认配置下通过、字段被丢弃。而 `join.pre_aggregate` 写成 `preaggregate`
+    # 会回落默认值 → 求和类指标按明细关联 → 金额按匹配行数翻倍，正是这个项目
+    # 最怕的那类静默错数，而且加载卡片时一声不吭。
+    model_config = ConfigDict(extra="forbid")
 
     type: Literal["left", "inner", "full"] = "full"
     # True：每个分量先在自己的表上聚合，再按 keys 关联。
@@ -143,6 +183,11 @@ class JoinSpec(BaseModel):
 
 
 class MetricCard(BaseModel):
+    # 字段拼错要**报错**，不能静默丢掉。实跑过：`MetricCard(..., totally_typo_field=123)`
+    # 在默认配置下通过、字段被丢弃。而 `join.pre_aggregate` 写成 `preaggregate`
+    # 会回落默认值 → 求和类指标按明细关联 → 金额按匹配行数翻倍，正是这个项目
+    # 最怕的那类静默错数，而且加载卡片时一声不吭。
+    model_config = ConfigDict(extra="forbid")
     metric: str
     aliases: list[str] = Field(default_factory=list)
     domain: str = ""
@@ -247,6 +292,11 @@ class MetricCard(BaseModel):
 
 class EntityEntry(BaseModel):
     """一条实体映射：用户怎么说 → 库里哪一列等于什么值。"""
+    # 字段拼错要**报错**，不能静默丢掉。实跑过：`MetricCard(..., totally_typo_field=123)`
+    # 在默认配置下通过、字段被丢弃。而 `join.pre_aggregate` 写成 `preaggregate`
+    # 会回落默认值 → 求和类指标按明细关联 → 金额按匹配行数翻倍，正是这个项目
+    # 最怕的那类静默错数，而且加载卡片时一声不吭。
+    model_config = ConfigDict(extra="forbid")
 
     key: str  # 用户可能的说法，如 haven
     column: str = ""  # 落到 SQL 里的列名，如 app_name

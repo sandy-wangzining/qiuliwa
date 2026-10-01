@@ -538,6 +538,37 @@ def test_attribution_narrows_tools_to_the_data_tool():
     assert names == ["query_metric"], "归因这一轮不该把 query_knowledge 一起给模型"
 
 
+def test_中途纠正成归因轮时_截止时刻也要跟着放宽():
+    """追问把归因意图继承过来时，这一轮是**在循环中途**才被认定成归因的。
+
+    那一处放宽了两样东西：`budget`（步数 + 墙钟）和 `tool_cap`。但执行层拿的是
+    `ctx.deadline` —— 它若不跟着重算，循环以为还有一半时间，而
+    `datasource.execute` 到点会直接拒绝提交查询（"这一轮的墙钟预算已经用完"），
+    于是切片半路失败、报告少一节。**和"只抬工具次数不抬步数"是同一个错法**
+    （放宽了一半），只是换了个面。
+
+    这里直接钉住那个值：放宽之后它必须按**新的** `max_seconds` 算，而且起点是
+    这一轮的开跑时刻（`budget.started_at`），跟 `Budget.exceeded()` 同源。
+    """
+    from types import SimpleNamespace
+
+    # 工具表态"这一轮是归因"（`raw.attribution`），但问句里没有归因词——
+    # 进门那次 `_looks_like_attribution` 判 False，只能靠中途纠正
+    raw = SimpleNamespace(attribution=True)
+    tool = SpyTool("query_metric", ToolResult(ok=True, message="数据", raw=raw, is_final=False))
+    ctx = ToolContext()
+    budget = Budget(max_seconds=300, attribution_tool_calls=12, max_steps=8)
+    llm = StubLLM([_call("query_metric"), LLMReply(text="报告")])
+    question = "那2026-09-12到2026-09-20呢"  # 一个归因词都没有
+    assert not loop._looks_like_attribution(question), "前提：进门时判不出是归因轮"
+
+    loop.run(question, registry=_registry(tool), ctx=ctx, llm=llm, model="stub", budget=budget)
+
+    assert ctx.attribution_mode is True, "工具表态之后这一轮该被改判成归因轮"
+    elapsed = ctx.deadline - budget.started_at
+    assert elapsed > 500, f"预算放宽了，截止时刻还停在旧的 300 秒：{elapsed:.0f}"
+
+
 def test_plain_question_keeps_all_tools():
     """不是归因的问题，工具集一点不动——收窄只该发生在"问原因"那一种问法上。"""
     metric = SpyTool("query_metric")
@@ -746,3 +777,38 @@ def test_记账入口遵守两个策略位(counts_in_cap, emits_record):
 
     assert bool(budget.tool_calls) is counts_in_cap, "配额计数该受 counts_in_cap 管"
     assert (M_TOOL_CALLS_TOTAL in metrics) is emits_record, "总数该受 emits_record 管"
+
+
+def test_失败的那次不算查过_原样重试要真的执行():
+    """指纹（"这个口径查过了"）只能在**执行成功**之后记。
+
+    记早了的话：一次超时/抖动失败 → 模型原样重试 → **不执行**，回它一句
+    「这个口径刚刚已经查过了，结果就在上面那条工具结果里」——而"上面"其实是报错。
+    连续几次还会触发 `TR_REPEAT_DETECTED`（在 `_NO_ANSWER_REASONS` 里），
+    于是**即使前面已经取到过数据，整轮也按 ok=False 交付**。
+    """
+    attempts = {"n": 0}
+
+    class _FlakyTool:
+        name = "query_metric"
+
+        def spec(self):
+            return {"name": self.name, "description": "时好时坏", "parameters": {"type": "object"}}
+
+        def run(self, args, ctx):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return ToolResult(ok=False, message="查询超时了", error_type="tool_failed")
+            return ToolResult(ok=True, message="查到了：42", is_final=True)
+
+    tool = _FlakyTool()
+    llm = StubLLM([
+        _call("query_metric", q="近7天通话收入"),
+        _call("query_metric", q="近7天通话收入"),  # 原样重试——这一次必须真的执行
+        LLMReply(text="好了"),
+    ])
+    result = loop.run("近7天通话收入", registry=_registry(tool), ctx=ToolContext(), llm=llm, model="stub")
+
+    assert attempts["n"] == 2, "原样重试被当成「重复查同一个口径」拦下了，工具根本没跑"
+    assert result.ok, result.message
+    assert "42" in result.message

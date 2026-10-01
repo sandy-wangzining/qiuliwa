@@ -693,3 +693,85 @@ def test_追问时归因意图跟着上一轮走(kb):
     intent, is_followup = parse_followup("那8月呢", previous, llm, "stub", kb.cards)
     assert is_followup is True
     assert intent.attribution is True
+
+
+def test_落库的意图里_归因那一轮要标成归因(kb, ds, tmp_path):
+    """归因轮落库的 `intent.attribution` 必须是 True，与"最后一条切片问句"无关。
+
+    `Turn.intent` 取自 `result.raw`——归因轮里那是模型**自己写的切片问句**
+    （「9月各产品的通话订单数」）的产物，解析出来的 `attribution` 通常是 False。
+    而下一轮要不要走循环，判据之一正是 `previous.attribution`：落错的话，
+    「那9月12到9月20呢」这种追问不再被判成"上一轮是归因"→ 走快路径 →
+    工具回一个**普通数字**而不是接着分析，界面上完全看不出判错。
+    """
+    from src import agent
+    from src.conversation import Conversation
+
+    conversation = Conversation()
+    llm = _AttrStub()
+    agent.ask(
+        "订单为什么跌",
+        llm=llm,
+        kb=kb,
+        datasource=ds,
+        today=date(2026, 9, 26),
+        output_dir=tmp_path,
+        conversation=conversation,
+    )
+
+    assert len(conversation.turns) == 1
+    assert conversation.turns[0].intent.attribution is True
+    assert conversation.last_intent().attribution is True, "下一轮靠它判要不要走循环"
+
+
+class _AttrStub:
+    """归因轮的最小剧本：先调一次工具（切片问句的解析里 attribution=False），再写报告。"""
+
+    def __init__(self) -> None:
+        self.intent_calls = 0
+
+    def complete_with_tools(self, system, messages, tools, *, model, max_tokens=2000,
+                            tool_choice="auto"):
+        from src.llm import LLMReply, ToolCall
+
+        if self.intent_calls == 0:
+            self.intent_calls += 1
+            return LLMReply(tool_calls=[ToolCall(id="c1", name="query_metric",
+                                                 arguments={"question": "订单为什么跌"})])
+        return LLMReply(text="## 📊 报告\n\n正文")
+
+    def complete(self, system: str, user: str, *, model: str, max_tokens: int = 2000) -> str:
+        import json as _json
+        if "解析器" in system:
+            self.intent_calls += 1
+            # **关键：这是"切片问句"的解析结果**——问句里没有归因词，
+            # 解析层如实给 False。落库若照抄它，下一轮就判不出"上一轮是归因"。
+            return _json.dumps(
+                {"metric": "call_orders", "entity": None, "time": {"expr": "近7天"},
+                 "dimensions": [], "explain": False, "attribution": False},
+                ensure_ascii=False,
+            )
+        if "可视化专家" in system:
+            return _json.dumps({"title": "t", "xAxis": {"type": "category", "data": []},
+                                "yAxis": {"type": "value"}, "series": []})
+        if "数据分析师" in system:
+            return "解读。"
+        return "```sql\nSELECT 1\n```"
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [("false", False), ("False", False), ("0", False), ("no", False), ("", False),
+     ("true", True), ("1", True), ("yes", True), (False, False), (True, True), (None, False)],
+)
+def test_模型把布尔写成字符串也要读对(value, expected):
+    """`bool("false") is True` —— 这一条错了有两个实打实的后果：
+
+    - `is_followup` 被强制成真 → 继承上一轮的指标 / 实体 / 时间，**用户明明换话题了**；
+    - `attribution` 被误开 → 走归因分支，多跑若干条真金白银的 SQL。
+
+    所以只认真正为真的形状（`true`/`1`/`yes`/`是`），别的都算假。
+    """
+    from src.parse import _truthy
+
+    assert _truthy(value) is expected

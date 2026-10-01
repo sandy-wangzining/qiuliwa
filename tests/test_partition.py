@@ -60,6 +60,37 @@ def test_起点晚于终点要报错而不是猜():
         resolve_time("9月15日到9月1日", today=date(2026, 9, 27))
 
 
+@pytest.mark.parametrize("today", [date(2027, 5, 1), date(2025, 3, 1), date(2026, 9, 27)])
+def test_不带年的端点是继承上一个端点的年_而不是今天(today):
+    """「2026年1月到3月」里的「3月」是 **2026 年** 3 月。
+
+    以前只有"日"这一种端点做了继承，月一级的回退到 `today.year`——于是在 2027 年
+    问「2026年1月到3月」会得到 2026-01 ~ **2027-03**：区间被静默拉长一年多，
+    数字跟着错，扫描量还按区间线性放大（这个项目把"分区写宽"列为成本事故）。
+    today 早于端点年份时更糟：反过来抛「起点晚于终点」，把一条合法请求判成看不懂。
+
+    三种 today 必须得到**同一个**区间——这是最直接的照妖镜：旧代码只有
+    "today 与起点同年"那一格是对的，所以 821 条测试全绿也照不出来。
+    """
+    slot = resolve_time("2026年1月到3月", today=today)
+    assert (slot.range_start, slot.range_end) == ("2026-01-01", "2026-03-31"), today
+
+
+def test_跨年的区间要写年份_不替用户猜():
+    """「2025年12月到2月」的「2月」按继承算出来是 2025-02，早于起点 → 按契约报错。
+
+    这里**故意不**自动滚到次年：滚一下会把「9月15日到9月1日」这种真写反的区间
+    悄悄变成跨年的一年区间——宁可让用户补个年份重说一次，也不要给一个
+    看着正常的错区间（`resolve_time` 写着"不猜时间，猜错的时间比缺时间更糟"）。
+    """
+    with pytest.raises(ValueError, match="起点晚于终点"):
+        resolve_time("2025年12月到2月", today=date(2027, 1, 10))
+
+    # 补上年份就对了
+    slot = resolve_time("2025年12月到2026年2月", today=date(2027, 1, 10))
+    assert (slot.range_start, slot.range_end) == ("2025-12-01", "2026-02-28")
+
+
 @pytest.mark.parametrize(
     "text,expected_start",
     [("本月", "2026-09-01"), ("今年", "2026-01-01"), ("本周", "2026-09-21")],
@@ -271,7 +302,8 @@ def test_partition_literal_format():
 def test_partition_ready_passes_through():
     checker = FakeChecker({"20260923"})
     start, end, note = resolve_partition_or_raise(
-        resolve_time("昨天", today=TODAY), "omigo_dw.dws_user_login", checker
+        resolve_time("昨天", today=TODAY), "omigo_dw.dws_user_login", checker,
+        is_cancelled=None,
     )
     assert (start, end) == ("20260923", "20260923")
     assert note == ""
@@ -281,7 +313,8 @@ def test_partition_missing_falls_back_and_tells_user():
     """T-1 没产出时回退 T-2，并且明确告诉用户回退了。"""
     checker = FakeChecker({"20260922"})
     start, end, note = resolve_partition_or_raise(
-        resolve_time("昨天", today=TODAY), "omigo_dw.dws_user_login", checker
+        resolve_time("昨天", today=TODAY), "omigo_dw.dws_user_login", checker,
+        is_cancelled=None,
     )
     assert (start, end) == ("20260922", "20260922")
     assert "尚未产出" in note and "20260922" in note
@@ -292,8 +325,9 @@ def test_partition_missing_raises_never_returns_zero():
     checker = FakeChecker(set())
     with pytest.raises(PartitionNotReady) as exc:
         resolve_partition_or_raise(
-            resolve_time("昨天", today=TODAY), "omigo_dw.dws_user_login", checker
-        )
+            resolve_time("昨天", today=TODAY), "omigo_dw.dws_user_login", checker,
+        is_cancelled=None,
+    )
     message = str(exc.value)
     assert "没有数据" in message
     assert "这不是 0" in message
@@ -349,7 +383,7 @@ def test_周期被替换时要说明白():
     assert "上一个完整周期" in slot.note and "2025-01-01" in slot.note
 
     # 那句话要**跟着数走**（串进 partition_note，而后者进回答正文和图表页）
-    _start, _end, note = resolve_partition_or_raise(slot, "t", _always_exists())
+    _start, _end, note = resolve_partition_or_raise(slot, "t", _always_exists(), is_cancelled=None)
     assert "上一个完整周期" in note
     assert "2025-01-01" in note
 

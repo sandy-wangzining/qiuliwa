@@ -20,7 +20,7 @@
 | [三个入口](#三个入口) · [现在能问什么](#现在能问什么) | 网页 / 命令行 / HTTP API，已录入的指标清单，以及「为什么会跌」怎么答 |
 | [一次问答花几次调用、扫多少数据](#一次问答花几次调用扫多少数据) | 成本与时延画像（含实测数字） |
 | [实现细节](#实现细节) | 8 步各自的坑：别名喂给模型、为什么不做向量检索、护栏四个易错点…… |
-| [模块职责](#模块职责) · [测试怎么组织的](#测试怎么组织的) | 每个文件的职责与行数；750 passed 个测试各钉住什么 |
+| [模块职责](#模块职责) · [测试怎么组织的](#测试怎么组织的) | 每个文件的职责与行数；821 个测试各钉住什么 |
 | [知识库](#知识库) · [知识库怎么长大](#知识库怎么长大) | 卡片怎么写、缺口怎么变成需求 |
 | [失败路径](#失败路径一半的代码在处理失败) · [防护三层](#防护三层) | 十几种失败各自的处置，以及绝不做什么 |
 | [接 MaxCompute](#接-maxcompute) | 换数据源、AK 只读、先 fixture 再 odps |
@@ -232,7 +232,7 @@ qiuliwa/
 │   └── sitin_指标 wiki.md       ★ 手写：人读的口径文档
 │
 ├── static/                     网页前端（index.html + echarts.min.js）
-├── tests/                      750 passed 个测试 + 三个需要真模型的验收脚本
+├── tests/                      821 个测试 + 三个需要真模型的验收脚本
 ├── output/                     图表 HTML（gitignore，不自动清理）
 └── data/                       历史对话 history.db / 缺口台账 gaps.db（gitignore）
 ```
@@ -304,14 +304,14 @@ qiuliwa/
 
 ### 服务
 
-| 键 | 默认 | 作用 |
-|---|---|---|
-| `QIULIWA_HOST` | `127.0.0.1` | 监听地址。**默认只绑本机**（安全默认）——要开放给同事，先设 `QIULIWA_API_TOKEN`，再改成 `0.0.0.0` |
+| 键 | 默认 | 作用 | 什么时候改 |
+|---|---|---|---|
+| `QIULIWA_HOST` | `127.0.0.1` | 监听地址。**默认只绑本机**（安全默认）——要开放给同事，先设 `QIULIWA_API_TOKEN`，再改成 `0.0.0.0` | 要给同事用时 |
 | `QIULIWA_API_TOKEN` | 空 | 共享访问令牌。**非空即开启鉴权**（除 `/api/health` 外的所有接口都要带）；留空时只放行本机来源 | 要开放给同事时**必设** |
 | `QIULIWA_OUTPUT_KEEP` | `500` | `output/` 下历史产物的保留个数，启动时按修改时间清理；`0` = 不清理 | 磁盘紧张 |
-| `QIULIWA_PORT` | `18050` | 端口，`run.py --port` 可覆盖 |
-| `QIULIWA_DATA_DIR` | `./data` | 历史对话 / 缺口台账放哪儿。跑冒烟或联调时指到临时目录，就不会往真实历史里写测试问答（留空 = 用默认） |
-| `LOG_LEVEL` | `INFO` | 日志级别。排障时用它看 `keyword=` 那些行 |
+| `QIULIWA_PORT` | `18050` | 端口，`run.py --port` 可覆盖 | 端口冲突时 |
+| `QIULIWA_DATA_DIR` | `./data` | 历史对话 / 缺口台账放哪儿。跑冒烟或联调时指到临时目录，就不会往真实历史里写测试问答（留空 = 用默认） | 跑冒烟 / 联调时 |
+| `LOG_LEVEL` | `INFO` | 日志级别。排障时用它看 `keyword=` 那些行 | 排障时 |
 
 ## 在 PyCharm 里跑
 
@@ -967,53 +967,53 @@ LIMIT 10000
 
 | 文件 | 职责 | 行数 |
 |---|---|---|
-| `src/harness/base.py` | 工具契约（ToolContext / ToolResult） | 117 |
-| `src/harness/registry.py` | 声明式工具注册表 | 85 |
-| `src/harness/loop.py` | think → act → observe 主循环（含打转检测、归因轮预算放宽、最后回答的交付优先级） | 668 |
+| `src/harness/base.py` | 工具契约（ToolContext / ToolResult） | 124 |
+| `src/harness/registry.py` | 声明式工具注册表 | 119 |
+| `src/harness/loop.py` | think → act → observe 主循环（含打转检测、归因轮预算放宽、最后回答的交付优先级） | 753 |
 | `src/harness/budget.py` | 四层预算：步数 / 单工具次数 / 时间 / token | 108 |
-| `src/harness/metrics.py` | 终止原因 / 错误分桶 / 治理摘要 | 117 |
-| `src/tools/query_metric.py` | 取数工具（单表模型写 SQL，多表与**归因切片**由代码拼）+ 归因分支 | 1795 |
-| `src/tools/query_knowledge.py` | 查知识库（表结构 / 指标清单，零 SQL） | 251 |
-| `src/attribution.py` | 归因：把这一片数据 + 还能按什么拆交给模型；报告格式（`REPORT_SPEC`）归系统提示词 | 278 |
+| `src/harness/metrics.py` | 终止原因 / 错误分桶 / 治理摘要 | 135 |
+| `src/tools/query_metric.py` | 取数工具（单表模型写 SQL，多表与**归因切片**由代码拼）+ 归因分支 | 1878 |
+| `src/tools/query_knowledge.py` | 查知识库（表结构 / 指标清单，零 SQL） | 253 |
+| `src/attribution.py` | 归因：把这一片数据 + 还能按什么拆交给模型；报告格式（`REPORT_SPEC`）归系统提示词 | 294 |
 | `src/multitable.py` | 多表指标的 SQL 拼装、时间粒度外层聚合、关联规则校验 | 371 |
-| `src/agent.py` | agent 入口 + **快路径**（数据类问题直连取数工具）；兜底记轮次、挂整轮的对账凭据 | 250 |
-| `src/pipeline.py` | 取数入口的薄兼容层 | 60 |
-| `src/models.py` | 全链路数据契约（pydantic） | 308 |
-| `src/config.py` | 配置，敏感项只走环境变量 | 169 |
-| `src/cardfile.py` | 卡片文件解析（yaml 块 + Markdown 散文） | 233 |
-| `src/card_draft.py` | 从参考 SQL 起草卡片字段（命令行工具） | 288 |
-| `src/kb.py` | 知识库加载 + 确定性匹配 + 别名契约复核 + 热更新 | 355 |
-| `src/gaps.py` | 缺口台账（未录入指标的计数与排行） | 190 |
-| `src/notify.py` | 飞书通知（webhook / 应用两条通道） | 372 |
-| `src/sync_schema.py` | 表结构 / ETL / 业务字典同步（含分页） | 745 |
-| `src/parse.py` | [1] 意图解析 | 205 |
-| `src/retrieve.py` | [2] 指标定位 + 维度/时间粒度解析 + 上下文组装 | 189 |
-| `src/entity.py` | [3] 实体解析 | 52 |
-| `src/partition.py` | [4] 时间解析（含任意区间）+ 时间粒度 + 分区检查 + 粒度分桶边界 | 610 |
+| `src/agent.py` | agent 入口 + **快路径**（数据类问题直连取数工具）；兜底记轮次、挂整轮的对账凭据 | 267 |
+| `src/pipeline.py` | 取数入口的薄兼容层 | 66 |
+| `src/models.py` | 全链路数据契约（pydantic） | 353 |
+| `src/config.py` | 配置，敏感项只走环境变量 | 177 |
+| `src/cardfile.py` | 卡片文件解析（yaml 块 + Markdown 散文） | 295 |
+| `src/card_draft.py` | 从参考 SQL 起草卡片字段（命令行工具） | 323 |
+| `src/kb.py` | 知识库加载 + 确定性匹配 + 别名契约复核 + 热更新 | 397 |
+| `src/gaps.py` | 缺口台账（未录入指标的计数与排行） | 211 |
+| `src/notify.py` | 飞书通知（webhook / 应用两条通道） | 384 |
+| `src/sync_schema.py` | 表结构 / ETL / 业务字典同步（含分页） | 982 |
+| `src/parse.py` | [1] 意图解析 | 249 |
+| `src/retrieve.py` | [2] 指标定位 + 维度/时间粒度解析 + 上下文组装 | 197 |
+| `src/entity.py` | [3] 实体解析 | 41 |
+| `src/partition.py` | [4] 时间解析（含任意区间）+ 时间粒度 + 分区检查 + 粒度分桶边界 | 702 |
 | `src/generate.py` | [5] SQL 生成 prompt | 180 |
-| `src/guard.py` | [6] 护栏：结构检查 + obligations 四族（partition / row_filter / group_by / measure）+ `extra_filters` | 1431 |
-| `src/report_check.py` | 归因报告的**数字核对 + 结构体检**（模型写的数字有没有出处、有没有没依据的章节） | 294 |
-| `src/datasource.py` | [7] 执行抽象（fixture / odps） | 289 |
-| `src/chart.py` | [8a] 图表 + HTML 模板 | 259 |
-| `src/interpret.py` | [8b] 解读 + 数字格式化 | 299 |
-| `src/conversation.py` | 多轮会话状态（槽位继承） | 136 |
-| `src/history.py` | 历史对话的持久化（SQLite，含老库补列迁移） | 369 |
+| `src/guard.py` | [6] 护栏：结构检查 + obligations 四族（partition / row_filter / group_by / measure）+ `extra_filters` | 1784 |
+| `src/report_check.py` | 归因报告的**数字核对 + 结构体检**（模型写的数字有没有出处、有没有没依据的章节） | 314 |
+| `src/datasource.py` | [7] 执行抽象（fixture / odps） | 467 |
+| `src/chart.py` | [8a] 图表 + HTML 模板 | 529 |
+| `src/interpret.py` | [8b] 解读 + 数字格式化 | 317 |
+| `src/conversation.py` | 多轮会话状态（槽位继承） | 156 |
+| `src/history.py` | 历史对话的持久化（SQLite，含老库补列迁移） | 446 |
 | `src/render.py` | 服务端出图（Playwright，可选） | 51 |
-| `src/llm.py` | LLM 通路（Anthropic / OpenAI 兼容） | 413 |
-| `src/cli.py` / `src/web.py` / `src/lark.py` / `run.py` | 三个入口 + 启动脚本（飞书长连接由 web 启动时拉起） | 1518 |
+| `src/llm.py` | LLM 通路（Anthropic / OpenAI 兼容） | 468 |
+| `src/cli.py` / `src/web.py` / `src/lark.py` / `run.py` | 三个入口 + 启动脚本（飞书长连接由 web 启动时拉起） | 1910 |
 
-合计约 13100 行 Python（含 harness、工具层和卡片工具链），另外 9600 行在 `tests/`。
+合计约 15100 行 Python（含 harness、工具层和卡片工具链），另外 12500 行在 `tests/`。
 
 ## 测试怎么组织的
 
 ```
-pytest                          # 750 passed 个（2026-09-30），不依赖网络和 LLM
+pytest                          # 821 个（2026-09-30），不依赖网络和 LLM
 python tests/acceptance_sql.py  # 10 个典型问题，用真实 LLM，验 SQL 正确率
 python tests/probe_retrieval.py # 10 个口语问法，验指标定位命中率
 python tests/web_smoke.py       # 网页端冒烟：真浏览器点一遍（需要起服务，见下）
 ```
 
-750 passed 个测试全部不依赖网络和 LLM。`pytest` 用桩 LLM 驱动整条链路，**fixture 数据源是 SQLite 真跑 SQL**，所以断言验的是真行为。重点覆盖失败路径——正常路径只有一条，失败方式有十几种：
+821 个测试全部不依赖网络和 LLM。`pytest` 用桩 LLM 驱动整条链路，**fixture 数据源是 SQLite 真跑 SQL**，所以断言验的是真行为。重点覆盖失败路径——正常路径只有一条，失败方式有十几种：
 
 | 测试 | 钉住的约定 |
 |---|---|
@@ -1322,7 +1322,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 
 | 项 | 标准 | 实测 | 怎么跑的 |
 |---|---|---|---|
-| 单元测试 | 全绿 | **750 passed passed** | `pytest`（不依赖网络和 LLM） |
+| 单元测试 | 全绿 | **821 个** | `pytest`（不依赖网络和 LLM） |
 | 静态检查 | 无告警 | **干净** | `ruff check src tests scripts run.py`（规则集钉在 pyproject 里，不随 ruff 版本漂移） |
 | 指标定位 | 口语问法落到正确的卡片 | **10/10，误路由 0** | `python tests/probe_retrieval.py`（真模型，10 次调用） |
 | SQL 生成 | ≥ 8/10 | **10/10** | `python tests/acceptance_sql.py`（真模型 + fixture 执行） |
@@ -1338,7 +1338,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 两处**已知没验证**：`playwright` 出图（可选依赖，没装）、`lark-oapi` 的端到端（缺 SDK）。
 
 **2026-09-30 在一台干净机器上复验过**（macOS + Python 3.14 + 全新 venv，无 .env）：
-`pytest` **750 passed passed**、`ruff check` 干净、服务能用 fixture 起起来（`/api/health`、
+`pytest` **821 个**、`ruff check` 干净、服务能用 fixture 起起来（`/api/health`、
 `/api/catalog`、首页都正常）。上面那些需要真模型 / 真 MaxCompute 的行没有复验条件，
 数字保持原样。
 

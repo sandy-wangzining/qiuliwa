@@ -16,8 +16,11 @@ from src.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-_JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
-_SQL_FENCE = re.compile(r"```(?:sql)?\s*(.*?)\s*```", re.DOTALL)
+# `re.IGNORECASE` 不能少：模型常把围栏语言写成 ` ```SQL ` 或 ` ```Json `，
+# 大小写敏感的话这条正则不匹配，语言词会被当成正文留下来
+# （实测：` ```SQL\nSELECT 1 ` → `"SQL\nSELECT 1"`），护栏必然拦下 → 白烧重试。
+_JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_SQL_FENCE = re.compile(r"```(?:sql)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 
 class LLMError(RuntimeError):

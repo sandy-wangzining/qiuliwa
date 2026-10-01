@@ -98,7 +98,14 @@ def _series_from(rows: list[list[Any]], measure_index: int) -> list[list[float]]
     series: list[list[float]] = []
     if not rows or measure_index < 0:
         return series
-    whole = [value for row in rows if (value := _numeric(row[measure_index])) is not None]
+    # 三处下标都要护住：行可能不是等宽的（脏数据、外部构造的 slices），
+    # 而这一层跑在**归因报告收尾处**——一个 IndexError 会把整轮报告打掉。
+    whole = [
+        value
+        for row in rows
+        if measure_index < len(row)
+        and (value := _numeric(row[measure_index])) is not None
+    ]
     if whole:
         series.append(whole)
     width = len(rows[0])
@@ -110,7 +117,7 @@ def _series_from(rows: list[list[Any]], measure_index: int) -> list[list[float]]
             value = _numeric(row[measure_index]) if measure_index < len(row) else None
             if value is None:
                 continue
-            groups.setdefault(str(row[column]), []).append(value)
+            groups.setdefault(str(row[column]) if column < len(row) else "", []).append(value)
         series.extend(groups.values())
     return series
 

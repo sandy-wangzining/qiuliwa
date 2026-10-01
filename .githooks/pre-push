@@ -44,14 +44,25 @@ done
 # 它拦的是"推上去才发现是红的"，挡不住蓄意绕过：`SKIP_TESTS=1 git push …`。
 if [ -z "${SKIP_TESTS:-}" ]; then
     root=$(git rev-parse --show-toplevel)
-    if [ -x "$root/.venv/bin/ruff" ] && [ -x "$root/.venv/bin/python" ]; then
+    # venv 的布局分两种：POSIX 是 `.venv/bin`，Windows 是 `.venv/Scripts`（带 .exe）。
+    # **只认前者的话，Windows 开发机上这条自检永远静默跳过**——而 GH Actions 在本仓库
+    # 跑不起来（账户账单），它其实是唯一的闸。实测：本机 `.venv/bin/ruff` 不存在，
+    # 于是每次 push 都打一句"没找到 .venv"然后放行。
+    if [ -x "$root/.venv/bin/python" ]; then
+        venv_py="$root/.venv/bin/python"; venv_ruff="$root/.venv/bin/ruff"
+    elif [ -x "$root/.venv/Scripts/python.exe" ]; then
+        venv_py="$root/.venv/Scripts/python.exe"; venv_ruff="$root/.venv/Scripts/ruff.exe"
+    else
+        venv_py=""; venv_ruff=""
+    fi
+    if [ -n "$venv_py" ]; then
         echo "" >&2
         echo "→ 推送前自检（跳过：SKIP_TESTS=1 git push …）" >&2
-        if ! (cd "$root" && .venv/bin/ruff check src tests scripts run.py); then
+        if ! (cd "$root" && "$venv_ruff" check src tests scripts run.py); then
             echo "✗ 静态检查没过，已阻止推送" >&2
             exit 1
         fi
-        if ! (cd "$root" && .venv/bin/python -m pytest -q); then
+        if ! (cd "$root" && "$venv_py" -m pytest -q); then
             echo "✗ 测试没过，已阻止推送" >&2
             exit 1
         fi

@@ -140,3 +140,20 @@ def test_anthropic_路径把相邻的_user_消息合并(monkeypatch):
     # 两条工具结果 + 那条收尾提示，都在同一条 user 消息里
     assert len(out[-1]["content"]) == 3
     assert [b.get("type") for b in out[-1]["content"]] == ["tool_result", "tool_result", "text"]
+
+
+@pytest.mark.parametrize("fence", ["sql", "SQL", "Sql", "sQl"])
+def test_sql_围栏的语言词大小写都要认(fence):
+    """模型常把围栏写成 ` ```SQL `。正则大小写敏感的话它不匹配，
+    语言词会被当成 SQL 正文留下来（`"SQL\nSELECT 1"`），护栏必然拦下 → 白烧重试。
+    """
+    from src.llm import extract_sql
+
+    assert extract_sql(f"```{fence}\nSELECT 1\n```").strip() == "SELECT 1"
+
+
+@pytest.mark.parametrize("fence", ["json", "JSON", "Json"])
+def test_json_围栏的语言词大小写都要认(fence):
+    from src.llm import extract_json
+
+    assert extract_json(f'```{fence}\n{{"a": 1}}\n```') == {"a": 1}
