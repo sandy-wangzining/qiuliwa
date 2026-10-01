@@ -179,3 +179,22 @@ def test_归因的查询明细要被渲染出来():
     assert "r.queries" in html
     # 表格仍走 dataTableHtml——样式和转义纪律跟着既有那条路走
     assert "dataTableHtml(" in html
+
+
+def test_401_时弹出令牌输入框():
+    """后端一配上 `QIULIWA_API_TOKEN`，浏览器这边必须有**输入入口**。
+
+    以前只在报错文案里写「浏览器用户可在控制台执行 localStorage.setItem(…)」——
+    对不写代码的使用者等于没有入口：**配上令牌就把本人挡在自己的服务门外**（实测）。
+    """
+    html = INDEX.read_text(encoding="utf-8")
+
+    assert "function askToken(" in html, "没有令牌输入框"
+    assert "if (resp.status === 401) askToken();" in html, (
+        "401 时没弹出输入框——用户只会看到一句让人去控制台的报错"
+    )
+    # 存进 localStorage 的那个键，必须和 `authToken()` 读的是同一个
+    assert "localStorage.setItem('qiuliwa_token'" in html
+    assert "localStorage.getItem('qiuliwa_token')" in html
+    # 别把令牌存到别处（cookie 那份是给独立页用的，值本来就是同一个）
+    assert "sessionStorage" not in html

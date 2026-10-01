@@ -329,6 +329,36 @@
     background: var(--warn, #b45309); color: #fff;
     font-size: 13px; font-weight: 600; letter-spacing: .01em;
   }
+  /* 令牌输入层。它只在后端配了 QIULIWA_API_TOKEN 且这个浏览器还没存过时出现。 */
+  .token-gate {
+    position: fixed; inset: 0; z-index: 999;
+    display: flex; align-items: center; justify-content: center;
+    background: rgb(0 0 0 / .35);
+  }
+  .token-card {
+    width: min(420px, calc(100vw - 32px));
+    background: var(--bg); border-radius: var(--r-lg);
+    box-shadow: var(--shadow-lg); padding: 24px;
+  }
+  .token-card h3 { margin: 0 0 8px; font-size: 17px; color: var(--fg); }
+  .token-card p { margin: 0 0 14px; font-size: 13px; line-height: 1.7; color: var(--fg-2); }
+  .token-card code {
+    font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px;
+    background: var(--bg-sunken); border-radius: 4px; padding: 1px 5px;
+  }
+  .token-card input {
+    width: 100%; padding: 10px 12px; font-size: 14px;
+    border: 1px solid var(--bd-3); border-radius: var(--r-sm);
+    background: var(--bg); color: var(--fg); margin-bottom: 12px;
+  }
+  .token-card input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+  .token-card button {
+    width: 100%; padding: 10px 0; font-size: 14px; font-weight: 600;
+    border: 0; border-radius: var(--r-sm); cursor: pointer;
+    background: var(--accent); color: #fff;
+  }
+  .token-card button:hover { background: var(--accent-hover); }
+  .token-hint { margin: 12px 0 0 !important; font-size: 12px; color: var(--fg-3); }
 </style>
 </head>
 <body>
@@ -467,9 +497,43 @@ function apiFetch(url, opts) {
 // 返回空串表示正常，否则返回可以直接展示给用户的一句话。
 async function apiError(resp) {
   if (resp.ok) return '';
+  if (resp.status === 401) askToken();
   let detail = '';
   try { detail = (await resp.json()).detail || ''; } catch (e) { /* 不是 JSON 就算了 */ }
   return detail || ('请求失败（HTTP ' + resp.status + '）');
+}
+
+// 401 时弹一个输入框。以前**没有入口**——只在报错文案里写「浏览器用户可在控制台执行
+// localStorage.setItem('qiuliwa_token','<令牌>')」，对不写代码的使用者等于没有：
+// 后端一配上 QIULIWA_API_TOKEN，本人就被挡在自己的服务门外了（实测）。
+//
+// 值只存在这台浏览器的 localStorage（后端只比对请求头/Cookie），不往别处发。
+function askToken() {
+  if (document.getElementById('tokenGate')) return;  // 别叠两个
+  const box = document.createElement('div');
+  box.id = 'tokenGate';
+  box.className = 'token-gate';
+  box.innerHTML =
+    '<div class="token-card">' +
+      '<h3>需要访问令牌</h3>' +
+      '<p>这个服务配了访问令牌（<code>QIULIWA_API_TOKEN</code>）。把令牌粘进来就能用，' +
+      '它只存在这台浏览器里，不会发到别处。</p>' +
+      '<input id="tokenInput" type="password" placeholder="粘贴访问令牌" autocomplete="off">' +
+      '<button id="tokenSave">保存并进入</button>' +
+      '<p class="token-hint">令牌在哪：部署机上 <code>.env</code> 里 ' +
+      '<code>QIULIWA_API_TOKEN=</code> 后面那一串。</p>' +
+    '</div>';
+  document.body.appendChild(box);
+  const input = box.querySelector('#tokenInput');
+  const save = () => {
+    const value = input.value.trim();
+    if (!value) { input.focus(); return; }
+    localStorage.setItem('qiuliwa_token', value);
+    location.reload();
+  };
+  box.querySelector('#tokenSave').onclick = save;
+  input.onkeydown = (e) => { if (e.key === 'Enter') save(); };
+  input.focus();
 }
 
 // ---------------- 首页内容 ----------------
