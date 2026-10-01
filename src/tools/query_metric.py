@@ -269,6 +269,10 @@ class QueryMetricTool:
                 question,
                 attribution_mode=bool(ctx.attribution_mode),
                 loop_driven=bool(ctx.loop_driven),
+                # 这一轮的墙钟截止时刻。往下透传到 `datasource.execute`——一次 MC 查询
+                # 能阻塞到 900 秒，而循环的 max_seconds（默认 300）只在两次 think
+                # 之间检查，不传下去预算就是句空话。
+                deadline=float(getattr(ctx, "deadline", 0.0) or 0.0),
                 # 本轮已经查过哪些切片。跟 `attribution_mode` 一样从 `ctx` 里取出来
                 # 往下传——材料要据此算出"卡片声明的维度里还有哪几个没查过"。
                 attribution_slices=[list(s) for s in ctx.metrics.get("attribution_slices", [])],
@@ -378,6 +382,7 @@ class QueryMetricTool:
         attribution_mode: bool = False,
         attribution_slices: list[list[str]] | None = None,
         loop_driven: bool = False,
+        deadline: float = 0.0,
     ) -> PipelineResult:
         """跑一轮取数，并把这一轮记进会话。
 
@@ -398,6 +403,7 @@ class QueryMetricTool:
             attribution_mode=attribution_mode,
             attribution_slices=attribution_slices,
             loop_driven=loop_driven,
+            deadline=deadline,
         )
         # **这一条产物是不是"归因轮里的查询"，在这里一处标完。**
         # 判据是三个来源取或——少任何一个都会漏掉一条边：
@@ -487,6 +493,8 @@ class _QuerySpec:
     # （默认超时 900 秒），不把它接进去的话，"取消"要等查询自己跑完才生效，
     # 那段时间扫描量照计。
     is_cancelled: Callable[[], bool] | None = None
+    # 这一轮的墙钟截止时刻（`time.monotonic()`；0 = 不限）。执行层用它压 MC 侧超时。
+    deadline: float = 0.0
 
 
 @dataclass
@@ -619,7 +627,9 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     try:
         # LIMIT 在校验之前就加好了（见上），这里直接执行**刚校验过的那一条**——
         # "校验的字符串 == 执行的字符串"是一条应该被保住的不变量。
-        df = spec.datasource.execute(sql, is_cancelled=spec.is_cancelled)
+        df = spec.datasource.execute(
+            sql, is_cancelled=spec.is_cancelled, deadline=spec.deadline
+        )
         invented = _invented_measures(
             df,
             card,
@@ -880,6 +890,7 @@ def _run_attribution(
     approve: Approver | None,
     cancelled: Callable[[], bool],
     queried_slices: list[list[str]],
+    deadline: float = 0.0,
 ) -> PipelineResult:
     """归因轮次里跑**一条**查询，把数据交给模型。
 
@@ -1013,6 +1024,7 @@ def _run_attribution(
                 error_feedback=error_feedback,
                 approve=approve,
                 note=note,
+                deadline=deadline,
                 is_cancelled=cancelled,
             )
         )
@@ -1155,6 +1167,7 @@ def _run_impl(
     attribution_mode: bool = False,
     attribution_slices: list[list[str]] | None = None,
     loop_driven: bool = False,
+    deadline: float = 0.0,
 ) -> PipelineResult:
     settings = get_settings()
     emit = emit or _noop
@@ -1389,6 +1402,7 @@ def _run_impl(
                     approve=approve,
                     cancelled=cancelled,
                     queried_slices=attribution_slices or [],
+                    deadline=deadline,
                 )
                 outcome.is_followup = is_followup
                 outcome.resolved_time = resolved_time
@@ -1491,6 +1505,7 @@ def _run_impl(
                     error_feedback=error_feedback,
                     approve=approve,
                     note=note,
+                    deadline=deadline,
                     is_cancelled=cancelled,
                 )
             )

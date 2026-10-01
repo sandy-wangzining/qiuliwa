@@ -271,6 +271,11 @@ def run(
     # 告诉工具"这一轮是归因轮"：模型随后拆的每个切片都算归因的一部分，
     # 都要回数据而不是成品回答（`ctx` 是这一轮的对象，run() 每轮调一次）
     ctx.attribution_mode = attribution_turn
+    # 墙钟截止时刻也一起给下去：执行层要用它当 MC 侧的超时，
+    # 否则"300 秒预算"在一次 900 秒的查询面前是句空话
+    import time as _time
+
+    ctx.deadline = _time.monotonic() + budget.max_seconds
     if not specs:
         return AgentResult(ok=False, message="没有可用的工具", metrics=seal(budget_metrics(budget), TR_TOOL_EXECUTION_DISABLED))
 

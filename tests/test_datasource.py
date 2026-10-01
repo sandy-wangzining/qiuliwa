@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 import pandas as pd
 import pytest
@@ -385,3 +386,39 @@ def test_下载前的取消会被拦住(monkeypatch):
         ds.execute("SELECT 1", is_cancelled=cancelled)
 
     assert calls["n"] == 1, "这次检查该发生在轮询之后、下载之前"
+
+
+def test_mc_超时跟着这一轮的剩余预算走(monkeypatch):
+    """循环的 `max_seconds`（默认 300）只在两次 think **之间**检查，而一次 MC 查询
+    能阻塞到 `odps_query_timeout_seconds`（默认 900）——把 deadline 传下去压住它，
+    预算才从「建议」变成「真约束」。
+    """
+    monkeypatch.setattr(get_settings(), "odps_query_timeout_seconds", 900)
+    monkeypatch.setattr(datasource.OdpsDataSource, "_POLL_SECONDS", 0.01)
+    ds, _ = _ds_with_instance(_FakeInstance(fail=True))   # 一直不结束
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        ds.execute("SELECT 1", deadline=time.monotonic() + 0.4)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 10, f"没用上 deadline（等了 {elapsed:.1f} 秒，配置是 900）"
+
+
+def test_预算用完就别提交查询(monkeypatch):
+    """deadline 已经过去 → 连提交都别提交，省一次扫描量。"""
+    ds, fake = _ds_with_instance(_FakeInstance())
+
+    with pytest.raises(TimeoutError, match="没有提交"):
+        ds.execute("SELECT 1", deadline=time.monotonic() - 1)
+
+    assert fake.sql == "", "预算已用完，查询不该被提交到 MC"
+
+
+def test_没有_deadline_时按配置超时(monkeypatch):
+    """反向：不传 deadline（飞书那条直接调 pipeline 的路）时行为不变。"""
+    monkeypatch.setattr(get_settings(), "odps_query_timeout_seconds", 42)
+    monkeypatch.setattr(datasource.OdpsDataSource, "_POLL_SECONDS", 0.01)
+    ds, _ = _ds_with_instance(_FakeInstance())
+
+    assert len(ds.execute("SELECT 1")) == 1, "不传 deadline 时照常执行"
