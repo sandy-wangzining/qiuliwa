@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from src import interpret
+from src.config import get_settings
 from src.llm import LLMClient, LLMError, extract_json
 from src.models import QueryResult
 
@@ -34,14 +35,25 @@ logger = logging.getLogger(__name__)
 # 写一段 `<img src=x onerror=…>` 就能在图表页上执行脚本。而图表页与主站**同源**，
 # 那个脚本读得到 localStorage 里的访问令牌。
 #
-# 正常的排版一个尖括号都不需要：formatter 用 `{b}` `{c}` 这类占位符，换行用 `<br/>`
-# （所以 `br` 不在名单里）。标点名**紧贴**尖括号（`<a href` 命中、`< abc` 不命中），
-# 免得把文本里的比较符号误判成标签。
-_HTML_IN_OPTION = re.compile(
-    r"</?(?:script|img|iframe|svg|a|div|span|object|embed|link|style|body|input|form|table|video|audio|source|meta)\b"
-    r"|javascript\s*:",
-    re.IGNORECASE,
-)
+# 正常的排版一个尖括号都不需要：formatter 用 `{b}` `{c}` 这类占位符，换行用 `<br/>`。
+# 所以这里**用白名单**：除了那个换行标签，任何"浏览器会当成标签开头"的 `<` 一律拒绝。
+# 黑名单永远缺一个标签——实测 `<b onmouseover=…>`、`<marquee onstart=…>`、
+# `<details ontoggle=…>` 都能从旧版名单里绕过去。
+_OK_BR = re.compile(r"<br\s*/?>", re.IGNORECASE)
+#: 浏览器认的标签开头：`<` 后面紧跟字母 / `/` / `!` / `?`。
+#: `<-1`、`< 100`、`<3` 这些比较符号不算（浏览器也当文本），免得误伤正常文案。
+_TAG_OPEN = re.compile(r"</?[a-zA-Z!?]")
+#: 会解码回 `<` 的实体：`&lt;` / `&#60;` / `&#x3c;`。赋给 `innerHTML` 时它们
+#: 照样变成标签，所以编码过的标签同样要拦。
+_ESCAPED_LT = re.compile(r"&(?:lt|#0*60|#x0*3c);", re.IGNORECASE)
+
+
+def _has_html(value: str) -> bool:
+    """这个字符串里有没有会被当 HTML 解析的东西。"""
+    if "javascript:" in value.lower():
+        return True
+    text = _OK_BR.sub("", value)
+    return bool(_TAG_OPEN.search(text) or _ESCAPED_LT.search(text))
 
 
 def _find_html_payload(value: Any, path: str = "option") -> str:
@@ -51,7 +63,7 @@ def _find_html_payload(value: Any, path: str = "option") -> str:
     是这类修复最常见的失效方式。
     """
     if isinstance(value, str):
-        return f"{path} = {value[:80]!r}" if _HTML_IN_OPTION.search(value) else ""
+        return f"{path} = {value[:80]!r}" if _has_html(value) else ""
     if isinstance(value, dict):
         for key, item in value.items():
             found = _find_html_payload(item, f"{path}.{key}")
@@ -193,7 +205,13 @@ def _numeric_columns(sample: list[dict[str, Any]]) -> list[str]:
     columns: list[str] = []
     for name in sample[0]:
         present = [row.get(name) for row in sample if row.get(name) is not None]
-        if present and all(interpret.is_number(value) for value in present):
+        # **整列都是空的列也算数值列。** 分母为 0 的比率就长这样——知识库明确写着
+        # 「分母为 0 时结果是 null，不是 0」（退款率、`nullif(...)` 的 CTR 都是）。
+        # 以前这种列被排除出候选，于是模型**逐点照抄 null**（完全正确）反而被判成
+        # "编数"：回灌重写 → 3 次耗尽 → 图没了，那 3 次 LLM 调用也白花。
+        # 让它留在候选里，后面的比对自然成立——`_same_number` 的原则本来就是
+        # 「空值只跟空值相等」，模型写 null、结果也是 null，两边对得上。
+        if not present or all(interpret.is_number(value) for value in present):
             columns.append(name)
     return columns
 
@@ -453,6 +471,46 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
+def prune_artifacts(directory: Path, keep: int | None = None) -> int:
+    """清 `directory` 里的历史 HTML 产物，只留最新的 `keep` 个（0 = 不清理）。
+
+    **写在产物写完之后调用**（`render_html` 自己调）：只在服务启动时扫一遍的话，
+    长驻进程两次重启之间 `output_keep` 完全不生效——而这些产物每次取数新增一个、
+    从不过期（实测 49 个 / ~292KB 起，只增不减）。
+
+    严格有界，绝不误删：
+      - 只 `*.html`，**不做递归**——临时文件（`.tmp` 后缀）与子目录一律不碰；
+      - 按 mtime 从新到旧，保留前 `keep` 个，其余 `unlink()`；
+      - 取 mtime 时被并发删掉的文件直接跳过，不放弃整次清理。
+    """
+    if keep is None:
+        keep = get_settings().output_keep
+    if keep <= 0:
+        return 0
+    stamped: list[tuple[float, Path]] = []
+    for path in directory.glob("*.html"):
+        try:
+            stamped.append((path.stat().st_mtime, path))
+        except OSError:
+            # glob 与 stat 之间被别的请求删掉了（清理是热路径，会并发）：
+            # 那个文件本来就不该留，跳过它继续，而不是把整次清理放弃掉
+            continue
+    stamped.sort(reverse=True)
+    removed = 0
+    for _, path in stamped[keep:]:
+        try:
+            path.unlink()
+            removed += 1
+            logger.info("清理 output 产物 %s", path.name)
+        except OSError as e:  # 单个文件删不掉（被占用等）不该影响其余文件
+            logger.warning("清理 output 产物失败（跳过）%s：%s", path.name, e)
+    if removed:
+        logger.info(
+            "清理 output 产物 %d 个（保留最新 %d 个）keyword=output_pruned", removed, keep
+        )
+    return removed
+
+
 def render_html(
     title: str,
     option: dict[str, Any],
@@ -484,6 +542,12 @@ def render_html(
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+    # 写完顺手清一次（保留上限见 `output_keep`）。清理失败绝不能影响这次取数：
+    # 图已经落盘了，用户要的东西是拿到了的。
+    try:
+        prune_artifacts(out_path.parent)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("清理 output 产物时出错（已忽略，不影响本次取数）：%s", e)
     return out_path
 
 

@@ -36,6 +36,18 @@ def filter_fragments(filters: dict[str, str]) -> list[str]:
     逐个拆开是为了护栏能指出"漏的是哪一个"——合成 `a = 'x' AND b = 'y'` 的话，
     缺其中一个整条都对不上，报错指不出方向。
     """
-    return [f"{col} = '{value}'" for col, value in (filters or {}).items()]
+    return [f"{col} = {_sql_literal(value)}" for col, value in (filters or {}).items()]
+
+
+def _sql_literal(value: object) -> str:
+    """SQL 字符串字面量：值里的单引号要写成两个。
+
+    **当前不是活跃漏洞**——现有字典 68 个 app + 3 个 channel，值都是 slug，没有含
+    单引号的。但这条路径同时喂 prompt（`generate.build_prompt` 里由模型照抄）、
+    护栏（`required_filters` 那一路核对）和代码拼的 SQL（`_build_slice_sql`），
+    值一旦出现 `'` 就是语法错或语义改写，而这一层没有任何地方拦得住。
+    `sync_schema` 写回 YAML 时早就用了同样的转义（`value.replace("'", "''")`）。
+    """
+    return "'" + str(value).replace("'", "''") + "'"
 
 

@@ -275,6 +275,18 @@ def _raise_if_silently_empty(path: Path, text: str, cards: list[dict]) -> None:
     )
 
 
+def _before_first_domain(text: str) -> str:
+    """第一个 `## ` 标题**之前**的那段（文件说明 `# …` 也算）。
+
+    没有域标题时返回空串——那种文件整份都是 scope，别重复扫。
+    """
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith("## "):
+            return "\n".join(lines[:index])
+    return ""
+
+
 def load_cards(path: Path) -> list[dict]:
     """读一个指标文件，返回里面所有指标的字典。
 
@@ -285,6 +297,12 @@ def load_cards(path: Path) -> list[dict]:
     domains = split_domains(text)
     # 没分域、直接把指标写在文件里也认——别因为少了一层标题就一条都读不出来
     scopes = [content for _, content in domains] if domains else [text]
+    # **分过域也要扫"第一个 `## ` 之前"那段**：指标写在文件说明（`# `）下面、
+    # 域标题上面是常见的排版，那段以前会被**静默丢掉**（只丢掉一部分，
+    # `_raise_if_silently_empty` 的判据是"一张都没解析出来"，照不到这种）。
+    head = _before_first_domain(text)
+    if head.strip():
+        scopes.insert(0, head)
 
     cards: list[dict] = []
     for scope in scopes:

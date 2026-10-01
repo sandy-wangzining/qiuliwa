@@ -384,8 +384,21 @@ _DATE_TOKEN = re.compile(
 )
 
 
-def _parse_token(match: re.Match[str], today: date) -> tuple[date, date] | None:
-    """一个端点 token → (起点, 终点)。一天的话两者相同；月/年则是整个周期。"""
+def _parse_token(
+    match: re.Match[str], today: date, prev: date | None = None
+) -> tuple[date, date] | None:
+    """一个端点 token → (起点, 终点)。一天的话两者相同；月/年则是整个周期。
+
+    `prev` 是**上一个已经解析出来的端点**（这个 token 前面还有端点时才有）。
+    **不带年份的写法一律继承上一个端点的年份**——「2026年1月到3月」里的「3月」
+    指的是 2026 年 3 月，不是今天所在的年份。以前只有"日"这一种做了继承，
+    于是「2026年1月到3月」在 2027 年问会变成 2026-01 ~ 2027-03：
+    **区间被静默拉长一年**（数字错），而且扫描量按区间线性放大——这个项目把
+    "分区写宽"明确列为成本事故。today 早于端点年份时还会反过来抛
+    "起点晚于终点"，把一条合法请求判成看不懂。
+    """
+    # 不带年的写法继承上一个端点的年；没有上一个端点才回退到 today
+    year_hint = prev.year if prev else today.year
     try:
         if match.group("iso"):
             year, month, day = re.split(r"[-/.]", match.group("iso"))
@@ -401,7 +414,7 @@ def _parse_token(match: re.Match[str], today: date) -> tuple[date, date] | None:
             return single, single
         if match.group("cn_md"):
             nums = re.findall(r"\d+", match.group("cn_md"))
-            single = date(today.year, int(nums[0]), int(nums[1]))
+            single = date(year_hint, int(nums[0]), int(nums[1]))
             return single, single
         if match.group("cn_ym"):
             nums = re.findall(r"\d+", match.group("cn_ym"))
@@ -411,10 +424,14 @@ def _parse_token(match: re.Match[str], today: date) -> tuple[date, date] | None:
             return date(year, 1, 1), date(year, 12, 31)
         if match.group("cn_m"):
             month = int(re.findall(r"\d+", match.group("cn_m"))[0])
-            return _month_bounds(date(today.year, month, 1))
+            return _month_bounds(date(year_hint, month, 1))
         if match.group("cn_d"):
+            # 「9月1日到15日」的第二个端点：年月都沿用上一个端点
             day = int(re.findall(r"\d+", match.group("cn_d"))[0])
-            single = date(today.year, today.month, day)
+            if prev:
+                single = date(prev.year, prev.month, day)
+            else:
+                single = date(today.year, today.month, day)
             return single, single
     except ValueError:  # 2026-02-30 这种不存在的日期：当没写，交给上层报"没看懂"
         return None
@@ -422,20 +439,19 @@ def _parse_token(match: re.Match[str], today: date) -> tuple[date, date] | None:
 
 
 def parse_range_endpoints(raw: str, today: date) -> list[tuple[date, date]]:
-    """按出现顺序返回端点列表。空列表表示这句话里没有日期端点。"""
+    """按出现顺序返回端点列表。空列表表示这句话里没有日期端点。
+
+    **只继承、不推断跨年**：「2025年12月到2月」的「2月」按继承算出来是 2025-02，
+    早于起点 → 按既定契约报「起点晚于终点」（不猜时间，见 `resolve_time`）。
+    想跨年就写年份——「猜一个次年」会把一条真正写反了的区间
+    （「9月15日到9月1日」）悄悄变成跨年的一年区间，而那正是这里最不该做的：
+    宁可让用户重说一次，也不要给一个看着正常的错区间。
+    """
     found: list[tuple[date, date]] = []
     for match in _DATE_TOKEN.finditer(raw or ""):
-        if match.group("cn_d") and found:
-            # 「9月1日到15日」：第二个端点只写了"日"，沿用上一个端点的年月
-            previous = found[-1][0]
-            day = int(re.findall(r"\d+", match.group("cn_d"))[0])
-            try:
-                single = date(previous.year, previous.month, day)
-            except ValueError:
-                continue
-            found.append((single, single))
-            continue
-        parsed = _parse_token(match, today)
+        # 把上一个端点传进去：**所有不带年的写法**（「3月」「15日」「3月15日」）
+        # 都要继承它的年份，不能各自回退到 today.year（见 `_parse_token` 的说明）
+        parsed = _parse_token(match, today, prev=found[-1][0] if found else None)
         if parsed:
             found.append(parsed)
     return found
@@ -586,7 +602,12 @@ def resolve_partition_or_raise(
     checker: PartitionChecker,
     partition_key: str = "pt",
     fallback_days: int = 1,
-    is_cancelled: Callable[[], bool] | None = None,
+    *,
+    # `is_cancelled` **不留默认值**：留了之后"忘了传"是静默的——调用方以为
+    # 取消了会停，实际那一串网络往返照跑（用户关掉页面还在花钱）。
+    # 必填之后忘传就是 TypeError，任何走到这条路径的测试都会立刻发现。
+    # 确实没有取消通道的地方（脚本、一次性工具）显式传 None。
+    is_cancelled: Callable[[], bool] | None,
 ) -> tuple[str, str, str]:
     """解析分区并检查是否已产出。返回 (起始, 结束, 给用户看的说明)。
 
@@ -668,7 +689,12 @@ def resolve_partition_multi(
     checker: PartitionChecker,
     partition_key: str = "pt",
     fallback_days: int = 1,
-    is_cancelled: Callable[[], bool] | None = None,
+    *,
+    # `is_cancelled` **不留默认值**：留了之后"忘了传"是静默的——调用方以为
+    # 取消了会停，实际那一串网络往返照跑（用户关掉页面还在花钱）。
+    # 必填之后忘传就是 TypeError，任何走到这条路径的测试都会立刻发现。
+    # 确实没有取消通道的地方（脚本、一次性工具）显式传 None。
+    is_cancelled: Callable[[], bool] | None,
 ) -> tuple[str, str, str]:
     """多表指标的分区解析：以第一张表为主，再确认每张分量表在同一个区间上都有数据。
 
@@ -682,7 +708,15 @@ def resolve_partition_multi(
         raise PartitionNotReady("这张多表指标卡片没写分量表（components[].table），先补卡片")
 
     start, end, note = resolve_partition_or_raise(
-        slot, tables[0], checker, partition_key=partition_key, fallback_days=fallback_days
+        slot,
+        tables[0],
+        checker,
+        partition_key=partition_key,
+        fallback_days=fallback_days,
+        # **主表这一处也要传**：下面几张表都传了，只有它漏着——而它自己还带
+        # 最多 2 次重试往返（`OdpsDataSource.partition_exists`）。用户关掉页面之后，
+        # 这一串网络往返照样跑完，按"人走了就别再花钱"的约定说不过去。
+        is_cancelled=is_cancelled,
     )
     # 起点只在"主表真有这个分区"时才要求其它表对齐。
     # 区间起点早于某张表的历史是正常的（「今年」在 fixture 上从 1 月起，而样例只有 9 月），

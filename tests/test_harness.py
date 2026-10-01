@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from src.harness import loop
@@ -13,10 +15,19 @@ from src.harness.base import ToolContext, ToolResult
 from src.harness.budget import Budget, count_tokens_approx
 from src.harness.metrics import (
     ALL_TERMINATION_REASONS,
+    ERR_TOOL_CAP,
+    TR_CLIENT_CANCELLED,
     TR_FINAL_ANSWER,
+    TR_PROVIDER_NO_STOP_EVENT,
     TR_REPEAT_DETECTED,
     TR_STEP_BUDGET_REACHED,
+    TR_TIME_BUDGET_REACHED,
+    TR_TOKEN_BUDGET_REACHED,
     TR_TOOL_CAP_REACHED,
+    TR_TOOL_EXECUTION_DISABLED,
+    TR_TOOL_FAILED,
+    TR_TOOL_NOT_CALLED,
+    TR_TOOL_PARSE_ERROR,
     TR_UNKNOWN,
     record_tool_error,
     seal,
@@ -122,6 +133,52 @@ def test_budget_triggers_on_tokens():
 
 
 # ---------------------------------------------------------------- metrics
+
+
+#: 每个终止原因**在代码里的产生点**，以及那里必须出现的那句话。
+#: 手工维护是有意的：要拦的是"往枚举里加了个值、却没有任何代码会产生它"——
+#: README 与 `metrics.py` 都宣称"每一个都有代码真的会产生它"，
+#: 枚举里挂一个永远不出现的值，排障时只会把人引到错的方向。
+#: 下面那条断言既要求**这张表覆盖枚举**（加了没登记 → 红），
+#: 也要求**每句话真的在源码里**（产生点被删掉 → 红）。
+_PRODUCED_AT = {
+    TR_FINAL_ANSWER: ("harness/loop.py", "termination = TR_FINAL_ANSWER"),
+    TR_STEP_BUDGET_REACHED: ("harness/budget.py", "return TR_STEP_BUDGET_REACHED"),
+    TR_TIME_BUDGET_REACHED: ("harness/budget.py", "return TR_TIME_BUDGET_REACHED"),
+    TR_TOKEN_BUDGET_REACHED: ("harness/budget.py", "return TR_TOKEN_BUDGET_REACHED"),
+    TR_TOOL_PARSE_ERROR: ("harness/loop.py", "termination = TR_TOOL_PARSE_ERROR"),
+    TR_CLIENT_CANCELLED: ("harness/loop.py", "termination = TR_CLIENT_CANCELLED"),
+    TR_PROVIDER_NO_STOP_EVENT: ("harness/loop.py", "termination = TR_PROVIDER_NO_STOP_EVENT"),
+    TR_TOOL_EXECUTION_DISABLED: ("harness/loop.py", "TR_TOOL_EXECUTION_DISABLED)"),
+    TR_TOOL_NOT_CALLED: ("harness/loop.py", "termination = TR_TOOL_NOT_CALLED"),
+    TR_REPEAT_DETECTED: ("harness/loop.py", "termination = TR_REPEAT_DETECTED"),
+    TR_TOOL_FAILED: ("agent.py", "else TR_TOOL_FAILED"),
+    TR_UNKNOWN: ("harness/metrics.py", "reason = TR_UNKNOWN"),
+}
+
+
+def test_每个终止原因都有代码真的会产生它():
+    """枚举与实际产生点必须一一对应（README 里那句话的守卫）。
+
+    `tool_cap_reached` **故意不在枚举语义里**：它挡下的只是那一次调用，这一轮还会
+    继续（模型可以换个工具、或拿已有数据作答），所以它进的是错误分桶
+    （`ERR_TOOL_CAP`）。这条断言同时反向钉住这一点——别哪天顺手把它写成终止原因。
+    """
+    root = Path(__file__).resolve().parent.parent
+    assert set(_PRODUCED_AT) == set(ALL_TERMINATION_REASONS), (
+        "枚举里的终止原因和「有没有代码会产生它」这张表对不上："
+        f"枚举多出来 {set(ALL_TERMINATION_REASONS) - set(_PRODUCED_AT)}，"
+        f"表里多出来 {set(_PRODUCED_AT) - set(ALL_TERMINATION_REASONS)}"
+    )
+    for reason, (relative, needle) in _PRODUCED_AT.items():
+        source = (root / "src" / relative).read_text("utf-8")
+        assert needle in source, f"{reason} 的产生点没了：{relative} 里找不到 `{needle}`"
+
+    loop_source = (root / "src" / "harness" / "loop.py").read_text("utf-8")
+    assert "termination = TR_TOOL_CAP_REACHED" not in loop_source, (
+        "工具额度是错误分桶、不是终止原因——这一轮还会继续"
+    )
+    assert "record_tool_error(ctx.metrics, ERR_TOOL_CAP" in loop_source
 
 
 def test_seal_rejects_unknown_reason():
@@ -237,9 +294,11 @@ def test_loop_enforces_per_tool_cap():
         budget=Budget(max_steps=10, max_tool_calls_per_tool=2),
     )
     assert len(tool.calls) == 2, "超过上限后不该再执行工具"
-    assert any(
-        TR_TOOL_CAP_REACHED in k for k in result.metrics.get("tool_error_type_tool_counts", {})
-    )
+    # 记的是**错误分桶**（`tool_cap@q`），不是终止原因——被挡下的那次调用不影响
+    # 这一轮怎么结束，两个命名空间不能混（见 `metrics.TR_TOOL_CAP_REACHED` 的说明）。
+    assert f"{ERR_TOOL_CAP}@q" in result.metrics.get("tool_error_type_tool_counts", {})
+    assert result.metrics["termination_reason"] not in (TR_TOOL_CAP_REACHED,)
+    assert result.metrics["termination_reason"] in ALL_TERMINATION_REASONS
 
 
 class _DataOnlyResult:
@@ -538,6 +597,37 @@ def test_attribution_narrows_tools_to_the_data_tool():
     assert names == ["query_metric"], "归因这一轮不该把 query_knowledge 一起给模型"
 
 
+def test_中途纠正成归因轮时_截止时刻也要跟着放宽():
+    """追问把归因意图继承过来时，这一轮是**在循环中途**才被认定成归因的。
+
+    那一处放宽了两样东西：`budget`（步数 + 墙钟）和 `tool_cap`。但执行层拿的是
+    `ctx.deadline` —— 它若不跟着重算，循环以为还有一半时间，而
+    `datasource.execute` 到点会直接拒绝提交查询（"这一轮的墙钟预算已经用完"），
+    于是切片半路失败、报告少一节。**和"只抬工具次数不抬步数"是同一个错法**
+    （放宽了一半），只是换了个面。
+
+    这里直接钉住那个值：放宽之后它必须按**新的** `max_seconds` 算，而且起点是
+    这一轮的开跑时刻（`budget.started_at`），跟 `Budget.exceeded()` 同源。
+    """
+    from types import SimpleNamespace
+
+    # 工具表态"这一轮是归因"（`raw.attribution`），但问句里没有归因词——
+    # 进门那次 `_looks_like_attribution` 判 False，只能靠中途纠正
+    raw = SimpleNamespace(attribution=True)
+    tool = SpyTool("query_metric", ToolResult(ok=True, message="数据", raw=raw, is_final=False))
+    ctx = ToolContext()
+    budget = Budget(max_seconds=300, attribution_tool_calls=12, max_steps=8)
+    llm = StubLLM([_call("query_metric"), LLMReply(text="报告")])
+    question = "那2026-09-12到2026-09-20呢"  # 一个归因词都没有
+    assert not loop._looks_like_attribution(question), "前提：进门时判不出是归因轮"
+
+    loop.run(question, registry=_registry(tool), ctx=ctx, llm=llm, model="stub", budget=budget)
+
+    assert ctx.attribution_mode is True, "工具表态之后这一轮该被改判成归因轮"
+    elapsed = ctx.deadline - budget.started_at
+    assert elapsed > 500, f"预算放宽了，截止时刻还停在旧的 300 秒：{elapsed:.0f}"
+
+
 def test_plain_question_keeps_all_tools():
     """不是归因的问题，工具集一点不动——收窄只该发生在"问原因"那一种问法上。"""
     metric = SpyTool("query_metric")
@@ -746,3 +836,38 @@ def test_记账入口遵守两个策略位(counts_in_cap, emits_record):
 
     assert bool(budget.tool_calls) is counts_in_cap, "配额计数该受 counts_in_cap 管"
     assert (M_TOOL_CALLS_TOTAL in metrics) is emits_record, "总数该受 emits_record 管"
+
+
+def test_失败的那次不算查过_原样重试要真的执行():
+    """指纹（"这个口径查过了"）只能在**执行成功**之后记。
+
+    记早了的话：一次超时/抖动失败 → 模型原样重试 → **不执行**，回它一句
+    「这个口径刚刚已经查过了，结果就在上面那条工具结果里」——而"上面"其实是报错。
+    连续几次还会触发 `TR_REPEAT_DETECTED`（在 `_NO_ANSWER_REASONS` 里），
+    于是**即使前面已经取到过数据，整轮也按 ok=False 交付**。
+    """
+    attempts = {"n": 0}
+
+    class _FlakyTool:
+        name = "query_metric"
+
+        def spec(self):
+            return {"name": self.name, "description": "时好时坏", "parameters": {"type": "object"}}
+
+        def run(self, args, ctx):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return ToolResult(ok=False, message="查询超时了", error_type="tool_failed")
+            return ToolResult(ok=True, message="查到了：42", is_final=True)
+
+    tool = _FlakyTool()
+    llm = StubLLM([
+        _call("query_metric", q="近7天通话收入"),
+        _call("query_metric", q="近7天通话收入"),  # 原样重试——这一次必须真的执行
+        LLMReply(text="好了"),
+    ])
+    result = loop.run("近7天通话收入", registry=_registry(tool), ctx=ToolContext(), llm=llm, model="stub")
+
+    assert attempts["n"] == 2, "原样重试被当成「重复查同一个口径」拦下了，工具根本没跑"
+    assert result.ok, result.message
+    assert "42" in result.message

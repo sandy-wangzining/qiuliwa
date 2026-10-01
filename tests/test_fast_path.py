@@ -331,3 +331,42 @@ def test_运营性失败不交给循环(monkeypatch):
 # 形状都交给循环，多花两次调用，换"不会答非所问"。
 
 
+
+
+def test_快路径也要设墙钟截止时刻(monkeypatch):
+    """快路径不跑循环，而 `ctx.deadline` 只有 `loop.run` 会设——不补这一下，
+    绝大多数取数请求走的这条路上，四层预算里最要紧的那层等于没有：
+
+    - `datasource.execute` 拿不到剩余预算 → 直接按 `odps_query_timeout_seconds`
+      （默认 900 秒）当 MC 侧超时，一个挂住的查询最长占住工作线程 15 分钟并按扫描量计费；
+    - `budget.exceeded()` 一次都不会被检查。
+
+    这里用桩工具把 `ctx.deadline` 记下来钉住接线（光在 `ask` 里写一行不够，
+    得真的传到工具手上）。
+    """
+    seen: dict = {}
+
+    class _DeadlineSpy(_SpyTool):
+        def run(self, args, ctx):
+            seen["deadline"] = ctx.deadline
+            seen["max_seconds"] = None
+            return super().run(args, ctx)
+
+    tool = _DeadlineSpy()
+    registry = ToolRegistry([ToolEntry(name="query_metric", tool=tool)])
+    llm = _CountingLLM([LLMReply(text="好了")])
+
+    from src.harness.budget import Budget
+
+    budget = Budget(max_seconds=300, max_steps=8, max_tool_calls_per_tool=4)
+    agent.ask(
+        "昨天各产品的通话收入",
+        llm=llm,
+        registry=registry,
+        budget=budget,
+    )
+
+    assert tool.calls, "没走快路径"
+    assert seen["deadline"] > 0, "快路径没设截止时刻，执行层会退回 900 秒超时"
+    # 与 `Budget.exceeded()` 同源：`started_at + max_seconds`
+    assert abs(seen["deadline"] - (budget.started_at + budget.max_seconds)) < 1

@@ -257,6 +257,39 @@ def test_改了卡片文件不用重启就能生效(tmp_path):
     assert kb.match_metric("别名payment_amount").metric == "payment_amount"
 
 
+def test_加载窗口里改的卡片不会被指纹漏掉(tmp_path, monkeypatch):
+    """`__init__` 必须**先取指纹、再加载**。
+
+    反过来的话：加载那 100ms 里保存的卡片，指纹记的是**新** mtime、内容却是**旧**的，
+    于是 `refresh_if_changed` 此后永远返回 False——服务一直拿旧口径回答，
+    而对外宣称的是"改了卡片不用重启"（README 与 `knowledge/README` 都这么写）。
+    窗口靠 monkeypatch 造：真用并发写文件是随机的，测不稳。
+    """
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    card = metrics / "sitin.md"
+    _write_card(card, "call_revenue")
+    _stamp(card, 1_000)
+
+    from src import kb as kb_module
+
+    real_load = kb_module.load_metric_cards
+
+    def load_then_someone_saves(directory):
+        cards = real_load(directory)
+        # 就在"内容读完了、还没记指纹"的这一刻，有人把卡片保存了
+        _write_card(card, "payment_amount")
+        _stamp(card, 2_000)
+        return cards
+
+    monkeypatch.setattr(kb_module, "load_metric_cards", load_then_someone_saves)
+    hot = KnowledgeBase(schema={}, metrics_dir=metrics)
+    assert [c.metric for c in hot.cards] == ["call_revenue"], "构造时读到的是改动前那一版"
+
+    assert hot.refresh_if_changed() is True, "加载窗口里的改动被指纹吃掉了"
+    assert [c.metric for c in hot.cards] == ["payment_amount"]
+
+
 def test_半截卡片不会让知识库变得不可用(tmp_path):
     """正在编辑（YAML 只写了一半）时继续用上一版，而不是让所有取数开始报错。"""
     metrics = tmp_path / "metrics"

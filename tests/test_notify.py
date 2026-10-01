@@ -437,8 +437,47 @@ def test_飞书回_200_但业务失败也算失败(lark):
         bad.stop()
 
 
-def test_app_通道的令牌失败不阻塞主流程(lark):
-    """换 tenant_access_token 失败时，通知发不出去，但**绝不能让取数跟着挂**。"""
+@pytest.mark.parametrize(
+    "reply,形态",
+    [
+        (b"<html>502 Bad Gateway</html>", "不是 JSON（网关 / 反代回的 HTML）"),
+        (b'{"data":{}}', "是 JSON 但没有 code"),
+    ],
+)
+def test_飞书回的报文体认不出来也算失败(lark, reply, 形态):
+    """两种"HTTP 200 但看不出成功"的形态都必须算失败：
+
+    - **非 JSON**：网关 / 反代回 HTML，body 里连 code 都没有；
+    - **是 JSON 但没有 code**：返回体不是飞书的格式（版本差异 / 中间层改过）。
+
+    把它们当成功的话：节流窗口记上"这一小时推过了"，而维护者一条都没收到。
+    实测过的写法是 `result.get("code") not in (0, None)`——缺 code 即判成功。
+    """
+    bad = _Receiver(reply=reply)
+    lark(lark_webhook=bad.url)
+    try:
+        notify.notify_missing_metric("付费率", "昨天的付费率")
+        bad.wait(1)
+        assert bad.received, "请求应该发出去了"
+        assert notify.gaps.get_ledger().should_notify("付费率"), (
+            f"{形态}被当成成功了——这一小时的节流窗口白吃掉"
+        )
+    finally:
+        bad.stop()
+
+
+def test_app_通道的令牌失败不阻塞主流程(lark, monkeypatch):
+    """换 tenant_access_token 失败时，通知发不出去，但**绝不能让取数跟着挂**。
+
+    **不发真实网络请求**：网络通不通是环境的事，真连的话这条测试要等超时
+    （8 秒 ×每次），网络通的环境里还会真的发出去一条。把 `_post_json` 换成抛错，
+    测的是同一件事：发送失败只进日志。
+    """
     lark(lark_app_id="cli_x", lark_app_secret="secret", lark_notify_to="ou_x", lark_webhook="")
-    # 不 mock 网络：真实网络在这个环境里不通，正好走到"发送失败"那一条
+
+    def boom(*args, **kwargs):
+        raise OSError("网络不通")
+
+    monkeypatch.setattr(notify, "_post_json", boom)
     notify.notify_missing_metric("付费率", "昨天的付费率")  # 不抛就是通过
+    notify.flush(timeout=5)  # 等守护线程跑完：别让异常在断言之后才打出来

@@ -181,6 +181,16 @@ def main(argv: list[str] | None = None) -> int:
         timeout_keep_alive=600,
         timeout_graceful_shutdown=600,
         log_config=LOG_CONFIG,
+        # **不接受代理转发头改写来源地址。** uvicorn 默认 `proxy_headers=True` 且
+        # `forwarded_allow_ips="127.0.0.1,::1"`——直连对端是本机时（同机 nginx 反代
+        # 就是这种），它会用请求头里的 `X-Forwarded-For` 重写 `scope["client"]`。
+        # 而 `web.require_token` 在**没配令牌**时正是拿 `request.client.host`
+        # 判"是不是本机来源"：一条 `X-Forwarded-For: 127.0.0.1` 就能拿到全部数据
+        # （历史问答、完整 SQL、经营数字）。关掉它，本机判定就只信 TCP 对端。
+        #
+        # 真要放在反代后面，正确做法是**配上 `QIULIWA_API_TOKEN`**（鉴权走令牌，
+        # 不依赖来源地址），而不是把来源地址交给请求头。
+        proxy_headers=False,
     )
     return 0
 

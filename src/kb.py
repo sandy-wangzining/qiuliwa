@@ -187,11 +187,15 @@ class KnowledgeBase:
         # 拆成两个属性分别赋值的话，热更新时另一个线程可能读到"新卡片 + 旧 schema"
         # 的中间态——而 `refresh_if_changed` 在**每个请求**里都被调用，护栏会在这个
         # 窗口里随机拦或放。单次属性赋值是原子的，读到的永远是一对。
+        # **先取指纹、再加载**（`refresh_if_changed` 里就是这个顺序）：
+        # 反过来的话，加载窗口（十几张卡片约 100ms）内被改动的那份文件，
+        # 指纹记下的是**新** mtime、内容却是**旧**的——此后 `refresh_if_changed`
+        # 永远判"没变"，服务一直拿旧口径回答，而对外宣称的是"改了卡片不用重启"。
+        self._stamp = self._snapshot()
         self._pair: tuple[list[MetricCard], dict[str, TableSchema]] = (
             cards if cards is not None else load_metric_cards(self._metrics_dir),
             schema if schema is not None else load_schema_cache(),
         )
-        self._stamp = self._snapshot()
         self.reloads = 0
         # 连续加载失败次数：一次是手滑，连续三次就是"服务在用旧口径回答"
         self.reload_failures = 0

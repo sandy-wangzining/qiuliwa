@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from src import web
+from src import chart, web
 from src.harness.loop import AgentResult
 from src.history import SqliteConversationStore
 
@@ -165,8 +165,8 @@ def test_output_清理只删最老的_html(monkeypatch, tmp_path, caplog):
     keep.write_text("别动我", encoding="utf-8")
 
     monkeypatch.setattr(web, "OUTPUT_DIR", out)
-    monkeypatch.setattr(web, "get_settings", lambda: SimpleNamespace(output_keep=2))
-    caplog.set_level(logging.INFO, logger="src.web")
+    monkeypatch.setattr(chart, "get_settings", lambda: SimpleNamespace(output_keep=2))
+    caplog.set_level(logging.INFO, logger="src.chart")
 
     web._prune_output()
 
@@ -182,7 +182,7 @@ def test_output_keep为零时一个不删(monkeypatch, tmp_path):
         _make_html(out, f"c{i}.html", 1000 + i)
 
     monkeypatch.setattr(web, "OUTPUT_DIR", out)
-    monkeypatch.setattr(web, "get_settings", lambda: SimpleNamespace(output_keep=0))
+    monkeypatch.setattr(chart, "get_settings", lambda: SimpleNamespace(output_keep=0))
 
     web._prune_output()
 
@@ -198,7 +198,7 @@ def test_output_不递归子目录(monkeypatch, tmp_path):
         _make_html(sub, f"s{i}.html", 1000 + i)
 
     monkeypatch.setattr(web, "OUTPUT_DIR", out)
-    monkeypatch.setattr(web, "get_settings", lambda: SimpleNamespace(output_keep=1))
+    monkeypatch.setattr(chart, "get_settings", lambda: SimpleNamespace(output_keep=1))
 
     web._prune_output()
 
@@ -212,7 +212,7 @@ def test_output_清理失败不拦启动(monkeypatch, caplog):
     def boom():
         raise RuntimeError("配置读不出来")
 
-    monkeypatch.setattr(web, "get_settings", boom)
+    monkeypatch.setattr(chart, "get_settings", boom)
     caplog.set_level(logging.WARNING, logger="src.web")
 
     web._prune_output()  # 不抛就是通过
@@ -261,14 +261,47 @@ def test_产物页认_cookie(monkeypatch, tmp_path):
     assert client.get("/output/chart_ab12cd34.html").status_code == 200
 
 
+def test_产物页认_转义过的_cookie(monkeypatch, tmp_path):
+    """前端写 cookie 时做了 `encodeURIComponent`（令牌里可能有 `;` `,` 这类
+    会破坏 cookie 语法的字符），而 Starlette 读 cookie 是原样给的、**不解码**。
+
+    服务端不解码的话，含 `+` `/` `=` 的令牌永远对不上——表现是"设了令牌之后
+    产物页一直 401"，而首页（走请求头）一切正常，最难查的那种。
+    """
+    _artifact(monkeypatch, tmp_path)
+    client = _client(monkeypatch, host="10.1.2.3", api_token="a+b/c=d")
+    client.cookies.set("qiuliwa_token", "a%2Bb%2Fc%3Dd")  # encodeURIComponent 的结果
+
+    assert client.get("/output/chart_ab12cd34.html").status_code == 200
+
+
 def test_产物页挡住路径穿越(monkeypatch, tmp_path):
-    """`..` 带不出去：解析之后必须还在 output/ 里，否则 404。"""
+    """`..` 带不出去：解析之后必须还在 output/ 里，否则 404。
+
+    **两组形状要分开看——它们挡在不同层上。**
+
+    带斜杠的那组（`..%2F…`）其实走不到 `is_relative_to`：`{name}` 这个路径参数
+    本身不匹配 `/`，请求在**路由层**就 404 了。只测这一组的话，把
+    `is_relative_to` 删掉测试照样全绿（实测：817 条一条不红），
+    而那个判据是真的在挡东西。
+
+    不带斜杠的那组才验得到我们那行代码——`%5C` 是**反斜杠**，Windows 上同样是
+    路径分隔符，而它不含 `/`，所以能一路进到处理器。
+    """
     _artifact(monkeypatch, tmp_path)
     (tmp_path / "history.db").write_text("别人的历史对话", encoding="utf-8")
     client = _client(monkeypatch, host="127.0.0.1")
 
+    # 带斜杠：路由层挡的
     for name in ("..%2Fhistory.db", "%2e%2e%2fhistory.db", "..%2f..%2fetc%2fpasswd"):
         assert client.get(f"/output/{name}").status_code == 404, name
+
+    # 不带斜杠：`is_relative_to` 挡的。删掉那个判据时这几条会 200，
+    # 并把 output/ 外的文件内容原样吐出来（历史对话里全是真实问题与数字）
+    for name in ("..%5Chistory.db", r"..\history.db", "..%5C..%5Chistory.db"):
+        r = client.get(f"/output/{name}")
+        assert r.status_code == 404, (name, r.status_code)
+        assert "别人的历史对话" not in r.text, f"{name} 把 output/ 外的文件读出来了"
 
 
 def test_自动文档已关闭(monkeypatch):
@@ -463,3 +496,31 @@ def test_网页的口径卡片和卡片自己的留档是同一份投影(monkeyp
     assert payload["metric"]["table"] == "sitindw.dws_ug_level_stat_di", "飞书读的是 table"
     assert payload["metric"]["definition"] == "投放花费"
     assert payload["metric"]["caveats"] == ["只算 account 层"]
+
+
+def test_不接受代理转发头改写来源地址(monkeypatch):
+    """「没配令牌时只放行本机」这条闸，不能被一个请求头绕过去。
+
+    uvicorn 默认 `proxy_headers=True` + `forwarded_allow_ips="127.0.0.1,::1"`：
+    直连对端是本机时（同机 nginx 反代就是这种），它会拿 `X-Forwarded-For` 重写
+    `scope["client"]`。而 `require_token` 判"是不是本机来源"正是看它——
+    一条 `X-Forwarded-For: 127.0.0.1` 就能匿名读走历史问答、完整 SQL 和经营数字。
+
+    这里拦住 `uvicorn.run` 的参数来钉住接线（不是断言源码里有那行字）：
+    光写上不够，得真的传下去。
+    """
+    import run
+    import uvicorn
+
+    captured: dict = {}
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setattr(run, "load_settings", lambda: type("S", (), {
+        "host": "127.0.0.1", "port": 18050, "datasource": "fixture",
+    })())
+
+    run.main([])
+
+    assert captured, "没走到 uvicorn.run"
+    assert captured.get("proxy_headers") is False, (
+        "proxy_headers 没关：同机反代下一条 X-Forwarded-For 就能冒充本机来源"
+    )

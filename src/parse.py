@@ -81,7 +81,8 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
    **时间粒度（按月/按天/按周/按季/按年）也算拆解**，按原话填进 dimensions。
 7. **"各渠道""各产品"这类泛指是 dimensions，不是 entity。**
    entity 是"具体的某一个"（haven、Facebook）；"每个都列出来"是 dimension。
-8. **用户说"总的""整体的""全部的""所有产品加起来"时，必须清掉上一轮的 entity 和 dimensions。**
+8. **用户说"总的""整体的""全部的""所有产品加起来""全平台""全渠道"时，必须清掉上一轮的
+   entity 和 dimensions。**
    这是最容易出错的地方：上一轮问了「haven 的支付金额」，这一句说「那总的呢」，
    如果不把 entity 清成 null，用户拿到的还是 haven 的数，他会以为系统答错了。
    同理"不分产品""不要拆"也要清 dimensions。
@@ -107,6 +108,11 @@ def parse_followup(
         "entity": previous.entity.model_dump() if previous.entity else None,
         "time": {"expr": previous.time.expr},
         "dimensions": previous.dimensions,
+        # 上一轮是不是在问原因。`FOLLOWUP_SYSTEM` 要求"接着上一轮的归因"，
+        # 但上一轮的 attribution **从来没喂给它**——模型只能猜。不带上它的话，
+        # 「那9月12到9月20呢」这种既没有归因词、又看不出上一轮在问什么的追问，
+        # 会被判成普通取数（工具回一个数字，而不是接着分析）。
+        "attribution": previous.attribution,
     }
     import json as _json
 
@@ -117,7 +123,9 @@ def parse_followup(
         + "\n\n只输出 JSON，不要解释文字，不要 markdown 代码块。"
     )
     data = complete_json(llm, system=FOLLOWUP_SYSTEM, user=user, model=model, max_tokens=800)
-    is_followup = bool(data.get("is_followup", True))
+    # 模型把布尔写成字符串时 `bool("false")` 是 True —— 会被强制继承上一轮的
+    # 指标/实体/时间，而用户明明换话题了。走 `_truthy` 读对。
+    is_followup = _truthy(data.get("is_followup", True))
     # **三个槽位都要有兜底，不能只有 metric。** 模型把"用户没改的槽位"漏掉不填是常事
     # （提示词里的规则 1 说了要继承，它没照做），而漏填的下场是**静默换口径**：
     # `time.expr` 空串被 `resolve_time("")` 当成"没指定"默认到昨天，entity 为空则
@@ -131,7 +139,7 @@ def parse_followup(
         fallback_time=previous.time if is_followup else None,
     )
     # 归因意图跟着上一轮走（"9月为什么跌" → "那8月呢" 还是要归因）
-    intent.attribution = bool(
+    intent.attribution = _truthy(
         data.get("attribution", previous.attribution if is_followup else False)
     )
     return intent, is_followup
@@ -145,7 +153,12 @@ def parse_followup(
 #: 就是前一种情形）。混起来的后果是静默错数：用户要全平台总数，拿到的却是上一轮
 #: 那个 app 的数，而消息里看不出区别。
 #: 只在模型**没给出**实体时才查这串词，所以误伤面很小。
-_NO_ENTITY_MARKERS = ("总的", "整体", "全部", "所有", "不分", "不拆", "都算", "总共", "一共")
+#: 「全平台」「全渠道」这类也要收：它们和「总的」是同一件事的另一种说法，
+#: 漏掉的话用户要全平台、拿到的还是上一轮那个 app 的数。
+_NO_ENTITY_MARKERS = (
+    "总的", "整体", "全部", "所有", "不分", "不拆", "都算", "总共", "一共",
+    "全平台", "全渠道", "全量", "全网", "全地区",
+)
 
 
 def _entity_to_inherit(question: str, previous: Intent) -> EntitySlot | None:
@@ -179,6 +192,26 @@ def _clean_slot(value: object) -> str:
         return ""
     text = str(value).strip()
     return "" if text.lower() in ("none", "null") else text
+
+
+def _truthy(value: object) -> bool:
+    """把模型给的"布尔"读对。
+
+    `bool(data.get("is_followup", True))` 在模型把布尔写成**字符串**时会读反：
+    `bool("false") is True`。两个后果都是实打实的：
+
+    - `is_followup` 被强制成真 → 继承上一轮的指标 / 实体 / 时间，**用户明明换话题了**；
+    - `attribution` 被误开 → 走归因分支，多跑若干条真金白银的 SQL。
+
+    这里只认真正为真的形状；"false"/"0"/"no"/空串一律为假。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "y", "是")
+    return bool(value)
 
 
 def _to_intent(
@@ -223,7 +256,7 @@ def _to_intent(
         entity=entity,
         time=time_slot,
         dimensions=data.get("dimensions") or [],
-        attribution=bool(data.get("attribution")),
+        attribution=_truthy(data.get("attribution")),
     )
     if not intent.metric:
         intent.missing.append("metric")

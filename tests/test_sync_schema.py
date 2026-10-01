@@ -587,3 +587,24 @@ def test_odps_连不上时也给一句人话(tmp_path, capsys, monkeypatch):
     assert code == 1
     assert "从 MaxCompute 同步失败" in captured.err
     assert "Connection timed out" in captured.err, "原始错因要留着"
+
+
+def test_这个模块里的写文件都走原子写():
+    """新加一处 `path.write_text(...)` 就红。
+
+    直接写会留下**截断的文件**（Ctrl-C / OOM 中断时），后果按文件不同：
+    缓存坏了服务起不来、`apps.yaml` 坏了所有带实体的取数全挂、DDL 截在行边界上
+    会静默少几个字段。这四处以前只有 `write_cache` 做了原子写——同文件里、隔几十行
+    就有一个正确实现，靠人记着是记不住的，钉在测试里。
+    """
+    from src import sync_schema
+
+    source = Path(sync_schema.__file__).read_text(encoding="utf-8")
+    # 唯一的例外是 `write_text_atomic` 自己写临时文件那一次
+    offenders = [
+        line.strip()
+        for line in source.splitlines()
+        if ".write_text(" in line and "tmp_path.write_text" not in line
+    ]
+    assert not offenders, f"这些写文件的地方绕过了 write_text_atomic：{offenders}"
+    assert source.count("write_text_atomic(") >= 5, "原子写入口被谁撤掉了？"

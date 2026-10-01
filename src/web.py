@@ -15,6 +15,7 @@ import logging
 import os
 import threading
 import time
+import urllib.parse
 from contextlib import asynccontextmanager
 from queue import Empty, Queue
 
@@ -23,7 +24,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from src import agent, pipeline
+from src import agent, chart, pipeline
 from src.config import OUTPUT_DIR, STATIC_DIR, get_settings
 from src.conversation import Conversation
 from src.datasource import build_datasource
@@ -77,41 +78,17 @@ def start_lark_bot() -> threading.Thread | None:
 
 
 def _prune_output() -> None:
-    """启动时清一次 `output/` 里的历史 HTML 产物，只保留最新的 `output_keep` 个。
+    """启动时清一次 `output/` 里的历史 HTML 产物（判据与上限见 `chart.prune_artifacts`）。
 
-    为什么放在启动路径：`static/index.html` 里的 `html_url` 指向这些文件，而它们
-    每次取数都会新增一个、**从不过期**（49 个 / ~292KB 起，只增不减）。在服务启动
-    时扫一次，比在每次请求里判断更省事，也不会拖慢"正在等人看"的那次取数。
-
-    严格有界，绝不误删：
-      - 只 `OUTPUT_DIR.glob("*.html")`，**不做递归**——子目录一律不碰；
-      - 按 `mtime` 从新到旧排序，保留前 `output_keep` 个，其余 `unlink()`；
-      - `output_keep <= 0` 表示不清理，直接返回。
-
-    **清理后老的 `html_url` 会 404，这是预期**：这些产物是"当场那一屏"的留档，
-    不是长期资产。要长期留存请把文件挪到别处。
+    **热的那次清理在 `chart.render_html` 里**（每次写产物后顺手清）：只在启动时扫
+    一遍的话，长驻进程两次重启之间 `output_keep` 完全不生效。这里再扫一次是为了
+    让"重启之后立刻是干净的"，也兜住"产物是别的进程写的"这种情况。
 
     任何异常都只告警、绝不抛出：这是服务启动路径，抛出去整个服务就起不来，
     而"清不掉垃圾"远没有"起不来"严重。
     """
     try:
-        keep = get_settings().output_keep
-        if keep <= 0:
-            return
-        files = sorted(
-            OUTPUT_DIR.glob("*.html"), key=lambda p: p.stat().st_mtime, reverse=True
-        )
-        if len(files) <= keep:
-            return
-        removed = 0
-        for path in files[keep:]:
-            try:
-                path.unlink()
-                removed += 1
-                logger.info("清理 output 产物 %s", path.name)
-            except OSError as e:  # 单个文件删不掉（被占用等）不该影响其余文件
-                logger.warning("清理 output 产物失败（跳过）%s：%s", path.name, e)
-        logger.info("清理 output 产物 %d 个（保留最新 %d 个）keyword=output_pruned", removed, keep)
+        chart.prune_artifacts(OUTPUT_DIR)
     except Exception as e:  # noqa: BLE001 - 启动路径绝不能因清理失败而起不来
         logger.warning("清理 output 产物时出错（已忽略，不影响启动）：%s", e)
 
@@ -186,7 +163,10 @@ _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
 # "页面在转、一条进度都没有"，正是这道闸想避免的那种体验。
 #
 # 上限仍是 8（那是**成本**约束，不随大机器放开），下限 2（至少能同时跑两个）。
-_MAX_CONCURRENT_ASKS = max(2, min(8, (os.cpu_count() or 4) + 4))
+# `or 4` 与 asyncio 默认 executor 的 `or 1` 对不齐：cpu_count() 返回 None 时
+# 两边算出来是 4 和 1，闸放到 8 而 executor 只有 5，第 6~8 个请求会"先 200 开流、
+# 再在 executor 排队"——正是这段注释想消除的那种体验。跟 executor 用同一个基数。
+_MAX_CONCURRENT_ASKS = max(2, min(8, (os.cpu_count() or 1) + 4))
 _ask_slots = threading.Semaphore(_MAX_CONCURRENT_ASKS)
 
 
@@ -210,7 +190,12 @@ def require_token(request: Request) -> None:
             # Cookie 是给**浏览器直接打开产物页**用的：`<a href="/output/x.html">`
             # 开新标签不会带自定义请求头，只认头的话那个页面必然 401。
             # 前端在设置令牌时同步写一份（同源、SameSite=Lax）。
-            or request.cookies.get("qiuliwa_token")
+            # **要 percent-decode**：前端写 cookie 时做了 `encodeURIComponent`
+            # （令牌里可能有 `;` / `,` 这类会破坏 cookie 语法的字符），而 Starlette
+            # 读 cookie 是原样给的，不解码的话含 `+` `/` `=` 的令牌永远对不上——
+            # 表现是"设了令牌之后产物页一直 401"，而首页正常。对不含转义的令牌，
+            # `unquote` 是恒等，两种写法都认。
+            or urllib.parse.unquote(request.cookies.get("qiuliwa_token") or "")
             or request.query_params.get("token")
             or ""
         )

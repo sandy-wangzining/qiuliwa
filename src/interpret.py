@@ -270,16 +270,23 @@ def _overall_ratio(result: QueryResult, ratio_columns: tuple[str, str] | None) -
     numerator_index = columns.index(numerator_name)
     denominator_index = columns.index(denominator_name)
 
-    numerator = sum(
-        row[numerator_index] for row in result.rows if row[numerator_index] is not None
-    )
-    denominator = sum(
-        row[denominator_index] for row in result.rows if row[denominator_index] is not None
-    )
+    # 走 `_sum_values`，不用裸 sum()：pyodps 在 `CASE WHEN … THEN amount ELSE 0 END`
+    # 这类写法下会产出 Decimal/float 混列，而 `Decimal + float` 直接抛 TypeError
+    # （`_sum_values` 的 docstring 写的就是这件事，合计分支早就用它了，**只有这里漏了**）。
+    # 抛在这里的后果比"少一句摘要"重：`build_headline` 整条降级链会走到最后一层，
+    # 用户看到"查询成功（N 行），但本次没能生成可读的摘要"——数已经查到，一个都没交付。
+    numerator = _sum_values([row[numerator_index] for row in result.rows])
+    denominator = _sum_values([row[denominator_index] for row in result.rows])
     if not denominator:
         # 分母为 0 就不给比率——0 是个看着合理的值，但这里根本算不出比率
         return None
-    return numerator / denominator
+    # 两边的类型也可能不一样：分子列全是 Decimal、分母列 Decimal/float 混着
+    # （`_sum_values` 对混列返回 float）。那时候 `Decimal / float` **同样**抛 TypeError，
+    # 所以要先统一。两边都是 Decimal 才保留精度——这个比值是给人看的，
+    # 而精度在 `format_number` 那层本来就按值决定（和 `_sum_values` 同一个取舍）。
+    if isinstance(numerator, Decimal) and isinstance(denominator, Decimal):
+        return numerator / denominator
+    return float(numerator) / float(denominator)
 
 
 def interpret(

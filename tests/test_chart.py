@@ -15,6 +15,7 @@ from decimal import Decimal
 import pytest
 
 from src.chart import (
+    _find_html_payload,
     _CHART_ROW_LIMIT,
     _json_for_script,
     make_option,
@@ -163,6 +164,27 @@ def test_空值不能用_0_顶替():
 
     sample_zero = _sample(channel=["sitin", "haven"], refund_rate=[0.0, 0.5])
     assert validate_option({"series": [{"data": [None, 0.5]}]}, 2, sample=sample_zero)
+
+
+def test_整列都是空的度量列不算编数():
+    """分母为 0 的比率整列都是 null，模型**照抄 null** 是完全正确的，不能判成编数。
+
+    知识库自己写着这是设计行为（`knowledge/metrics/sitin.md`：分母为 0 时结果是
+    null，不是 0；`nullif(...)` 的 CTR 同理）。以前这种列被 `_numeric_columns`
+    排除出候选，于是**正确的那版图反而被拦**：回灌重写 → 3 次耗尽 → 图没了，
+    那 3 次 LLM 调用也白花。
+
+    反向仍要守住：结果里**有值**却整条画空（画空了）、整列 null 却写成 0
+    （把"算不出来"说成 0），都还要拦。
+    """
+    all_null = _sample(channel=["sitin", "haven"], refund_rate=[None, None])
+    assert validate_option({"series": [{"data": [None, None]}]}, 2, sample=all_null) == ""
+
+    has_values = _sample(channel=["sitin", "haven"], refund_rate=[0.1, 0.2])
+    assert validate_option({"series": [{"data": [None, None]}]}, 2, sample=has_values)
+
+    reason = validate_option({"series": [{"data": [0, 0]}]}, 2, sample=all_null)
+    assert reason and "null" in reason
 
 
 def test_饼图的_name_和_value_都要来自结果():
@@ -383,3 +405,51 @@ def test_option_不是_JSON_时也会重试():
     assert option is not None, "第二次给了合法 JSON，应该拿到 option"
     assert len(llm.prompts) == 2, "第一次解析失败后要带着错误重试"
     assert "【上次失败】" in llm.prompts[1], "要把错在哪告诉模型"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "<script>alert(1)</script>",
+        "<img src=x onerror=alert(1)>",
+        # 这三条是黑名单漏掉的**普通标签**：换一个标签就能绕过去
+        "<b onmouseover=alert(1)>x</b>",
+        "<marquee onstart=alert(1)>x</marquee>",
+        "<details open ontoggle=alert(1)>x</details>",
+        "<svg/onload=alert(1)>",
+        # 编码过的标签照样会被 innerHTML 解码回标签
+        "&#60;script&#62;alert(1)&#60;/script&#62;",
+        "&lt;b&gt;",
+        "javascript:alert(1)",
+    ],
+)
+def test_图表里的_HTML_一律拦下(payload):
+    """`tooltip.formatter` 这类字符串会被 ECharts 当 HTML 插进 DOM。
+
+    而产物页与主站**同源**，令牌就在同源的 localStorage 里——一次 XSS 等于
+    令牌泄露 + 全量数据可读。所以这里**用白名单**（只放行 ECharts formatter
+    的换行 `<br/>`），黑名单永远缺一个标签：上面那三种普通标签实测都能绕过旧版。
+    """
+    # **直接问那个谓词**，别断言 validate_option"有个理由"——那可能是别的结构检查
+    # （比如"series 必须是非空数组"）给的，HTML 那关放行了也照样为真（第一版就是这么写的，
+    # 换成黑名单实现仍然全绿，等于没测）。
+    assert _find_html_payload({"title": {"text": payload}}) != "", f"放行了：{payload}"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "营收 < 100 万",  # 比较符号不是标签开头
+        "第一行<br/>第二行",  # 唯一的白名单标签
+        "{b}: {c} 万",  # ECharts 占位符
+        "A & B 公司",
+        "<3 天",
+    ],
+)
+def test_正常文案和排版一个都不误伤(text):
+    """白名单要宽松到"正常排版都能写"——否则模型改写几次才发现是护栏在挡。
+
+    直接问那个谓词（`validate_option` 还有别的结构检查，拿它测会被"series 不能为空"
+    之类的理由挡住，看不出到底是谁拦的）。
+    """
+    assert _find_html_payload({"title": {"text": text}}) == ""

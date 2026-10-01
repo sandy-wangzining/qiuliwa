@@ -941,6 +941,11 @@ def _run_attribution(
             datasource,
             partition_key=partition_key,
             fallback_days=settings.partition_fallback_days,
+            # **这一处也要传。** 普通单表那条路（另一个调用点）传了、多表那几张表
+            # 也传了，只有归因这条路漏着——而它每次切片都要检查一次分区。
+            # `datasource.partition_exists` 里专门写了"取消检查放在每次网络往返之前"，
+            # 用户在归因轮关掉页面之后，这一串往返仍会跑完。
+            is_cancelled=cancelled,
         )
     except (PartitionNotReady, PartitionCheckUnavailable, QueryCancelled) as e:
         return PipelineResult(

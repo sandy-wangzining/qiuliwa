@@ -3,7 +3,7 @@
 抄 siyu_analyst 的做法（`agent_loop.py` + `constants.py`）——它在生产上验证过，
 排障时这两个东西最有用：
 
-  termination_reason         这一轮为什么结束的（13 个枚举，见下）
+  termination_reason         这一轮为什么结束的（12 个枚举，见下）
   error_type@tool_name       哪类错发生在哪个工具上
 
 没有这两样，线上出问题时你只知道"没给出结果"，不知道是预算耗尽、模型没按格式
@@ -17,10 +17,11 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# ---- 终止原因（13 个，与 siyu 对齐）----
+# ---- 终止原因（12 个，与 siyu 对齐）----
+# 一个值在枚举里却从没被产生过，排障时会误导人——`ALL_TERMINATION_REASONS` 里的
+# 每一个都要有代码真的赋值给 `termination`（见 `tests/test_harness.py` 的一致性断言）。
 TR_FINAL_ANSWER = "final_answer"
 TR_STEP_BUDGET_REACHED = "step_budget_reached"
-TR_TOOL_CAP_REACHED = "tool_cap_reached"
 TR_TIME_BUDGET_REACHED = "time_budget_reached"
 TR_TOKEN_BUDGET_REACHED = "token_budget_reached"
 TR_TOOL_PARSE_ERROR = "tool_parse_error"
@@ -40,11 +41,17 @@ TR_REPEAT_DETECTED = "repeat_detected"
 TR_TOOL_FAILED = "tool_failed"
 TR_UNKNOWN = "unknown"
 
+# **单工具额度用尽不是终止原因**：它挡下的只是那一次调用，这一轮还会继续
+# （模型可以换个工具、或拿已有数据作答），真正结束这一轮的是别的原因。
+# 它只作为预算提示 token 存在（`Budget.tool_exceeded` 返回、`budget_hint` 认它），
+# 被挡下的那次调用记进错误分桶 `ERR_TOOL_CAP`。挂在终止枚举里的话，
+# 治理大盘上就分不清"这一轮为什么结束"和"这次调用为什么没执行"。
+TR_TOOL_CAP_REACHED = "tool_cap_reached"
+
 ALL_TERMINATION_REASONS = frozenset(
     {
         TR_FINAL_ANSWER,
         TR_STEP_BUDGET_REACHED,
-        TR_TOOL_CAP_REACHED,
         TR_TIME_BUDGET_REACHED,
         TR_TOKEN_BUDGET_REACHED,
         TR_TOOL_PARSE_ERROR,
@@ -64,6 +71,11 @@ ERR_INVALID_CALL = "invalid_call"  # 模型给的参数不合法
 ERR_TOOL_FAILED = "tool_failed"  # 工具内部失败
 ERR_RATE_LIMITED = "rate_limited"
 ERR_UNKNOWN_TOOL = "unknown_tool"  # 模型编了一个不存在的工具名
+# 某个工具的调用次数到上限、这次调用被挡下。**它是错误分桶，不是终止原因**：
+# 挡下这一次之后这一轮还会继续（模型可以换个工具、或拿已有数据作答），
+# 用 TR_TOOL_CAP_REACHED 当分桶键会让"这一轮为什么结束"和"哪类错发生在哪个工具上"
+# 两个命名空间互相污染——大盘上分不清是"终止"还是"被挡"。
+ERR_TOOL_CAP = "tool_cap"
 # provider 调用本身失败（网关不通、key 错、5xx）。归到 `...@llm` 这个桶里，
 # 治理大盘上就能把"模型服务出问题"和"工具出问题"分开看。
 ERR_PROVIDER = "provider_error"

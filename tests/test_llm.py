@@ -140,3 +140,62 @@ def test_anthropic_路径把相邻的_user_消息合并(monkeypatch):
     # 两条工具结果 + 那条收尾提示，都在同一条 user 消息里
     assert len(out[-1]["content"]) == 3
     assert [b.get("type") for b in out[-1]["content"]] == ["tool_result", "tool_result", "text"]
+
+
+@pytest.mark.parametrize("fence", ["sql", "SQL", "Sql", "sQl"])
+def test_sql_围栏的语言词大小写都要认(fence):
+    """模型常把围栏写成 ` ```SQL `。正则大小写敏感的话它不匹配，
+    语言词会被当成 SQL 正文留下来（`"SQL\nSELECT 1"`），护栏必然拦下 → 白烧重试。
+    """
+    from src.llm import extract_sql
+
+    assert extract_sql(f"```{fence}\nSELECT 1\n```").strip() == "SELECT 1"
+
+
+@pytest.mark.parametrize("fence", ["json", "JSON", "Json"])
+def test_json_围栏的语言词大小写都要认(fence):
+    from src.llm import extract_json
+
+    assert extract_json(f'```{fence}\n{{"a": 1}}\n```') == {"a": 1}
+
+
+def test_空工具集时不要把_tools_发出去():
+    """预算耗尽时的收尾那一问用**空工具列表**表达"这次别调工具"。
+
+    直接照发 `tools: []` + `tool_choice` 的话，把 tools 当数组校验（`minItems: 1`）
+    的兼容端点会 400；而 400 被 `_ask_final` 吞成空字符串——收尾回答**永远是空的**，
+    用户只看到一句预算提示。所以这里装一个"照抄严格校验"的假 SDK：
+    带 tools 就必须非空，不带就放行。
+    """
+    from types import SimpleNamespace
+
+    client = llm_mod.OpenAICompatibleClient.__new__(llm_mod.OpenAICompatibleClient)
+    seen: list[dict] = []
+
+    class StrictCompletions:
+        def create(self, **kwargs):
+            if "tools" in kwargs:
+                assert kwargs["tools"], "空工具集不该发出去（严格网关会 400）"
+            seen.append(kwargs)
+            message = SimpleNamespace(content="收尾回答", tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=StrictCompletions()))
+
+    reply = client.complete_with_tools(
+        "sys", [{"role": "user", "content": "问题"}], [], model="m"
+    )
+    assert reply.text == "收尾回答"
+    assert "tools" not in seen[0], "空工具集照发了——严格网关会 400"
+    assert "tool_choice" not in seen[0]
+
+    # 反向：有工具时照旧带上（别为了这条把工具调用整个弄丢）
+    client.complete_with_tools(
+        "sys",
+        [{"role": "user", "content": "问题"}],
+        [{"name": "query_metric", "parameters": {"type": "object"}}],
+        model="m",
+        tool_choice="required",
+    )
+    assert seen[1]["tools"][0]["function"]["name"] == "query_metric"
+    assert seen[1]["tool_choice"] == "required"
