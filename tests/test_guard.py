@@ -106,18 +106,6 @@ def test_string_literal_containing_keyword_is_not_flagged():
     assert check_sql(sql, ALLOWED).ok
 
 
-def test_cte_name_is_not_treated_as_table():
-    sql = """
-    WITH paid AS (
-        SELECT male_user_id, amount FROM sitindw.dwd_social_call_di
-        WHERE pt = '20260925' AND status = 'PAID'
-    )
-    SELECT count(distinct male_user_id) AS payers FROM paid
-    """
-    assert check_sql(sql, ALLOWED).ok
-    assert "paid" not in extract_tables(sql)
-
-
 def test_join_tables_are_all_checked():
     sql = """
     SELECT p.app_name, sum(p.amount) AS payment_amount
@@ -679,32 +667,6 @@ def test_multi_table_sql_built_by_code_still_passes():
 # ---------------------------------------------------------------------------
 
 
-def test_unreferenced_cte_cannot_satisfy_the_checks():
-    result = check_sql(
-        "WITH dummy AS (SELECT 1 FROM sitindw.dwd_social_call_di "
-        "WHERE pt = '20260925' AND status = 'PAID') "
-        "SELECT app_name FROM sitindw.dwd_trade_payment_di WHERE pt = '20260925'",
-        ALLOWED,
-        required_filters=["status = 'PAID'（只有已接通并计费的通话产生收入）"],
-        partition_range=("20260925", "20260925"),
-    )
-    assert not result.ok
-    assert "dummy" in result.reason
-
-
-def test_referenced_cte_is_fine():
-    """被引用的 CTE 里的分区与口径条件是真的生效的，必须放行。"""
-    ok = check_sql(
-        "WITH daily AS (SELECT pt, sum(amount) AS amt FROM sitindw.dwd_social_call_di "
-        "WHERE pt = '20260925' AND status = 'PAID' GROUP BY pt) "
-        "SELECT pt, amt FROM daily",
-        ALLOWED,
-        required_filters=["status = 'PAID'（只有已接通并计费的通话产生收入）"],
-        partition_range=("20260925", "20260925"),
-    )
-    assert ok.ok, ok.reason
-
-
 def test_三张表只约束两张要被拦():
     """计数启发式要真的按表数比，不是"有两处过滤就放行"。"""
     result = check_sql(
@@ -732,33 +694,6 @@ def test_不带限定名的分区条件按出现次数算():
         partition_range=("20260925", "20260925"),
     )
     assert ok.ok, ok.reason
-
-
-def test_cte_引用链里每一环都算被用到():
-    ok = check_sql(
-        "WITH a AS (SELECT male_user_id, amount FROM sitindw.dwd_social_call_di "
-        "WHERE pt = '20260925' AND status = 'PAID'), "
-        "b AS (SELECT sum(amount) AS amt FROM a) SELECT amt FROM b",
-        ALLOWED,
-        required_filters=["status = 'PAID'（只有已接通并计费的通话产生收入）"],
-        partition_range=("20260925", "20260925"),
-    )
-    assert ok.ok, ok.reason
-
-
-def test_链上掉队的那个_cte_要被点名():
-    """三个 CTE 里只有一个没被引用——报出来的应该是它，不是别的好 CTE。"""
-    result = check_sql(
-        "WITH a AS (SELECT male_user_id FROM sitindw.dwd_social_call_di "
-        "WHERE pt = '20260925' AND status = 'PAID'), "
-        "orphan AS (SELECT 1 AS x FROM sitindw.dwd_trade_payment_di WHERE pt = '20260925') "
-        "SELECT male_user_id FROM a",
-        ALLOWED,
-        required_filters=["status = 'PAID'（只有已接通并计费的通话产生收入）"],
-        partition_range=("20260925", "20260925"),
-    )
-    assert not result.ok
-    assert "orphan" in result.reason
 
 
 # ---------------------------------------------------------------------------
@@ -1149,9 +1084,10 @@ def test_度量表达式必须和卡片口径一致(sql: str, expected: bool):
         # 分区用 BETWEEN
         "SELECT app_name, sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
         "WHERE pt BETWEEN '20260925' AND '20260925' AND status = 'PAID'",
-        # CTE 里的分区与口径是真的生效的
-        "WITH daily AS (SELECT pt, sum(amount) AS amt FROM sitindw.dwd_social_call_di "
-        "WHERE pt = '20260925' AND status = 'PAID' GROUP BY pt) SELECT pt, amt FROM daily",
+        # 写在派生表里的分区与口径是真的生效的
+        "SELECT daily.pt, daily.amt FROM (SELECT pt, sum(amount) AS amt "
+        "FROM sitindw.dwd_social_call_di WHERE pt = '20260925' AND status = 'PAID' "
+        "GROUP BY pt) daily",
         # `(A OR B)` 只在一个合取项内部：分区与口径对两条路径都生效，是正常的"或"义过滤
         "SELECT app_name, sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
         "WHERE pt = '20260925' AND status = 'PAID' "
@@ -1430,30 +1366,25 @@ def test_条件藏在子查询里不算(sql, why):
     assert "子查询" in result.reason, result.reason
 
 
-@pytest.mark.parametrize(
-    "sql,why",
-    [
-        (
-            f"{_GOOD} UNION ALL SELECT sum(amount) AS payment_amount FROM {_TABLE}",
-            "UNION 第二支压根没有 WHERE → 真扫全分区",
-        ),
-        (
-            f"WITH d AS ({_GOOD} UNION ALL SELECT sum(amount) AS payment_amount FROM {_TABLE}) "
-            f"SELECT sum(amount) AS payment_amount FROM d WHERE pt = '20260925'",
-            "CTE 里的第二支没有 WHERE（上面那层写了，判据问不到它）",
-        ),
-    ],
-)
-def test_union_分支没有_where_也要拦(sql, why):
+def test_union_第二支没有_where_也要拦():
     """按 UNION 切块、逐块问"你扫的那张表裁了没"。
 
     只按 WHERE 段问的话，没有 WHERE 的那一支连"段"都不存在，∀ 问不到它——
-    而那一支是真扫全分区，按扫描量计费。实测两种形态都能放行（顶层 UNION、
-    以及 CTE 里的 UNION 第二支）。
+    而那一支是真扫全分区，按扫描量计费。
     """
-    result = _check_model(sql)
-    assert not result.ok, f"放行了：{why}"
-    assert "没有分区裁剪" in result.reason, result.reason
+    top = _check_model(
+        f"{_GOOD} UNION ALL SELECT sum(amount) AS payment_amount FROM {_TABLE}"
+    )
+    assert not top.ok, "顶层 UNION 的第二支没有 WHERE，却被放行"
+    assert "没有分区裁剪" in top.reason, top.reason
+
+    # 同一个判据要能进到派生表**里面**：`FROM (A UNION ALL B) x` 的两支各自算
+    nested = _check_model(
+        f"SELECT sum(x.amount) AS payment_amount FROM ("
+        f"{_GOOD} UNION ALL SELECT sum(amount) AS payment_amount FROM {_TABLE}) x "
+        f"WHERE x.pt = '20260925' AND x.status = 'PAID'"
+    )
+    assert not nested.ok, "派生表里的第二支没有 WHERE，却被放行"
 
 
 def test_union_第二支换了口径要拦():
@@ -1473,22 +1404,12 @@ def test_union_两支都干净必须放行():
     assert ok.ok, ok.reason
 
 
-def test_从_cte_读结果的那一块不要求自带口径():
-    """`WITH d AS (A UNION ALL B) SELECT … FROM d`：外侧那块是从 CTE 读的，
-    口径在 A / B 里已经加过。对它要求"你自己再带一条"会把合法形状误拦。"""
-    ok = _check_model(
-        f"WITH d AS ({_GOOD} UNION ALL {_GOOD}) "
-        f"SELECT sum(amount) AS payment_amount FROM d WHERE pt = '20260925'"
-    )
-    assert ok.ok, ok.reason
-
-
 def test_时间脊柱不扫表不误拦():
     """`SELECT '20260925' AS pt UNION ALL SELECT '20260926'` 不扫任何表，
     对它要求分区裁剪 / 口径是误拦。"""
     ok = _check_model(
-        f"WITH spine AS (SELECT '20260925' AS pt UNION ALL SELECT '20260926' AS pt) "
-        f"SELECT sum(t.amount) AS payment_amount FROM {_TABLE} t JOIN spine s ON t.pt = s.pt "
+        f"SELECT sum(t.amount) AS payment_amount FROM {_TABLE} t "
+        f"JOIN (SELECT '20260925' AS pt UNION ALL SELECT '20260926' AS pt) s ON t.pt = s.pt "
         f"WHERE t.pt = '20260925' AND t.status = 'PAID'"
     )
     assert ok.ok, ok.reason
@@ -1502,12 +1423,6 @@ def test_时间脊柱不扫表不误拦():
             f"(SELECT uid, amount, pt, status FROM {_TABLE}) x "
             f"WHERE pt = '20260925' AND status = 'PAID'",
             "派生表只做列裁剪，过滤写在外层（谓词会下推进去）",
-        ),
-        (
-            f"WITH base AS (SELECT uid, amount, pt, status FROM {_TABLE}) "
-            f"SELECT sum(amount) AS payment_amount FROM base "
-            f"WHERE pt = '20260925' AND status = 'PAID'",
-            "同上，换成 CTE",
         ),
     ],
 )
@@ -1557,13 +1472,12 @@ def test_外层对_union_结果再过滤要放行():
     "外面"（分支合起来就是整条语句），所以那里漏了就是真漏。
     """
     ok = _check_model(
-        f"WITH d AS ("
+        f"SELECT sum(amount) AS payment_amount FROM ("
         f"SELECT uid, amount, pt, status FROM {_TABLE} "
         f"WHERE pt = '20260925' AND status = 'PAID' "
         f"UNION ALL "
-        f"SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925') "
-        f"SELECT sum(amount) AS payment_amount FROM d "
-        f"WHERE pt = '20260925' AND status = 'PAID'"
+        f"SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925') d "
+        f"WHERE d.pt = '20260925' AND d.status = 'PAID'"
     )
     assert ok.ok, ok.reason
 
@@ -1894,60 +1808,6 @@ def test_子查询里的字面量不能替外层凑区间():
     assert _check_model_with(full, wider) == ""
 
 
-def test_旁支_CTE_的分区条件不能替_UNION_分支背书():
-    """同一句里另一个 CTE 的 `status='PAID'` 是**旁支**，兜不住 UNION 分支。
-
-    分支认领不了口径时要看"分支之外有没有人认领"（外层统一过滤那种写法是对的），
-    但"之外"必须限定在**祖先括号链**上：`paid` 只是被 JOIN 了一下，挡不住退款行，
-    而 sum 已经把 REFUNDED 算进去了。挖空豁免取材过宽的话这条会被放行。
-    """
-    result = _check_model(
-        f"WITH paid AS (SELECT uid FROM {_TABLE} WHERE pt = '20260925' AND status = 'PAID'), "
-        f"d AS (SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925' "
-        f"UNION ALL SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925') "
-        f"SELECT sum(a.amount) AS payment_amount FROM d a JOIN paid p ON a.uid = p.uid"
-    )
-    assert not result.ok, "旁支 CTE 的口径替 UNION 分支背了书"
-    assert "口径" in result.reason, result.reason
-
-
-def test_从_CTE_读结果的分支要展开后再判():
-    """`SELECT … FROM base` 里 base 是 CTE——不展开就问不出这一支的实情。
-
-    两种逃逸都实测放行过：① CTE 正文没有分区条件 → 这一支全分区扫描；
-    ② 分支显式把口径换成 REFUNDED。判据要先把 CTE 正文并进这一支再看。
-    """
-    # ① 分区：CTE 正文里没有 pt，第二支也没有
-    no_partition = _check_model(
-        f"WITH base AS (SELECT uid, amount, pt, status FROM {_TABLE}) "
-        f"SELECT sum(amount) AS payment_amount FROM base "
-        f"WHERE pt = '20260925' AND status = 'PAID' "
-        f"UNION ALL SELECT sum(amount) AS payment_amount FROM base"
-    )
-    assert not no_partition.ok, "分支扫的 CTE 全无分区条件，却被放行"
-    assert "分区" in no_partition.reason, no_partition.reason
-
-    # ② 口径：第二支显式写成 REFUNDED
-    wrong_filter = _check_model(
-        f"WITH base AS (SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925') "
-        f"SELECT sum(amount) AS payment_amount FROM base "
-        f"WHERE pt = '20260925' AND status = 'PAID' "
-        f"UNION ALL SELECT sum(amount) AS payment_amount FROM base "
-        f"WHERE pt = '20260925' AND status = 'REFUNDED'"
-    )
-    assert not wrong_filter.ok, "第二支明着换口径，被 CTE 挡过去了"
-    assert "口径" in wrong_filter.reason, wrong_filter.reason
-
-    # 反向：CTE 正文里带了口径，各分支就都算带上了（必须放行）
-    ok = _check_model(
-        f"WITH base AS (SELECT uid, amount, pt, status FROM {_TABLE} "
-        f"WHERE pt = '20260925' AND status = 'PAID') "
-        f"SELECT sum(amount) AS payment_amount FROM base WHERE pt = '20260925' "
-        f"UNION ALL SELECT sum(amount) AS payment_amount FROM base WHERE pt = '20260925'"
-    )
-    assert ok.ok, ok.reason
-
-
 def test_扫描次数要在未掩码的原文上数():
     """分母（扫了几次表）不能从掩码后的文本数——WHERE 子查询里的表会被数漏。
 
@@ -1963,181 +1823,73 @@ def test_扫描次数要在未掩码的原文上数():
     assert not result.ok, "子查询里那张表一次分区条件都没有，却被数漏了"
     assert "分区过滤" in result.reason, result.reason
 
-    # 反向：CTE 名与真表同名时不能把它当成一次真表扫描（分母虚高会误拦）
+    # 反向：**未掩码**原文里分母不能偏小——`scans <= 1` 会让整条检查被跳过
     ok = _check_model(
-        f"WITH dwd_trade_payment_di AS "
-        f"(SELECT uid FROM {_TABLE} WHERE pt = '20260925') "
-        f"SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di a "
+        f"SELECT sum(amount) AS payment_amount FROM {_TABLE} a "
         f"JOIN sitindw.dws_ug_level_stat_di b ON a.uid = b.uid "
-        f"WHERE b.pt = '20260925' AND status = 'PAID'"
+        f"WHERE a.pt = '20260925' AND b.pt = '20260925' AND status = 'PAID'"
     )
     assert ok.ok, ok.reason
 
 
-def test_join_进来的_cte_口径不能替分支认领():
-    """被 JOIN 的 CTE **不裁这一支的行**，它的条件不能算这一支认领了口径。
+def test_同一张表两支用同一别名不算漏写():
+    """两个 UNION 分支各扫一遍同一张表、各自用别名 `t` 写分区条件——是两处，不是一处。
 
-    实测的形状：第二支 `FROM T b LEFT JOIN paid p ON b.uid = p.uid`，
-    `paid` 正文里的 `status='PAID'` 替 `b` 认领了口径——而 `b` 的所有 status
-    都被 sum 进来了（LEFT JOIN 连行都不裁）。逗号 join 同理。
+    分子按"去重后几个限定名"数的话这里只算 1 < 2 次扫描，一条完全正确的 SQL 被拦，
+    而报错建议的"写成 a.pt / b.pt"在只有一个别名时也无从下手。
     """
-    prefix = (
-        f"WITH paid AS (SELECT uid, pt, status FROM {_TABLE} "
-        f"WHERE pt = '20260925' AND status = 'PAID') "
-        f"{_GOOD} UNION ALL "
-    )
-    joined = _check_model(
-        f"{prefix}SELECT sum(b.amount) AS payment_amount FROM {_TABLE} b "
-        f"LEFT JOIN paid p ON b.uid = p.uid WHERE b.pt = '20260925'"
-    )
-    assert not joined.ok, "JOIN 进来的 CTE 替分支认领了口径"
-    assert "口径" in joined.reason, joined.reason
-
-    comma = _check_model(
-        f"{prefix}SELECT sum(b.amount) AS payment_amount FROM {_TABLE} b, paid p "
-        f"WHERE b.uid = p.uid AND b.pt = '20260925'"
-    )
-    assert not comma.ok, "逗号 join 进来的 CTE 替分支认领了口径"
-
-    # 反向：**主 FROM** 就是 CTE 时正文算数（那份过滤确实作用在它们头上）
     ok = _check_model(
-        f"WITH base AS (SELECT uid, amount, pt, status FROM {_TABLE} "
-        f"WHERE pt = '20260925' AND status = 'PAID') "
-        f"SELECT sum(amount) AS payment_amount FROM base WHERE pt = '20260925' "
-        f"UNION ALL SELECT sum(amount) AS payment_amount FROM base WHERE pt = '20260925'"
+        f"SELECT sum(t.amount) AS payment_amount FROM {_TABLE} t "
+        f"WHERE t.pt = '20260925' AND t.status = 'PAID' "
+        f"UNION ALL SELECT sum(t.amount) AS payment_amount FROM {_TABLE} t "
+        f"WHERE t.pt = '20260925' AND t.status = 'PAID'"
     )
     assert ok.ok, ok.reason
 
 
-def test_报错要指向出错的那条分支():
-    """分支读 CTE 时，展开的正文不能把前一个 WHERE 段的边界吃掉。
 
-    两段文本首尾相接的话，前一段最后一个 WHERE 段会一直吃到后一段末尾——
-    `_claims` 拿到的是一条被污染的合取式，**本来认领了口径的那一支被判成没认领**，
-    报错于是指向错的分支（模型照着改会把对的改坏）。
+
+def test_不许用_cte():
+    """`WITH` 一律拒，并告诉模型改成派生表。
+
+    这是**有意收紧**：本项目的参考 SQL、代码拼的多表/切片 SQL 全都不用 CTE，
+    派生表能表达同样的事情而且是内联的（不需要"这个名字指向的那段查询"这类
+    名字解析）；而义务判据（分区算不算数、口径有没有生效）一旦需要解析名字，
+    复杂度就失控——多轮对抗复验抓到的洞全部出在这条线上。
     """
     result = _check_model(
-        f"WITH base AS (SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925') "
-        f"SELECT sum(amount) AS payment_amount FROM base "
-        f"WHERE pt = '20260925' AND status = 'PAID' "
-        f"UNION ALL SELECT sum(amount) AS payment_amount FROM base "
-        f"WHERE pt = '20260925' AND status = 'REFUNDED'"
+        f"WITH daily AS (SELECT pt, sum(amount) AS payment_amount FROM {_TABLE} "
+        f"WHERE pt = '20260925' AND status = 'PAID' GROUP BY pt) "
+        f"SELECT daily.pt, daily.payment_amount FROM daily WHERE daily.pt = '20260925'"
     )
-    assert not result.ok
-    assert "UNION 第 2 条分支" in result.reason, f"指错了分支：{result.reason}"
+    assert not result.ok, "CTE 被放行了"
+    assert "派生表" in result.reason, f"报错要告诉模型改成什么：{result.reason}"
 
-
-def test_cte_名与真表同名时正文里的扫描要算数():
-    """`WITH dwd_x AS (SELECT … FROM sitindw.dwd_x)`：正文里那次是**真扫描**。
-
-    按名字排除 CTE 会把正文里那次扫描一起扣掉，分母于是偏小——
-    `scans <= 1` 会让整条"每张表都要有分区条件"的检查被跳过。
-    """
-    from src.guard import _count_table_scans
-
-    sql = (
-        f"WITH dwd_trade_payment_di AS (SELECT uid, pt FROM {_TABLE}) "
-        f"SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di a "
-        f"JOIN sitindw.dws_ug_level_stat_di b ON a.uid = b.uid "
-        f"WHERE a.pt = '20260925' AND b.pt = '20260925'"
+    # 小写、带前导空白/换行同样拦
+    lower = _check_model(
+        f"\n  with d as (select 1 as x) select sum(amount) as payment_amount "
+        f"from {_TABLE} where pt = '20260925' and status = 'PAID'"
     )
-    scans = _count_table_scans(sql, {"dwd_trade_payment_di", "dws_ug_level_stat_di"})
-    assert scans == 2, f"正文里那次真表扫描被当成 CTE 引用扣掉了（scans={scans}）"
+    assert not lower.ok and "派生表" in lower.reason
 
-
-def test_畸形_cte_dag_不会把展开撑爆():
-    """`c_i` 同时引用 `c_{i-1}` 与 `c_{i-2}` 时，展开文本按斐波那契增长。
-
-    实测过：12 层、1400 字符的输入要跑 53 秒（而 `check_sql` 每个分支还要展开两遍）。
-    真实卡片生成的 SQL 是一两层，这里钉的是"畸形输入不许把一次校验拖到分钟级"。
-    """
-    import time
-
-    ctes = [f"c0 AS (SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925')"]
-    for i in range(1, 14):
-        first = "c0" if i == 1 else f"c{i - 1}"
-        second = "c0" if i <= 2 else f"c{i - 2}"
-        ctes.append(
-            f"c{i} AS (SELECT a.uid, a.amount, a.pt, a.status FROM {first} a "
-            f"JOIN {second} b ON a.uid = b.uid WHERE a.pt = '20260925')"
-        )
-    sql = (
-        f"WITH {', '.join(ctes)} SELECT sum(amount) AS payment_amount FROM c13 "
-        f"WHERE pt = '20260925' AND status = 'PAID' "
-        f"UNION ALL SELECT sum(amount) AS payment_amount FROM c13 WHERE pt = '20260925'"
+    # **不只看语句开头**：有的引擎允许在派生表里写 `WITH`，那种写法会把名字解析的
+    # 复杂度整个带回来（实测本护栏曾放行）
+    nested = _check_model(
+        f"SELECT sum(amount) AS payment_amount FROM "
+        f"(WITH x AS (SELECT 1 AS a) SELECT uid, amount, pt, status FROM {_TABLE} "
+        f"WHERE pt = '20260925' AND status = 'PAID') d WHERE d.pt = '20260925'"
     )
-    started = time.monotonic()
-    _check_model(sql)
-    elapsed = time.monotonic() - started
-    assert elapsed < 2.0, f"一次校验跑了 {elapsed:.1f} 秒——展开没封顶"
+    assert not nested.ok, "派生表里藏的 WITH 被放行了"
+    assert "派生表" in nested.reason, nested.reason
 
+    # 字符串字面量里出现 `with` 不算（`_strip_noise` 已经把它涂掉了）
+    literal = _check_model(f"{_GOOD} AND note = 'with x as'")
+    assert literal.ok, literal.reason
 
-def test_主_from_包一层派生表也要能追到_cte():
-    """`FROM (SELECT … FROM base) z` 只多包一层派生表——不能因此整支跳过。
-
-    跳过的话，全分区扫描、或者显式换成 REFUNDED 的那一支就没人管了
-    （实测两种都放行过）。主 FROM 要能往括号里看一层。
-    """
-    from src.guard import _main_from_name
-
-    assert (
-        _main_from_name("ALL SELECT sum(amount) AS payment_amount FROM (SELECT uid FROM base) z")
-        == "base"
-    )
-
-    result = _check_model(
-        f"WITH base AS (SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925') "
-        f"{_GOOD} UNION ALL SELECT sum(amount) AS payment_amount "
-        f"FROM (SELECT uid, amount, pt, status FROM base) z "
-        f"WHERE z.pt = '20260925' AND z.status = 'REFUNDED'"
-    )
-    assert not result.ok, "包一层派生表就把这一支放过去了"
-    assert "口径" in result.reason, result.reason
-
-    # 反向：CTE 正文里带过滤时，包不包派生表都该放行
+    # 等价形态（同样的事写成派生表）必须放行——禁的是语法，不是能力
     ok = _check_model(
-        f"WITH base AS (SELECT uid, amount, pt, status FROM {_TABLE} "
-        f"WHERE pt = '20260925' AND status = 'PAID') "
-        f"SELECT sum(amount) AS payment_amount FROM base WHERE pt = '20260925' "
-        f"UNION ALL SELECT sum(amount) AS payment_amount "
-        f"FROM (SELECT uid, amount, pt, status FROM base) z WHERE z.pt = '20260925'"
-    )
-    assert ok.ok, ok.reason
-
-
-def test_长_cte_链不能把分支变成法外之地():
-    """CTE 链超过展开层数上限时，那一支**仍然要被检查**。
-
-    只按"解析到真表"决定跳不跳的话，链一长就解析不到真表，整支被静默跳过——
-    实测 6 层就绕过去了。判据改成"引用了 CTE 就得检查"，链再长也躲不掉。
-    """
-    def chain(layers: int) -> str:
-        ctes = [f"c0 AS (SELECT uid, amount, pt, status FROM {_TABLE} WHERE pt = '20260925')"]
-        for i in range(1, layers):
-            ctes.append(f"c{i} AS (SELECT uid, amount, pt, status FROM c{i - 1})")
-        return (
-            f"WITH {', '.join(ctes)} "
-            f"SELECT sum(amount) AS payment_amount FROM c{layers - 1} "
-            f"WHERE pt = '20260925' AND status = 'PAID' "
-            f"UNION ALL SELECT sum(amount) AS payment_amount FROM c{layers - 1} "
-            f"WHERE pt = '20260925' AND status = 'REFUNDED'"
-        )
-
-    for layers in (6, 8, 12):
-        result = _check_model(chain(layers))
-        assert not result.ok, f"{layers} 层链的第二支换了口径，却被放行"
-        assert "口径" in result.reason, result.reason
-
-
-def test_长_cte_链里口径写在最底层要放行():
-    """反向：链路再长，只要口径在最底层 CTE 里写着，读它的分支就算带上了。"""
-    ctes = [f"c0 AS (SELECT uid, amount, pt, status FROM {_TABLE} "
-            f"WHERE pt = '20260925' AND status = 'PAID')"]
-    for i in range(1, 6):
-        ctes.append(f"c{i} AS (SELECT uid, amount, pt, status FROM c{i - 1})")
-    ok = _check_model(
-        f"WITH {', '.join(ctes)} {_GOOD} "
-        f"UNION ALL SELECT sum(a.amount) AS payment_amount FROM c5 a "
-        f"JOIN {_TABLE} b ON a.uid = b.uid WHERE b.pt = '20260925'"
+        f"SELECT sum(amount) AS payment_amount FROM "
+        f"(SELECT uid, amount, pt, status FROM {_TABLE}) d "
+        f"WHERE d.pt = '20260925' AND d.status = 'PAID'"
     )
     assert ok.ok, ok.reason

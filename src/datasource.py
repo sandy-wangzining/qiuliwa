@@ -190,8 +190,10 @@ class FixtureDataSource:
         加载（报一个和真正问题无关的 `样例数据里没有 haven`）。掩码是等长的，位置可直接用。
 
         CTE 名也不能加载：`WITH daily AS (...) SELECT x FROM daily` 里的 `daily` 是
-        临时名字，按表去加载会报 `样例数据里没有 daily`——而 CTE 护栏恰恰是这里要
-        能在本地端到端验的东西。
+        临时名字，按表去加载会报 `样例数据里没有 daily`。**护栏现在已经直接拒 CTE**
+        （见 `guard.check_sql`），所以正常路径走不到这里；留着是因为 fixture 是"拿任意
+        SQL 本地端到端跑"的通道，遇到存量脚本时应该报"样例数据里没有那张真表"，
+        而不是一个和真问题无关的 CTE 名错误。
         """
         masked = _mask_literals(sql)
         cte_names = {m.group(1).strip("`").lower() for m in _CTE_NAME.finditer(masked)}

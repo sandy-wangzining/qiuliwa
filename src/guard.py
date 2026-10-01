@@ -29,7 +29,8 @@ MaxCompute 按扫描量计费，被绕过的代价是真金白银，所以这一
 （partition / row_filter / group_by / measure）——每条后面的方括号是它属于哪一族：
 
   1. 只允许单条语句（防多语句注入）                                       [结构]
-  2. 只允许 SELECT / WITH，禁止 DDL / DML                                 [结构]
+  2. 只允许单条 SELECT，禁止 DDL / DML / **WITH（CTE）** —— CTE 一律要求     [结构]
+     改写成派生表，见 `check_sql` 里那段说明
   3. 投影列表里禁止裸 `*`（含 `t.*`、`distinct a.*`、`all *`、`* EXCEPT (…)`；     [结构]
      `sum(x) AS y, *` 这种"星号在后面"同样算——列式存储下它扫的是全列）
   4. 必须有分区字面量过滤（成本风险）                                      [partition]
@@ -43,7 +44,6 @@ MaxCompute 按扫描量计费，被绕过的代价是真金白银，所以这一
  12. 禁止从 ADS / AL 层取数（取数只走 DWD / DWS）                          [结构]
  13. 引用的表必须都在知识库白名单内（防编表名）                             [结构]
  14. 多表时**每张表都要有分区过滤**（JOIN 的第二张表漏了就是全分区扫描）      [partition]
- 15. **没被引用的 CTE 不算数**（把合格条件写在用不到的 CTE 里骗不过检查）     [结构]
 """
 
 from __future__ import annotations
@@ -158,9 +158,6 @@ def _mask_subqueries(sql: str) -> str:
     只涂**含 SELECT 的括号**，不涂所有括号：`(pt = '20260925')` 这种"把条件括起来"
     的合法写法必须原样保留——涂掉它反而会误拦一条完全正确的 SQL。
     同样保留这三类**条件真的会生效**的括号：
-      - **CTE 定义**（`WITH x AS (SELECT …)`）：它是一段命名查询，条件会作用到引用它的
-        地方，`WITH daily AS (SELECT … WHERE pt='x') SELECT … FROM daily` 是合法写法；
-        把合格条件藏进**用不到**的 CTE 是另一回事，那条由 `_check_unused_cte` 管；
       - **FROM / JOIN 位的派生表**（`JOIN (SELECT … WHERE pt='x') bb`）：那次扫描真的
         被裁了，涂掉会让分区义务少算一处、把完全合法的写法误拦；
       - **UNION [ALL] 后面那一支**（`… UNION ALL (SELECT …)`）：它是独立的一次扫描，
@@ -171,9 +168,6 @@ def _mask_subqueries(sql: str) -> str:
 
     替换等长（调用方可能要拿它跟原串对偏移，见 `_mask_literals` 的同款说明）。
     """
-    # CTE 定义的括号位置。必须用**等长**掩码取位置——`_strip_noise` 会把字面量换成
-    # `''`、长度随之改变，在它上面取到的偏移回不到原串上。
-    cte_parens = {match.end() - 1 for match in _CTE_NAME.finditer(_mask_literals(sql))}
     out = list(sql)
     stack: list[int] = []
     spans: list[tuple[int, int]] = []
@@ -188,8 +182,6 @@ def _mask_subqueries(sql: str) -> str:
             stack.append(index)
         elif char == ")" and stack:
             start = stack.pop()
-            if start in cte_parens:
-                continue
             # **FROM / JOIN / UNION 位的括号不涂**：那些是"扫表的位置"（派生表、
             # UNION 的独立一支），里面的过滤真的裁了那次扫描。
             # 「子查询里的条件不算数」针对的是写在 WHERE 里的那些
@@ -199,7 +191,9 @@ def _mask_subqueries(sql: str) -> str:
             # （分区义务那条计数就少一处），模型白烧一轮重试；
             # 而 `UNION ALL (SELECT … )` 那种写法则会**整支消失**，
             # "这一支没写分区条件"就永远问不到（实测放行过）。
-            if _FROM_POSITION.search(sql[:start]):
+            # 只看紧挨着括号的**一小段**：`sql[:start]` 这种切法每层括号都要扫一遍
+            # 前缀，上千层嵌套就变成二次复杂度（实测 900 层要十几秒）。
+            if _FROM_POSITION.search(sql[max(0, start - 24) : start]):
                 continue
             if _SELECT_WORD.search(_strip_noise(sql[start + 1 : index])):
                 spans.append((start, index + 1))
@@ -886,18 +880,11 @@ def _check_partition_in_every_branch(
     """
     if not strict:
         return ""
-    bodies = _cte_bodies(literal_sql)
     for label, piece, _, _ in _union_pieces(literal_sql):
-        # **从 CTE 读结果的分支也要展开**（见 `_resolve_ctes`）：不展开的话
-        # `WITH base AS (…) … UNION ALL SELECT … FROM base` 里那支扫的"表"是 CTE，
-        # 一眼看不出它有没有分区条件，问不出来（实测放行过）。
-        # 报错里仍回显**分支自己的文本**（`piece`）：展开后的正文拼进去会读成
-        # 一条不存在的串行 SQL。
-        texts = _resolve_ctes(piece, bodies) if _is_union_branch(label) else [piece]
-        # 不扫东西的块跳过：时间脊柱那种 `SELECT 1 AS pt UNION ALL SELECT 2`。
-        # **判据是真表或还没展开到的 CTE**（见 `_scannable`）：只看真表的话，
-        # 读 CTE 的分支在展开没完成时会被整支跳过。
-        if not _scannable(texts, set(bodies), allowed_tables):
+        # 不扫真表的块跳过：时间脊柱那种
+        # `SELECT 1 AS pt UNION ALL SELECT 2`（它一张表都不读）。
+        texts = [piece]
+        if not _has_base_table(texts, allowed_tables):
             continue
         # **只认 WHERE 段**：`HAVING` 在分组之后才过滤，它不减少扫描量——
         # 对它要求分区裁剪会误拦一条正确的 SQL（实测：`WHERE pt='x' GROUP BY pt
@@ -1001,18 +988,11 @@ def _check_filters_in_every_branch(
     if not strict or not fragments:
         return ""
     pieces = _union_pieces(literal_sql)
-    bodies = _cte_bodies(literal_sql)
-    # **从 CTE 读结果的分支要把 CTE 正文一起看**（见 `_resolve_ctes`）：
-    # `SELECT … FROM base WHERE status='REFUNDED'` 里的 `base` 是张 CTE 名，
-    # 不展开的话这一支既不算"扫真表"、也认不出正文里的条件——而它可能把口径整个换掉。
     branch_spans = [(s, e) for label, _, s, e in pieces if _is_union_branch(label)]
     branches: list[tuple[str, list[str]]] = []
     for label, text, _, _ in pieces:
-        if not _is_union_branch(label):
-            continue
-        texts = _resolve_ctes(text, bodies)
-        if _scannable(texts, set(bodies), allowed_tables):
-            branches.append((label, texts))
+        if _is_union_branch(label) and _has_base_table([text], allowed_tables):
+            branches.append((label, [text]))
     for fragment in fragments:
         # 判据一：整句里 ∃ 一个段，该段的每个 OR 分支都认领（OR 稀释用的就是这条）。
         failure = _unclaimed_reason(
@@ -1089,8 +1069,8 @@ def _unclaimed_reason(
 ) -> str:
     """这几段文本里**有没有**一段的每个 OR 分支都认领该口径；有则空串。
 
-    收列表而不是一整段：分支的文本和它读的 CTE 正文是**两段互不相干**的查询，
-    拼起来会让前一段最后一个 WHERE 段的边界消失（见 `_resolve_ctes`）。
+    收列表而不是一整段：多段互不相干的查询拼起来，会让前一段最后一个 WHERE 段的
+    边界消失（`_claims` 拿到被污染的合取式，本该认领的判成没认领）。
 
     返回的是"某个段的某个 OR 分支认不出来"的描述，`label` 是给报错加的定位前缀。
     """
@@ -1519,144 +1499,28 @@ def _is_union_branch(label: str) -> bool:
     return label.startswith(("UNION", "子查询里的 UNION"))
 
 
-def _matching_paren(text: str, start: int) -> int:
-    """`text[start]` 是 `(` 时，配对的 `)` 的下标；配不上返回 `-1`。"""
-    depth = 0
-    index = start
-    length = len(text)
-    while index < length:
-        char = text[index]
-        if char == "'":
-            index = _skip_literal(text, index)
-            continue
-        if char == "`":
-            end = text.find("`", index + 1)
-            index = length if end < 0 else end + 1
-            continue
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth == 0:
-                return index
-        index += 1
-    return -1
+def _has_base_table(texts: list[str], allowed_tables: set[str]) -> bool:
+    """这几段文本里有没有**白名单里的真表**——没有就说明这一块不扫东西（时间脊柱那种）。
 
-
-def _cte_bodies(sql: str) -> dict[str, str]:
-    """`WITH 名字 AS (正文)` 的正文，按小写名字索引。"""
-    bodies: dict[str, str] = {}
-    masked = _mask_literals(sql)  # 等长掩码，位置可直接回原串用
-    for match in _CTE_NAME.finditer(masked):
-        open_at = match.end() - 1
-        close_at = _matching_paren(masked, open_at)
-        if close_at > open_at:
-            bodies[match.group(1).strip("`").lower()] = sql[open_at + 1 : close_at]
-    return bodies
-
-
-def _main_from_name(text: str) -> str:
-    """这一块的**主 `FROM`** 后面那个名字（小写裸名）；没有则空串。
-
-    只看括号外层：子查询里的 `FROM` 不是这一块的主表。
-    **主 FROM 是派生表时往括号里看一层**（`FROM (SELECT … FROM base) z` → `base`）：
-    不看穿的话，只多包一层派生表就解析不到 CTE 了，整支会被当成"不扫真表"跳过——
-    而它可能正是全分区扫描、或者把口径换成 REFUNDED 的那一支（实测两种都放行过）。
-    """
-    depth = 0
-    index = 0
-    length = len(text)
-    while index < length:
-        char = text[index]
-        if char == "'":
-            index = _skip_literal(text, index)
-            continue
-        if char == "`":
-            end = text.find("`", index + 1)
-            index = length if end < 0 else end + 1
-            continue
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            match = _FROM_WORD.match(text, index)
-            if match:
-                rest = text[match.end() :]
-                stripped = rest.lstrip()
-                if stripped.startswith("("):
-                    # 偏移按**剩余那段**算：`rest` 去掉前导空白之后就是 `(`
-                    open_at = match.end() + (len(rest) - len(stripped))
-                    close_at = _matching_paren(text, open_at)
-                    if close_at > open_at:
-                        return _main_from_name(text[open_at + 1 : close_at])
-                    return ""
-                token = stripped.split(None, 1)[0] if stripped else ""
-                return token.strip("`").split(".")[-1].lower()
-        index += 1
-    return ""
-
-
-def _scannable(texts: list[str], cte_names: set[str], allowed_tables: set[str]) -> bool:
-    """这几段文本里**有没有可扫的东西**：真表，或者还没展开到的 CTE。
-
-    只按"解析到真表"判的话，读 CTE 的分支会在展开没能完成时（主 FROM 是派生表、
-    或 CTE 链触到层数上限）被**整支跳过**——而那一支可能正是全分区扫描、或者把口径
-    换成 REFUNDED 的那一支（实测两种都放行过）。时间脊柱那种（`SELECT 1 AS pt`）
-    两边都没有，照旧跳过。
+    只认 `FROM / JOIN <名字>`：比 `extract_tables` 省掉一次逗号 join 的字符级扫描，
+    而这里只要"找到一个就够"。
     """
     for text in texts:
-        names = {
-            raw.split(".")[-1].strip("`").lower()
-            for _, _, raw in _table_matches(_strip_noise(text))
-        }
-        if names & allowed_tables or names & cte_names:
+        if _table_names_fast(text) & allowed_tables:
             return True
     return False
 
 
-#: 展开 CTE 的最大层数。真实卡片生成的 SQL 是一两层，触不到它；这一条防的是
-#: **畸形/恶意**输入：一长串 `c_i AS (… FROM c_{i-1})` 链会把展开文本一路撑大
-#: （每次 `check_sql` 还要为两个分支各展开两遍），而校验跑在那条 SQL 的关键路径上。
-#: 触到上限只是少并几层、判据更保守（宁可多报）。
-#: （指数爆炸那一半由"只并**主 `FROM`** 的 CTE"挡掉了：`c_i` 同时引用 `c_{i-1}` 与
-#:   `c_{i-2}` 的 DAG 现在只沿一条链走；钉住它的是
-#:   `test_畸形_cte_dag_不会把展开撑爆`。）
-_MAX_CTE_DEPTH = 32
+def _table_names_fast(text: str) -> set[str]:
+    """只认 `FROM / JOIN <名字>` 的表名（小写裸名），不扫逗号 join。
 
-
-def _resolve_ctes(
-    text: str, bodies: dict[str, str], *, seen: frozenset[str] = frozenset(), depth: int = 0
-) -> list[str]:
-    """这一块**实际生效的文本**：它自己，加上它**主 `FROM` 到的** CTE 正文（逐层）。
-
-    为什么要展开：`WITH base AS (…) SELECT … FROM base UNION ALL SELECT … FROM base`
-    里分支扫的"表"其实是 CTE——不展开的话 `& allowed_tables` 直接把它滤掉，
-    「这一支有没有分区条件、有没有认领口径」两个问题都问不出来，而那一支可能是
-    全分区扫描、或者把口径整个换掉（实测两种都放行过）。
-
-    **只并主 `FROM` 那个 CTE**（`JOIN` / 逗号 join 进来的不算）：被 JOIN 的 CTE
-    并不裁这一支的行，把它的条件算成"这一支认领了口径"是错的——实测的形状：
-    第二支 `FROM T b LEFT JOIN paid p ON b.uid=p.uid`，`paid` 正文里的 `status='PAID'`
-    替 `b` 这一支认领了口径，而 `b` 的所有 status 都被 sum 进来了。
-
-    **返回文本列表，不拼成一段**：首尾相接之后前一段最后一个 WHERE 段的边界就没了，
-    它会一直吃到后一段末尾，`_claims` 拿到的是一条被污染的合取式——本该认领的口径
-    判成"没认领"（实测：分支读 CTE 的合法形状被误拦）。所以调用方按列表逐段判。
-
-    只给**分支**用（容器语义不动）：正文里的条件会被当成这一支自己的条件——
-    CTE 正文里写了 `pt` / `status`，读它的各分支就都算带上了（这是对的：那份过滤确实
-    作用在它们头上）。`seen` 防自引用（`WITH a AS (SELECT … FROM a)`）死循环，
-    `_MAX_CTE_DEPTH` 防畸形 DAG 把展开文本撑爆。
+    `_table_matches` 里还带着一次逗号 join 的字符级扫描，而这里会被逐块调用
+    （畸形输入下上千块），那份开销会变成二次的（实测 900 层嵌套十几秒）。
     """
-    if not bodies or depth >= _MAX_CTE_DEPTH:
-        return [text]
-    name = _main_from_name(text)
-    if name not in bodies or name in seen:
-        return [text]
-    return [text] + _resolve_ctes(
-        bodies[name], bodies, seen=seen | {name}, depth=depth + 1
-    )
+    return {
+        match.group(1).strip("`").split(".")[-1].lower()
+        for match in _FROM_JOIN.finditer(_strip_noise(text))
+    }
 
 
 def _norm_atom(text: str, *, strip_qualifier: bool = False) -> tuple[str, ...]:
@@ -1893,34 +1757,15 @@ def _count_table_scans(sql: str, allowed_tables: set[str]) -> int:
     ——"T 在派生表里带了分区条件"于是替 "S b 没带"顶了名额，第三张表照样全分区扫描
     （实测放行过）。
 
-    两个容易数错的地方：
-      - **CTE 名不算**：`WITH dwd_trade_payment_di AS (…) SELECT … FROM dwd_trade_payment_di`
-        里那个名字是临时的，按真表数会让分母虚高、把一条正确的 SQL 拦下（实测过）；
-      - 传进来的 SQL 必须是**没掩码过的**：掩码会把 WHERE 子查询整个涂成空白，
-        那里面有几次扫描就数不出来了——而分母偏小会让整条检查被跳过（`scans <= 1`），
-        子查询里那张全分区扫描的表就没人管了（实测放行过，这条是本轮引入的回归）。
+    传进来的 SQL 必须是**没掩码过的**：掩码会把 WHERE 子查询整个涂成空白，那里面有
+    几次扫描就数不出来了——而分母偏小会让整条检查被跳过（`scans <= 1`），子查询里
+    那张全分区扫描的表就没人管了（实测放行过）。
     """
-    clean = _strip_noise(sql)
-    cte_names = {m.group(1).strip("`").lower() for m in _CTE_NAME.finditer(clean)}
-    # CTE 正文的区间：**正文里的 `FROM 真表` 是一次真扫描**，不能因为名字跟 CTE 撞了
-    # 就扣掉（`WITH dwd_x AS (SELECT … FROM dwd_x)` 这种同名写法实测过）。要排除的是
-    # 正文**之外**对 CTE 名的引用。
-    bodies: list[tuple[int, int]] = []
-    masked = _mask_literals(sql)
-    for match in _CTE_NAME.finditer(masked):
-        open_at = match.end() - 1
-        close_at = _matching_paren(masked, open_at)
-        if close_at > open_at:
-            bodies.append((open_at, close_at))
     count = 0
-    for start, _, raw in _table_matches(clean):
+    for _, _, raw in _table_matches(_strip_noise(sql)):
         name = raw.split(".")[-1].strip("`").lower()
-        if not name or name not in allowed_tables:
-            continue
-        # 名字落在某个 CTE 正文**之外**、又恰好是 CTE 名 → 那是引用，不是扫描
-        if name in cte_names and not any(s <= start < e for s, e in bodies):
-            continue
-        count += 1
+        if name and name in allowed_tables:
+            count += 1
     return count
 
 
@@ -1959,15 +1804,14 @@ def _check_partition_binding(
         rf"\s*'?\d{{8}}'?",
         re.IGNORECASE,
     )
-    qualifiers: set[str] = set()
-    bare = 0
-    for match in pattern.finditer(literal_sql):
-        qual = (match.group("qual") or "").strip("`").lower()
-        if qual:
-            qualifiers.add(qual)
-        else:
-            bare += 1
-    covered = len(qualifiers) + bare
+    # 数的是**出现次数**，不是"去重后几个限定名"：两个 UNION 分支各扫一遍同一张表、
+    # 各自用同一个别名 `t` 写 `t.pt = …`，去重会算成 1 处（< 2 次扫描）→ 一条完全
+    # 正确的 SQL 被拦（实测过，而报错建议的"写成 a.pt / b.pt"在只有一个别名时
+    # 也无从下手）。放宽方向的代价是"同一别名重复写两遍"能凑数——那条已知，
+    # 见 README 的「已知边界」。
+    covered = 0
+    for _ in pattern.finditer(literal_sql):
+        covered += 1
     if covered >= scans:
         return ""
     return (
@@ -1977,26 +1821,6 @@ def _check_partition_binding(
         f"请写成 {partition_key} 带表别名的形式，例如 a.{partition_key} = '20260925' "
         f"AND b.{partition_key} = '20260925'"
     )
-
-
-def _check_unused_cte(clean_sql: str) -> str:
-    """找出"定义了却没被引用"的 CTE 名，没有就返回空串。
-
-    为什么查这个：`WITH dummy AS (SELECT ... WHERE pt='20260925' AND status='PAID')
-    SELECT ... FROM dwd_trade_payment_di` 这条 SQL 里，真正执行的那段查询**既没有分区
-    条件也没有口径过滤**，但分区检查和口径检查都会在 `dummy` 的定义里找到"看着合格"的
-    条件——两道检查同时被绕过，而 SQL 看起来哪儿都写对了。
-
-    判据用出现次数而不是真解析：CTE 名字至少出现两次（定义一次、引用至少一次）才算被用到。
-    代价是重名（某个列也叫这个名字）会被误判成"用过"——那是漏放的方向，与今天的行为一致。
-    """
-    for match in _CTE_NAME.finditer(clean_sql):
-        name = match.group(1).strip("`")
-        if not name:
-            continue
-        if len(re.findall(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", clean_sql, re.IGNORECASE)) < 2:
-            return name
-    return ""
 
 
 # ---- obligation（义务）名 ----
@@ -2050,8 +1874,32 @@ def check_sql(
             ok=False, reason=f"只允许 SELECT 查询，检测到非只读语句：{hit.group(0) if hit else ''}"
         )
 
-    if not re.match(r"^\s*(select|with)\b", clean, re.IGNORECASE):
-        return GuardResult(ok=False, reason="只允许 SELECT 或 WITH 开头的查询语句")
+    # **不许用 CTE**（`WITH x AS (…)`）。有意收紧，理由三条：
+    #   1. 本项目根本不需要——卡片的参考 SQL、代码拼的多表 SQL 与切片 SQL 全都不用
+    #      CTE（`grep` 可验），派生表 `FROM (SELECT …) x` 能表达同样的事情，
+    #      而它是**内联**的，不需要"名字解析"这一步。
+    #   2. 判据的复杂度几乎全花在"这个名字指向的那段查询"上：分区条件算不算数、
+    #      口径有没有生效、UNION 的某一支到底扫了什么——都得先解析名字。多轮对抗
+    #      复验抓到的洞**全部**出在这条线上（CTE 里没写分区、分支把口径换成 REFUNDED、
+    #      被 JOIN 的 CTE 条件替分支背书、包一层派生表就解析不到……）。
+    #   3. 代价只有一次重试，而且报错直接说清改成什么。
+    # 宁可让模型重写一次，也不要留一套需要名字解析才能判对的义务系统。
+    # **不只看语句开头**：有的引擎允许在派生表里写 `WITH`（`FROM (WITH x AS (…) SELECT …) t`），
+    # 那种写法绕开"开头"这一层、把名字解析的复杂度整个带回来（实测本护栏会放行）。
+    # 所以 `with` 作为关键字出现在**任何位置**都拒——`clean` 已经去过注释与字符串字面量，
+    # `pt_within` 这类标识符有词边界挡着不会误伤；唯一会被误判的是反引号包着的
+    # `` `with` ``（现实中不存在这种列名）。
+    if re.search(r"(?<![A-Za-z0-9_])with\b", clean, re.IGNORECASE):
+        return GuardResult(
+            ok=False,
+            reason=(
+                "不要用 WITH / CTE。把每个子查询直接写成派生表，例如 "
+                "`FROM (SELECT uid, amount FROM t WHERE pt = '20260925') a JOIN …`——"
+                "分区条件与口径过滤都要写在**读那张表的那个子查询内部**"
+            ),
+        )
+    if not re.match(r"^\s*select\b", clean, re.IGNORECASE):
+        return GuardResult(ok=False, reason="只允许 SELECT 查询语句")
 
     select_star_reason = _check_select_star(clean)
     if select_star_reason:
@@ -2188,17 +2036,6 @@ def check_sql(
     )
     if binding_reason:
         return GuardResult(ok=False, reason=binding_reason)
-
-    unused_cte = _check_unused_cte(clean)
-    if unused_cte:
-        return GuardResult(
-            ok=False,
-            reason=(
-                f"CTE「{unused_cte}」定义了却没被引用。把分区条件或口径过滤写在一个用不到的 "
-                f"CTE 里是不算数的——真正执行的那段查询必须自己带上这些条件。请删掉它，"
-                f"或改成引用它"
-            ),
-        )
 
     # 走到这里说明上面全都过了。记下"这次被断言过的义务"，供下游区分
     # "度量口径已核对"与"这次没核"——`_invented_measures` 的改名豁免靠它。
