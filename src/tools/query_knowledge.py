@@ -51,10 +51,12 @@ def _match_table(kb: KnowledgeBase, target: str):
     for name, schema in kb.schema.items():
         if schema.bare_name.lower().endswith(needle) or needle.endswith(schema.bare_name.lower()):
             return schema
-    for name, schema in kb.schema.items():
-        if needle in name.lower():
-            return schema
-    return None
+    # 最后一级是"随手写的半个表名"（`social_call` 这种）。**多个候选就不猜**：
+    # 返回第一个等于随机挑一张表，而用户看到的是另一张表的字段清单——这种错
+    # 没有任何信号。`kb.resolve_entity` 对实体也是这条纪律（字典里的 `af` 是
+    # `afterpay` 的子串，裸子串会把 afterpay 静默解析成 af）。
+    hits = [schema for name, schema in kb.schema.items() if needle in name.lower()]
+    return hits[0] if len(hits) == 1 else None
 
 
 def _match_card(kb: KnowledgeBase, target: str):

@@ -28,7 +28,13 @@ from src.harness.metrics import (
     ERR_PROVIDER,
     ERR_RATE_LIMITED,
     ERR_TIMEOUT,
+    ERR_TOOL_FAILED,
     ERR_UNKNOWN_TOOL,
+    M_ATTRIBUTION_MENU,
+    M_ATTRIBUTION_ROWS,
+    M_ATTRIBUTION_SLICES,
+    M_REPORT_HEALTH_ISSUES,
+    M_REPORT_NUMBERS_UNCHECKED,
     TR_CLIENT_CANCELLED,
     TR_FINAL_ANSWER,
     TR_PROVIDER_NO_STOP_EVENT,
@@ -41,7 +47,7 @@ from src.harness.metrics import (
     record_tool_error,
     seal,
 )
-from src.harness.registry import ToolRegistry
+from src.harness.registry import ToolRegistry, record_tool_call
 from src.llm import LLMClient, normalize_messages, public_error_text
 # 归因轮只留给取数工具。名字从工具模块取，**不写字面量**——写死的话工具一改名，
 # 收窄就会静默失效，而失效的表现是"模型挑了知识库工具、用户拿到一段指标清单"，
@@ -150,6 +156,94 @@ class AgentResult:
     steps: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class _FinalState:
+    """终局选择的全部输入。**纯数据**——让那个函数能被穷举测试。"""
+
+    called: bool
+    last_failed: bool
+    last_tool_message: str
+    last_tool_raw: Any
+    best_raw: Any
+    final_message: str
+    final_raw: Any
+    final_tool: str
+    attribution_turn: bool
+    reply_text: str
+    termination: str
+
+
+def select_final_answer(state: _FinalState) -> tuple[str, bool, Any, str]:
+    """从「这一轮发生了什么」选出给用户的最终回答：`(message, ok, raw, kind)`。
+
+    `kind`（`tool_failure` / `model_report` / `tool_answer`）交给调用方，用来决定
+    **要不要再做归因报告的两道体检**——那一步会写 `ctx.metrics`，所以留在函数外，
+    这个函数要保持纯的。
+
+    **它决定的是整条链路最危险的一件事**：用户拿到的是数、是一句失败原因、
+    还是一份报告。以前这段长在 `run()` 的循环体后面，条件互相牵制（`best_raw` /
+    `attribution_turn` / `not final_message` / `metric_final`…），每修一次 bug 就多一个
+    条件。抽出来配真值表之后，改它时能一眼看出动了哪一格。
+
+    判据是「**最后发生了什么**」，不是「有没有成功过」——每一段的理由见下。
+    """
+    # **终局必须来自取数工具**：`query_knowledge` 也是 `is_final`（对它来说是对的
+    # ——产出就是完整回答），于是模型在归因轮里顺手查一次表结构，那一句就会**顶掉**
+    # 它随后写的整份报告：十几个切片真扫过分区、钱已经花了，而用户拿到的是一句
+    # "知识库里共 N 张表……"，界面上完全看不出异常。
+    # 判据是**工具名**而不是探 `raw` 上有没有某个属性名——属性改名时 `hasattr`
+    # 不会报错，只会静默地不再收窄。
+    metric_final = state.final_tool == QUERY_METRIC_TOOL
+    model_wrote_answer = bool(
+        state.attribution_turn
+        and state.called
+        and not (state.final_message and metric_final)
+        and state.reply_text.strip()
+    )
+
+    # 归因轮里，模型写的报告优先于"最后一次工具失败"——但只在**这一轮真取到数**时。
+    # 判据是 `best_raw`（有工具成功过才有值）：
+    #   取到过数、最后一次切片被拒 → 模型是在看到那次失败之后写的报告（失败信息就在
+    #     对话里，报告里已交代过），再拿那句失败话术把整份报告盖掉，用户既看不到报告、
+    #     也看不到前面几条真金白银查出来的结论。一次被拒的试探不该否掉整轮。
+    #   一次都没成 → 报告是从零写出来的，没有依据；这时那句"不支持按 X 拆，可拆维度
+    #     是…"才是用户唯一有用的东西（`best_raw` 也兜住了"卡片没可拆维度→走普通路径
+    #     给趋势"那种正常的 is_final）。
+    # 更早的一版是纯粹"看最后发生了什么"，于是一个更早**真取到数**的产物会被后面一次
+    # 无关查询的失败顶掉——那既是答非所问，也把已经花掉的扫描量白扔了。
+    if state.called and state.last_failed and state.best_raw is None:
+        # 最后一次工具没有产物（失败通常就没有），但**前面成功取到的数据集不该跟着
+        # 消失**：raw 为 None 会让网页那条路丢掉图表/数据表/SQL。
+        raw = state.last_tool_raw if state.last_tool_raw is not None else state.best_raw
+        return state.last_tool_message, False, raw, "tool_failure"
+
+    if model_wrote_answer:
+        raw = state.final_raw if state.final_raw is not None else state.best_raw
+        return state.reply_text, state.termination not in _NO_ANSWER_REASONS, raw, "model_report"
+
+    # 剩下的路径：终局工具优先，其次最后一条工具原话，再没有才用模型的话。
+    # **归因轮次的工具消息是给模型看的材料**（报告模板占位符、维度菜单、内部 SQL），
+    # 不是给用户的回答——绝不能像普通路径那样拿它兜底。走到这里就说明模型没写出报告，
+    # 如实说没成，而不是把材料糊上去（用户会把它当成一份报告来读）。
+    fallback = state.final_message or ("" if state.attribution_turn else state.last_tool_message)
+    message = fallback or state.reply_text or (
+        "这一轮没能生成分析报告（模型没有写出结论）。数据是查到了的，"
+        "重新问一次或换个问法试试。"
+    )
+    # ok 的含义是「用户要的东西拿到了吗」，不是「有没有话可说」：工具失败时仍有可读的
+    # 消息（工具原话），但那是失败——命令行该返回非零退出码，网页该按错误样式渲染。
+    # "模型没吐内容 / 客户端断开 / 参数解析不出来"这三种情况即使有句提示文案也不是答案；
+    # 反过来，如果终局工具**在此之前**已经把数拿到了（比如用户出数之后才关页面），
+    # 那就算拿到了。
+    ok = bool(state.final_message) or (
+        state.termination not in _NO_ANSWER_REASONS
+        and not state.called
+        and bool(state.reply_text)
+    )
+    raw = state.final_raw if state.final_raw is not None else state.best_raw
+    return message, ok, raw, "tool_answer"
+
+
 def run(
     question: str,
     *,
@@ -176,6 +270,11 @@ def run(
     # 告诉工具"这一轮是归因轮"：模型随后拆的每个切片都算归因的一部分，
     # 都要回数据而不是成品回答（`ctx` 是这一轮的对象，run() 每轮调一次）
     ctx.attribution_mode = attribution_turn
+    # 墙钟截止时刻也一起给下去：执行层要用它当 MC 侧的超时，
+    # 否则"300 秒预算"在一次 900 秒的查询面前是句空话
+    import time as _time
+
+    ctx.deadline = _time.monotonic() + budget.max_seconds
     if not specs:
         return AgentResult(ok=False, message="没有可用的工具", metrics=seal(budget_metrics(budget), TR_TOOL_EXECUTION_DISABLED))
 
@@ -183,6 +282,11 @@ def run(
     steps: list[str] = []
     final_message = ""  # 终局工具（is_final）的产物——优先用它
     final_raw: Any = None
+    # 终局产物是**哪个工具**给的。用它判"这一轮该不该用模型写的报告"，
+    # 而不是探 `raw` 上有没有某个属性名——属性改名/换类型时 `hasattr` 不会报错，
+    # 只会静默地不再收窄，而失效表现正是那个 bug：模型顺手查一次表结构，
+    # 把整份归因报告顶掉。
+    final_tool = ""
     # 任何工具的原话。工具没成终局（失败、被取消）时也要留着：
     # 否则模型会把「已取消执行」复述成「抱歉，这次查询被取消了，需要我重新查吗？」，
     # 而工具原文里带着生成的 SQL 和真实错因，比复述有用得多。
@@ -391,8 +495,7 @@ def run(
 
             note(f"调用 {call.name}")
             called.append(call.name)
-            if entry.counts_in_cap:
-                budget.count_tool_call(call.name)
+            record_tool_call(budget, ctx.metrics, entry)
             result = _safe_run(entry.tool, call.arguments, ctx)
             # **工具比循环更清楚"这一轮是不是归因"**：循环只看用户这句话里有没有
             # 归因词，而工具看的是解析出来的意图——追问会继承上一轮的归因意图
@@ -400,7 +503,10 @@ def run(
             # 两边判据不一致的后果很重：工具按归因回**数据**，循环却在等成品回答，
             # `is_final` 全为假 → 最后把那份给模型的材料当答案交出去了。
             # 所以工具一表态就跟着改：这一轮按归因走，后面的切片也一样。
-            if getattr(result.raw, "data_only", False) and not attribution_turn:
+            # 判据用 `attribution`（"这条出自归因分支"）而**不是 `data_only`**
+            # （"成功、且 message 是数据"）：后者在失败的切片上是 False，而失败的
+            # 切片同样是归因轮的一部分。同一件事两个说法，正是这几轮反复在修的模式。
+            if getattr(result.raw, "attribution", False) and not attribution_turn:
                 note("归因：工具回的是数据，本轮按归因处理")
                 attribution_turn = True
                 ctx.attribution_mode = True
@@ -413,8 +519,6 @@ def run(
                 tool_cap = budget.attribution_tool_calls
             if not result.ok and result.error_type:
                 record_tool_error(ctx.metrics, result.error_type, call.name)
-            if entry.emits_record:
-                ctx.metrics["tool_calls_total"] = int(ctx.metrics.get("tool_calls_total", 0)) + 1
             budget.count_tokens(count_tokens_approx(result.message))
 
             last_tool_message = result.message
@@ -426,6 +530,7 @@ def run(
                 if result.is_final:
                     final_message = result.message
                     final_raw = result.raw
+                    final_tool = call.name
 
             messages.append(_tool_message(call.id, call.name, result.message))
 
@@ -466,91 +571,43 @@ def run(
     # 会以为"这一轮没花时间"。
     log_summary(metrics, question=question, elapsed_ms=int(budget.elapsed_seconds * 1000))
 
-    # 最终回答一律优先用工具原文——模型复述数字有改写风险，取数系统不能接受。
-    #
-    # 判据是「最后发生了什么」，不是「有没有成功过」：
-    #   最后一次调用失败 → 那就是刚刚发生的事，照实说（否则用户在拿到数之前
-    #     先看到一个更早的知识库列表，会以为数已经给了）
-    #   否则 → 用最后一个终局工具的产物；没有就用最后一条工具原话；再没有才用模型的话
-    # 归因那一轮：工具只回数据，报告由模型写 → 模型那段话就是答案，
-    # 不能用最后一条工具消息盖掉它（那样用户拿到的是一堆表，没有结论）。
-    #
-    # **但终局工具优先**：卡片不支持归因时工具会走普通路径、给出 `is_final` 的回答
-    # （比如"多表卡片没有可拆维度，先给你趋势"），那时模型后面那句收尾话不是答案；
-    # 少了 `not final_message` 这个条件，用户会看到一句"（剧本空了）"式的废话。
-    model_wrote_answer = bool(
-        attribution_turn and called and not final_message and reply_text.strip()
+    message, ok, raw, kind = select_final_answer(
+        _FinalState(
+            called=called,
+            last_failed=last_failed,
+            last_tool_message=last_tool_message,
+            last_tool_raw=last_tool_raw,
+            best_raw=best_raw,
+            final_message=final_message,
+            final_raw=final_raw,
+            final_tool=final_tool,
+            attribution_turn=attribution_turn,
+            reply_text=reply_text,
+            termination=termination,
+        )
     )
-
-    # **归因轮里，模型写的报告优先于"最后一次工具失败"**——但只在**这一轮真取到数**
-    # 的时候。判据是 `best_raw`（有工具成功过才有值）：
-    #
-    #   取到过数、最后一次切片被拒 → 模型是在看到那次失败之后写的报告（失败信息就在
-    #     对话里，报告里已交代过），再拿那句失败话术把整份报告盖掉，用户既看不到报告、
-    #     也看不到前面几条真金白银查出来的结论。一次被拒的试探不该否掉整轮。
-    #   一次都没成（第一次就是被拒的维度）→ 报告是从零写出来的，没有依据；
-    #     这时那句"不支持按 X 拆，可拆维度是…"才是用户唯一有用的东西。
-    #     （`best_raw` 也兜住了"卡片没可拆维度→走普通路径给趋势"那种正常的 is_final。）
-    # **只有"什么都没成功过"时，最后一次失败才算这一轮的结论。**
-    #
-    # 以前判据是纯粹的"看最后发生了什么"，于是一个更早**真取到数**的产物会被后面
-    # 一次无关查询的失败顶掉：模型先查数（成功、带数据集）、再顺手问一句表结构（失败），
-    # 用户看到的是一句"知识库里没有表 foo"、ok=False，而他本来已经有数了——
-    # 那既是答非所问，也把已经花掉的扫描量白扔了。
-    #
-    # 加上 `best_raw is None` 方向就对了：
-    #   有成功产物 → 交付它（准确性的第一要求是"别把已经查到的数丢掉"）；
-    #   一次都没成 → 把最后一次失败如实说出来（那时它确实是唯一的结论）。
-    # 原先还有一条"模型写了回答、且确实取到过数"的例外，现在它多余了：
-    # "取到过数"本身就意味着不该进这个分支，留着只会让条件读起来有两层否定。
-    if called and last_failed and best_raw is None:
-        message = last_tool_message
-        ok = False
-        # 最后一次工具没有产物（失败通常就没有），但**前面成功取到的数据集不该跟着消失**：
-        # raw 为 None 会让网页那条路丢掉图表/数据表/SQL，用户连"之前查到的数"都看不到。
-        raw = last_tool_raw if last_tool_raw is not None else best_raw
-    elif model_wrote_answer:
-        message = reply_text
-        ok = termination not in _NO_ANSWER_REASONS
-        raw = final_raw if final_raw is not None else best_raw
+    if kind == "model_report":
         # **归因报告的两道体检**（V 层）。归因那条路的报告连数字都由模型写，
         # 是全系统唯一数字化不保真的产物；而用户读得最认真的正是这一份。
         # 两个检查都是**确定性兜底、非阻断**：对不上的数字、没有依据的章节，
         # 在报告末尾如实标注，让用户可以拿页面上的「归因查询的 SQL」和原始序列去核。
+        #
+        # 放在这里而不是 `select_final_answer` 里：那个函数是**纯的**（要配真值表
+        # 测试），而这一步会写 `ctx.metrics`。
         issues = report_check.report_health(
             message,
-            queried_dimensions=ctx.metrics.get("attribution_slices") or [],
-            menu_dimensions=ctx.metrics.get("attribution_menu") or [],
+            queried_dimensions=ctx.metrics.get(M_ATTRIBUTION_SLICES) or [],
+            menu_dimensions=ctx.metrics.get(M_ATTRIBUTION_MENU) or [],
         )
         suspicious = report_check.unverified_numbers(
-            message, report_check.allowed_values(ctx.metrics.get("attribution_rows") or [])
+            message, report_check.allowed_values(ctx.metrics.get(M_ATTRIBUTION_ROWS) or [])
         )
-        ctx.metrics["report_numbers_unchecked"] = len(suspicious)
-        ctx.metrics["report_health_issues"] = len(issues)
+        ctx.metrics[M_REPORT_NUMBERS_UNCHECKED] = len(suspicious)
+        ctx.metrics[M_REPORT_HEALTH_ISSUES] = len(issues)
         caveat = report_check.number_caveat(suspicious)
         health = report_check.health_caveat(issues)
         if caveat or health:
             message = "\n\n".join(part for part in (message, health, caveat) if part)
-    else:
-        # 归因轮次的工具消息是**给模型看的材料**（报告模板占位符、维度菜单、内部 SQL），
-        # 不是给用户的回答——绝不能像普通路径那样拿它兜底。走到这里就说明模型没写出
-        # 报告，如实说没成，而不是把材料糊上去（用户会把它当成一份报告来读）。
-        fallback = final_message or ("" if attribution_turn else last_tool_message)
-        message = fallback or reply_text or (
-            "这一轮没能生成分析报告（模型没有写出结论）。数据是查到了的，"
-            "重新问一次或换个问法试试。"
-        )
-        # ok 的含义是「用户要的东西拿到了吗」，不是「有没有话可说」。
-        # 工具失败时仍有可读的消息（工具原话），但那是失败——命令行该返回非零退出码，
-        # 网页该按错误样式渲染。别把失败说成成功。
-        #
-        # "模型没吐内容 / 客户端断开 / 参数解析不出来"这三种情况即使有句提示文案
-        # 也不是答案；反过来，如果终局工具**在此之前**已经把数拿到了（比如用户在
-        # 出数之后才关页面），那就算拿到了。
-        ok = bool(final_message) or (
-            termination not in _NO_ANSWER_REASONS and not called and bool(reply_text)
-        )
-        raw = final_raw if final_raw is not None else best_raw
 
     return AgentResult(
         ok=ok,
@@ -625,8 +682,11 @@ def _safe_run(tool, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         return tool.run(arguments or {}, ctx)
     except Exception as e:
         logger.exception("工具执行抛异常")
+        # 用常量而不是 `"tool_failed"` 字面量：值一样，但改了常量之后这一处会**静默漂移**，
+        # 治理大盘上同一个失败就被分进两个桶。这种地方测试钉不住（值相同时行为一样），
+        # 只能靠不写字面量。
         return ToolResult(
-            ok=False, message=f"工具执行出错：{e}", error_type="tool_failed"
+            ok=False, message=f"工具执行出错：{e}", error_type=ERR_TOOL_FAILED
         )
 
 

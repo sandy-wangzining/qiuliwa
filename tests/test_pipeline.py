@@ -46,7 +46,6 @@ class StubLLM:
             "entity": None,
             "time": {"expr": "昨天"},
             "dimensions": [],
-            "explain": False,
         }
         self.answer = answer
         self.prompts: list[str] = []
@@ -122,7 +121,6 @@ def test_单发调用不会把内部材料当回答发出去(kb, ds, out):
             "entity": None,
             "time": {"expr": "昨天"},
             "dimensions": [],
-            "explain": False,
             "attribution": True,
         }
     )
@@ -145,7 +143,6 @@ def test_dimension_split_produces_multiple_rows(kb, ds, out):
             "entity": None,
             "time": {"expr": "昨天"},
             "dimensions": ["app_name"],
-            "explain": False,
         },
     )
     result = pipeline.run("拆一下 sitin 昨天各产品的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
@@ -218,7 +215,6 @@ def test_metric_not_in_knowledge_base_is_reported_not_guessed(kb, ds, out):
             "entity": None,
             "time": {"expr": "昨天"},
             "dimensions": [],
-            "explain": False,
         }
     )
     result = pipeline.run("sitin 昨天的付费率", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
@@ -253,7 +249,6 @@ def test_unknown_entity_is_rejected_not_fuzzy_matched(kb, ds, out):
             "entity": {"type": "app", "value": "不存在的应用"},
             "time": {"expr": "昨天"},
             "dimensions": [],
-            "explain": False,
         }
     )
     result = pipeline.run("不存在的应用 昨天的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
@@ -270,7 +265,6 @@ def test_dimension_not_declared_on_card_is_rejected(kb, ds, out):
             "entity": None,
             "time": {"expr": "昨天"},
             "dimensions": ["country"],
-            "explain": False,
         }
     )
     result = pipeline.run("按国家拆 sitin 昨天的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
@@ -335,7 +329,6 @@ REFUND_RATE_INTENT = {
     "entity": None,
     "time": {"expr": "昨天"},
     "dimensions": [],
-    "explain": False,
 }
 
 
@@ -451,7 +444,6 @@ PAY_INTENT = {
     "entity": None,
     "time": {"expr": "昨天"},
     "dimensions": [],
-    "explain": False,
 }
 
 
@@ -707,7 +699,7 @@ def test_按月汇总能正常取数(kb, ds, out):
     """「按月汇总」是最正常的取数需求，不该被"卡片没声明月"拦下来。"""
     llm = _WindowLLM(
         {"metric": "payment_amount", "entity": None, "time": {"expr": "2026年"},
-         "dimensions": ["月"], "explain": False}
+         "dimensions": ["月"]}
     )
 
     result = pipeline.run(
@@ -726,7 +718,7 @@ def test_按月分组漏写会被拦(kb, ds, out):
     """模型不按算好的表达式分组（比如直接 group by pt）→ 粒度不对，必须拦。"""
     llm = _WindowLLM(
         {"metric": "payment_amount", "entity": None, "time": {"expr": "2026年"},
-         "dimensions": ["月"], "explain": False},
+         "dimensions": ["月"]},
         group_expression="pt", alias="stat_date",
     )
 
@@ -756,7 +748,7 @@ def test_显式区间能取数(kb, ds, out):
 
     llm = _RangeLLM(
         {"metric": "payment_amount", "entity": None,
-         "time": {"expr": "2026-09-14到2026-09-16"}, "dimensions": [], "explain": False}
+         "time": {"expr": "2026-09-14到2026-09-16"}, "dimensions": []}
     )
 
     result = pipeline.run(
@@ -777,7 +769,7 @@ def test_按天汇总能取数(kb, ds, out):
     """
     llm = _WindowLLM(
         {"metric": "payment_amount", "entity": None,
-         "time": {"expr": "2026-09-14到2026-09-16"}, "dimensions": ["天"], "explain": False},
+         "time": {"expr": "2026-09-14到2026-09-16"}, "dimensions": ["天"]},
         group_expression="pt", alias="stat_date",
     )
 
@@ -796,7 +788,7 @@ def test_多表指标按月要明确说不支持(kb, ds, out):
     去重计数类不能（把每天的去重人数加总毫无意义），那种要明确说不支持。"""
     llm = _WindowLLM(
         {"metric": "refund_rate", "entity": None, "time": {"expr": "2026年"},
-         "dimensions": ["月"], "explain": False}
+         "dimensions": ["月"]}
     )
 
     result = pipeline.run(
@@ -852,7 +844,7 @@ def test_总收入不会被路由成净营收(kb, ds, out):
             if "解析器" in system:
                 return json.dumps(
                     {"metric": "net_revenue", "entity": None, "time": {"expr": "2026年"},
-                     "dimensions": ["月"], "explain": False},
+                     "dimensions": ["月"]},
                     ensure_ascii=False,
                 )
             return super().complete(system, user, model=model, max_tokens=max_tokens)
@@ -875,7 +867,7 @@ def test_带减法标记时不动模型的净类选择(kb, ds, out):
             if "解析器" in system:
                 return json.dumps(
                     {"metric": "net_revenue", "entity": None, "time": {"expr": "2026年"},
-                     "dimensions": [], "explain": False},
+                     "dimensions": []},
                     ensure_ascii=False,
                 )
             return super().complete(system, user, model=model, max_tokens=max_tokens)
@@ -906,7 +898,6 @@ def test_结果被截断时必须说出来(kb, ds, out, monkeypatch):
             "entity": None,
             "time": {"expr": "昨天"},
             "dimensions": ["app_name"],
-            "explain": False,
         },
     )
 

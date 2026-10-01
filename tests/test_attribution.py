@@ -164,7 +164,6 @@ def _intent(expr: str, *, attribution: bool = True, metric: str = "call_orders",
         "entity": None,
         "time": {"expr": expr},
         "dimensions": dimensions or [],
-        "explain": False,
         "attribution": attribution,
     }
 
@@ -868,3 +867,23 @@ def test_普通取数仍然是工具原文当回答(kb, ds, out):
     assert "我编的" not in result.message, "普通取数不许模型复述数字"
     assert "当日已接通并计费的通话订单数" in result.message, "用的是工具原文"
     assert result.raw is not None and not result.raw.data_only
+
+
+def test_归因路径被拦下时也要带上_SQL(kb, ds, out):
+    """归因那条路转换 `_Outcome` 时漏传了 `sql`，而姊妹分支 `_run_impl` 一直是对的。
+
+    后果落在 `--dry-run` 上：它靠"永远拒绝的 approver"实现，而归因类问题走的是
+    这条路径——于是 dry-run **不打印 SQL**（它的全部价值就是让人先看一眼要跑什么），
+    还把"已取消执行"当成答案给用户、退出码 1。
+    """
+    conversation = Conversation()
+    llm = _attr_llm()
+    result = _ask(
+        "订单为什么跌", llm, kb, ds, out, conversation=conversation,
+        approve=lambda _sql: False,   # 模拟 --dry-run：生成完就拒绝执行
+    )
+
+    assert not result.ok
+    assert result.raw is not None
+    assert result.raw.sql, "归因路径被拦下时也该带上生成好的 SQL"
+    assert "SELECT" in result.raw.sql.upper()

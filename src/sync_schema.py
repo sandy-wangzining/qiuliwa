@@ -36,6 +36,7 @@ from pathlib import Path
 
 import yaml
 
+from src.cardfile import load_yaml
 from src.config import KB_DIR, ROOT
 from src.models import ColumnSchema, PartitionSchema, TableSchema
 
@@ -56,18 +57,81 @@ _CREATE = re.compile(
 _TABLE_COMMENT = re.compile(r"^\s*comment\s*'((?:[^']|'')*)'", re.IGNORECASE | re.MULTILINE)
 _PARTITIONED_BY = re.compile(r"partitioned\s+by\s*\(", re.IGNORECASE)
 _COLUMN = re.compile(r"^\s*`?(\w+)`?\s+(.*?)\s+comment\s+'(.*)'\s*,?\s*$", re.IGNORECASE)
+# 兜底分支（没有 comment 的行）认列名的依据。反引号可选，和 Hive 里 `id` 的写法一致
+_IDENTIFIER = re.compile(r"`?[A-Za-z_][A-Za-z0-9_]*`?")
+# 表级约束 / 表属性的起始词。它们开头的行同样长得像"名字 类型"
+# （`primary key (id) disable novalidate` → `primary` + 剩下的一串），得靠这个词表排掉
+_NON_COLUMN_LEADING = frozenset(
+    {
+        "primary", "constraint", "unique", "index", "foreign", "clustered",
+        "partition", "row", "stored", "location", "serde", "using", "tblproperties",
+        "lifecycle",
+    }
+)
+
+
+def skip_string_literal(text: str, index: int) -> int:
+    """从 `index`（指向开引号）跳到字面量**之后**。处理 `''` 转义。"""
+    i = index + 1
+    while i < len(text):
+        if text[i] == "'":
+            if i + 1 < len(text) and text[i + 1] == "'":
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    return len(text)
+
+
+def strip_line_comments(text: str) -> str:
+    """把 `--` 行注释换成**等长空白**（换行原样保留），返回新串。
+
+    等长是刻意的：调用方要拿剥离后的文本去原文上取下标（括号配对、列块切片），
+    长度一变那些下标就全错位了。
+
+    **必须跳过字符串字面量**：`comment '见需求 -- 注意'` 里的 `--` 是注释正文，
+    按注释切掉等于把列的注释改掉——而列注释是"模型写得对不对"的能力上限。
+    """
+    out = list(text)
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "'":
+            i = skip_string_literal(text, i)
+            continue
+        if ch == "-" and text.startswith("--", i):
+            end = text.find("\n", i)
+            end = len(text) if end < 0 else end
+            for k in range(i, end):
+                out[k] = " "
+            i = end
+            continue
+        i += 1
+    return "".join(out)
 
 
 def _find_matching_paren(text: str, open_idx: int) -> int:
-    """返回与 text[open_idx] 的 '(' 配对的 ')' 的下标；找不到返回 -1。"""
+    """返回与 text[open_idx] 的 '(' 配对的 ')' 的下标；找不到返回 -1。
+
+    **必须跳过字符串字面量**：列注释里带括号是常态（`comment '金额(不含税)'`），
+    而只数括号字符的话，注释里那个 `)` 会被当成列的结束——它后面**所有列被静默丢掉**，
+    而 `parse_ddl_file` 照样返回一个"成功"的 TableSchema。错得没有任何信号，
+    是这一类里最危险的一种（字段清单驱动 prompt，模型只能照着猜）。
+    """
     depth = 0
-    for i in range(open_idx, len(text)):
-        if text[i] == "(":
+    i = open_idx
+    while i < len(text):
+        ch = text[i]
+        if ch == "'":
+            i = skip_string_literal(text, i)
+            continue
+        if ch == "(":
             depth += 1
-        elif text[i] == ")":
+        elif ch == ")":
             depth -= 1
             if depth == 0:
                 return i
+        i += 1
     return -1
 
 
@@ -83,40 +147,60 @@ def _parse_columns(block: str) -> list[ColumnSchema]:
     """
     columns: list[ColumnSchema] = []
     for raw_line in block.splitlines():
-        line = raw_line.strip().rstrip(",")
-        if not line or line.startswith("--"):
+        # 行尾注释要先剥：`id bigint, -- 主键` 会让 `_COLUMN` 整体失配、落到兜底分支，
+        # 于是 type 解析成 `bigint, -- 主键`、comment 变成空——错的字段清单进 prompt，
+        # 模型照着它写出来的 SQL 直接语法错。
+        line = strip_line_comments(raw_line).strip().rstrip(",")
+        # 整行注释剥完就是空白，走上面这条 not line 即可，不用再单判 `--`
+        if not line:
             continue
-        m = _COLUMN.match(raw_line)
+        m = _COLUMN.match(line)
         if m:
             columns.append(
                 ColumnSchema(name=m.group(1), type=m.group(2).strip(), comment=_unescape(m.group(3)))
             )
             continue
         parts = line.split(None, 1)
-        if len(parts) == 2:
-            columns.append(ColumnSchema(name=parts[0].strip("`"), type=parts[1].strip()))
+        if len(parts) != 2:
+            continue
+        head = parts[0]
+        # 兜底分支只该收"名字 类型"。`primary key (id) disable novalidate` 切出来的
+        # 第一段 `primary` 也是合法标识符，所以要再排掉表级约束的起始词——
+        # 否则它会变成一条名叫 primary、类型是 `key (id) disable novalidate` 的假列，
+        # 写进 schema_cache.json 并进 prompt。
+        if not _IDENTIFIER.fullmatch(head) or head.strip("`").lower() in _NON_COLUMN_LEADING:
+            logger.debug("跳过认不出的列定义行：%s", line)
+            continue
+        columns.append(ColumnSchema(name=head.strip("`"), type=parts[1].strip()))
     return columns
 
 
 def parse_ddl_file(path: Path) -> TableSchema | None:
     """从一份 Hive 建表 SQL 里解析出表结构。解析不了就返回 None，由调用方报告。"""
     text = path.read_text(encoding="utf-8", errors="replace")
-    m = _CREATE.search(text)
+    # 搜索和括号配对在**剥过注释**的文本上做。两件事都在防同一个场景：文件里保留
+    # 改表前的历史 DDL 是常见做法，而那段注释掉的定义里同样有 `create table` 和括号——
+    # 直接 search 会命中它，解析出一张**列全空**的假表进缓存和白名单，看起来完全正常。
+    # 剥离是等长的，下标回原文切片照样准；行尾注释留给 `_parse_columns` 逐行处理。
+    search_text = strip_line_comments(text)
+    m = _CREATE.search(search_text)
     if not m:
         return None
-    table_name = m.group(1).strip("`")
-    open_idx = text.index("(", m.end() - 1)
-    close_idx = _find_matching_paren(text, open_idx)
+    # 反引号逐个去掉而不是只 strip 首尾：Hive 允许逐段加（`` `sitindw`.`dwd_x` ``），
+    # 只去首尾的话裸表名会带着一个反引号，前缀过滤和按裸名查表都会落空
+    table_name = m.group(1).replace("`", "")
+    open_idx = search_text.index("(", m.end() - 1)
+    close_idx = _find_matching_paren(search_text, open_idx)
     if close_idx < 0:
         return None
 
     columns = _parse_columns(text[open_idx + 1 : close_idx])
 
     partitions: list[PartitionSchema] = []
-    p_match = _PARTITIONED_BY.search(text, close_idx)
+    p_match = _PARTITIONED_BY.search(search_text, close_idx)
     if p_match:
-        p_open = text.index("(", p_match.end() - 1)
-        p_close = _find_matching_paren(text, p_open)
+        p_open = search_text.index("(", p_match.end() - 1)
+        p_close = _find_matching_paren(search_text, p_open)
         if p_close > 0:
             for col in _parse_columns(text[p_open + 1 : p_close]):
                 partitions.append(
@@ -132,7 +216,8 @@ def parse_ddl_file(path: Path) -> TableSchema | None:
     ]
 
     table_comment = ""
-    tail = text[close_idx + 1 :]
+    # 表注释也要从剥过注释的文本上找：`-- comment '旧口径'` 这种留痕同样会被误命中
+    tail = search_text[close_idx + 1 :]
     tc = _TABLE_COMMENT.search(tail)
     if tc:
         table_comment = _unescape(tc.group(1))
@@ -143,14 +228,22 @@ def parse_ddl_file(path: Path) -> TableSchema | None:
 
 
 def sync_from_ddl(ddl_dir: Path) -> tuple[dict[str, TableSchema], list[str]]:
+    """从目录里的建表 SQL 收表。
+
+    **按解析出来的表名过滤，不看文件名**：文件名是"当年谁建的这份文件"，
+    表名才是"这份 DDL 到底建了哪张表"。按文件名过滤两个方向都会错——
+    `ads_report.sql` 里建的 `dim_hidden` 被静默丢掉（该收的没收），
+    `dwd_fake.sql` 里建的 `ads_secret` 被收进缓存（不该收的收了，
+    而护栏的表白名单就来自缓存）。
+    """
     cache: dict[str, TableSchema] = {}
     skipped: list[str] = []
     for path in sorted(ddl_dir.glob("*.sql")):
-        if not path.stem.startswith(ALLOWED_PREFIXES):
-            continue
         schema = parse_ddl_file(path)
         if schema is None:
             skipped.append(path.name)
+            continue
+        if not schema.bare_name.startswith(ALLOWED_PREFIXES):
             continue
         # 用裸表名当 key，和 odps 源、和现网的 schema_cache.json 保持一致——
         # 用 DDL 里的 `sitindw.xxx` 当 key 会让所有按裸名查表的地方
@@ -348,7 +441,7 @@ def _yaml_scalar(value: str) -> str:
     try:
         # 用解析器自己跑一遍往返：解析回来不等于原值（被 `#` 截断 / 读成数字、布尔、
         # 列表、映射）就必须引号。比自己列黑名单可靠——漏掉一个就是又一次静默丢数据。
-        if yaml.safe_load(value) == value:
+        if load_yaml(value) == value:
             return value
     except yaml.YAMLError:
         pass  # 压根解析不了的（`a: b` 之类）走到下面加引号
@@ -720,6 +813,11 @@ def main(argv: list[str] | None = None) -> int:
         help="只收这些前缀，逗号分隔（默认 dim_,dwd_,dws_；ADS / AL 一律不收，护栏也拦）",
     )
     parser.add_argument("--out", type=Path, default=SCHEMA_CACHE)
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="这次一张表都没解析出来时，也允许覆盖已有缓存（默认拒绝，见 main 里的说明）",
+    )
     parser.add_argument("--markdown", type=Path, default=None, help="同时输出人可读的表结构文档")
     parser.add_argument(
         "--entities",
@@ -792,38 +890,72 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        cache, skipped = sync_from_odps(project, endpoint, prefixes)
-        if args.entities:
-            # 产品：有专门维表，直接读
-            apps = sync_entities_from_odps(project, endpoint)
-            apps_path = KB_DIR / "entities" / "apps.yaml"
-            write_entities(apps, kind="app", column="app_name", path=apps_path)
-            print(f"业务字典 app      {len(apps):3} 条 → {apps_path}")
+        # 这一整段都走网络。以前没有异常边界：AK 没配时 pyodps 抛的是裸
+        # `KeyError: 'ALIYUN_AK_ID'`，维护者看到的是四十行调用链，而真实含义
+        # 只是"你的 .env 没填"。和 cli / agent / card_draft 的"给一句人话"保持一致。
+        try:
+            cache, skipped = sync_from_odps(project, endpoint, prefixes)
+            if args.entities:
+                # 产品：有专门维表，直接读
+                apps = sync_entities_from_odps(project, endpoint)
+                apps_path = KB_DIR / "entities" / "apps.yaml"
+                write_entities(apps, kind="app", column="app_name", path=apps_path)
+                print(f"业务字典 app      {len(apps):3} 条 → {apps_path}")
 
-            # 渠道：没有维表，从事实表取去重值
-            try:
-                channels = sync_distinct_values(
-                    project, endpoint, "dwd_ug_ad_data_di", "channel"
-                )
-                ch_path = KB_DIR / "entities" / "channels.yaml"
-                write_entities(channels, kind="channel", column="channel", path=ch_path)
-                print(f"业务字典 channel  {len(channels):3} 条 → {ch_path}")
-            except Exception as e:  # noqa: BLE001
-                print(f"警告：渠道字典同步失败（{str(e)[:120]}）", file=sys.stderr)
-        if args.etl:
-            etl_map = sync_etl_from_dataworks(args.dw_project_id)
-            write_etl(etl_map, ETL_DIR, project=project)
-            failed = [n for n, c in etl_map.items() if c.startswith("-- 拉取失败")]
-            print(f"ETL 脚本 {len(etl_map)} 个 → {ETL_DIR}")
-            if failed:
-                print(f"警告：{len(failed)} 个拉取失败：{', '.join(failed)}", file=sys.stderr)
-        if args.ddl:
-            ddl_map = sync_ddl_from_odps(project, endpoint, list(cache))
-            write_ddl(ddl_map, project=project)
-            failed = [n for n, d in ddl_map.items() if d.startswith("-- 拉取失败")]
-            print(f"建表语句 {len(ddl_map)} 张 → {DDL_DIR}")
-            if failed:
-                print(f"警告：{len(failed)} 张拉取失败：{', '.join(failed)}", file=sys.stderr)
+                # 渠道：没有维表，从事实表取去重值
+                try:
+                    channels = sync_distinct_values(
+                        project, endpoint, "dwd_ug_ad_data_di", "channel"
+                    )
+                    ch_path = KB_DIR / "entities" / "channels.yaml"
+                    write_entities(channels, kind="channel", column="channel", path=ch_path)
+                    print(f"业务字典 channel  {len(channels):3} 条 → {ch_path}")
+                except Exception as e:  # noqa: BLE001
+                    print(f"警告：渠道字典同步失败（{str(e)[:120]}）", file=sys.stderr)
+            if args.etl:
+                etl_map = sync_etl_from_dataworks(args.dw_project_id)
+                write_etl(etl_map, ETL_DIR, project=project)
+                failed = [n for n, c in etl_map.items() if c.startswith("-- 拉取失败")]
+                print(f"ETL 脚本 {len(etl_map)} 个 → {ETL_DIR}")
+                if failed:
+                    print(f"警告：{len(failed)} 个拉取失败：{', '.join(failed)}", file=sys.stderr)
+            if args.ddl:
+                ddl_map = sync_ddl_from_odps(project, endpoint, list(cache))
+                write_ddl(ddl_map, project=project)
+                failed = [n for n, d in ddl_map.items() if d.startswith("-- 拉取失败")]
+                print(f"建表语句 {len(ddl_map)} 张 → {DDL_DIR}")
+                if failed:
+                    print(f"警告：{len(failed)} 张拉取失败：{', '.join(failed)}", file=sys.stderr)
+        except KeyError as e:
+            # 缺哪个键就报哪个：`.env.example` 里所有键的名字都能对上，
+            # 照着抄一遍就能跑起来
+            missing = str(e).strip("'\"")
+            print(
+                f"跑不起来：AK 没配（缺 {missing}）。复制 .env.example 为 .env，"
+                f"填好 ALIYUN_AK_ID / ALIYUN_AK_SECRET / MC_PROJECT / MC_ENDPOINT 再跑一次",
+                file=sys.stderr,
+            )
+            return 1
+        except Exception as e:  # noqa: BLE001 — 网络不通、没权限同理，别甩栈
+            print(f"从 MaxCompute 同步失败：{str(e)[:300]}", file=sys.stderr)
+            return 1
+
+    # **空缓存不许覆盖已有缓存。**
+    #
+    # 一次"目录选错了 / 全部解析失败"的同步会把生产缓存清成 `{}`，而护栏的表白名单
+    # 就来自它——服务随即对**所有**取数报「表 X 不在知识库中」，排查方向完全错
+    # （没人会想到是同步工具干的）。而这次同步的退出码还是 0、stderr 只有一行
+    # "跳过 N 个解析失败的文件"。
+    #
+    # 要真的清空（重建知识库那种）显式给 `--force`。
+    if not cache and args.out.exists() and not args.force:
+        print(
+            f"\n这次一张表都没解析出来，**没有覆盖**已有的 {args.out}。\n"
+            f"  先确认 --dir 指对了地方（ETL 脚本目录里没有 create table）。\n"
+            f"  确实要清空重建，加 --force 再跑一次。",
+            file=sys.stderr,
+        )
+        return 1
 
     write_cache(cache, args.out)
     if args.markdown:

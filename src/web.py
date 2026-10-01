@@ -180,7 +180,13 @@ _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
 # 一直转圈——既不知道自己排在第几，也不知道还要等多久。
 #
 # 超限**直接拒绝**（429）而不是排队：排队意味着"用户以为在跑"，而它其实还没开始。
-_MAX_CONCURRENT_ASKS = 8
+# **要跟着线程池走。** 默认 executor 是 `min(32, cpu+4)`，而写死的 8 只在 cpu=4
+# 的机器上恰好相等——cpu=1/2/3 的容器上 executor 只有 5/6/7，第 6~8 个请求会
+# **先拿到槽位（HTTP 200、SSE 已经开流）再在 executor 队列里排队**：用户看到的是
+# "页面在转、一条进度都没有"，正是这道闸想避免的那种体验。
+#
+# 上限仍是 8（那是**成本**约束，不随大机器放开），下限 2（至少能同时跑两个）。
+_MAX_CONCURRENT_ASKS = max(2, min(8, (os.cpu_count() or 4) + 4))
 _ask_slots = threading.Semaphore(_MAX_CONCURRENT_ASKS)
 
 
@@ -254,7 +260,10 @@ def _result_payload(result: agent.loop.AgentResult, conversation_id: str = "") -
     # 归因轮次没有"这一条回答的那条 SQL"——那几条都在 `queries` 对账区里。
     # 这里给最后一条切片的 SQL 会被读成"整份报告的依据就是它"，而落库那份
     # （`agent.py`）已经不给了；同一份东西两处不一样比两处都不给更糟。
-    single_sql = metric.sql if metric and not metric.data_only else ""
+    # 用 `attribution`（"这一条出自归因分支"）而不是 `data_only`：后者只在成功的
+    # 切片上为真，失败的切片也是归因轮的一部分——拿它判的话，一条**被拒的试探 SQL**
+    # 会被当成"实际执行的 SQL"展示（准确的那条在对账区里）。
+    single_sql = metric.sql if metric and not metric.attribution else ""
     payload: dict = {
         "type": "result",
         "ok": result.ok,
@@ -272,16 +281,16 @@ def _result_payload(result: agent.loop.AgentResult, conversation_id: str = "") -
         return payload
     result = metric
     if result.card:
-        payload["metric"] = {
-            "name": result.card.qualified,
-            "definition": result.card.definition,
-            "table": result.card.source_table,
-            "upstream": result.card.upstream,
-            "refresh": result.card.refresh,
-            "owner": result.card.owner,
-            "caveats": result.card.caveats,
-        }
-    if result.result and not result.data_only:
+        # **用 `MetricCard.archive` 那一份投影，不再手写一遍。**
+        # 手写两份必然漂移——实测已经漂了（archive 有 `metric` 无 `table`，
+        # 这里反过来有 `table` 无 `metric`），而 `models.py` 那段注释的承诺
+        # 正是"放在一处，加字段时不会只加到一个通道上"。
+        #
+        # 多带一个 `table`：飞书的分享卡片读的是它（`MetricCard.archive` 里只有
+        # 表名清单 `tables`，而多表指标的 `source_table` 恒为空串——只给 tables
+        # 的话那份代码要改；给 table 是零成本的兼容）。
+        payload["metric"] = {**result.card.archive, "table": result.card.source_table}
+    if result.result and not result.attribution:
         # 归因轮次不给数据表：那只是**最后一条切片**的行，标题却写着「数据（N 行）」，
         # 看着像这份报告的依据。凭据在 `queries` 对账区（每条都有 SQL + 类型）。
         # 落库那份也没有数据表，两处保持一致。

@@ -297,3 +297,66 @@ def test_partition_missing_raises_never_returns_zero():
     message = str(exc.value)
     assert "没有数据" in message
     assert "这不是 0" in message
+
+
+@pytest.mark.parametrize(
+    "today,text,expected",
+    [
+        # 周期第一天问"本周/本月/今年/本季度"：整个周期都还没产出（数仓是 T-1，
+        # 而 T-1 早于周期起点）→ 该退到**上一个完整周期**。
+        # 以前这里会把末端顶回起点、让区间塌成一天，下游又只肯"从末端往回缩、
+        # 不越出起点"，缩不动 → 直接报"数据未产出"，而用户要的是上一周/上个月。
+        (date(2026, 9, 21), "本周", ("2026-09-14", "2026-09-20")),    # 周一
+        (date(2026, 9, 1), "本月", ("2026-08-01", "2026-08-31")),     # 月初（8 月是 31 天）
+        (date(2026, 1, 1), "今年", ("2025-01-01", "2025-12-31")),     # 元旦
+        (date(2026, 10, 1), "本季度", ("2026-07-01", "2026-09-30")),  # 季初
+        # 周期进行中：末端截到昨天，不往回退
+        (date(2026, 9, 27), "本周", ("2026-09-21", "2026-09-26")),
+        (date(2026, 9, 15), "本月", ("2026-09-01", "2026-09-14")),
+        # 周期最后一天：末端就是昨天，边界不能多退
+        (date(2026, 9, 27), "上月", ("2026-08-01", "2026-08-31")),
+    ],
+)
+def test_周期第一天要退到上一个完整周期(today, text, expected):
+    slot = resolve_time(text, today=today)
+    assert (slot.range_start, slot.range_end) == expected, f"{today} 问「{text}」"
+
+
+def test_任意区间没产出时不乱退(tmp_path):
+    """反向：显式区间（"1月到3月"）拿不到"上一个周期"的定义，**不许瞎退**——
+    宁可交给下游报"未产出"，也不要给一个用户没要的区间。"""
+    slot = resolve_time("2027年1月到2027年3月", today=date(2026, 9, 27))
+    assert (slot.range_start, slot.range_end) == ("2027-01-01", "2027-03-31")
+
+
+def _always_exists():
+    class _Checker:
+        def partition_exists(self, table, key, value, *, is_cancelled=None):
+            return True
+
+    return _Checker()
+
+
+def test_周期被替换时要说明白():
+    """问「今年」而今年还没有已产出的分区 → 退到上一个完整周期。
+
+    退是对的，但**不能静默**：不说的话，图表标题会写"今年"而数据是去年，
+    正文里唯一的线索是那串分区字面量——等于让用户自己去比对日期。
+    这正是项目自己那条「两处不一致比两处都不给更糟」的反例。
+    """
+    slot = resolve_time("今年", today=date(2026, 1, 1))
+    assert slot.note, "替换了却没说"
+    assert "上一个完整周期" in slot.note and "2025-01-01" in slot.note
+
+    # 那句话要**跟着数走**（串进 partition_note，而后者进回答正文和图表页）
+    _start, _end, note = resolve_partition_or_raise(slot, "t", _always_exists())
+    assert "上一个完整周期" in note
+    assert "2025-01-01" in note
+
+
+def test_没被替换时不要多话():
+    """反向：周期正常（末端就是昨天）时说明必须是空的——多一句话也是噪音。"""
+    assert resolve_time("本月", today=date(2026, 9, 15)).note == ""
+    assert resolve_time("昨天", today=date(2026, 9, 15)).note == ""
+    # 显式区间拿不到"上一个周期"的定义，不许瞎退，也不该编说明
+    assert resolve_time("2027年1月到2027年3月", today=date(2026, 9, 27)).note == ""

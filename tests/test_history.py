@@ -362,3 +362,99 @@ def test_写事务成功要提交(tmp_path):
             "INSERT INTO conversation (id, title, created_at, updated_at) VALUES ('ok', '正常', 1, 1)"
         )
     assert store.meta("ok") is not None
+
+
+def test_口径跟着轮次一起存下来(store):
+    """口径 / 注意事项 / 来源表要和数字一起留档。
+
+    它们此前**只活在当场那一屏**：重开会话就只剩一个数字，而用户正是拿它们判断
+    "这个数能不能用"。项目自己也写着「两处不一致比两处都不给更糟」。
+    """
+    conv = store.get_or_create(None)
+    turn = _turn("昨天的通话收入")
+    turn.meta = {
+        "name": "sitin.call_revenue",
+        "definition": "当日通话收入（美元）",
+        "tables": ["sitindw.dwd_social_call_di"],
+        "owner": "王某某",
+        "caveats": ["只算 status = 'PAID' 的通话"],
+    }
+    conv.add(turn)
+    store.save(conv)
+
+    meta = store.messages(conv.id)[0]["meta"]
+    assert meta["definition"] == "当日通话收入（美元）"
+    assert meta["caveats"] == ["只算 status = 'PAID' 的通话"]
+    assert meta["tables"] == ["sitindw.dwd_social_call_di"]
+
+
+def test_没有_meta_的老轮次照样能读(store):
+    """反向：老库里那些没有 meta 的行不能让会话打不开（`_loads_dict` 回落空 dict）。"""
+    conv = store.get_or_create(None)
+    conv.add(_turn("老问题"))
+    store.save(conv)
+
+    assert store.messages(conv.id)[0]["meta"] == {}
+
+
+def test_追问一轮不能把老轮次的口径抹掉(store):
+    """**往返**测试：`load() → 再 save()` 这条路上，老轮次的 meta 必须还在。
+
+    这条测试此前缺席，而缺了它正好放走一个不可逆的 bug：`_row_to_turn` 漏了
+    `meta=`，而 `save()` 是**整轮 upsert**（每轮都写 `meta_json`）——于是
+    "重新加载再保存"会把老轮次的口径**覆盖成 `{}`**，库里的那份真没了。
+
+    触发条件是产品的主推用法：打开昨天的会话、接着问一句（多轮追问）。
+    """
+    conv = store.get_or_create(None)
+    turn = _turn("昨天的通话收入")
+    turn.meta = {"definition": "当日通话收入", "caveats": ["只算 PAID"]}
+    conv.add(turn)
+    store.save(conv)
+
+    # 重新加载（这一步以前会把 meta 丢掉）→ 追加一轮 → 再存
+    reopened = store.get_or_create(conv.id)
+    assert reopened.turns[0].meta.get("definition") == "当日通话收入", "load 就把 meta 丢了"
+    reopened.add(_turn("那近7天呢", is_followup=True))
+    store.save(reopened)
+
+    messages = store.messages(conv.id)
+    assert messages[0]["meta"].get("definition") == "当日通话收入", "追问一轮把老口径抹掉了"
+    assert messages[0]["meta"].get("caveats") == ["只算 PAID"]
+    assert messages[1]["meta"] == {}
+
+
+def test_追问只写新轮次而不是重写整个会话(store):
+    """`save()` 只写**新加的**轮次。
+
+    每次追问都会 save 一次,而以前是整轮 upsert——161 轮的会话每问一句要重写
+    161 行（实测 26 ms，随轮数线性涨）。全仓只有 `add()` 会改 `turns`，
+    所以"只有新轮次是脏的"这条前提成立。
+
+    **从库里读回来的轮次不算脏**——不标这一下的话，"打开旧会话接着问"这个
+    最该生效的场景反而会退化成全量重写（实测过：111 轮时脏集合是 112 个）。
+    """
+    conv = store.get_or_create(None)
+    for i in range(5):
+        conv.add(_turn(f"第{i}问"))
+    store.save(conv)
+
+    reopened = store.get_or_create(conv.id)          # 载入旧会话
+    assert reopened.dirty_seqs() == set(), "读回来的轮次不该被标成脏"
+    reopened.add(_turn("那近7天呢", is_followup=True))
+    assert reopened.dirty_seqs() == {5}, "只有新加那一轮该是脏的"
+
+    store.save(reopened)
+    assert reopened.dirty_seqs() == set(), "写完之后要清干净"
+    assert [m["question"] for m in store.messages(conv.id)] == [
+        "第0问", "第1问", "第2问", "第3问", "第4问", "那近7天呢",
+    ]
+
+
+def test_增量写不能漏掉轮次(store):
+    """一轮一轮地存，每一轮都要真的落库（增量写最怕"以为写了其实没写"）。"""
+    conv = store.get_or_create(None)
+    for i in range(6):
+        conv.add(_turn(f"第{i}问"))
+        store.save(conv)
+        assert len(store.messages(conv.id)) == i + 1, f"第{i}轮没落库"

@@ -16,6 +16,7 @@ from src.models import ColumnSchema, PartitionSchema, TableSchema
 from src.sync_schema import (
     collect_nodes,
     latest_partition_value,
+    main,
     parse_ddl_file,
     parse_partition_spec,
     safe_filename,
@@ -67,7 +68,9 @@ def test_解析不了的文件要报出来而不是静默丢掉(tmp_path):
     """跳过一个文件等于那张表连同它的字段清单一起消失——必须留痕。"""
     (tmp_path / "dwd_ok.sql").write_text(DDL, encoding="utf-8")
     (tmp_path / "dwd_broken.sql").write_text("这不是建表语句\n", encoding="utf-8")
-    (tmp_path / "other_table.sql").write_text(DDL, encoding="utf-8")  # 前缀不符，直接不收
+    (tmp_path / "other_table.sql").write_text(
+        DDL.replace("dwd_demo_di", "ods_other"), encoding="utf-8"
+    )  # 表名不是 dim_/dwd_/dws_ 开头，不收（过滤看**表名**，不看文件名）
 
     cache, skipped = sync_from_ddl(tmp_path)
 
@@ -333,3 +336,254 @@ def test_正常值保持裸标量_这份字典是给人看的(tmp_path):
     text = path.read_text(encoding="utf-8")
     assert "  - key: Facebook\n" in text
     assert "    value: Facebook\n" in text
+
+
+def test_注释里的括号不会吃掉后面的列(tmp_path):
+    """列注释里带括号是常态（`comment '金额(不含税)'`）。
+
+    只数括号字符的话，注释里那个 `)` 会被当成列的结束——**它后面所有列被静默丢掉**，
+    而 `parse_ddl_file` 照样返回一个"成功"的 TableSchema：错得没有任何信号。
+    字段清单直接进 prompt，模型只能照着残缺的清单猜。
+    """
+    path = tmp_path / "dwd_t.sql"
+    # 注释里那个孤立的 `)` 就是杀招：**成对的括号不会触发**这个 bug（depth 会正常
+    # 回到 0），所以用例必须用真实的"半个括号"——中文注释里写编号 `2)` 太常见了。
+    path.write_text(
+        "create table dwd_t (\n"
+        "  id bigint comment '主键，见需求 2)',\n"
+        "  name string comment '名称(不含税)',\n"
+        "  amt decimal(19,4) comment '金额'\n"
+        ")\n"
+        "partitioned by (pt string)\n",
+        encoding="utf-8",
+    )
+
+    schema = parse_ddl_file(path)
+
+    assert schema is not None, "整份 DDL 都解析失败了"
+    assert [c.name for c in schema.columns] == ["id", "name", "amt", "pt"], (
+        f"列被注释里的括号吃掉了：{[c.name for c in schema.columns]}"
+    )
+    assert schema.columns[0].comment == "主键，见需求 2)"
+    assert schema.columns[1].comment == "名称(不含税)"
+
+
+def test_空缓存时拒绝覆盖已有缓存(tmp_path, capsys):
+    """一次"目录选错了"的同步会把生产缓存清成 `{}`，而护栏的表白名单就来自它——
+    服务随即对**所有**取数报「表 X 不在知识库中」，而排查方向完全错
+    （没人会想到是同步工具干的）。这次同步的退出码还应该是非零。
+    """
+    out = tmp_path / "schema_cache.json"
+    out.write_text('{"dwd_real": {"name": "dwd_real", "comment": "", "columns": []}}', encoding="utf-8")
+    wrong_dir = tmp_path / "ddl"
+    wrong_dir.mkdir()
+    # 指到了 ETL 脚本目录：全是 insert ... select，没有 create table
+    (wrong_dir / "dwd_something.sql").write_text("insert into t select 1;", encoding="utf-8")
+
+    code = main(["--source", "ddl", "--dir", str(wrong_dir), "--out", str(out)])
+
+    assert code == 1, "一张表都没解析出来却返回了成功"
+    assert "dwd_real" in out.read_text(encoding="utf-8"), "已有缓存被清空了"
+    assert "没有覆盖" in capsys.readouterr().err
+
+
+def test_给了_force_才允许清空(tmp_path):
+    """确有需要（重建知识库）时留一个明确的出口。"""
+    out = tmp_path / "schema_cache.json"
+    out.write_text('{"dwd_real": {"name": "dwd_real", "comment": "", "columns": []}}', encoding="utf-8")
+    empty = tmp_path / "ddl"
+    empty.mkdir()
+
+    code = main(["--source", "ddl", "--dir", str(empty), "--out", str(out), "--force"])
+
+    assert code == 0
+    assert "dwd_real" not in out.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# DDL 解析：文件名不算数、注释不算数、约束不算列
+# ---------------------------------------------------------------------------
+
+
+def _建表(name: str, *columns: str) -> str:
+    body = ",\n".join(f"  {c}" for c in columns)
+    return f"create table {name} (\n{body}\n)\n"
+
+
+def test_前缀过滤按表名而不是文件名(tmp_path):
+    """文件名是"当年谁建的这份文件"，表名才是"这份 DDL 建了哪张表"。
+
+    按文件名过滤两个方向都会错：`ads_report.sql` 里建的 dim 表被静默丢掉
+    （该收的没收），`dwd_fake.sql` 里建的 ads 表被收进缓存（不该收的收了，
+    而护栏的表白名单就来自这份缓存）。
+    """
+    (tmp_path / "ads_report.sql").write_text(
+        _建表("dim_hidden", "id bigint comment '主键'"), encoding="utf-8"
+    )
+    (tmp_path / "dwd_fake.sql").write_text(
+        _建表("ads_secret", "id bigint comment '主键'"), encoding="utf-8"
+    )
+    (tmp_path / "dwd_ok.sql").write_text(
+        _建表("dwd_ok_di", "id bigint comment '主键'"), encoding="utf-8"
+    )
+    # Hive 允许逐段加反引号（`` `sitindw`.`dwd_x` ``），裸表名要先规范化再比前缀
+    (tmp_path / "dwd_quoted.sql").write_text(
+        _建表("`sitindw`.`dwd_quoted_di`", "id bigint comment '主键'"), encoding="utf-8"
+    )
+
+    cache, _ = sync_from_ddl(tmp_path)
+
+    assert sorted(cache) == ["dim_hidden", "dwd_ok_di", "dwd_quoted_di"], (
+        f"该收的没收 / 不该收的收了：{sorted(cache)}"
+    )
+
+
+def test_表级约束不会被当成列(tmp_path):
+    """`primary key (id) disable novalidate` 切开后同样长得像"名字 类型"。
+
+    以前它会变成一条名叫 primary、类型是 `key (id) disable novalidate` 的**假列**，
+    写进 schema_cache.json 并进 prompt——字段清单是"模型写得对不对"的能力上限，
+    多一条假列就是多一个让模型写错的机会。
+    """
+    path = tmp_path / "dwd_t.sql"
+    path.write_text(
+        "create table dwd_t (\n"
+        "  id bigint comment '主键',\n"
+        "  amount decimal(19,4) comment '金额',\n"
+        "  primary key (id) disable novalidate\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    schema = parse_ddl_file(path)
+
+    assert schema is not None
+    assert [c.name for c in schema.columns] == ["id", "amount"]
+
+
+def test_没有注释的列照常收(tmp_path):
+    """兜底分支本来就是给"没写 comment 的列"用的，排约束行不能顺手把它关了。"""
+    path = tmp_path / "dwd_nc.sql"
+    path.write_text(
+        "create table dwd_nc (\n  id bigint,\n  amount double\n)\n", encoding="utf-8"
+    )
+
+    schema = parse_ddl_file(path)
+
+    assert schema is not None
+    assert [(c.name, c.type) for c in schema.columns] == [
+        ("id", "bigint"),
+        ("amount", "double"),
+    ]
+
+
+def test_注释掉的建表语句不会被解析(tmp_path):
+    """文件里保留改表**之前**的旧 DDL（注释掉）是常见做法。
+
+    以前 `_CREATE.search` 会命中注释里的那一段，解析出一张**列全空**的假表进缓存
+    和白名单——而它看起来完全正常。
+    """
+    path = tmp_path / "dwd_hist.sql"
+    path.write_text(
+        "-- 改表前的旧定义，留着对账用：\n"
+        "-- create table dwd_hist (\n"
+        "--   old_col string comment '旧列'\n"
+        "-- )\n"
+        "create table dwd_hist (\n"
+        "  id bigint comment '主键',\n"
+        "  note string comment '这里有连字符 -- 但不是注释'\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    schema = parse_ddl_file(path)
+
+    assert schema is not None
+    assert [c.name for c in schema.columns] == ["id", "note"], "命中了注释里的旧 DDL"
+    assert schema.columns[1].comment == "这里有连字符 -- 但不是注释", (
+        "字符串字面量里的 -- 被当成注释切掉了"
+    )
+
+
+def test_行尾注释不污染类型(tmp_path):
+    """`id bigint, -- 主键` 会让 `_COLUMN` 整体失配、落到兜底分支：
+    type 解析成 `bigint, -- 主键`、comment 变成空——错的字段清单进 prompt，
+    模型照着它写出来的 SQL 直接语法错。
+    """
+    path = tmp_path / "dwd_inline.sql"
+    path.write_text(
+        "create table dwd_inline (\n"
+        "  id bigint, -- 主键\n"
+        "  amt decimal(19,4) comment '金额(不含税)' -- 含税口径见 wiki\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    schema = parse_ddl_file(path)
+
+    assert schema is not None
+    assert [(c.name, c.type, c.comment) for c in schema.columns] == [
+        ("id", "bigint", ""),
+        ("amt", "decimal(19,4)", "金额(不含税)"),
+    ]
+
+
+def test_odps_没配_AK_时给一句人话(tmp_path, capsys, monkeypatch):
+    """未设 AK 时 pyodps 抛的是裸 `KeyError: 'ALIYUN_AK_ID'`，main 里变成完整 traceback。
+
+    这条路径恰恰是新维护者会跑的第一条命令，而真实含义只是"你的 .env 没填"。
+    """
+    import dotenv
+
+    # 真实 .env 里可能已经有 AK，而这个用例要的就是"什么都没配"的状态
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: None)
+    for key in ("ALIYUN_AK_ID", "ALIYUN_AK_SECRET"):
+        monkeypatch.delenv(key, raising=False)
+
+    code = main(
+        [
+            "--source",
+            "odps",
+            "--project",
+            "sitindw",
+            "--endpoint",
+            "http://service.cn-shanghai.maxcompute.aliyun.com/api",
+            "--out",
+            str(tmp_path / "schema_cache.json"),
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 1, "跑不起来要返回非零退出码"
+    assert "ALIYUN_AK_ID" in captured.err, "要说清缺的是哪个键"
+    assert ".env.example" in captured.err, "要给出下一步：照着 .env.example 填 .env"
+    assert "Traceback" not in captured.err
+
+
+def test_odps_连不上时也给一句人话(tmp_path, capsys, monkeypatch):
+    """AK 配了但认证失败 / 网络不通，同样不该甩栈——真到了排查那一步，
+    第一行的"同步失败：…"才是线索，四十行调用链不是。"""
+    from src import sync_schema
+
+    def boom(*args, **kwargs):
+        raise ConnectionError("Connection timed out")
+
+    monkeypatch.setattr(sync_schema, "sync_from_odps", boom)
+
+    code = main(
+        [
+            "--source",
+            "odps",
+            "--project",
+            "sitindw",
+            "--endpoint",
+            "http://service.cn-shanghai.maxcompute.aliyun.com/api",
+            "--out",
+            str(tmp_path / "schema_cache.json"),
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "从 MaxCompute 同步失败" in captured.err
+    assert "Connection timed out" in captured.err, "原始错因要留着"

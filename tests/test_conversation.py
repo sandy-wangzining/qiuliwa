@@ -74,7 +74,6 @@ CALL_INTENT = {
     "entity": None,
     "time": {"expr": "近7天"},
     "dimensions": ["产品"],
-    "explain": False,
 }
 
 
@@ -148,7 +147,6 @@ def test_followup_merges_previous_slots(kb, ds, tmp_path):
             "entity": None,
             "time": {"expr": "昨天"},
             "dimensions": ["产品"],
-            "explain": False,
         },
         followups=[dict(CALL_INTENT, is_followup=True)],
         sqls=[CALL_SQL, CALL_RANGE_SQL],
@@ -175,7 +173,6 @@ def test_new_topic_does_not_inherit(kb, ds, tmp_path):
             "entity": None,
             "time": {"expr": "昨天"},
             "dimensions": ["产品"],
-            "explain": False,
         },
         followups=[
             {
@@ -184,7 +181,6 @@ def test_new_topic_does_not_inherit(kb, ds, tmp_path):
                 "entity": None,
                 "time": {"expr": "昨天"},
                 "dimensions": ["渠道"],
-                "explain": False,
             }
         ],
         sqls=[CALL_SQL, SPEND_SQL],
@@ -208,14 +204,12 @@ def test_failed_turn_is_not_inherited(kb, ds, tmp_path):
                 "entity": None,
                 "time": {"expr": "昨天"},
                 "dimensions": [],
-                "explain": False,
             },
             {
                 "metric": "call_revenue",
                 "entity": None,
                 "time": {"expr": "昨天"},
                 "dimensions": [],
-                "explain": False,
             },
         ],
         followups=[dict(CALL_INTENT, is_followup=True)],
@@ -282,7 +276,6 @@ def test_inherited_dimension_dropped_when_metric_changes(kb, ds, tmp_path):
             "entity": None,
             "time": {"expr": "昨天"},
             "dimensions": ["产品"],
-            "explain": False,
         },
         followups=[
             {
@@ -292,7 +285,6 @@ def test_inherited_dimension_dropped_when_metric_changes(kb, ds, tmp_path):
                 "entity": None,
                 "time": {"expr": "近7天"},
                 "dimensions": ["产品"],
-                "explain": False,
             }
         ],
         sqls=[CALL_SQL, SPEND_RANGE_SQL],
@@ -317,7 +309,6 @@ def test_追问里漏填的槽位在_sql_上真的兜住了(kb, ds, tmp_path):
             "entity": {"type": "app", "value": "haven"},
             "time": {"expr": "近7天"},
             "dimensions": [],
-            "explain": False,
         },
         followups=[
             {
@@ -326,7 +317,6 @@ def test_追问里漏填的槽位在_sql_上真的兜住了(kb, ds, tmp_path):
                 "entity": None,
                 "time": {"expr": ""},
                 "dimensions": ["渠道"],
-                "explain": False,
             }
         ],
         sqls=[PAYMENT_SQL, PAYMENT_CHANNEL_SQL],
@@ -359,7 +349,6 @@ def test_继承的实体在新卡片上落不下时明确报错(kb, ds, tmp_path
             "entity": {"type": "app", "value": "haven"},
             "time": {"expr": "近7天"},
             "dimensions": [],
-            "explain": False,
         },
         followups=[
             {
@@ -368,7 +357,6 @@ def test_继承的实体在新卡片上落不下时明确报错(kb, ds, tmp_path
                 "entity": None,
                 "time": {"expr": ""},
                 "dimensions": [],
-                "explain": False,
             }
         ],
         sqls=[PAYMENT_SQL, SPEND_RANGE_SQL],
@@ -392,10 +380,9 @@ def test_time_expression_is_not_frozen_across_turns(kb, ds, tmp_path):
             "entity": None,
             "time": {"expr": "昨天"},
             "dimensions": [],
-            "explain": False,
         },
         followups=[{"is_followup": True, "metric": "call_revenue", "entity": None,
-                    "time": {"expr": "昨天"}, "dimensions": [], "explain": False}],
+                    "time": {"expr": "昨天"}, "dimensions": []}],
         sqls=[CALL_SQL],
     )
     conversation = Conversation()
@@ -456,7 +443,6 @@ def test_web_payload_carries_conversation_id(kb, ds, tmp_path):
             "entity": None,
             "time": {"expr": "昨天"},
             "dimensions": [],
-            "explain": False,
         },
         followups=[],
         sqls=[CALL_SQL],
@@ -539,7 +525,6 @@ def test_追问时模型漏填的实体和时间由上一轮兜底(kb):
             "entity": None,
             "time": {"expr": ""},
             "dimensions": ["渠道"],
-            "explain": False,
         }
     )
     intent, is_followup = parse_followup("那按渠道拆一下", _prev_intent(), llm, "stub", kb.cards)
@@ -559,7 +544,6 @@ def test_追问里用户说了时间就不继承上一轮的时间(kb):
             "entity": None,
             "time": {"expr": "昨天"},
             "dimensions": [],
-            "explain": False,
         }
     )
     intent, _ = parse_followup("那昨天呢", _prev_intent(), llm, "stub", kb.cards)
@@ -581,7 +565,6 @@ def test_用户说总的时不继承上一轮的实体(kb):
             "entity": None,
             "time": {"expr": ""},
             "dimensions": [],
-            "explain": False,
         }
     )
     intent, _ = parse_followup("那总的呢", _prev_intent(), llm, "stub", kb.cards)
@@ -601,7 +584,6 @@ def test_换了话题就什么都不继承(kb):
             "entity": None,
             "time": {"expr": ""},
             "dimensions": [],
-            "explain": False,
         }
     )
     intent, is_followup = parse_followup("投放花费呢", _prev_intent(), llm, "stub", kb.cards)
@@ -624,7 +606,6 @@ def test_归因意图被解析出来(kb):
             "entity": None,
             "time": {"expr": "9月"},
             "dimensions": [],
-            "explain": False,
             "attribution": True,
         }
     )
@@ -642,7 +623,6 @@ def test_只问数不带归因意图(kb):
             "entity": None,
             "time": {"expr": "9月"},
             "dimensions": [],
-            "explain": False,
             "attribution": False,
         }
     )
@@ -667,7 +647,6 @@ def test_别名复核纠正的指标要写回意图_否则下一轮继承到错�
             "entity": None,
             "time": {"expr": "近7天"},
             "dimensions": ["月"],
-            "explain": False,
         },
         followups=[
             {
@@ -676,7 +655,6 @@ def test_别名复核纠正的指标要写回意图_否则下一轮继承到错�
                 "entity": None,
                 "time": {"expr": "近7天"},
                 "dimensions": [],
-                "explain": False,
                 "attribution": True,
             }
         ],
@@ -708,7 +686,6 @@ def test_追问时归因意图跟着上一轮走(kb):
             "entity": None,
             "time": {"expr": "8月"},
             "dimensions": [],
-            "explain": False,
             "attribution": True,
         }
     )

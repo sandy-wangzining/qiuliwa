@@ -46,7 +46,13 @@ from src.entity import resolve_entity
 from src.guard import OB_MEASURE, check_sql, ensure_limit, extra_filters, mask_literals, qualify_tables
 from src.guard import required_filter_fragments as card_filter_fragments
 from src.harness.base import ToolContext, ToolResult
-from src.harness.metrics import ERR_INVALID_CALL, ERR_TOOL_FAILED
+from src.harness.metrics import (
+    ERR_INVALID_CALL,
+    ERR_TOOL_FAILED,
+    M_ATTRIBUTION_RECORDS,
+    M_ATTRIBUTION_ROWS,
+    M_ATTRIBUTION_SLICES,
+)
 from src.kb import KnowledgeBase, KnowledgeBaseError, MetricNotRecorded
 from src.llm import LLMClient, build_llm, public_error_text
 from src.models import EntityColumn, Intent, MetricCard, QueryRecord, QueryResult, TimeSlot
@@ -82,10 +88,12 @@ def _stable_id(text: str) -> str:
 def _artifact_name(question: str) -> str:
     """图表文件名 = 问题指纹 + 随机后缀。
 
-    网页把 `output/` 整个挂成静态目录，而文件名以前就是 md5(问题) 的前 12 位——
-    只要猜到（或者听人说过）别人问的是哪句话，就能直接打开那次查询的 HTML，
-    里面带着明细数据和 SQL。随机后缀让它变成"猜不到就拿不到"。
-    指纹仍然留着：排查时一眼能看出两份产物是同一个问题。
+    产物页现在是**要凭证**的（`/output/{name}` 走 `require_token`，见 `src/web.py`）。
+    随机后缀仍然留着：文件名的主体是 md5(问题) 的前 12 位——只要猜到（或者听人说过）
+    别人问的是哪句话，就能把 URL 和那个人对上号，而 URL 会被贴进聊天、进浏览器历史、
+    进反代的 access log。多一道"猜不到"没有坏处。
+
+    指纹仍然有用：排查时一眼能看出两份产物是同一个问题。
     """
     return f"{_stable_id(question)}-{secrets.token_hex(4)}.html"
 
@@ -261,6 +269,10 @@ class QueryMetricTool:
                 question,
                 attribution_mode=bool(ctx.attribution_mode),
                 loop_driven=bool(ctx.loop_driven),
+                # 这一轮的墙钟截止时刻。往下透传到 `datasource.execute`——一次 MC 查询
+                # 能阻塞到 900 秒，而循环的 max_seconds（默认 300）只在两次 think
+                # 之间检查，不传下去预算就是句空话。
+                deadline=float(getattr(ctx, "deadline", 0.0) or 0.0),
                 # 本轮已经查过哪些切片。跟 `attribution_mode` 一样从 `ctx` 里取出来
                 # 往下传——材料要据此算出"卡片声明的维度里还有哪几个没查过"。
                 attribution_slices=[list(s) for s in ctx.metrics.get("attribution_slices", [])],
@@ -297,7 +309,7 @@ class QueryMetricTool:
         # 成功的结果上，`raw` 会落到那条失败产物上、桶是空的——用户重开会话会发现
         # 整轮的凭据全没了。而"有一条没成"恰恰是最该被看见的那半。
         if result.attribution and (result.sql or not result.ok):
-            bucket = ctx.metrics.setdefault("attribution_records", [])
+            bucket = ctx.metrics.setdefault(M_ATTRIBUTION_RECORDS, [])
             bucket.append(
                 QueryRecord(
                     kind=_slice_kind(result),
@@ -315,7 +327,7 @@ class QueryMetricTool:
         # 一个维度都不查就写「当前数据无法完成维度拆解」，光靠提示词叮嘱拦不住。
         # 只记成功的：失败那次没拿到数，它必须继续留在"还没查"里。
         if result.data_only and result.ok:
-            ctx.metrics.setdefault("attribution_slices", []).append(list(result.dimensions))
+            ctx.metrics.setdefault(M_ATTRIBUTION_SLICES, []).append(list(result.dimensions))
         # 归因轮次的**数值账本**：报告里的数字要能在这份集合里找到出处。
         # 归因那条路的报告连数字都由模型写，是全系统唯一数字化不保真的产物——
         # 把每次切片查到的值攒起来，交给循环做一次确定性核对（`report_check`）。
@@ -329,7 +341,7 @@ class QueryMetricTool:
             measure_index, _ = interpret.measure_and_label_columns(
                 result.result, result.card.metric if result.card else ""
             )
-            ctx.metrics.setdefault("attribution_rows", []).append(
+            ctx.metrics.setdefault(M_ATTRIBUTION_ROWS, []).append(
                 {
                     "rows": [list(row) for row in result.result.rows],
                     "measure_index": -1 if measure_index is None else measure_index,
@@ -370,6 +382,7 @@ class QueryMetricTool:
         attribution_mode: bool = False,
         attribution_slices: list[list[str]] | None = None,
         loop_driven: bool = False,
+        deadline: float = 0.0,
     ) -> PipelineResult:
         """跑一轮取数，并把这一轮记进会话。
 
@@ -390,6 +403,7 @@ class QueryMetricTool:
             attribution_mode=attribution_mode,
             attribution_slices=attribution_slices,
             loop_driven=loop_driven,
+            deadline=deadline,
         )
         # **这一条产物是不是"归因轮里的查询"，在这里一处标完。**
         # 判据是三个来源取或——少任何一个都会漏掉一条边：
@@ -435,6 +449,8 @@ class QueryMetricTool:
                         answer=result.message,
                         ok=result.ok,
                         is_followup=result.is_followup,
+                        # 口径 / 注意事项 / 来源表也要留档：重开会话时它们和数字一样重要
+                        meta=(result.card.archive if result.card else {}),
                     )
                 )
         return result
@@ -477,6 +493,8 @@ class _QuerySpec:
     # （默认超时 900 秒），不把它接进去的话，"取消"要等查询自己跑完才生效，
     # 那段时间扫描量照计。
     is_cancelled: Callable[[], bool] | None = None
+    # 这一轮的墙钟截止时刻（`time.monotonic()`；0 = 不限）。执行层用它压 MC 侧超时。
+    deadline: float = 0.0
 
 
 @dataclass
@@ -609,7 +627,9 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     try:
         # LIMIT 在校验之前就加好了（见上），这里直接执行**刚校验过的那一条**——
         # "校验的字符串 == 执行的字符串"是一条应该被保住的不变量。
-        df = spec.datasource.execute(sql, is_cancelled=spec.is_cancelled)
+        df = spec.datasource.execute(
+            sql, is_cancelled=spec.is_cancelled, deadline=spec.deadline
+        )
         invented = _invented_measures(
             df,
             card,
@@ -640,6 +660,18 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         # 人已经走了。**不能当成执行失败**：那样会带着同一份参数再提交一次查询，
         # 刚停掉的实例白停，扫描量再计一遍——正是"取消"要避免的事。直接终止这一轮。
         return _Outcome(sql=sql, fatal=str(e))
+    except TimeoutError as e:
+        # 查询超时也**不该重试**：`datasource` 那边已经把 MC 侧的实例停掉了，
+        # 同一份参数重跑还是要等满 `odps_query_timeout_seconds`（默认 900 秒），
+        # 三次就是 45 分钟——而循环的墙钟预算只在两次 think 之间检查，
+        # **拦不住工具内部这个重试循环**。
+        return _Outcome(
+            sql=sql,
+            fatal=(
+                f"{e}。已经停掉 MC 侧的实例（它按扫描量计费，不能让它在后台接着跑）。"
+                f"把时间范围缩小一点，或者换一个更窄的拆解维度再试"
+            ),
+        )
     # 数据源会抛各种驱动异常，这里全接住——错误信息原样喂回去，不做摘要，
     # 行号、字段名、类型不一致都是修复线索
     except Exception as e:  # noqa: BLE001
@@ -858,6 +890,7 @@ def _run_attribution(
     approve: Approver | None,
     cancelled: Callable[[], bool],
     queried_slices: list[list[str]],
+    deadline: float = 0.0,
 ) -> PipelineResult:
     """归因轮次里跑**一条**查询，把数据交给模型。
 
@@ -909,7 +942,7 @@ def _run_attribution(
             partition_key=partition_key,
             fallback_days=settings.partition_fallback_days,
         )
-    except (PartitionNotReady, PartitionCheckUnavailable) as e:
+    except (PartitionNotReady, PartitionCheckUnavailable, QueryCancelled) as e:
         return PipelineResult(
             ok=False, question=question, message=str(e), card=card, intent=intent, steps=steps
         )
@@ -991,14 +1024,18 @@ def _run_attribution(
                 error_feedback=error_feedback,
                 approve=approve,
                 note=note,
+                deadline=deadline,
                 is_cancelled=cancelled,
             )
         )
         sql = outcome.sql
         if outcome.fatal:
+            # **`sql=outcome.sql` 不能漏**：漏了的话 `--dry-run`（它靠"永远拒绝的
+            # approver"实现）在归因类问题上不打印 SQL——而 dry-run 的全部价值就是
+            # 让人先看一眼要跑什么。姊妹分支 `_run_impl` 一直是对的，只有这里漏了。
             return PipelineResult(
                 ok=False, question=question, message=outcome.fatal,
-                card=card, intent=intent, steps=steps,
+                sql=outcome.sql, card=card, intent=intent, steps=steps,
             )
         if outcome.df is None:
             error_feedback = outcome.error_feedback
@@ -1130,6 +1167,7 @@ def _run_impl(
     attribution_mode: bool = False,
     attribution_slices: list[list[str]] | None = None,
     loop_driven: bool = False,
+    deadline: float = 0.0,
 ) -> PipelineResult:
     settings = get_settings()
     emit = emit or _noop
@@ -1364,6 +1402,7 @@ def _run_impl(
                     approve=approve,
                     cancelled=cancelled,
                     queried_slices=attribution_slices or [],
+                    deadline=deadline,
                 )
                 outcome.is_followup = is_followup
                 outcome.resolved_time = resolved_time
@@ -1395,7 +1434,7 @@ def _run_impl(
                     fallback_days=settings.partition_fallback_days,
                     is_cancelled=cancelled,
                 )
-        except (PartitionNotReady, PartitionCheckUnavailable) as e:
+        except (PartitionNotReady, PartitionCheckUnavailable, QueryCancelled) as e:
             # 「没产出」和「查不出来」都对用户如实说，但**不能混成一句**：
             # 前者等一等就有，后者等多久都没有，得让人去看权限/表名/网络
             return _result(
@@ -1466,6 +1505,7 @@ def _run_impl(
                     error_feedback=error_feedback,
                     approve=approve,
                     note=note,
+                    deadline=deadline,
                     is_cancelled=cancelled,
                 )
             )

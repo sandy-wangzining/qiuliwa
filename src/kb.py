@@ -17,6 +17,7 @@ from pathlib import Path
 import yaml
 
 from src import cardfile
+from src.cardfile import load_yaml
 from src.config import KB_DIR
 from src.models import EntityEntry, MetricCard, TableSchema
 from src.sync_schema import SCHEMA_CACHE, load_cache
@@ -120,7 +121,7 @@ def load_entities(
     # 以前会一路落到最外层的兜底，用户看到的是"取数过程中出错：…"，
     # 而真正要改的是那个 yaml 文件——错误信息里得写出文件名
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        raw = load_yaml(path.read_text(encoding="utf-8")) or {}
         entries = [EntityEntry.model_validate(item) for item in raw.get("entries", [])]
     except yaml.YAMLError as e:
         raise KnowledgeBaseError(f"业务字典 {path.name} 不是合法 YAML：{e}") from e

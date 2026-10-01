@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -206,6 +206,28 @@ class MetricCard(BaseModel):
         return f"{self.domain}.{self.metric}" if self.domain else self.metric
 
     @property
+    def archive(self) -> dict[str, Any]:
+        """跟着回答一起**留档**的那几个字段。
+
+        它们和数字是一体的：用户要拿「口径 / 注意事项 / 来源表 / owner」判断这个数
+        能不能用。而它们此前只活在当场那一屏——重开会话就只剩一个数字，
+        正好撞上项目自己那条「两处不一致比两处都不给更糟」。
+
+        目前进两处：会话历史（`Turn.meta`）与飞书的分享卡片。
+        放在这里而不是各写一份，是为了加字段时不会只加到一个通道上。
+        """
+        return {
+            "name": self.qualified,
+            "metric": self.metric,
+            "definition": self.definition,
+            "tables": self.tables,
+            "upstream": self.upstream,
+            "refresh": self.refresh,
+            "owner": self.owner,
+            "caveats": list(self.caveats),
+        }
+
+    @property
     def entity_column_names(self) -> list[str]:
         return [c.name for c in self.entity_columns]
 
@@ -250,6 +272,16 @@ class TimeSlot(BaseModel):
     is_range: bool = False
     range_start: str = ""
     range_end: str = ""
+    # **这一段时间被代码替换过**时的说明（空 = 没替换过）。
+    #
+    # 用户问「今年」，而今天才 1 月 1 日——已产出的分区只到去年，代码会**退到上一个
+    # 完整周期**。这时 `expr` 仍是"今年"（用户的说法），实际查的却是 2025 年。
+    # 不把这件事说出来：图表标题会写"今年"、数据是去年，而正文里唯一的线索是那串
+    # 分区字面量——等于让用户自己去比对日期。这个项目自己的原则是「两处不一致比
+    # 两处都不给更糟」，静默换区间正是那条的反例。
+    #
+    # 会串进三处：SQL 生成的 prompt、回答正文、以及 `partition_note`（图表页会渲染它）。
+    note: str = ""
 
 
 class EntitySlot(BaseModel):
@@ -264,9 +296,9 @@ class Intent(BaseModel):
     entity: EntitySlot | None = None
     time: TimeSlot = Field(default_factory=TimeSlot)
     dimensions: list[str] = Field(default_factory=list)
-    explain: bool = False  # "拆一下…是怎么实现的" 这类要口径的意图信号
-    # "为什么跌/涨""什么原因" 这类要归因的信号。和 explain 是两件事：
-    # explain 问的是"这个数怎么算出来的"（要口径），attribution 问的是"这个数为什么变"（要拆解）。
+    # "为什么跌/涨""什么原因" 这类要归因的信号。
+    # （曾经还有一个 `explain`——"问口径"的信号。它只有写入方、没有任何消费方，
+    #   prompt 里那条"explain 填 true 当用户问口径"于是纯属空转，已删。）
     attribution: bool = False
     missing: list[str] = Field(default_factory=list)
 
@@ -302,12 +334,6 @@ class QueryResult(BaseModel):
     row_count: int
     truncated: bool = False
 
-
-class ChartSpec(BaseModel):
-    """[8a] 图表契约。LLM 只产出 ECharts option，HTML 骨架由代码套模板。"""
-
-    option: dict
-    title: str = ""
 
 
 class QueryRecord(BaseModel):

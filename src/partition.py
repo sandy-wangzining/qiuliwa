@@ -317,17 +317,47 @@ def _quarter_end(day: date) -> date:
     return next_quarter - timedelta(days=1)
 
 
-def _period_slot(expr: str, start: date, end: date, today: date) -> TimeSlot:
+def _period_slot(
+    expr: str,
+    start: date,
+    end: date,
+    today: date,
+    previous: tuple[date, date] | None = None,
+) -> TimeSlot:
     """周期区间（年 / 季 / 月 / 周）。
 
     **未结束的周期，末端截到昨天。** 数仓是 T-1，拿"今天"当末端必然查不到分区——
     以前"本月"就是这么写的，于是数据晚两天就直接报"数据未产出"，而它明明是有数据的
     （回退只退一天，兜不住两天的滞后）。
+
+    **整个周期都还没产出时（周一问「本周」、月初问「本月」、1 月 1 日问「今年」），
+    退回上一个完整周期。** 以前这里写的是 `max(start, min(end, today-1))`，那个
+    `max` 在周期刚开始时会把末端**顶回 start**，于是区间塌成一天；而下游
+    `resolve_partition_or_raise` 对区间问法只肯"从末端往回缩、不越出起点"，缩不动
+    → 直接报"数据未产出"。可用户要的是**上一周 / 上个月**，不是一句"没数据"。
+
+    `previous` 由调用方给：它知道自己是周还是月/季/年，而**各周期长度并不一样**
+    （9 月 30 天、8 月 31 天），在这里按天数硬推会推错月份边界。
     """
-    last = max(start, min(end, today - timedelta(days=1)))
+    last = min(end, today - timedelta(days=1))
+    note = ""
+    if last < start:
+        if previous is None:
+            # 调用方没给上一个周期（比如显式区间「2027年1月到3月」）：保持老行为，
+            # 交给下游的"未产出"路径，至少不会给出一个错的区间
+            last = start
+        else:
+            start, last = previous
+            # **替换了就要说出来。** 不说的话：图表标题会写"今年"而数据是去年，
+            # 正文里唯一的线索是那串分区字面量——等于让用户自己去比对日期。
+            note = (
+                f"「{expr}」目前还没有已产出的分区，查的是**上一个完整周期**"
+                f"（{_iso(start)} ~ {_iso(last)}）"
+            )
     return TimeSlot(
         expr=expr,
         resolved=_iso(last),
+        note=note,
         is_range=True,
         range_start=_iso(start),
         range_end=_iso(last),
@@ -470,7 +500,14 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
                 range_end=_iso(today - timedelta(days=1)),
             )
         if kind == "this_week":
-            return _period_slot(raw, today - timedelta(days=today.weekday()), today, today)
+            this_start = today - timedelta(days=today.weekday())
+            return _period_slot(
+                raw,
+                this_start,
+                today,
+                today,
+                previous=(this_start - timedelta(days=7), this_start - timedelta(days=1)),
+            )
         if kind == "last_week":
             this_start = today - timedelta(days=today.weekday())
             start = this_start - timedelta(days=7)
@@ -483,14 +520,30 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
             )
         if kind == "this_month":
             start, end = _month_bounds(today)
-            return _period_slot(raw, start, end, today)
+            return _period_slot(
+                raw, start, end, today, previous=_month_bounds(start - timedelta(days=1))
+            )
         if kind == "this_quarter":
-            return _period_slot(raw, _quarter_start(today), _quarter_end(today), today)
+            q_start = _quarter_start(today)
+            prev_end = q_start - timedelta(days=1)
+            return _period_slot(
+                raw,
+                q_start,
+                _quarter_end(today),
+                today,
+                previous=(_quarter_start(prev_end), _quarter_end(prev_end)),
+            )
         if kind == "last_quarter":
             previous = _quarter_start(today) - timedelta(days=1)
             return _period_slot(raw, _quarter_start(previous), _quarter_end(previous), today)
         if kind == "this_year":
-            return _period_slot(raw, date(today.year, 1, 1), date(today.year, 12, 31), today)
+            return _period_slot(
+                raw,
+                date(today.year, 1, 1),
+                date(today.year, 12, 31),
+                today,
+                previous=(date(today.year - 1, 1, 1), date(today.year - 1, 12, 31)),
+            )
         if kind == "last_year":
             return _period_slot(
                 raw, date(today.year - 1, 1, 1), date(today.year - 1, 12, 31), today
@@ -546,8 +599,16 @@ def resolve_partition_or_raise(
     """
     start, end = to_partition_literals(slot, DEFAULT_PARTITION_FORMAT)
 
+    # 时间被代码**替换**过时（问「今年」、而今年还没有已产出的分区 → 退到上一个
+    # 完整周期），那句话要跟着数走：它串进 `partition_note`，而后者进回答正文和
+    # 图表页的元信息。不串的话，图表标题会写"今年"而数据是去年。
+    _sub = slot.note
+
+    def _say(text: str) -> str:
+        return f"{_sub}；{text}" if _sub and text else (_sub or text)
+
     def _single(value: str, note: str) -> tuple[str, str, str]:
-        return value, value, note
+        return value, value, _say(note)
 
     # `and not slot.is_range`：区间问法会**塌成一天**——"本周""本月"在周一/月初
     # 的 range_start 就等于 range_end。那种情况下回退到前一天，就是拿上周日/上月末
@@ -571,7 +632,7 @@ def resolve_partition_or_raise(
     # 不能整体塌成一天——「本月」的末端必然是今天（永远未产出），
     # 塌缩会把 25 天的统计静默变成 1 天，而提示只说"回退了一天"，用户看不出区间被压缩了。
     if checker.partition_exists(table, partition_key, end, is_cancelled=is_cancelled):
-        return start, end, ""
+        return start, end, _say("")
 
     end_day = date.fromisoformat(slot.range_end)
     for offset in range(1, max(0, fallback_days) + 1):
@@ -582,9 +643,18 @@ def resolve_partition_or_raise(
             return (
                 start,
                 candidate,
-                f"{end} 分区尚未产出，统计区间已缩到 {start} ~ {candidate}",
+                _say(f"{end} 分区尚未产出，统计区间已缩到 {start} ~ {candidate}"),
             )
 
+    # 文案要**对上事实**：显式区间拿不到"上一个周期"的定义时会塌成单日
+    # （`_period_slot` 的 `previous is None` 分支），那时说"这个区间里没有"
+    # 会让用户去怀疑区间，而实际是**那一天**没产出。
+    if start == end:
+        raise PartitionNotReady(
+            f"{table} 的 {partition_key}={start} 分区还没有数据，"
+            f"往前回退 {fallback_days} 天也没有。请稍后再试，或指定更早的日期。"
+            f"注意：这不是 0，是查不到。"
+        )
     raise PartitionNotReady(
         f"{table} 在 {start} ~ {end} 这个区间里没有可用分区（末端 {end} 尚未产出，"
         f"往前回退 {fallback_days} 天也没有）。请稍后再试，或指定更早的区间。"

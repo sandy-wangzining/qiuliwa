@@ -429,3 +429,37 @@ def test_启动时会拉起飞书机器人和清理产物(monkeypatch):
 
     assert "prune" in calls, "启动时没清理历史产物"
     assert "lark" in calls, "启动时没尝试拉起飞书机器人"
+
+
+def test_网页的口径卡片和卡片自己的留档是同一份投影(monkeypatch, tmp_path):
+    """`_result_payload` 的 `metric` 段必须覆盖 `MetricCard.archive` 的全部键。
+
+    以前这里是**手写第二份投影**，而手写两份必然漂移——实测已经漂了
+    （archive 有 `metric` 无 `table`，payload 反过来）。`models.py` 那段注释的
+    承诺正是"放在一处，加字段时不会只加到一个通道上"：加字段时漏掉一边的话，
+    前端和飞书会看到不同的口径卡片，而这种差异没有任何报错。
+    """
+    from src.models import MetricCard
+    from src.tools.query_metric import PipelineResult
+
+    card = MetricCard(
+        metric="ug_spend", domain="sitin", definition="投放花费",
+        source_table="sitindw.dws_ug_level_stat_di", layer="DWS",
+        compute={"expression": "sum(spend) AS ug_spend"},
+        required_filters=["level = 'account'"],
+        upstream="ods_ug_ad_detail_di", refresh="每天 08:00", owner="王某某",
+        caveats=["只算 account 层"],
+    )
+    # `_result_payload` 吃的是 agent 的 `AgentResult`（取数产物挂在它的 `raw` 上）
+    from src.harness.loop import AgentResult
+
+    raw = PipelineResult(ok=True, question="昨天的投放花费", message="…", card=card)
+    result = AgentResult(ok=True, message="…", raw=raw)
+
+    payload = web._result_payload(result)
+
+    missing = set(card.archive) - set(payload["metric"])
+    assert not missing, f"payload 少给了这些键：{sorted(missing)}"
+    assert payload["metric"]["table"] == "sitindw.dws_ug_level_stat_di", "飞书读的是 table"
+    assert payload["metric"]["definition"] == "投放花费"
+    assert payload["metric"]["caveats"] == ["只算 account 层"]

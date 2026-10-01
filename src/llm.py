@@ -86,7 +86,13 @@ class AnthropicClient:
         resp = self._client.messages.create(
             model=model,
             max_tokens=max_tokens,
-            system=system,
+            # **给系统提示词打缓存标记。** 它是每次调用里最长、且**逐字不变**的
+            # 那一段（实测：同一张卡片只换时间的提问，56% 的 prompt 字符落在
+            # 公共前缀上）。Anthropic 的缓存要显式标 `cache_control`，标上之后
+            # 这部分按约 1/10 计费。低于最小长度时它只是不缓存、不报错——
+            # 所以标着无害。OpenAI 兼容端点（DeepSeek 等）大多是自动前缀缓存，
+            # 那边不需要标。
+            system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": user}],
         )
         return "".join(block.text for block in resp.content if getattr(block, "type", "") == "text")
@@ -104,7 +110,9 @@ class AnthropicClient:
         resp = self._client.messages.create(
             model=model,
             max_tokens=max_tokens,
-            system=system,
+            # 同 `complete`：系统提示词是逐字不变的那一段，标上缓存标记能省约 9 成
+            # 输入计费（这一条路上它更长——归因那轮的规则 + 报告模板）
+            system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
             messages=_to_anthropic_messages(messages),
             # Anthropic 用 "any" 表示"必须调一个工具"
             **({"tool_choice": {"type": "any"}} if tool_choice == "required" else {}),

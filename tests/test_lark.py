@@ -20,14 +20,30 @@ import time
 from types import SimpleNamespace
 from typing import ClassVar
 
+import pytest
+
 from src import lark, web
 
 
-def _event(text: str, chat_id: str = "oc_test") -> SimpleNamespace:
+@pytest.fixture(autouse=True)
+def _跨用例的模块级状态清干净():
+    """去重表和单实例锁登记表都是**跨用例活着**的模块级状态。
+
+    不清的话：前一条用例处理过的 message_id 会让后一条用例的消息被当成重推丢掉
+    （测试之间串味，而且是"少跑一轮"这种不显眼的坏法）；锁登记表里留着别人的锁，
+    "异常退出要释放干净"这种断言就会误报。
+    """
+    lark._RECENT_MESSAGE_IDS.clear()
+    yield
+    lark._RECENT_MESSAGE_IDS.clear()
+    lark._release_single_instance()
+
+
+def _event(text: str, chat_id: str = "oc_test", message_id: str = "om_test") -> SimpleNamespace:
     """造一个飞书消息事件。text 传什么就是飞书 content 里的 text。"""
     message = SimpleNamespace(
         chat_id=chat_id,
-        message_id="om_test",
+        message_id=message_id,
         content=json.dumps({"text": text}, ensure_ascii=False),
     )
     return SimpleNamespace(event=SimpleNamespace(message=message))
@@ -42,6 +58,37 @@ class _InlineThread:
     def start(self):
         if self._target:
             self._target(*self._args)
+
+
+def _fake_lark_sdk(on_start):
+    """假 lark_oapi：刚够 `start()` 走完「建 handler → 起长连接」几步。
+
+    venv 里没装真的 lark-oapi（也不该为了跑测试去连飞书），但"长连接抛异常之后
+    锁有没有放掉"这件事必须能本地验，所以只实现被用到的那几个入口。
+    """
+
+    class _Builder:
+        def register_p2_im_message_receive_v1(self, handler):
+            return self
+
+        def register_p2_im_message_message_read_v1(self, handler):
+            return self
+
+        def build(self):
+            return object()
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            on_start()
+
+    return SimpleNamespace(
+        LogLevel=SimpleNamespace(INFO=20),
+        ws=SimpleNamespace(Client=_Client),
+        EventDispatcherHandler=SimpleNamespace(builder=lambda *a, **k: _Builder()),
+    )
 
 
 def test_没配凭证时不启动(monkeypatch):
@@ -396,6 +443,55 @@ def test_忽略机器人自己发的消息(monkeypatch):
     assert handled == []
 
 
+def test_同一条消息重推不会重复取数(monkeypatch, caplog):
+    """飞书的**事件投递是 at-least-once**：长连接抖动重连时，同一条消息会被重推。
+
+    放过去不是"多打一行日志"那么便宜——每一条都是一轮**完整取数**（好几次 LLM
+    调用 + 至少一次 MaxCompute 扫描，真金白银），同一张卡片还会回两遍。
+    """
+    handled: list[str] = []
+    monkeypatch.setattr(lark.threading, "Thread", _InlineThread)
+    monkeypatch.setattr(lark, "handle_question", lambda q, c: handled.append(q))
+    caplog.set_level(logging.DEBUG, logger="src.lark")
+
+    event = _event("昨天各渠道的投放花费", message_id="om_replay")
+    lark._on_message(event)
+    lark._on_message(event)
+    lark._on_message(event)
+
+    assert handled == ["昨天各渠道的投放花费"], "同一条消息只该跑一轮取数"
+    assert "lark_message_duplicate" in caplog.text, "跳过要留痕，不然查不到'为什么没回'"
+
+
+def test_去重不会误伤没见过的消息(monkeypatch):
+    """去重只认 message_id 相同的那一条。挡住一条**真实提问**的代价是
+    "发了没反应"，比多跑一轮取数严重得多。"""
+    handled: list[str] = []
+    monkeypatch.setattr(lark.threading, "Thread", _InlineThread)
+    monkeypatch.setattr(lark, "handle_question", lambda q, c: handled.append(q))
+
+    lark._on_message(_event("第一个问题", message_id="om_1"))
+    lark._on_message(_event("第二个问题", message_id="om_2"))
+    # 没有 message_id 的事件（结构变了、或老版本事件）也要照常处理
+    lark._on_message(_event("第三个问题", message_id=""))
+
+    assert handled == ["第一个问题", "第二个问题", "第三个问题"]
+
+
+def test_去重表不会无限增长():
+    """机器人是常驻进程，几个月不重启很正常——只增不减的 set 就是慢性内存泄漏。
+
+    重推只发生在重连前后那一小段时间，记最近几百条足够，超了淘汰最旧的。
+    """
+    for index in range(lark._RECENT_MESSAGE_IDS_MAX + 50):
+        lark._is_duplicate_message(f"om_{index}")
+
+    assert len(lark._RECENT_MESSAGE_IDS) <= lark._RECENT_MESSAGE_IDS_MAX
+    assert lark._is_duplicate_message("om_0") is False, "最旧的该被淘汰，不能'记不下就不干活'"
+    newest = f"om_{lark._RECENT_MESSAGE_IDS_MAX + 49}"
+    assert lark._is_duplicate_message(newest) is True, "最近的一条仍然算重推"
+
+
 def test_同时起两个机器人会被挡住():
     """两个长连接都在接消息 → 旧进程用旧代码回一条、新进程用新代码回一条，
     用户看到的是旧格式，结论是"改了没用"。这个坑真踩过。"""
@@ -411,6 +507,51 @@ def test_同时起两个机器人会被挡住():
             first.close()
 
 
+def test_长连接异常退出要放掉单实例锁(monkeypatch, caplog):
+    """机器人已经死了，锁不能还占着。
+
+    `client.start()` 抛异常之后线程就结束了，而锁要是一直留着，下次启动会被
+    "已经有一个在跑了……要换新版：先停掉那个进程再起这个"挡在门外——那个进程
+    **根本不存在**（`_release_single_instance` 此前全仓没有调用方）。
+    """
+    # 换个端口：本机可能真跑着一个机器人（它当然占着默认端口），
+    # 这条测试要验的是"异常退出有没有放锁"，不是"现在有没有人在跑"
+    port = 18096
+    real_acquire = lark._acquire_single_instance
+    monkeypatch.setattr(lark, "is_configured", lambda: True)
+    monkeypatch.setattr(
+        lark,
+        "get_settings",
+        lambda: SimpleNamespace(lark_app_id="cli_x", lark_app_secret="secret", lark_mode="ws"),
+    )
+    monkeypatch.setattr(lark, "_acquire_single_instance", lambda *a, **k: real_acquire(port=port))
+
+    held: list[bool] = []
+
+    def on_start():
+        # 长连接跑着的时候锁**必须**占着——它挡住第二个连接就靠这个
+        probe = real_acquire(port=port)
+        held.append(probe is None)
+        if probe is not None:  # 真抢到了说明锁没占住（断言会红），别把 fd 也漏了
+            probe.close()
+        raise RuntimeError("长连接断了")
+
+    monkeypatch.setitem(sys.modules, "lark_oapi", _fake_lark_sdk(on_start))
+    caplog.set_level(logging.ERROR, logger="src.lark")
+
+    acquired = threading.Event()
+    lark.start(force=True, acquired=acquired)
+
+    assert acquired.is_set(), "先确认锁真抢到了——否则这条测试什么都验不到"
+    assert held == [True], "长连接跑着的时候锁就该占着"
+    assert lark._INSTANCE_GUARD == [], "异常退出后锁要放掉，不能留给下一个进程当路障"
+    assert "飞书长连接异常退出" in caplog.text, "异常本身还是要留痕"
+
+    probe = real_acquire(port=port)
+    assert probe is not None, "端口还被自己占着：下次启动会被一个不存在的进程挡住"
+    probe.close()
+
+
 def test_没配凭证时单独跑机器人会明确报错(monkeypatch, capsys):
     monkeypatch.setattr(lark, "is_configured", lambda: False)
 
@@ -421,7 +562,7 @@ def test_没配凭证时单独跑机器人会明确报错(monkeypatch, capsys):
     assert "QIULIWA_LARK_APP_ID" in captured.err
 
 
-def test_单独跑机器人时不被默认开关挡住(monkeypatch, caplog):
+def test_单独跑机器人时不被默认开关挡住(monkeypatch, caplog, capsys):
     """`python -m src.lark` 是显式启动：开关默认关着也得跑。
 
     挡下的话，用户敲完命令看到的是"启动中…"然后进程直接退出（退出码还是 0）——
@@ -432,10 +573,44 @@ def test_单独跑机器人时不被默认开关挡住(monkeypatch, caplog):
     monkeypatch.setitem(sys.modules, "lark_oapi", None)  # 没装 SDK，走到 import 就停住
     caplog.set_level(logging.INFO)
 
-    assert lark.main() == 0
+    assert lark.main() == 1, "没装 SDK 就是没起来，退出码不能还是 0"
 
     assert "lark_bot_disabled" not in caplog.text, "显式启动不该被默认开关拦下"
     assert "lark-oapi" in caplog.text, "应该一路走到 import SDK 那一步"
+    assert "没有起来" in capsys.readouterr().err, "退出原因要写在 stderr 上，别让人猜"
+
+
+def test_锁被占时单独跑机器人要报失败(monkeypatch, caplog, capsys):
+    """锁被占（发新版时先起新进程、再停老进程，很常见）时 `start()` 立刻返回、
+    进程随即退出。
+
+    以前这里照样打「启动中…」、退出码还是 0——放进 supervisor 就是"反复起来又
+    秒退、退出码还是成功"，没有一处说明原因。网页那边已经是这套写法
+    （`web.start_lark_bot` 也在等 `acquired`）。
+    """
+    port = 18095
+    real_acquire = lark._acquire_single_instance
+    holder = real_acquire(port=port)
+    assert holder is not None, f"端口 {port} 该是空的；本机有别的东西占着就没法验这条"
+
+    monkeypatch.setattr(lark, "is_configured", lambda: True)
+    monkeypatch.setattr(
+        lark,
+        "get_settings",
+        lambda: SimpleNamespace(lark_app_id="cli_x", lark_app_secret="secret", lark_mode="ws"),
+    )
+    monkeypatch.setattr(lark, "_acquire_single_instance", lambda *a, **k: real_acquire(port=port))
+    monkeypatch.setitem(sys.modules, "lark_oapi", _fake_lark_sdk(lambda: None))
+    caplog.set_level(logging.ERROR, logger="src.lark")
+
+    try:
+        code = lark.main()
+    finally:
+        holder.close()
+
+    assert code == 1, "没起来必须是非零退出码"
+    assert "已经有一个飞书机器人在跑了" in caplog.text, "原地那句 error 要保留（它说了怎么办）"
+    assert "没有起来" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -564,3 +739,194 @@ def test_等宽表按显示宽度对齐():
     ]
     assert len(set(offsets)) == 1, f"第二列没对齐：{offsets}"
     assert "1,234.50" in table, "表格里的数字也要格式化"
+
+
+def _share_payload(**data) -> dict:
+    """一份够 `share_card` 用的网页 payload（`web._result_payload` 的产物形状）。"""
+    payload = {
+        "ok": True,
+        "message": "通话收入：42",
+        "metric": {
+            "name": "sitin.call_revenue",
+            "definition": "通话收入 = 支付 - 退款",
+            "table": "",
+        },
+        "data": {"columns": ["channel", "revenue"], "rows": [["TikTok", 42]], "row_count": 1},
+    }
+    payload["data"].update(data)
+    return payload
+
+
+def test_多表指标的来源表要出现在分享卡片上():
+    """多表指标的 `metric["table"]`（`source_table`）**恒为空串**——表名在
+    `components` 里，由 `MetricCard.tables` 汇总。
+
+    只认 `table` 的话，多表指标的分享卡片会整行来源表都不见，而"这个数从哪来"
+    正是用户判断能不能用的第一条依据（`answer_card` 那条路一直是对的，这处漏了）。
+    """
+    payload = _share_payload()
+    payload["metric"]["tables"] = [
+        "sitindw.dwd_trade_pay_di",
+        "sitindw.dwd_trade_refund_di",
+    ]
+
+    body = json.dumps(lark.share_card(payload), ensure_ascii=False)
+
+    assert "sitindw.dwd_trade_pay_di" in body
+    assert "sitindw.dwd_trade_refund_di" in body, "多表指标两张表都要写出来"
+
+
+def test_分享卡片的来源表能回落单表字段():
+    """没有 `tables` 的 payload（老前端、手工拼的）至少要把单表指标那张表写出来。"""
+    payload = _share_payload()
+    payload["metric"]["table"] = "sitindw.dws_call_daily_di"
+    payload["metric"]["tables"] = []  # 空清单也要回落，不能让来源表整行消失
+
+    body = json.dumps(lark.share_card(payload), ensure_ascii=False)
+
+    assert "sitindw.dws_call_daily_di" in body
+
+
+def test_分享卡片的总行数要用真实行数():
+    """网页 payload 里的 rows 被截断到 500 条（`web.py::_result_payload`），
+    而同一张卡片上还写着真实的 `row_count`——拿 `len(rows)` 当总数，两处对不上，
+    用户会以为数少了。
+
+    飞书那条路还有第二重截断：`_mono_table` 自己只展示前 20 行，
+    所以"展示前几行"也得按实际给出来的算。
+    """
+    payload = _share_payload(rows=[["TikTok", 42], ["Facebook", 7]], row_count=800)
+
+    body = json.dumps(lark.share_card(payload), ensure_ascii=False)
+
+    assert "**结果行数**：800" in body
+    assert "共 800 行" in body, "同屏的两处行数必须一致"
+    assert "共 2 行" not in body
+    assert "展示前 2 行" in body, "实际只给了 2 行，别写'展示前 20 行'"
+
+
+def test_等宽表不传总数时就按给出的行算():
+    """默认行为（total=None）：rows 就是全量，沿用 `len(rows)`。"""
+    rows = [[index] for index in range(30)]
+
+    table = lark._mono_table(["n"], rows)
+
+    assert "共 30 行" in table
+    assert "展示前 20 行" in table, "只展示 max_rows 行"
+
+
+def test_多表指标的表名一路传到分享卡片():
+    """把两处接起来验：`web._result_payload` 送出的 payload 里得带着 `tables`，
+    `share_card` 才能把多表指标的来源表写全。
+
+    这条链以前两头都堵着：`_result_payload` 只给 `table`（多表指标恒为空串），
+    `share_card` 也只认 `table`——于是多表指标的分享卡片干脆没有来源表。
+    """
+    from src.harness.loop import AgentResult
+    from src.models import ComputeSpec, JoinSpec, MetricCard, MetricComponent, QueryResult
+    from src.tools.query_metric import PipelineResult
+
+    card = MetricCard(
+        metric="call_revenue",
+        domain="sitin",
+        definition="通话收入 = 支付 - 退款",
+        components=[
+            MetricComponent(key="pay", table="sitindw.dwd_trade_pay_di", value="sum(amount)"),
+            MetricComponent(
+                key="refund", table="sitindw.dwd_trade_refund_di", value="sum(amount)"
+            ),
+        ],
+        join=JoinSpec(keys=["pt"]),
+        layer="DWS",
+        compute=ComputeSpec(expression="pay - refund"),
+    )
+    result = PipelineResult(
+        ok=True,
+        question="昨天的通话收入",
+        message="通话收入：42",
+        sql="SELECT 42",
+        card=card,
+        result=QueryResult(
+            sql="SELECT 42",
+            table="sitindw.dwd_trade_pay_di",
+            partition="pt = '20260925'",
+            columns=["revenue"],
+            rows=[[42]],
+            row_count=1,
+        ),
+    )
+
+    payload = web._result_payload(AgentResult(ok=True, message=result.message, raw=result))
+
+    assert payload["metric"]["table"] == "", "多表指标的 source_table 就是空串"
+    assert payload["metric"]["tables"] == [
+        "sitindw.dwd_trade_pay_di",
+        "sitindw.dwd_trade_refund_di",
+    ], "只加字段，但必须真的带上（`MetricCard.tables` 去重保序）"
+
+    body = json.dumps(lark.share_card(payload), ensure_ascii=False)
+    assert "sitindw.dwd_trade_pay_di" in body and "sitindw.dwd_trade_refund_di" in body
+
+
+def test_投递失败不能说成取数失败(monkeypatch):
+    """飞书那条通道是**公网往返**，投递随时可能超时或连接重置。
+
+    投递抛异常落到最外层兜底的话，卡片会被换成红色「取数出错」——而数其实**已经
+    查到、扫描量已经计过费了**。用户看到"查询失败"会重问一次，再花一次扫描量；
+    排障方向也被带偏（去看取数为什么失败，而它没失败）。
+    """
+    texts: list[str] = []
+    monkeypatch.setattr(lark, "_resources", lambda: ("kb", "ds"))
+    monkeypatch.setattr(lark, "send_card", lambda chat_id, card: "om_1")
+    monkeypatch.setattr(lark, "reply_text", lambda chat_id, text: texts.append(text))
+    monkeypatch.setattr(lark.notify, "flush", lambda: None)
+
+    def _boom(mid, card):
+        raise RuntimeError("HTTPSConnectionPool(host='open.feishu.cn', port=443): Read timed out")
+
+    monkeypatch.setattr(lark, "update_card", _boom)  # 投递那一刻炸
+
+    class FakeResult:
+        ok = True
+        message = "通话收入：42"
+        card = None
+        result = None
+        sql = "SELECT 1"
+        html_path = None
+
+    monkeypatch.setattr(lark.pipeline, "run", lambda *a, **k: FakeResult())
+
+    lark.handle_question("昨天通话收入", "chat-9")
+
+    joined = " ".join(texts)
+    assert "通话收入：42" in joined, "数已经查到了，必须发出去（退成纯文本也行）"
+    assert "取数出错" not in joined, "把投递失败说成了取数失败"
+
+
+def test_取数出错时不能把原始异常发进群(monkeypatch):
+    """飞书那条路本身就是**群**，而 provider / 驱动的异常常带内网 endpoint、key 片段。
+
+    `src/web.py` 里同样的兜底路径已经过 `public_error_text`，这里是漏掉的一处。
+    """
+    texts: list[str] = []
+    monkeypatch.setattr(lark, "_resources", lambda: ("kb", "ds"))
+    monkeypatch.setattr(lark, "send_card", lambda chat_id, card: None)
+    monkeypatch.setattr(lark, "update_card", lambda mid, card: False)
+    monkeypatch.setattr(lark, "reply_card", lambda chat_id, card: False)
+    monkeypatch.setattr(lark, "reply_text", lambda chat_id, text: texts.append(text))
+    monkeypatch.setattr(lark.notify, "flush", lambda: None)
+
+    def _boom(*a, **k):
+        raise RuntimeError(
+            "连接失败 https://internal.gateway.corp/v1 key=sk-abcdef1234567890"
+        )
+
+    monkeypatch.setattr(lark.pipeline, "run", _boom)
+
+    lark.handle_question("昨天通话收入", "chat-10")
+
+    joined = " ".join(texts)
+    assert "取数过程中出错" in joined, "出错了要如实回一条"
+    # `public_error_text` 的职责是**抹密钥形态的片段**，错误原因本身是有意保留的
+    # （用户要能判断"是网络问题还是我写错了"），所以这里只断言密钥那一条
+    assert "sk-abcdef1234567890" not in joined, "密钥形态的片段漏进群了"

@@ -64,7 +64,11 @@ class QueryCancelled(RuntimeError):
 
 class DataSource(Protocol):
     def execute(
-        self, sql: str, *, is_cancelled: Callable[[], bool] | None = None
+        self,
+        sql: str,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        deadline: float = 0.0,
     ) -> pd.DataFrame: ...
 
     def partition_exists(
@@ -209,7 +213,11 @@ class FixtureDataSource:
         return "".join(pieces)
 
     def execute(
-        self, sql: str, *, is_cancelled: Callable[[], bool] | None = None
+        self,
+        sql: str,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        deadline: float = 0.0,
     ) -> pd.DataFrame:
         # fixture 在内存 SQLite 上跑，毫秒级返回——没有"飞行中"可言。参数留着
         # 只是为了和 odps 那条路对齐，调用方不必分数据源写两套。
@@ -283,7 +291,11 @@ class OdpsDataSource:
     _POLL_SECONDS = 1.0
 
     def execute(
-        self, sql: str, *, is_cancelled: Callable[[], bool] | None = None
+        self,
+        sql: str,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        deadline: float = 0.0,
     ) -> pd.DataFrame:
         """提交并等待查询。**超时或被取消，都掐掉 MC 侧实例。**
 
@@ -297,21 +309,29 @@ class OdpsDataSource:
         """
         settings = get_settings()
         cancelled = is_cancelled or (lambda: False)
+        # **MC 侧超时跟着这一轮的剩余预算走。** 循环的 `max_seconds`（默认 300）
+        # 只在两次 think **之间**检查，而这里一次查询能阻塞到
+        # `odps_query_timeout_seconds`（默认 900）——不压的话，"预算是建议、
+        # 不是约束"。取两者较小值；预算已经用完就直接不提交（省一次扫描量）。
+        timeout = float(settings.odps_query_timeout_seconds)
+        if deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("这一轮的墙钟预算已经用完，查询没有提交")
+            timeout = max(1.0, min(timeout, remaining))
         hints: dict[str, str] = {}
         if settings.odps_max_scan_bytes > 0:
             # 执行前的成本硬门控：预估扫描量超阈值时 MC 直接拒绝执行。
             # 默认 0 = 不限（见 config.py 的说明），要用就显式配。
             hints["odps.sql.metering.value.max"] = str(settings.odps_max_scan_bytes)
         instance = self._client.execute_sql(sql, hints=hints or None)
-        deadline = time.monotonic() + settings.odps_query_timeout_seconds
+        finish_by = time.monotonic() + timeout
         try:
             while not instance.is_terminated():
                 if cancelled():
                     raise QueryCancelled("这一轮已经取消（用户离开或换了问题），不再等这次查询")
-                if time.monotonic() > deadline:
-                    raise TimeoutError(
-                        f"查询超过 {settings.odps_query_timeout_seconds} 秒仍未完成"
-                    )
+                if time.monotonic() > finish_by:
+                    raise TimeoutError(f"查询超过 {timeout:.0f} 秒仍未完成")
                 time.sleep(self._POLL_SECONDS)
             if not instance.is_successful():
                 raise RuntimeError(f"MaxCompute 查询没有成功（状态 {instance.status}）")

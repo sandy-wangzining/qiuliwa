@@ -54,6 +54,15 @@ class ToolRegistry:
     def register(self, entry: ToolEntry) -> None:
         if entry.name in self._entries:
             raise ValueError(f"工具名重复：{entry.name}")
+        # **`entry.name` 和 `tool.name` 必须一致**：分派用前者（`loop` 按模型给的
+        # 名字查注册表），而给模型看的名字来自 `tool.spec()`（后者）。不一致的话
+        # 模型永远调不到那个工具——它会收到"没有名为 X 的工具"，而没人会想到
+        # 是注册时写错了名字。
+        if getattr(entry.tool, "name", entry.name) != entry.name:
+            raise ValueError(
+                f"工具名对不上：注册的是 {entry.name!r}，而工具自己叫 "
+                f"{entry.tool.name!r}（模型看到的是后者，分派用的是前者）"
+            )
         self._entries[entry.name] = entry
 
     def get(self, name: str) -> ToolEntry | None:
@@ -92,3 +101,19 @@ def default_registry() -> ToolRegistry:
             ToolEntry(name=QueryKnowledgeTool.name, tool=QueryKnowledgeTool()),
         ]
     )
+
+
+def record_tool_call(budget, metrics: dict, entry: "ToolEntry") -> None:
+    """记一次工具调用。**快路径与循环共用这一个入口。**
+
+    以前两处各记各的，规则还不一样：循环里 `count_tool_call` 受
+    `entry.counts_in_cap` 约束、`tool_calls_total` 受 `entry.emits_record` 约束，
+    而快路径两个都无条件 +1。同一份账两套规则，早晚分叉——而分叉的表现是
+    "治理大盘上的数字和实际对不上"，没人会想到是记账入口有两个。
+    """
+    if entry.counts_in_cap:
+        budget.count_tool_call(entry.name)
+    if entry.emits_record:
+        from src.harness.metrics import M_TOOL_CALLS_TOTAL
+
+        metrics[M_TOOL_CALLS_TOTAL] = int(metrics.get(M_TOOL_CALLS_TOTAL, 0)) + 1

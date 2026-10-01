@@ -608,3 +608,141 @@ def test_后面的失败不能顶掉前面真取到的数():
     assert result.raw == {"rows": 1}, "数据集也要跟着交付出去"
 
 
+
+
+# ---------------------------------------------------------------------------
+# 终局选择的真值表
+#
+# `select_final_answer` 决定的是整条链路最危险的一件事：用户拿到的是数、
+# 是一句失败原因、还是一份报告。以前这段长在 `run()` 的循环体后面，条件互相牵制，
+# 每修一次 bug 就多一个——抽成纯函数之后，这里把**每一格**都钉住。
+# ---------------------------------------------------------------------------
+
+_BASE = dict(
+    called=True,
+    last_failed=False,
+    last_tool_message="工具原话：42",
+    last_tool_raw="raw:metric",
+    best_raw="raw:metric",
+    final_message="工具原话：42",
+    final_raw="raw:metric",
+    final_tool="query_metric",
+    attribution_turn=False,
+    reply_text="已完成",
+    termination="final_answer",
+)
+
+
+def _state(**kw):
+    from src.harness.loop import _FinalState
+
+    return _FinalState(**{**_BASE, **kw})
+
+
+@pytest.mark.parametrize(
+    "state,expected_msg,expected_ok,expected_kind",
+    [
+        # 1. 普通取数成功：交付工具原文（模型那句"已完成"丢掉）
+        (_state(), "工具原话：42", True, "tool_answer"),
+        # 2. 归因轮 + 模型写了报告 → 报告就是答案
+        (
+            _state(attribution_turn=True, reply_text="## 📊 报告", final_tool=""),
+            "## 📊 报告",
+            True,
+            "model_report",
+        ),
+        # 3. **归因轮里知识库工具给了终局**（模型顺手查了次表结构）→ 报告仍要赢。
+        #    这条是那个 bug 的钉子：知识库的 `is_final` 会顶掉整份报告。
+        (
+            _state(
+                attribution_turn=True,
+                reply_text="## 📊 报告",
+                final_tool="query_knowledge",
+                final_message="知识库里共 21 张表…",
+            ),
+            "## 📊 报告",
+            True,
+            "model_report",
+        ),
+        # 4. 归因轮里**取数工具**给了终局（卡片不支持归因 → 走普通路径给趋势）
+        #    → 工具原文赢，模型后面那句收尾话不是答案
+        (
+            _state(attribution_turn=True, reply_text="（剧本空了）"),
+            "工具原话：42",
+            True,
+            "tool_answer",
+        ),
+        # 5. 最后一次失败、且**一次都没成功过** → 如实说失败，ok=False
+        (
+            _state(last_failed=True, best_raw=None, last_tool_message="查不到"),
+            "查不到",
+            False,
+            "tool_failure",
+        ),
+        # 6. 最后一次失败，但**前面取到过数** → 不拿失败顶掉已经拿到的（走后面的分支）
+        (
+            _state(last_failed=True, last_tool_message="查不到"),
+            "工具原话：42",
+            True,
+            "tool_answer",
+        ),
+        # 7. 什么都没发生（闲聊）：用模型的话
+        (
+            _state(called=False, final_message="", final_raw=None, best_raw=None,
+                   last_tool_message="", reply_text="你好呀"),
+            "你好呀",
+            True,
+            "tool_answer",
+        ),
+        # 8. 归因轮、模型没写报告 → **不许把材料当回答**（那是给模型看的）
+        (
+            _state(attribution_turn=True, reply_text="", final_tool="",
+                   final_message="", final_raw=None, last_tool_message="【统计范围】…材料…"),
+            "这一轮没能生成分析报告（模型没有写出结论）。数据是查到了的，重新问一次或换个问法试试。",
+            False,
+            "tool_answer",
+        ),
+        # 9. 取消：模型有话说但那是"已取消"，不算答案
+        (
+            _state(called=False, final_message="", final_raw=None, best_raw=None,
+                   last_tool_message="", reply_text="已取消（客户端断开连接）。",
+                   termination="client_cancelled"),
+            "已取消（客户端断开连接）。",
+            False,
+            "tool_answer",
+        ),
+    ],
+)
+def test_终局选择的真值表(state, expected_msg, expected_ok, expected_kind):
+    from src.harness.loop import select_final_answer
+
+    message, ok, _raw, kind = select_final_answer(state)
+
+    assert message == expected_msg, f"选了 {message!r}"
+    assert ok is expected_ok
+    assert kind == expected_kind
+
+
+@pytest.mark.parametrize("counts_in_cap,emits_record", [(True, True), (False, True), (True, False), (False, False)])
+def test_记账入口遵守两个策略位(counts_in_cap, emits_record):
+    """快路径和循环**共用** `record_tool_call`，两个策略位各自生效。
+
+    以前两处各记各的，规则还不一样：循环里 `count_tool_call` 受 `counts_in_cap`
+    约束、`tool_calls_total` 受 `emits_record` 约束，而快路径两个都无条件 +1。
+    同一份账两套规则，分叉的表现是"治理大盘上的数字和实际对不上"，
+    没人会想到是记账入口有两个。
+    """
+    from src.harness.budget import Budget
+    from src.harness.metrics import M_TOOL_CALLS_TOTAL
+    from src.harness.registry import ToolEntry, record_tool_call
+
+    class _Tool:
+        name = "t"
+
+    entry = ToolEntry(name="t", tool=_Tool(), counts_in_cap=counts_in_cap, emits_record=emits_record)
+    budget, metrics = Budget(), {}
+
+    record_tool_call(budget, metrics, entry)
+
+    assert bool(budget.tool_calls) is counts_in_cap, "配额计数该受 counts_in_cap 管"
+    assert (M_TOOL_CALLS_TOTAL in metrics) is emits_record, "总数该受 emits_record 管"

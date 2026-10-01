@@ -44,6 +44,13 @@ class ToolContext:
     output_dir: Path | None = None
     # 人工确认钩子：命令行的"先看 SQL 再执行"。返回 False 表示取消。
     approve: Callable[[str], bool] | None = None
+    # **这一轮的墙钟截止时刻**（`time.monotonic()` 的绝对值；0 = 不限）。
+    #
+    # 循环的 `max_seconds` 只在两次 think **之间**检查，而一次 MaxCompute 查询能
+    # 阻塞到 `odps_query_timeout_seconds`（默认 900 秒）——那段时间里预算形同虚设。
+    # 把截止时刻传下来，执行层就能拿"剩余时间"和"配置超时"的较小值当 MC 侧超时，
+    # 预算从**建议**变成**真约束**。
+    deadline: float = 0.0
     # 客户端断开时置位的 `threading.Event`（网页关了标签页 / SSE 断了）。
     # 取数要花钱——LLM 调用和 MaxCompute 扫描量都是真金白银，用户走了就不该接着烧。
     cancel: Any = None

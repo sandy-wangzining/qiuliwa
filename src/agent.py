@@ -40,8 +40,14 @@ from src.datasource import DataSource
 from src.harness import loop
 from src.harness.base import ToolContext
 from src.harness.budget import Budget
-from src.harness.metrics import TR_FINAL_ANSWER, TR_TOOL_FAILED, log_summary, seal
-from src.harness.registry import ToolRegistry, default_registry
+from src.harness.metrics import (
+    M_ATTRIBUTION_RECORDS,
+    TR_FINAL_ANSWER,
+    TR_TOOL_FAILED,
+    log_summary,
+    seal,
+)
+from src.harness.registry import ToolRegistry, default_registry, record_tool_call
 from src.kb import KnowledgeBase
 from src.llm import LLMClient, build_llm
 from src.models import Intent
@@ -169,7 +175,7 @@ def ask(
     # 归因的对账区是**整轮**的：每条切片自己带的那份快照会停在它完成的那一刻，
     # 而 `raw` 可能落在某条更早的产物上（最后一片被拒时 `best_raw` 就是上一片成功的那条）
     # ——后面那条失败记录就丢了。以轮次级的桶为准，在**收尾的地方**统一挂上去。
-    records = ctx.metrics.get("attribution_records")
+    records = ctx.metrics.get(M_ATTRIBUTION_RECORDS)
     if metric is not None and records:
         metric.queries = list(records)
 
@@ -177,16 +183,20 @@ def ask(
         # 归因轮次没有"这一条回答的那条 SQL"——那几条都在 `queries` 对账区里。
         # 留最后一条切片的 SQL 会被读成"整份报告的依据就是它"（现在它只是模型
         # 最后随手问的那一片），所以宁可空着。口径链路同理。
-        data_only = bool(metric and metric.data_only)
+        # 判据用 `attribution`（"这一条出自归因分支"）而**不是 `data_only`**：
+        # 后者只在**成功**的切片上为真，而失败的切片同样是归因轮的一部分——
+        # 拿它判的话，一条**被拒的试探 SQL** 会被当成"实际执行的 SQL"写进历史
+        # （而对账区里另有准确的一条，同一件事出现两个说法）。
+        attribution_turn = bool(metric and metric.attribution)
         conversation.add(
             Turn(
                 question=question,
                 intent=metric.intent if metric and metric.intent else Intent(),
                 metric=metric.card.metric if metric and metric.card else "",
                 metric_name=metric.card.qualified if metric and metric.card else "",
-                partition_clause="" if data_only else (metric.result.partition if metric and metric.result else ""),
+                partition_clause="" if attribution_turn else (metric.result.partition if metric and metric.result else ""),
                 resolved_time=metric.resolved_time if metric else "",
-                sql="" if data_only else (metric.sql if metric else ""),
+                sql="" if attribution_turn else (metric.sql if metric else ""),
                 # 图也要带上：归因轮那条「卡片没有可拆维度 → 改给趋势」的回答是走
                 # 兜底记进来的，丢了它重开会话就没图了
                 chart_json=(
@@ -198,6 +208,8 @@ def ask(
                 answer=result.message,
                 ok=result.ok,
                 is_followup=metric.is_followup if metric else False,
+                # 口径 / 注意事项 / 来源表也要留档：重开会话时它们和数字一样重要
+                meta=(metric.card.archive if metric and metric.card else {}),
             )
         )
     return result
@@ -232,9 +244,9 @@ def _direct_query(
     # 让路时不记的话，循环那边的配额和 `tool_calls_total` 都少算一次——而让路之后
     # 循环还会把同一个切片再查一遍（实测两条 SQL 逐字相同），于是同一次提问白扫两遍
     # 分区，账上却只看得到一遍。
-    budget.count_tool_call(QUERY_METRIC_TOOL)
     metrics = ctx.metrics
-    metrics["tool_calls_total"] = int(metrics.get("tool_calls_total", 0)) + 1
+    # 走**同一个记账入口**（循环那边也用它）：两处各记各的时规则会分叉
+    record_tool_call(budget, metrics, entry)
     if getattr(raw, "data_only", False):
         logger.info("快路径发现这一轮其实是归因，交给循环 keyword=fast_path_handover")
         return None
