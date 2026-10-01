@@ -115,3 +115,21 @@ def log_summary(metrics: dict[str, Any], *, question: str = "", elapsed_ms: int 
         elapsed_ms,
         len(question),
     )
+
+
+# ---------------------------------------------------------------------------
+# 轮次共享账本（`ToolContext.metrics`）用的 key
+#
+# 它靠字符串在**循环与工具之间**传数据（归因切片账本、对账区、总数…）。
+# 写错一个 key 不会报错，只会静默丢数据——和 `error_type` 那次的字面量漂移
+# 是同一类 bug，只是那次错在**值**、这次错在 **key**。收进常量之后，拼错名字
+# 是 `NameError`，而不是"某个统计一直是 0 却没人发现"。
+# ---------------------------------------------------------------------------
+M_TOOL_CALLS_TOTAL = "tool_calls_total"
+M_ATTRIBUTION_SLICES = "attribution_slices"
+M_ATTRIBUTION_ROWS = "attribution_rows"
+M_ATTRIBUTION_RECORDS = "attribution_records"
+M_ATTRIBUTION_MENU = "attribution_menu"
+M_REPORT_NUMBERS_UNCHECKED = "report_numbers_unchecked"
+M_REPORT_HEALTH_ISSUES = "report_health_issues"
+

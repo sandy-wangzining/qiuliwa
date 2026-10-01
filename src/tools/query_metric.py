@@ -46,7 +46,13 @@ from src.entity import resolve_entity
 from src.guard import OB_MEASURE, check_sql, ensure_limit, extra_filters, mask_literals, qualify_tables
 from src.guard import required_filter_fragments as card_filter_fragments
 from src.harness.base import ToolContext, ToolResult
-from src.harness.metrics import ERR_INVALID_CALL, ERR_TOOL_FAILED
+from src.harness.metrics import (
+    ERR_INVALID_CALL,
+    ERR_TOOL_FAILED,
+    M_ATTRIBUTION_RECORDS,
+    M_ATTRIBUTION_ROWS,
+    M_ATTRIBUTION_SLICES,
+)
 from src.kb import KnowledgeBase, KnowledgeBaseError, MetricNotRecorded
 from src.llm import LLMClient, build_llm, public_error_text
 from src.models import EntityColumn, Intent, MetricCard, QueryRecord, QueryResult, TimeSlot
@@ -299,7 +305,7 @@ class QueryMetricTool:
         # 成功的结果上，`raw` 会落到那条失败产物上、桶是空的——用户重开会话会发现
         # 整轮的凭据全没了。而"有一条没成"恰恰是最该被看见的那半。
         if result.attribution and (result.sql or not result.ok):
-            bucket = ctx.metrics.setdefault("attribution_records", [])
+            bucket = ctx.metrics.setdefault(M_ATTRIBUTION_RECORDS, [])
             bucket.append(
                 QueryRecord(
                     kind=_slice_kind(result),
@@ -317,7 +323,7 @@ class QueryMetricTool:
         # 一个维度都不查就写「当前数据无法完成维度拆解」，光靠提示词叮嘱拦不住。
         # 只记成功的：失败那次没拿到数，它必须继续留在"还没查"里。
         if result.data_only and result.ok:
-            ctx.metrics.setdefault("attribution_slices", []).append(list(result.dimensions))
+            ctx.metrics.setdefault(M_ATTRIBUTION_SLICES, []).append(list(result.dimensions))
         # 归因轮次的**数值账本**：报告里的数字要能在这份集合里找到出处。
         # 归因那条路的报告连数字都由模型写，是全系统唯一数字化不保真的产物——
         # 把每次切片查到的值攒起来，交给循环做一次确定性核对（`report_check`）。
@@ -331,7 +337,7 @@ class QueryMetricTool:
             measure_index, _ = interpret.measure_and_label_columns(
                 result.result, result.card.metric if result.card else ""
             )
-            ctx.metrics.setdefault("attribution_rows", []).append(
+            ctx.metrics.setdefault(M_ATTRIBUTION_ROWS, []).append(
                 {
                     "rows": [list(row) for row in result.result.rows],
                     "measure_index": -1 if measure_index is None else measure_index,

@@ -40,7 +40,14 @@ from src.datasource import DataSource
 from src.harness import loop
 from src.harness.base import ToolContext
 from src.harness.budget import Budget
-from src.harness.metrics import TR_FINAL_ANSWER, TR_TOOL_FAILED, log_summary, seal
+from src.harness.metrics import (
+    M_ATTRIBUTION_RECORDS,
+    M_TOOL_CALLS_TOTAL,
+    TR_FINAL_ANSWER,
+    TR_TOOL_FAILED,
+    log_summary,
+    seal,
+)
 from src.harness.registry import ToolRegistry, default_registry
 from src.kb import KnowledgeBase
 from src.llm import LLMClient, build_llm
@@ -169,7 +176,7 @@ def ask(
     # 归因的对账区是**整轮**的：每条切片自己带的那份快照会停在它完成的那一刻，
     # 而 `raw` 可能落在某条更早的产物上（最后一片被拒时 `best_raw` 就是上一片成功的那条）
     # ——后面那条失败记录就丢了。以轮次级的桶为准，在**收尾的地方**统一挂上去。
-    records = ctx.metrics.get("attribution_records")
+    records = ctx.metrics.get(M_ATTRIBUTION_RECORDS)
     if metric is not None and records:
         metric.queries = list(records)
 
@@ -240,7 +247,7 @@ def _direct_query(
     # 分区，账上却只看得到一遍。
     budget.count_tool_call(QUERY_METRIC_TOOL)
     metrics = ctx.metrics
-    metrics["tool_calls_total"] = int(metrics.get("tool_calls_total", 0)) + 1
+    metrics[M_TOOL_CALLS_TOTAL] = int(metrics.get("tool_calls_total", 0)) + 1
     if getattr(raw, "data_only", False):
         logger.info("快路径发现这一轮其实是归因，交给循环 keyword=fast_path_handover")
         return None
