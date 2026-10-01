@@ -644,6 +644,18 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         # 人已经走了。**不能当成执行失败**：那样会带着同一份参数再提交一次查询，
         # 刚停掉的实例白停，扫描量再计一遍——正是"取消"要避免的事。直接终止这一轮。
         return _Outcome(sql=sql, fatal=str(e))
+    except TimeoutError as e:
+        # 查询超时也**不该重试**：`datasource` 那边已经把 MC 侧的实例停掉了，
+        # 同一份参数重跑还是要等满 `odps_query_timeout_seconds`（默认 900 秒），
+        # 三次就是 45 分钟——而循环的墙钟预算只在两次 think 之间检查，
+        # **拦不住工具内部这个重试循环**。
+        return _Outcome(
+            sql=sql,
+            fatal=(
+                f"{e}。已经停掉 MC 侧的实例（它按扫描量计费，不能让它在后台接着跑）。"
+                f"把时间范围缩小一点，或者换一个更窄的拆解维度再试"
+            ),
+        )
     # 数据源会抛各种驱动异常，这里全接住——错误信息原样喂回去，不做摘要，
     # 行号、字段名、类型不一致都是修复线索
     except Exception as e:  # noqa: BLE001
@@ -913,7 +925,7 @@ def _run_attribution(
             partition_key=partition_key,
             fallback_days=settings.partition_fallback_days,
         )
-    except (PartitionNotReady, PartitionCheckUnavailable) as e:
+    except (PartitionNotReady, PartitionCheckUnavailable, QueryCancelled) as e:
         return PipelineResult(
             ok=False, question=question, message=str(e), card=card, intent=intent, steps=steps
         )
@@ -1402,7 +1414,7 @@ def _run_impl(
                     fallback_days=settings.partition_fallback_days,
                     is_cancelled=cancelled,
                 )
-        except (PartitionNotReady, PartitionCheckUnavailable) as e:
+        except (PartitionNotReady, PartitionCheckUnavailable, QueryCancelled) as e:
             # 「没产出」和「查不出来」都对用户如实说，但**不能混成一句**：
             # 前者等一等就有，后者等多久都没有，得让人去看权限/表名/网络
             return _result(

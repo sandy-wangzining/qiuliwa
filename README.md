@@ -255,6 +255,7 @@ qiuliwa/
 | `QIULIWA_MODEL_SQL` | 空 | 生成 SQL 的模型。**必须旗舰**——便宜模型会编字段名 | 换模型 |
 | `QIULIWA_MODEL_PARSE` | 空 | 意图解析的模型（留空回落到 `MODEL_SQL`） | 想省钱 |
 | `QIULIWA_MODEL_INTERPRET` | 空 | 解读的模型（同上） | 想省钱 |
+| `QIULIWA_MODEL_CHART` | 空 | 出图 option 的模型。它是"格式转换"级别的判断题，可以配便宜模型；留空回落到 `MODEL_SQL` | 想省钱 |
 | `QIULIWA_LLM_TIMEOUT_SECONDS` | `120` | 单次请求超时。**不传的话 SDK 默认 10 分钟**，网关卡住会占住工作线程 | 网关慢/想更快失败 |
 | `QIULIWA_LLM_MAX_RETRIES` | `2` | SDK 层重试次数。最坏 ≈ (1+重试)×超时 = 6 分钟/次调用 | 同上 |
 
@@ -275,6 +276,7 @@ qiuliwa/
 | 键 | 默认 | 作用 | 什么时候改 |
 |---|---|---|---|
 | `QIULIWA_MAX_SQL_RETRY` | `3` | 取数内部 `生成→护栏→执行` 的硬上限 | 想更省钱就调到 2 |
+| `QIULIWA_FAST_PATH` | `true` | 像"要一个数"的问题**直连取数工具**，跳过循环的路由轮与收尾轮（实测一问 6 次调用 → 4 次）。判不准的一律走循环 | 想完全回到"每一问都先问一次模型"就设 `false` |
 | `QIULIWA_MAX_AGENT_STEPS` | `8` | 模型的 think 轮数上限 | 复杂问题多时放宽 |
 | `QIULIWA_MAX_TOOL_CALLS_PER_TOOL` | `4` | 同一个工具在一轮里最多被调几次 | 防"反复查同一张表" |
 | `QIULIWA_MAX_AGENT_SECONDS` | `300` | 整轮墙钟上限 | 按机器和耐心调 |
@@ -304,7 +306,9 @@ qiuliwa/
 
 | 键 | 默认 | 作用 |
 |---|---|---|
-| `QIULIWA_HOST` | `0.0.0.0` | 监听地址（绑 0.0.0.0 是为了局域网能连；浏览器要用打印出来的 `127.0.0.1` 地址） |
+| `QIULIWA_HOST` | `127.0.0.1` | 监听地址。**默认只绑本机**（安全默认）——要开放给同事，先设 `QIULIWA_API_TOKEN`，再改成 `0.0.0.0` |
+| `QIULIWA_API_TOKEN` | 空 | 共享访问令牌。**非空即开启鉴权**（除 `/api/health` 外的所有接口都要带）；留空时只放行本机来源 | 要开放给同事时**必设** |
+| `QIULIWA_OUTPUT_KEEP` | `500` | `output/` 下历史产物的保留个数，启动时按修改时间清理；`0` = 不清理 | 磁盘紧张 |
 | `QIULIWA_PORT` | `18050` | 端口，`run.py --port` 可覆盖 |
 | `QIULIWA_DATA_DIR` | `./data` | 历史对话 / 缺口台账放哪儿。跑冒烟或联调时指到临时目录，就不会往真实历史里写测试问答（留空 = 用默认） |
 | `LOG_LEVEL` | `INFO` | 日志级别。排障时用它看 `keyword=` 那些行 |
@@ -344,7 +348,7 @@ python scripts/setup_pycharm.py --check  # 只看状态
 ### 1. 网页（日常用这个）
 
 ```bash
-python run.py                 # 默认 http://0.0.0.0:18050
+python run.py                 # 默认 http://127.0.0.1:18050（只绑本机）
 python run.py --port 8080     # 换端口
 ```
 
@@ -1210,6 +1214,15 @@ python -m src.card_draft knowledge/metrics/sitin.md --write  # 起草并写回
 |---|---|---|
 | `service_started` | 服务起来 | 能点开的 url / 数据源 / 指标数 / 表数 |
 | `kb_reloaded` | 知识库热更新 | 改完 `metrics/` 或 `entities/` 之后第一次请求会打 |
+| `kb_reload_failed` | 知识库文件变了但**加载失败** | 前两次是"文件写了一半"，**连续三次就是"服务一直在用旧口径回答"**——这条要当告警看 |
+| `fast_path` / `fast_path_handover` | 快路径生效 / 发现该走循环 | 前者=这一次没走循环（省了两次模型往返）；后者=直连工具后发现是归因或没认出卡片，交回循环重跑 |
+| `lark_bot_locked` | 飞书机器人没起来 | 多半是本机已有一个在跑（长连接单实例锁被占） |
+| `lark_busy` | 飞书提问并发到顶 | 超过 `4` 个同时在处理，这条消息被回绝了（用户会收到一句说明） |
+| `lark_message_duplicate` | 飞书事件重复投递 | 同一条消息被重推，已跳过（不重复取数） |
+| `output_pruned` | 启动时清理图表产物 | 删了几个、保留几个（`QIULIWA_OUTPUT_KEEP`） |
+
+> `service_started` 那行里的 `数据源=` 值得单独看一眼：生产上打出 `fixture` 就是配错了——
+> 服务会拿**本地假数据**一本正经地回答真实问题（前端现在也会挂一条横幅警示）。
 | `lark_bot_started` / `lark_bot_skipped` / `lark_bot_disabled` | 服务启动时 | 依次=长连接线程已拉起；没配凭证；双向问答关着（`QIULIWA_LARK_BOT_ENABLED=false`，默认） |
 | `agent_governance_summary` | **每一轮问答结束** | 终止原因 / 轮数 / 工具调用数 / 错误分桶 / token / 耗时 |
 | `missing_metric` | 问到没录入的指标 | 被问次数（没配通知通道时只记账） |

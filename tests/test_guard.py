@@ -647,7 +647,10 @@ def test_multi_table_sql_built_by_code_still_passes():
 
     这条是回归：新的"每张表都要有分区过滤"是计数启发式，最容易误伤的就是代码拼出来的形态。
     """
-    import multitable
+    # **写 `from src import …`**：全仓就这一处裸 `import multitable`，而它现在能跑
+    # 只是因为 editable 安装把 `src/` 塞进了 `sys.path`——换个环境（非 editable 安装、
+    # 别的机器）就会 ImportError，而这条测试是护栏"计数启发式"的回归网。
+    from src import multitable
     from src.kb import KnowledgeBase
 
     kb = KnowledgeBase()

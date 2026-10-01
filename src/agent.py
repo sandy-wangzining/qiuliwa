@@ -177,16 +177,20 @@ def ask(
         # 归因轮次没有"这一条回答的那条 SQL"——那几条都在 `queries` 对账区里。
         # 留最后一条切片的 SQL 会被读成"整份报告的依据就是它"（现在它只是模型
         # 最后随手问的那一片），所以宁可空着。口径链路同理。
-        data_only = bool(metric and metric.data_only)
+        # 判据用 `attribution`（"这一条出自归因分支"）而**不是 `data_only`**：
+        # 后者只在**成功**的切片上为真，而失败的切片同样是归因轮的一部分——
+        # 拿它判的话，一条**被拒的试探 SQL** 会被当成"实际执行的 SQL"写进历史
+        # （而对账区里另有准确的一条，同一件事出现两个说法）。
+        attribution_turn = bool(metric and metric.attribution)
         conversation.add(
             Turn(
                 question=question,
                 intent=metric.intent if metric and metric.intent else Intent(),
                 metric=metric.card.metric if metric and metric.card else "",
                 metric_name=metric.card.qualified if metric and metric.card else "",
-                partition_clause="" if data_only else (metric.result.partition if metric and metric.result else ""),
+                partition_clause="" if attribution_turn else (metric.result.partition if metric and metric.result else ""),
                 resolved_time=metric.resolved_time if metric else "",
-                sql="" if data_only else (metric.sql if metric else ""),
+                sql="" if attribution_turn else (metric.sql if metric else ""),
                 # 图也要带上：归因轮那条「卡片没有可拆维度 → 改给趋势」的回答是走
                 # 兜底记进来的，丢了它重开会话就没图了
                 chart_json=(

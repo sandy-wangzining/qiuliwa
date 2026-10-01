@@ -479,8 +479,19 @@ def run(
     # **但终局工具优先**：卡片不支持归因时工具会走普通路径、给出 `is_final` 的回答
     # （比如"多表卡片没有可拆维度，先给你趋势"），那时模型后面那句收尾话不是答案；
     # 少了 `not final_message` 这个条件，用户会看到一句"（剧本空了）"式的废话。
+    #
+    # **而"终局"必须来自取数工具**：`query_knowledge` 也是 `is_final`（对它来说是对的
+    # ——产出就是完整回答），于是模型在归因轮里顺手查一次表结构，那一句就会**顶掉**
+    # 它随后写的整份报告：十几个切片真扫过分区、钱已经花了，而用户拿到的是一句
+    # "知识库里共 N 张表……"，界面上完全看不出异常。
+    # 判据用 duck typing：`PipelineResult` 上有 `data_only` / `attribution`，
+    # 知识库工具的产物没有——只有取数工具知道这一轮是不是归因。
+    metric_final = final_raw is not None and hasattr(final_raw, "data_only")
     model_wrote_answer = bool(
-        attribution_turn and called and not final_message and reply_text.strip()
+        attribution_turn
+        and called
+        and not (final_message and metric_final)
+        and reply_text.strip()
     )
 
     # **归因轮里，模型写的报告优先于"最后一次工具失败"**——但只在**这一轮真取到数**

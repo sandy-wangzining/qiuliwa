@@ -254,7 +254,10 @@ def _result_payload(result: agent.loop.AgentResult, conversation_id: str = "") -
     # 归因轮次没有"这一条回答的那条 SQL"——那几条都在 `queries` 对账区里。
     # 这里给最后一条切片的 SQL 会被读成"整份报告的依据就是它"，而落库那份
     # （`agent.py`）已经不给了；同一份东西两处不一样比两处都不给更糟。
-    single_sql = metric.sql if metric and not metric.data_only else ""
+    # 用 `attribution`（"这一条出自归因分支"）而不是 `data_only`：后者只在成功的
+    # 切片上为真，失败的切片也是归因轮的一部分——拿它判的话，一条**被拒的试探 SQL**
+    # 会被当成"实际执行的 SQL"展示（准确的那条在对账区里）。
+    single_sql = metric.sql if metric and not metric.attribution else ""
     payload: dict = {
         "type": "result",
         "ok": result.ok,
@@ -287,7 +290,7 @@ def _result_payload(result: agent.loop.AgentResult, conversation_id: str = "") -
             "owner": result.card.owner,
             "caveats": result.card.caveats,
         }
-    if result.result and not result.data_only:
+    if result.result and not result.attribution:
         # 归因轮次不给数据表：那只是**最后一条切片**的行，标题却写着「数据（N 行）」，
         # 看着像这份报告的依据。凭据在 `queries` 对账区（每条都有 SQL + 类型）。
         # 落库那份也没有数据表，两处保持一致。

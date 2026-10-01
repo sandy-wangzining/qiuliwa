@@ -395,3 +395,30 @@ def test_没有_meta_的老轮次照样能读(store):
     store.save(conv)
 
     assert store.messages(conv.id)[0]["meta"] == {}
+
+
+def test_追问一轮不能把老轮次的口径抹掉(store):
+    """**往返**测试：`load() → 再 save()` 这条路上，老轮次的 meta 必须还在。
+
+    这条测试此前缺席，而缺了它正好放走一个不可逆的 bug：`_row_to_turn` 漏了
+    `meta=`，而 `save()` 是**整轮 upsert**（每轮都写 `meta_json`）——于是
+    "重新加载再保存"会把老轮次的口径**覆盖成 `{}`**，库里的那份真没了。
+
+    触发条件是产品的主推用法：打开昨天的会话、接着问一句（多轮追问）。
+    """
+    conv = store.get_or_create(None)
+    turn = _turn("昨天的通话收入")
+    turn.meta = {"definition": "当日通话收入", "caveats": ["只算 PAID"]}
+    conv.add(turn)
+    store.save(conv)
+
+    # 重新加载（这一步以前会把 meta 丢掉）→ 追加一轮 → 再存
+    reopened = store.get_or_create(conv.id)
+    assert reopened.turns[0].meta.get("definition") == "当日通话收入", "load 就把 meta 丢了"
+    reopened.add(_turn("那近7天呢", is_followup=True))
+    store.save(reopened)
+
+    messages = store.messages(conv.id)
+    assert messages[0]["meta"].get("definition") == "当日通话收入", "追问一轮把老口径抹掉了"
+    assert messages[0]["meta"].get("caveats") == ["只算 PAID"]
+    assert messages[1]["meta"] == {}

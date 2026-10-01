@@ -277,6 +277,13 @@ class SqliteConversationStore:
             answer=row["message"],
             ok=bool(row["ok"]),
             is_followup=bool(row["is_followup"]),
+            # **这个字段漏了会静默毁数据**，不只是"显示不出来"：`save()` 是**整轮
+            # upsert**（每一轮都带 `meta_json = excluded.meta_json` 写回去），
+            # 所以只要 `load()` 还原时漏掉它，追问一轮就会把**老轮次**的口径
+            # 覆盖成 `{}`——不可逆，而且没有任何日志。
+            # 前端拿它渲染口径卡片，丢了之后用户重开会话看到一条既没有口径、
+            # 也没有任何解释的旧回答。
+            meta=_loads_dict(row["meta_json"], "卡片元信息"),
         )
 
     def list_recent(self, limit: int = 50) -> list[ConversationMeta]:
