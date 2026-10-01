@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS turn (
     is_followup     INTEGER NOT NULL DEFAULT 0,
     intent_json     TEXT NOT NULL DEFAULT '{}',
     queries_json    TEXT NOT NULL DEFAULT '[]',
+    meta_json       TEXT NOT NULL DEFAULT '{}',
     created_at      REAL NOT NULL,
     UNIQUE (conversation_id, seq)
 );
@@ -60,6 +61,7 @@ CREATE INDEX IF NOT EXISTS idx_turn_conv ON turn (conversation_id, seq);
 # 格式是 (列名, 建列语句)——加列时往这里追加一条即可，不用手写迁移。
 _ADDED_COLUMNS = (
     ("queries_json", "ALTER TABLE turn ADD COLUMN queries_json TEXT NOT NULL DEFAULT '[]'"),
+    ("meta_json", "ALTER TABLE turn ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'"),
 )
 
 TITLE_MAX = 40
@@ -103,6 +105,12 @@ def _loads_list(text: str, what: str) -> list:
     """
     data = _loads_or_none(text, what)
     return data if isinstance(data, list) else []
+
+
+def _loads_dict(text: str, what: str) -> dict:
+    """同上，但退化成空 dict（给 `meta_json` 用）。"""
+    data = _loads_or_none(text, what)
+    return data if isinstance(data, dict) else {}
 
 
 class SqliteConversationStore:
@@ -321,13 +329,21 @@ class SqliteConversationStore:
             turn_count=row["turn_count"],
         )
 
-    def messages(self, conversation_id: str) -> list[dict[str, Any]]:
-        """给前端渲染历史用的扁平结构。"""
+    def messages(self, conversation_id: str, limit: int = 500) -> list[dict[str, Any]]:
+        """给前端渲染历史用的扁平结构：返回**最近 `limit` 轮**，按 seq 升序。
+
+        **要有上限**：这些行里带着 `message` / `sql` / `chart_json` / `queries_json` /
+        `meta_json`，一条长回答几 KB，几百轮就是几 MB——而前端是**一次性全渲染**的，
+        给它一个没有上限的接口，等于把"一个会话能有多长"变成"进程内存能有多大"。
+        500 轮远超任何真实会话（它主要防的是极端值），真到那个量级该做的是分页 UI，
+        不是把整份历史塞进一次响应。
+        """
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM turn WHERE conversation_id = ? ORDER BY seq",
-                (conversation_id,),
+                "SELECT * FROM turn WHERE conversation_id = ? ORDER BY seq DESC LIMIT ?",
+                (conversation_id, max(1, int(limit))),
             ).fetchall()
+        rows.reverse()  # 上面为了取"最近 N 轮"倒着查，这里转回升序——前端按下标渲染
         return [
             {
                 "seq": r["seq"],
@@ -340,6 +356,9 @@ class SqliteConversationStore:
                 # 一行坏数据（写了一半、手工改过）不该让整个会话打不开
                 "chart": _loads_or_none(r["chart_json"]),
                 "metric": r["metric_name"] or r["metric"],
+                # 卡片的口径 / 注意事项 / 来源表：重开会话时它们和数字一样重要
+                # （没有它，同一个回答"实时看"和"事后看"内容不一样）
+                "meta": _loads_dict(r["meta_json"], "卡片元信息"),
                 "ok": bool(r["ok"]),
                 "is_followup": bool(r["is_followup"]),
                 "created_at": r["created_at"],
@@ -370,8 +389,9 @@ class SqliteConversationStore:
                     """
                     INSERT INTO turn (conversation_id, seq, question, message, sql, metric,
                                       metric_name, partition_clause, resolved_time, chart_json,
-                                      ok, is_followup, intent_json, queries_json, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      ok, is_followup, intent_json, queries_json, meta_json,
+                                      created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(conversation_id, seq) DO UPDATE SET
                         question = excluded.question, message = excluded.message, sql = excluded.sql,
                         metric = excluded.metric, metric_name = excluded.metric_name,
@@ -380,7 +400,8 @@ class SqliteConversationStore:
                         chart_json = excluded.chart_json,
                         ok = excluded.ok, is_followup = excluded.is_followup,
                         intent_json = excluded.intent_json,
-                        queries_json = excluded.queries_json
+                        queries_json = excluded.queries_json,
+                        meta_json = excluded.meta_json
                     """,
                     (
                         conversation.id,
@@ -397,6 +418,7 @@ class SqliteConversationStore:
                         int(turn.is_followup),
                         turn.intent.model_dump_json(),
                         json.dumps(turn.queries, ensure_ascii=False),
+                        json.dumps(turn.meta, ensure_ascii=False),
                         now,
                     ),
                 )

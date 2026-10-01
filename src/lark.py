@@ -21,10 +21,12 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from pathlib import Path
 
 from src import interpret, notify, pipeline
 from src.config import get_settings
+from src.llm import public_error_text
 from src.datasource import build_datasource
 from src.kb import KnowledgeBase
 
@@ -69,8 +71,24 @@ def _acquire_single_instance(port: int = _INSTANCE_LOCK_PORT) -> socket.socket |
     return sock
 
 
-def _release_single_instance() -> None:
-    """放掉单实例锁（进程退出时由操作系统回收，这里主要给测试和优雅停机用）。"""
+def _release_single_instance(sock: socket.socket | None = None) -> None:
+    """放掉单实例锁（进程退出时由操作系统回收，这里主要给测试和优雅停机用）。
+
+    给了 `sock` 就**只放这一把**：长连接异常退出时释放的是自己那把锁，
+    不能顺手把别人刚抢到的也关掉——两次 `start()` 前后脚发生时就会撞上
+    （A 弹出自己那把、B 正好在这一刻抢到并登记，A 的循环就会把 B 的也关掉，
+    于是"单实例"在最需要它的重启场景里失效）。
+    """
+    if sock is not None:
+        try:
+            _INSTANCE_GUARD.remove(sock)
+        except ValueError:  # 已经不是自己登记的那把了，别动
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+        return
     while _INSTANCE_GUARD:
         try:
             _INSTANCE_GUARD.pop().close()
@@ -230,11 +248,18 @@ def _display_width(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1 for ch in text)
 
 
-def _mono_table(columns: list[str], rows: list[list], max_rows: int = 20) -> str:
+def _mono_table(
+    columns: list[str], rows: list[list], max_rows: int = 20, total: int | None = None
+) -> str:
     """把结果排成等宽文本表。
 
     飞书卡片的 markdown **不支持表格**，但代码块是等宽的——所以用对齐的代码块，
     比 `a | b | c` 那种挤在一行的写法能看。
+
+    `total` 是**真实**的总行数，默认 None 表示 rows 就是全量。为什么需要它：
+    网页 payload 里的 rows 被截断到 500 条（`web.py::_result_payload`），
+    而同一张卡片上还写着真实的 `row_count`——拿 `len(rows)` 当总数，
+    两处对不上，用户会以为数少了。
     """
     header = [str(c) for c in columns]
     body = [[_cell_text(v) for v in row] for row in rows[:max_rows]]
@@ -255,8 +280,11 @@ def _mono_table(columns: list[str], rows: list[list], max_rows: int = 20) -> str
         return "  ".join(padded).rstrip()
 
     text = "\n".join([line(header)] + [line(row) for row in body])
-    if len(rows) > max_rows:
-        text += f"\n…（共 {len(rows)} 行，这里展示前 {max_rows} 行）"
+    total_rows = len(rows) if total is None else total
+    if total_rows > max_rows:
+        # "展示了多少行"也要按**实际给出来的**算：rows 在网页那边就被截过，
+        # 可能连 max_rows 行都凑不满，写死"前 20 行"又是一处对不上。
+        text += f"\n…（共 {total_rows} 行，这里展示前 {len(body)} 行）"
     return text
 
 
@@ -323,8 +351,15 @@ def share_card(payload: dict, img_key: str = "") -> dict:
     elements: list[dict] = [{"tag": "markdown", "content": message}, {"tag": "hr"}]
 
     facts: list[str] = []
-    if metric.get("table"):
-        facts.append(f"**来源表**：{metric['table']}")
+    # 来源表优先认 `tables`（`MetricCard.tables` 的投影：单表指标一张，多表指标是
+    # 各分量表去重后的清单）。**多表指标的 `table`（source_table）恒为空串**——
+    # 只认它的话，多表指标的卡片会整行来源表都不见，而"这个数从哪来"正是这张卡
+    # 要回答的第一件事。回落 `table` 是为了兼容还没有 `tables` 字段的 payload。
+    tables = [str(name) for name in (metric.get("tables") or []) if name]
+    if not tables and metric.get("table"):
+        tables = [str(metric["table"])]
+    if tables:
+        facts.append(f"**来源表**：{' + '.join(tables)}")
     if partition:
         note = f"（{data.get('partition_note')}）" if data.get("partition_note") else ""
         facts.append(f"**分区**：{partition}{note}")
@@ -340,8 +375,12 @@ def share_card(payload: dict, img_key: str = "") -> dict:
     rows = list(data.get("rows") or [])
     if columns and rows:
         # 等宽文本块：可以整块选中复制（表格组件做不到这点）
+        # `row_count` 才是真实行数——payload 里的 rows 被截断过（见 `_mono_table`）
         elements.append(
-            {"tag": "markdown", "content": f"**数据**\n```\n{_mono_table(columns, rows)}\n```"}
+            {
+                "tag": "markdown",
+                "content": f"**数据**\n```\n{_mono_table(columns, rows, total=data.get('row_count'))}\n```",
+            }
         )
 
     if sql:
@@ -591,24 +630,44 @@ def handle_question(question: str, chat_id: str) -> None:
 
         # 3) 出图 + 出结果：把图表嵌进同一张卡片，再把卡片换成答案
         #    （口径 / 表格 / 图表 / SQL）。换不成再补发一张。
-        png = _chart_png(result)
-        img_key = upload_image(png) if png else ""
-        final = answer_card(result, img_key=img_key or "")
-        if not (card_id and update_card(card_id, final)) and not send_card(chat_id, final):
-            # 卡片彻底发不出去才退成纯文本，用户拿到难看的总比什么都没拿到强
-            reply_text(chat_id, render_reply(result))
-            if png:
-                # 卡片都不行，至少把图单独发出来
-                try:
-                    reply_image(chat_id, png)
-                except Exception as e:  # noqa: BLE001
-                    logger.warning("飞书单独发图也失败：%s", e)
+        #
+        # **投递这一段自己也要兜底。** 飞书是公网往返，`upload_image` /
+        # `update_card` / `send_card` 都可能撞上超时或连接重置；它们抛出去会落到
+        # 下面那个 except，而那个分支做的事是**把卡片换成红色「取数出错」**——
+        # 用户看到"查询失败"，实际上数已经查到、扫描量已经计过费了。
+        # 这与「进度推不到前端是小事、查到的数丢了是大事」是同一条原则
+        # （见 `query_metric.py` 里 `note` 的说明），只是这里漏了。
+        try:
+            png = _chart_png(result)
+            img_key = upload_image(png) if png else ""
+            final = answer_card(result, img_key=img_key or "")
+            if not (card_id and update_card(card_id, final)) and not send_card(chat_id, final):
+                # 卡片彻底发不出去才退成纯文本，用户拿到难看的总比什么都没拿到强
+                reply_text(chat_id, render_reply(result))
+                if png:
+                    # 卡片都不行，至少把图单独发出来
+                    try:
+                        reply_image(chat_id, png)
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("飞书单独发图也失败：%s", e)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("飞书投递失败（数已经查到了，改走纯文本）：%s", e)
+            # 落到这里说明**查询是成功的**，所以绝不能再去走下面那条「取数出错」——
+            # 那会把已经付费拿到的数说成失败，用户还会因此重问一次（再花一次扫描量）
+            try:
+                reply_text(chat_id, render_reply(result))
+            except Exception as inner:  # noqa: BLE001
+                logger.exception("纯文本也没发出去：%s", inner)
     except Exception as e:
         logger.exception("处理飞书问题失败")
         try:
-            failed = _message_card("取数出错", f"取数过程中出错：{e}")
+            # **要净化**：这句话会发进**群**，而 provider / 驱动的异常常带内网
+            # endpoint、key 片段（`web.py` 里那条同样的兜底已经净化过，
+            # 这里是漏掉的一处）
+            detail = public_error_text(e)
+            failed = _message_card("取数出错", f"取数过程中出错：{detail}")
             if not (card_id and update_card(card_id, failed)) and not reply_card(chat_id, failed):
-                reply_text(chat_id, f"取数过程中出错：{e}")
+                reply_text(chat_id, f"取数过程中出错：{detail}")
         except Exception:
             logger.exception("连出错提示都发不出去")
     finally:
@@ -662,6 +721,34 @@ def _extract_text(content: str, msg_type: str = "text") -> str:
 _MAX_CONCURRENT_QUESTIONS = 4
 _question_slots = threading.Semaphore(_MAX_CONCURRENT_QUESTIONS)
 
+# 最近处理过的 message_id。飞书的**事件投递是 at-least-once**：长连接抖动重连时
+# 同一条消息会被重新推一遍，而重推不是"多打一行日志"那么便宜——每一轮都是完整
+# 取数（好几次 LLM 调用 + 至少一次 MaxCompute 扫描，真金白银），同一张卡片还会
+# 回两遍。
+# 用**有界**的 OrderedDict 而不是 set：机器人是常驻进程，只增不减的 set 是慢性
+# 内存泄漏；而重推只发生在重连前后那一小段时间，记最近几百条就够。
+_RECENT_MESSAGE_IDS: OrderedDict[str, None] = OrderedDict()
+_RECENT_MESSAGE_IDS_MAX = 512
+_recent_ids_lock = threading.Lock()
+
+
+def _is_duplicate_message(message_id: str) -> bool:
+    """这条消息最近处理过吗？没见过就顺手记下（查和记一次做完，
+    免得将来有人在中间插一个 return，去重就悄悄失效了）。
+
+    **空 id 一律当成新消息**：没有 id 就没法去重，宁可多跑一轮，也不能把一条
+    真实提问当成重推丢掉——用户那边就是"发了没反应"。
+    """
+    if not message_id:
+        return False
+    with _recent_ids_lock:
+        if message_id in _RECENT_MESSAGE_IDS:
+            return True
+        _RECENT_MESSAGE_IDS[message_id] = None
+        while len(_RECENT_MESSAGE_IDS) > _RECENT_MESSAGE_IDS_MAX:
+            _RECENT_MESSAGE_IDS.popitem(last=False)
+    return False
+
 
 def _on_message(data) -> None:
     try:
@@ -673,6 +760,16 @@ def _on_message(data) -> None:
 
         message = data.event.message
         chat_id = message.chat_id
+        message_id = str(getattr(message, "message_id", "") or "")
+        # **去重放在最前面**：事件是 at-least-once，重推放过去就是再跑一整轮取数
+        # （真金白银）并重复回卡片。文本解析、并发槽都排在它后面，重推不该走到那。
+        if _is_duplicate_message(message_id):
+            logger.debug(
+                "这条飞书消息已经处理过，按重推跳过 chat_id=%s msg_id=%s keyword=lark_message_duplicate",
+                chat_id,
+                message_id,
+            )
+            return
         raw_content = getattr(message, "content", "") or ""
         msg_type = str(getattr(message, "msg_type", "") or "text")
         text = _extract_text(raw_content, msg_type)
@@ -685,7 +782,7 @@ def _on_message(data) -> None:
             "收到飞书消息 chat_id=%s msg_type=%s msg_id=%s text=%r keyword=lark_message_received",
             chat_id,
             msg_type,
-            getattr(message, "message_id", ""),
+            message_id,
             text[:200],
         )
         if not text:
@@ -724,7 +821,14 @@ def _on_message(data) -> None:
             finally:
                 _question_slots.release()
 
-        threading.Thread(target=_run, daemon=True).start()
+        try:
+            threading.Thread(target=_run, daemon=True).start()
+        except BaseException:
+            # 线程起不来（`can't start new thread`：系统线程数到顶）时**必须把槽位
+            # 还回去**。不还的话槽位减到 0 就再也不回升——飞书通道此后对**所有**
+            # 提问永久回「现在有点忙」，只能重启服务。
+            _question_slots.release()
+            raise
     except Exception:
         logger.exception("处理飞书消息失败")
 
@@ -807,6 +911,12 @@ def start(*, force: bool = False, acquired: threading.Event | None = None) -> No
         except Exception:
             # 后台线程里的异常必须自己记下来，没人会替它记
             logger.exception("飞书长连接异常退出")
+            # **锁要跟着一起放掉。** 不放的话：机器人已经死了（长连接断了、线程
+            # 结束了），锁还占着——下次启动会被"已经有一个在跑了……先停掉那个
+            # 进程"挡在门外，而那个进程**根本不存在**，用户只会觉得"怎么都起不来"。
+            # 只在这个分支放：正常路径里 `client.start()` 不返回（长连接），
+            # 锁就该一直占着，这正是它拦住第二个连接的方式。
+            _release_single_instance(guard)
     else:
         logger.warning("lark_mode=http 需要自己把事件回调接到 FastAPI 路由上，当前未实现")
 
@@ -831,7 +941,20 @@ def main() -> int:
         return 1
     print("飞书机器人启动中（Ctrl+C 退出）…")
     # force：命令行显式启动，不该被"默认关"那个开关挡下（见 start 的说明）
-    start(force=True)
+    #
+    # `acquired` 是"到底起没起来"的唯一判据。锁被占、没装 lark-oapi 时 `start()`
+    # 会**立刻返回**，进程随即退出——以前这里照样打了「启动中…」、退出码还是 0，
+    # 放进 supervisor 就是"反复起来又秒退、退出码还是成功"，没有一处说明原因，
+    # 用户只能猜。网页那边已经这么做了（`web.py::start_lark_bot` 也在等这个事件）。
+    acquired = threading.Event()
+    start(force=True, acquired=acquired)
+    if not acquired.wait(2.0):
+        print(
+            "飞书机器人没有起来：原因见上面的日志（多半是本机已经有一个在跑，"
+            "或者没装 lark-oapi）。这个进程不会再做任何事，现在退出。",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

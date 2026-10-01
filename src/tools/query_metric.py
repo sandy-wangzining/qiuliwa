@@ -82,10 +82,12 @@ def _stable_id(text: str) -> str:
 def _artifact_name(question: str) -> str:
     """图表文件名 = 问题指纹 + 随机后缀。
 
-    网页把 `output/` 整个挂成静态目录，而文件名以前就是 md5(问题) 的前 12 位——
-    只要猜到（或者听人说过）别人问的是哪句话，就能直接打开那次查询的 HTML，
-    里面带着明细数据和 SQL。随机后缀让它变成"猜不到就拿不到"。
-    指纹仍然留着：排查时一眼能看出两份产物是同一个问题。
+    产物页现在是**要凭证**的（`/output/{name}` 走 `require_token`，见 `src/web.py`）。
+    随机后缀仍然留着：文件名的主体是 md5(问题) 的前 12 位——只要猜到（或者听人说过）
+    别人问的是哪句话，就能把 URL 和那个人对上号，而 URL 会被贴进聊天、进浏览器历史、
+    进反代的 access log。多一道"猜不到"没有坏处。
+
+    指纹仍然有用：排查时一眼能看出两份产物是同一个问题。
     """
     return f"{_stable_id(question)}-{secrets.token_hex(4)}.html"
 
@@ -435,6 +437,8 @@ class QueryMetricTool:
                         answer=result.message,
                         ok=result.ok,
                         is_followup=result.is_followup,
+                        # 口径 / 注意事项 / 来源表也要留档：重开会话时它们和数字一样重要
+                        meta=(result.card.archive if result.card else {}),
                     )
                 )
         return result
@@ -996,9 +1000,12 @@ def _run_attribution(
         )
         sql = outcome.sql
         if outcome.fatal:
+            # **`sql=outcome.sql` 不能漏**：漏了的话 `--dry-run`（它靠"永远拒绝的
+            # approver"实现）在归因类问题上不打印 SQL——而 dry-run 的全部价值就是
+            # 让人先看一眼要跑什么。姊妹分支 `_run_impl` 一直是对的，只有这里漏了。
             return PipelineResult(
                 ok=False, question=question, message=outcome.fatal,
-                card=card, intent=intent, steps=steps,
+                sql=outcome.sql, card=card, intent=intent, steps=steps,
             )
         if outcome.df is None:
             error_feedback = outcome.error_feedback

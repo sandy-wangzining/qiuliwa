@@ -305,7 +305,7 @@ def test_pipeline_pushes_when_metric_unknown(receiver, tmp_path):
 
     llm = StubLLM(
         intent={"metric": "付费率", "entity": None, "time": {"expr": "昨天"},
-                "dimensions": [], "explain": False}
+                "dimensions": []}
     )
     result = pipeline.run(
         "昨天的付费率",

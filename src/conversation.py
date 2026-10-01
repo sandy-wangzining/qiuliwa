@@ -62,6 +62,12 @@ class Turn:
     answer: str = ""
     ok: bool = False
     is_followup: bool = False
+    # 卡片的口径 / 注意事项 / 来源表（`MetricCard.archive` 那个 dict）。
+    #
+    # 它们和数字是一体的——用户要拿它们判断这个数能不能用，而此前**只活在当场那一屏**：
+    # 重开会话就只剩一个数字，正好撞上项目自己那条「两处不一致比两处都不给更糟」。
+    # 保持 dict（和 `queries` 一样是这个类型的线上形状），不在这一层引入 pydantic 校验。
+    meta: dict = field(default_factory=dict)
 
 
 @dataclass

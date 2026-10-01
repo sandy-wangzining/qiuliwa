@@ -315,6 +315,12 @@
   tr:last-child td { border-bottom: 0; }
   .caveat { color: var(--warn); margin: 6px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.7; }
   .caveat li { margin: 2px 0; }
+  /* 从历史打开时的「数据表没存」说明。故意做得比正文轻——它只是个交代，
+     不是警告（数本身是好的，少的只是那张明细表） */
+  .hist-note {
+    margin: 8px 0 0; padding-left: 18px;
+    color: var(--fg-3); font-size: 13px; line-height: 1.7;
+  }
   /* 样例数据模式的横幅。存在的理由只有一个：那时候界面上的数字**全是假的**，
      而它们看起来和真的没有任何区别。所以它要显眼到没法忽略。 */
   .fixture-bar {
@@ -368,6 +374,12 @@ const thread = $('thread'), inner = $('threadInner'), hero = $('hero'), composer
 let conversationId = null, busy = false;
 let inFlight = null;        // 在飞请求的 AbortController（"新会话"时用它取消）
 let cancelledByUser = false; // 用户主动取消（区别于连接断了）——两者都不该报"失败"，但话术不同
+// 每次提问自增。回来的事件要跟自己的序号对上才作数——中途点了「新会话」或别的
+// 会话之后，旧流的结果不该再往界面上写（否则会话会被串掉）。
+let requestSeq = 0;
+// 输入框的原提示语。`send()` 在"上一个还在查"时会临时改掉它，发得出去就恢复
+// ——以前没有恢复这一步，提示会一直挂在那儿。
+const Q_PLACEHOLDER = $('q').placeholder;
 const charts = [];
 
 function esc(s) {
@@ -414,6 +426,7 @@ function startNew() {
   inner.innerHTML = '';
   setEmpty(true);
   markActive(null);
+  $('q').placeholder = Q_PLACEHOLDER;  // 顺手恢复那条"上一个还在查"的临时提示
   $('q').focus();
 }
 
@@ -444,10 +457,36 @@ function apiFetch(url, opts) {
   return fetch(url, options);
 }
 
+// 非 2xx 时后端回的是 `{"detail": "…"}`（401 / 403 / 429 / 422 都是），
+// 而下面每个调用点都是直接 `resp.json()` 或读流——**从不看 status**。于是后端
+// 精心写的那句「无访问权限：请带上请求头 X-QIULIWA-Token，浏览器用户可在控制台执行…」
+// 一个字都到不了用户眼前，他看到的只是兜底的「连接中断，请重问一次」：
+// 真实原因是没配令牌，而提示把他引去查网关和服务重启。
+// 429 更糟——"重问一次"正好又撞上一次。
+//
+// 返回空串表示正常，否则返回可以直接展示给用户的一句话。
+async function apiError(resp) {
+  if (resp.ok) return '';
+  let detail = '';
+  try { detail = (await resp.json()).detail || ''; } catch (e) { /* 不是 JSON 就算了 */ }
+  return detail || ('请求失败（HTTP ' + resp.status + '）');
+}
+
 // ---------------- 首页内容 ----------------
 async function loadCatalog() {
   let data;
-  try { data = await (await apiFetch('/api/catalog')).json(); } catch (e) { return; }
+  try {
+    const resp = await apiFetch('/api/catalog');
+    const denied = await apiError(resp);
+    if (denied) {
+      // 以前这里只捕 `fetch`/`json()` 的异常，而 401 时 `.json()` 是**成功**的
+      // （回的是 `{detail}`），于是下一行 `data.metrics.forEach` 抛 TypeError，
+      // 首页的指标区一片空白、控制台一条 unhandled rejection——用户不知道是没权限。
+      $('metricChips').textContent = denied;
+      return;
+    }
+    data = await resp.json();
+  } catch (e) { return; }
 
   // 样例数据模式要**显眼**：这时候查出来的数字格式完全正常、内容全是假的。
   // 后端早就把这个字段返回了，前端却从来没人读它——部署时漏改
@@ -458,6 +497,10 @@ async function loadCatalog() {
     bar.className = 'fixture-bar';
     bar.textContent = '⚠ 样例数据模式（QIULIWA_DATASOURCE=fixture）：下面查到的数字都是本地假数据，不代表真实业务';
     document.body.insertBefore(bar, document.body.firstChild);
+    // 横幅是常规流元素，而 `.layout` 写死 `100vh`——加起来比视口高，底部的输入区
+    // 会被顶出视口（fixture 模式下一打开就要滚动才能看到输入框）。把这段高度让出来。
+    const layout = document.querySelector('.layout');
+    if (layout) layout.style.height = 'calc(100vh - ' + bar.offsetHeight + 'px)';
   }
 
   const mc = $('metricChips');
@@ -516,7 +559,24 @@ function markActive(id) {
 }
 
 async function openConversation(id) {
-  const data = await (await apiFetch('/api/conversations/' + encodeURIComponent(id))).json();
+  // **先把在途的流掐掉**（和 `startNew` 一样）。不掐的话，它的 `result` 事件回来会把
+  // `conversationId` 设回**旧会话**——屏幕上是这个会话、侧栏高亮的是那个；用户接着
+  // 在这里提问，问题会写进**另一个**会话里。而那条答案被追加进一个已经脱离文档的
+  // 节点，他根本看不到，却看到按钮恢复了、以为跑完了。
+  if (busy && inFlight) { cancelledByUser = true; inFlight.abort(); }
+
+  let data;
+  try {
+    const resp = await apiFetch('/api/conversations/' + encodeURIComponent(id));
+    const denied = await apiError(resp);
+    if (denied) { $('convList').innerHTML = '<div class="group">' + esc(denied) + '</div>'; return; }
+    data = await resp.json();
+  } catch (e) {
+    // 以前这里没有 try：网络抖一下，用户点侧栏的会话**什么都不发生**，
+    // 界面上没有任何反馈，连"是不是我点错了"都判断不了
+    $('convList').innerHTML = '<div class="group">打不开这个会话（网络问题？再点一次试试）</div>';
+    return;
+  }
   if (!data.found) { loadHistory(); return; }
 
   conversationId = id;
@@ -531,8 +591,15 @@ async function openConversation(id) {
     if (!m.ok) { card.fail(m.message); continue; }
     // `queries` 也一起还原：归因那一轮「每次查了什么、口径有没有被悄悄改窄」
     // 是用户唯一的对账凭据，只活在当场那一屏等于没有。
+    //
+    // `metric` 现在也存下来了（`MetricCard.archive` → `Turn.meta`）——以前这里写死
+    // `{}`，于是同一个回答"实时看"有口径卡片、"重开看"没有，正好撞上项目自己那条
+    // 「两处不一致比两处都不给更糟」。
+    // **数据表仍然没有**（几百行会让会话库涨得很快），所以让渲染那边如实说一句，
+    // 而不是让它静默地少一块。
     card.render({ok: true, message: m.message, sql: m.sql, option: m.chart,
-                 queries: m.queries || [], metric: {}, data: {}, tools_used: []});
+                 queries: m.queries || [], metric: m.meta || {}, data: {},
+                 tools_used: [], from_history: true});
   }
   scrollDown();
 }
@@ -577,7 +644,14 @@ function addAssistant() {
     finishTools() { if (tools) tools.open = false; },
     fail(message) {
       wrap.classList.add('err');
-      content.innerHTML = '<p class="answer">' + esc(message) + '</p>';
+      // **增量插入，不覆盖**：`tools` 是 content 的子节点，整段覆盖会把
+      // "解析中 → 命中哪张卡片 → 分区是多少 → 护栏拦了什么"一起抹掉——而那恰恰是
+      // 失败时用户最需要看的（这个项目的核心价值就是"把黑盒变成透明盒"，
+      // 最不该在出错时把它丢掉）。
+      // 重复调用时（HTTP 错误 + 兜底）替换上一条答案，不堆叠。
+      const old = content.querySelector('.answer');
+      if (old) old.remove();
+      content.insertAdjacentHTML('beforeend', '<p class="answer">' + esc(message) + '</p>');
       scrollDown();
     },
     render(r) { renderResult(content, r); scrollDown(); },
@@ -586,6 +660,17 @@ function addAssistant() {
 
 function renderResult(body, r) {
   const d = r.data || {}, m = r.metric || {};
+
+  // 从历史打开的回答：数据明细没有存（几百行会让会话库涨得很快），说清楚而不是
+  // 让它静默地少一块——用户看到"有口径卡片、没有数据表"时得知道为什么。
+  // 判据用 `m.definition`：有它说明这一轮是个取数回答，本来就该带数据表。
+  if (r.from_history && m.definition) {
+    body.insertAdjacentHTML(
+      'beforeend',
+      '<p class="hist-note">数据明细没有随历史保存（一次查询可能有几百行）。'
+        + '想看那张表，把同一个问题再问一次即可。</p>'
+    );
+  }
 
   // 有标题/表格的文字按 markdown 渲染成真表格（归因报告、思语那种报告形态）；
   // 一段散文还是走 <p class="answer">。
@@ -651,7 +736,7 @@ function renderResult(body, r) {
   if ((d.columns || []).length && (d.rows || []).length) {
     const tableBox = document.createElement('div');
     tableBox.className = 'datatable';
-    tableBox.innerHTML = '<h4>数据（' + (d.row_count || 0) + ' 行）</h4>' + dataTableHtml(d, 200);
+    tableBox.innerHTML = '<h4>数据（' + (Number(d.row_count) || 0) + ' 行）</h4>' + dataTableHtml(d, 200);
     body.appendChild(tableBox);
   }
 
@@ -679,7 +764,7 @@ function renderResult(body, r) {
       html += '<h4>注意</h4><ul class="caveat">' +
               m.caveats.map(c => '<li>' + esc(c) + '</li>').join('') + '</ul>';
     }
-    if ((d.columns || []).length) html += '<h4>结果 ' + (d.row_count || 0) + ' 行</h4>' + dataTableHtml(d, 50);
+    if ((d.columns || []).length) html += '<h4>结果 ' + (Number(d.row_count) || 0) + ' 行</h4>' + dataTableHtml(d, 500);
     det.innerHTML = html;
     body.appendChild(det);
   }
@@ -690,7 +775,11 @@ function renderResult(body, r) {
 // 于是同一份数据在两处显示不一样（网页上会出现 479.23859999999996 这种浮点尾巴）。
 function fmtCell(v) {
   if (v === null || v === undefined) return '';
+  // MaxCompute 的 array / map 列传过来是 object，`String(v)` 会显示成
+  // `[object Object]`——那是"看着就像坏了"的显示，串起来至少还能读
+  if (typeof v === 'object') return JSON.stringify(v);
   if (typeof v === 'number') {
+    if (v === 0) return '0';  // `-0` 会被 toLocaleString 原样打成 "-0"
     if (!Number.isFinite(v)) return String(v);
     if (Number.isInteger(v) && Math.abs(v) < 1e15) return v.toLocaleString('en-US');
     // 小数：比率类用有效数字，金额类保留两位——和后端 interpret.format_number 对齐
@@ -716,7 +805,7 @@ function dataTableHtml(d, limit) {
     '</tr></thead><tbody>';
   html += rows.map(row => '<tr>' + row.map(v => '<td>' + esc(fmtCell(v)) + '</td>').join('') + '</tr>').join('');
   html += '</tbody></table></div>';
-  if ((d.row_count || 0) > rows.length) {
+  if ((Number(d.row_count) || 0) > rows.length) {
     html += '<p class="more">共 ' + d.row_count + ' 行，此处展示前 ' + rows.length + ' 行</p>';
   }
   return html;
@@ -745,10 +834,18 @@ function mdToHtml(text) {
   const out = [];
   const isSep = (t) => /^-{3,}$/.test(t);
   const isHead = (t) => /^#{2,4}\s+\S/.test(t);
-  const isTableSep = (t) => /^\|[\s:|-]+\|$/.test(t);
+  // **尾竖线可以省**：`| --- | ---` 是合法 markdown，模型也常这么写。
+  // 旧判据要求首尾都有 `|`，不匹配时整张表会退化成一行行竖线包着的文字——
+  // 而 `looksLikeMarkdown` 仍返回 true，于是它不走纯文本那条路，用户看到的
+  // 正是这个渲染器当初要解决的东西。要求至少一个 `-`，否则纯空格行也会当成隔行。
+  const isTableSep = (t) => /^\|[\s:|-]*-[\s:|-]*$/.test(t);
   const isList = (t) => /^[-*]\s+\S/.test(t) || /^\d+[.、)]\s*\S/.test(t);
+  // 按**未转义的**竖线切：模型在单元格里写 `\|`（比如"通话 \| 视频"）时，
+  // 直接 split 会把一个格子切成两个，整行右移错位
   const cells = (row) =>
-    row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+    row.trim().replace(/^\|/, '').replace(/\|$/, '')
+      .split(/(?<!\\)\|/)
+      .map((c) => c.trim().replace(/\\\|/g, '|'));
 
   let i = 0;
   while (i < lines.length) {
@@ -882,6 +979,7 @@ async function send() {
     return;
   }
   busy = true; $('go').disabled = true; $('q').value = '';
+  $('q').placeholder = Q_PLACEHOLDER;  // 这一轮发得出去，把上一次留下的提示恢复
   inFlight = new AbortController();
   setEmpty(false);
   addUser(question);
@@ -892,6 +990,17 @@ async function send() {
   // 声明在 try 里的话，finally 读它就是 ReferenceError，后面"恢复按钮"那两行
   // 永远执行不到，输入框从此点不动（外面看起来就是"聊了一句就再也发不出去了"）。
   let gotResult = false;
+  // 已经给用户看过明确原因（HTTP 错误 / 请求异常）时，finally 的兜底别再盖一遍
+  let reported = false;
+  const mySeq = ++requestSeq;
+  // **本地超时**：后端的墙钟预算（300 秒）和 15 秒 SSE 心跳覆盖了大多数情况，
+  // 但连接半开时（TCP 没 RST、网关也没发 FIN）`reader.read()` 会一直 pending——
+  // 按钮永久禁用、用户只能刷新页面。这里给一个比后端预算宽裕的上限兜底。
+  let timedOut = false;
+  const watchdog = setTimeout(() => {
+    timedOut = true;
+    if (inFlight) inFlight.abort();
+  }, 10 * 60 * 1000);
   try {
     const resp = await apiFetch('/api/ask', {
       method: 'POST',
@@ -899,6 +1008,11 @@ async function send() {
       body: JSON.stringify({question, conversation_id: conversationId}),
       signal: inFlight.signal,
     });
+    // **先看 status**：401 / 403 / 429 的正文是 `{"detail": "…"}`，不以 `data: ` 开头，
+    // 会一路走到 finally 那句"连接中断，请重问一次"——把"没配令牌"说成"网关超时"，
+    // 而 429 时那句"重问一次"正好又撞上一次。
+    const denied = await apiError(resp);
+    if (denied) { reported = true; card.fail(denied); return; }
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -910,6 +1024,9 @@ async function send() {
       buffer = parts.pop();
       for (const part of parts) {
         if (!part.startsWith('data: ')) continue;
+        // 这一轮已经被取代（用户点了「新会话」或别的会话）：旧流的事件不该再往
+        // 界面上写——`conversation_id` 一旦被它设回去，用户接着问就写进别的会话了
+        if (mySeq !== requestSeq) return;
         const evt = JSON.parse(part.slice(6));
         if (evt.type === 'step') {
           card.step(evt.message, /失败|拦下|出错/.test(evt.message) ? 'warn' : 'done');
@@ -923,8 +1040,16 @@ async function send() {
     }
   } catch (e) {
     // 用户点了"新会话"导致的取消不是故障，别弹错误
-    if (e && e.name !== 'AbortError') card.fail('请求失败：' + e);
+    if (e && e.name !== 'AbortError') {
+      reported = true; card.fail('请求失败：' + e);
+    } else if (timedOut) {
+      // 超时也是 abort，但成因不同：要说清是"等了十分钟还没完"，
+      // 而不是让 finally 那句"连接中断，请重问一次"顶上（那句会让人以为网断了）
+      reported = true;
+      card.fail('这次查询超过 10 分钟还没结束，已经停下。把范围缩小一点再问一次。');
+    }
   } finally {
+    clearTimeout(watchdog);
     // **先复位状态，再做诊断。** 顺序反过来的话，诊断里任何一句抛错都会把
     // 按钮永久卡在禁用状态——上面那个 bug 就是这么来的。
     inFlight = null;
@@ -933,7 +1058,7 @@ async function send() {
     // 以前这里什么都不说，用户看到的是"工具调用集合 N"加一片空白——
     // 既没有答案也没有错误，只能重问一次（再花一次扫描量）。
     try {
-      if (!gotResult && !cancelledByUser) {
+      if (!gotResult && !cancelledByUser && !reported) {
         card.fail('连接中断，本次结果没拿到（服务重启或网关超时都可能），请重问一次');
       }
     } catch (err) { /* 诊断失败不能影响按钮恢复 */ }
@@ -944,7 +1069,12 @@ async function send() {
 }
 
 $('go').onclick = send;
-$('q').addEventListener('keydown', e => { if (e.key === 'Enter') send(); });
+$('q').addEventListener('keydown', e => {
+  // **中文输入法选词也是回车**。不判 `isComposing` 的话，拼音打字时按回车选候选词
+  // 就会把半截拼音当问题发出去——一次真金白银的取数（LLM 调用 + MaxCompute 扫描量），
+  // 而输入框同时被清空，用户还以为是自己打错了。`keyCode === 229` 是部分输入法的旧写法。
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) send();
+});
 $('new').onclick = () => startNew();
 
 setEmpty(true);

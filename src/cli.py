@@ -37,9 +37,12 @@ import sys
 # hasattr 是必要的：把 stdin/stdout 换成别的对象的场合（pytest、Jupyter、
 # 进程内调用）那个对象不一定有 reconfigure，缺了它整个模块导入就炸，
 # 而这行只是为了让管道送进来的 UTF-8 别被 GBK 解成乱码——不是关键路径。
-if not sys.stdin.isatty() and hasattr(sys.stdin, "reconfigure"):
+# **顺序是 hasattr 在前**：上面那段注释自己点名的场景（`sys.stdin is None`，
+# 见 pythonw / 无控制台环境）恰恰会在 `None.isatty()` 上炸——而它写在前面，
+# 等于注释防的是一个自己没防住的场景。
+if hasattr(sys.stdin, "reconfigure") and not sys.stdin.isatty():
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
-if not sys.stdout.isatty() and hasattr(sys.stdout, "reconfigure"):
+if hasattr(sys.stdout, "reconfigure") and not sys.stdout.isatty():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from src import agent, notify, pipeline
@@ -61,6 +64,11 @@ def _make_approver(auto_yes: bool):
         try:
             answer = input("执行吗？[y/N] ").strip().lower()
         except EOFError:
+            return False
+        except KeyboardInterrupt:
+            # 在确认处按 Ctrl-C 是"这条我不想跑"最自然的表达，不该甩一整条栈
+            # （`main` 的 `except Exception` 也抓不到 KeyboardInterrupt）
+            print()
             return False
         return answer in ("y", "yes")
 
@@ -102,16 +110,19 @@ def _interactive(args, settings, approver) -> int:
     print("qiuliwa 交互模式。接着上一轮问就行，/new 忘掉上文，/exit 退出。")
     print("可以要数字（昨天各渠道投放花费），也可以问结构（某张表有哪些字段）。")
     print("（会话 id 只在本进程内有效）")
+    # 退出码取**最后一轮**的结果：一次性模式（`cli.py "问题"`）失败时返回 1，
+    # 交互模式却恒返回 0——同一个程序两套语义，写脚本的人会踩。
+    last_code = 0
     while True:
         try:
             question = input("\n> ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
-            return 0
+            return last_code
         if not question:
             continue
         if question in ("/exit", "/quit", "exit", "quit"):
-            return 0
+            return last_code
         if question == "/new":
             conversation.reset()
             print("已开新会话，上一轮的指标/时间/维度都不会被继承")
@@ -133,7 +144,7 @@ def _interactive(args, settings, approver) -> int:
         except Exception as e:  # noqa: BLE001 — 一轮出错不该把整个交互会话带走
             print(f"\n这一轮出错：{e}", file=sys.stderr)
             continue
-        _report(result, settings, args.dry_run)
+        last_code = _report(result, settings, args.dry_run)
         metric = result.raw if isinstance(result.raw, pipeline.PipelineResult) else None
         if metric is not None and metric.is_followup:
             print("（这一轮接着上一轮问的）")

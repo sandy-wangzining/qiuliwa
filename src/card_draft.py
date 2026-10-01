@@ -103,10 +103,13 @@ refresh: 每日产出 T-1
 owner: 待口径 owner 确认"""
 
 
+_METRIC_NAME = re.compile(r"[a-z][a-z0-9_]*")
+
+
 def _metric_name_from_title(title: str) -> str:
     """标题一般写成「metric_name 中文名」，取第一个词。"""
     head = title.split()[0] if title.split() else ""
-    return head if re.fullmatch(r"[a-z][a-z0-9_]*", head) else ""
+    return head if _METRIC_NAME.fullmatch(head) else ""
 
 
 def _tables_in(sql: str) -> list[str]:
@@ -187,15 +190,44 @@ def verify(data: dict, kb: KnowledgeBase, sql: str) -> list[str]:
 
     problems.extend(multitable.validate_card(card, kb))
 
+    # 名字得自己站得住。标题只写中文时 `_metric_name_from_title` 返回空，
+    # prompt 于是明确授权模型自己起名——而名字既没人校验格式、也不和已有卡片比对：
+    # 重名时 `KnowledgeBase.match_metric` 返回**第一张**匹配的卡片，
+    # 用户问 X 拿到的是 Y 的数，全程静默（界面上完全看不出来）。
+    # 这里只把问题列出来，不替维护者改名——叫什么名字是口径的一部分。
+    clashes = [existing for existing in kb.cards if existing.metric == card.metric]
+    if not _METRIC_NAME.fullmatch(card.metric or ""):
+        problems.append(
+            f"metric 名「{card.metric}」不合法：只允许小写字母、数字、下划线，且以字母开头"
+            f"（如 pay_rate）。取数时就是按这个名字精确匹配卡片的"
+        )
+    elif clashes:
+        problems.append(
+            f"metric 名「{card.metric}」和已有卡片重名（{clashes[0].qualified}）："
+            f"知识库按名字精确匹配、命中第一张，用户问这个指标会静默拿到另外那张卡片的数。"
+            f"换个名字，或先把已有的那张改掉"
+        )
+
     for table in card.tables:
         if table.split(".")[-1] not in kb.schema:
             problems.append(f"表 {table} 不在 schema 缓存里，先跑 sync_schema")
+
+    # 维度是 join 出来的宽表上的列，**至少有一张表有**就算数：多表卡片里
+    # app_id 往往只存在于其中的维表（dim_pub_app_df），要求每张表都有是把单表
+    # 卡片的规则套到多表上——结果是每张多表卡片都恒定报一条假问题，
+    # 真问题被这条噪音淹掉，维护者很快就学会整栏无视。
+    cached = [t for t in card.tables if t.split(".")[-1] in kb.schema]
     for column in card.entity_columns:
-        for table in card.tables:
-            if table.split(".")[-1] in kb.schema:
-                names = {c.name.lower() for c in kb.table(table).columns}
-                if column.name.lower() not in names:
-                    problems.append(f"维度 {column.name} 在 {table.split('.')[-1]} 里不存在")
+        if not cached:
+            continue  # 表都不在缓存里，上面已经报过了，这里没有判断依据
+        holders = [
+            t
+            for t in cached
+            if column.name.lower() in {c.name.lower() for c in kb.table(t).columns}
+        ]
+        if not holders:
+            names = "、".join(t.split(".")[-1] for t in cached)
+            problems.append(f"维度 {column.name} 在 {names} 里都不存在")
     return problems
 
 
@@ -233,10 +265,13 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
-    kb = KnowledgeBase()
+    # 知识库和模型客户端都在 try 里。知识库读不出来（正在编辑 knowledge/metrics/*.md
+    # 时跑这个工具——恰恰是它最常见的用法时机）会抛 KnowledgeBaseError，而它在 try
+    # 之外时甩出来的是完整调用链；卡片写坏了的线索是"哪个文件哪一行"，不是四十行栈。
     try:
+        kb = KnowledgeBase()
         llm = build_llm()
-    except Exception as e:  # noqa: BLE001 — 配置缺失时给一句人话，别甩 provider 的栈
+    except Exception as e:  # noqa: BLE001 — 配置缺失 / 卡片写坏都给一句人话
         print(f"跑不起来：{e}", file=sys.stderr)
         return 1
     model = args.model or settings.model_sql

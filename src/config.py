@@ -12,7 +12,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parent.parent
 KB_DIR = ROOT / "knowledge"
-TABLES_DIR = KB_DIR / "tables"
 STATIC_DIR = ROOT / "static"
 OUTPUT_DIR = ROOT / "output"
 

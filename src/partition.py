@@ -317,14 +317,36 @@ def _quarter_end(day: date) -> date:
     return next_quarter - timedelta(days=1)
 
 
-def _period_slot(expr: str, start: date, end: date, today: date) -> TimeSlot:
+def _period_slot(
+    expr: str,
+    start: date,
+    end: date,
+    today: date,
+    previous: tuple[date, date] | None = None,
+) -> TimeSlot:
     """周期区间（年 / 季 / 月 / 周）。
 
     **未结束的周期，末端截到昨天。** 数仓是 T-1，拿"今天"当末端必然查不到分区——
     以前"本月"就是这么写的，于是数据晚两天就直接报"数据未产出"，而它明明是有数据的
     （回退只退一天，兜不住两天的滞后）。
+
+    **整个周期都还没产出时（周一问「本周」、月初问「本月」、1 月 1 日问「今年」），
+    退回上一个完整周期。** 以前这里写的是 `max(start, min(end, today-1))`，那个
+    `max` 在周期刚开始时会把末端**顶回 start**，于是区间塌成一天；而下游
+    `resolve_partition_or_raise` 对区间问法只肯"从末端往回缩、不越出起点"，缩不动
+    → 直接报"数据未产出"。可用户要的是**上一周 / 上个月**，不是一句"没数据"。
+
+    `previous` 由调用方给：它知道自己是周还是月/季/年，而**各周期长度并不一样**
+    （9 月 30 天、8 月 31 天），在这里按天数硬推会推错月份边界。
     """
-    last = max(start, min(end, today - timedelta(days=1)))
+    last = min(end, today - timedelta(days=1))
+    if last < start:
+        if previous is None:
+            # 调用方没给上一个周期（比如任意区间「1月到3月」）：保持老行为，
+            # 交给下游的"未产出"路径，至少不会给出一个错的区间
+            last = start
+        else:
+            start, last = previous
     return TimeSlot(
         expr=expr,
         resolved=_iso(last),
@@ -470,7 +492,14 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
                 range_end=_iso(today - timedelta(days=1)),
             )
         if kind == "this_week":
-            return _period_slot(raw, today - timedelta(days=today.weekday()), today, today)
+            this_start = today - timedelta(days=today.weekday())
+            return _period_slot(
+                raw,
+                this_start,
+                today,
+                today,
+                previous=(this_start - timedelta(days=7), this_start - timedelta(days=1)),
+            )
         if kind == "last_week":
             this_start = today - timedelta(days=today.weekday())
             start = this_start - timedelta(days=7)
@@ -483,14 +512,30 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
             )
         if kind == "this_month":
             start, end = _month_bounds(today)
-            return _period_slot(raw, start, end, today)
+            return _period_slot(
+                raw, start, end, today, previous=_month_bounds(start - timedelta(days=1))
+            )
         if kind == "this_quarter":
-            return _period_slot(raw, _quarter_start(today), _quarter_end(today), today)
+            q_start = _quarter_start(today)
+            prev_end = q_start - timedelta(days=1)
+            return _period_slot(
+                raw,
+                q_start,
+                _quarter_end(today),
+                today,
+                previous=(_quarter_start(prev_end), _quarter_end(prev_end)),
+            )
         if kind == "last_quarter":
             previous = _quarter_start(today) - timedelta(days=1)
             return _period_slot(raw, _quarter_start(previous), _quarter_end(previous), today)
         if kind == "this_year":
-            return _period_slot(raw, date(today.year, 1, 1), date(today.year, 12, 31), today)
+            return _period_slot(
+                raw,
+                date(today.year, 1, 1),
+                date(today.year, 12, 31),
+                today,
+                previous=(date(today.year - 1, 1, 1), date(today.year - 1, 12, 31)),
+            )
         if kind == "last_year":
             return _period_slot(
                 raw, date(today.year - 1, 1, 1), date(today.year - 1, 12, 31), today

@@ -23,7 +23,6 @@ SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆�
   "entity": {"type": "app|channel|country|none", "value": "用户提到的实体名，没有就空字符串"},
   "time": {"expr": "时间表达原样抄下来，如 昨天 / 近7天 / 上周 / 2026-09-20"},
   "dimensions": ["要拆解的维度，按用户原话填，如 产品 / 国家 / 操作系统"],
-  "explain": false,
   "attribution": false
 }
 
@@ -40,7 +39,6 @@ SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆�
    **entity 是"具体的某一个"有名字的对象**（haven、Facebook、美国），
    而 **"各渠道""所有产品""按国家"这类泛指是拆解维度，填 dimensions 不填 entity**。
    判断方法：能不能换成"=某个值"？能 → entity；是"每个都列出来" → dimension。
-5. explain 填 true 当用户问的是"这个数怎么算的""口径是什么""怎么实现的"。
 6. 用户问的是派生指标（付费率、留存率、转化率），metric 就照填——代码会判断知识库里有没有。
 7. 不确定的字段留空，不要编。
 8. attribution 填 true 当用户问的是**某个指标为什么变**："为什么跌/涨""是什么原因"
@@ -61,7 +59,6 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
   "entity": {"type": "app|channel|country|none", "value": "..."},
   "time": {"expr": "..."},
   "dimensions": [...],
-  "explain": false,
   "attribution": false
 }
 
@@ -133,7 +130,6 @@ def parse_followup(
         fallback_entity=_entity_to_inherit(question, previous) if is_followup else None,
         fallback_time=previous.time if is_followup else None,
     )
-    intent.explain = bool(data.get("explain", previous.explain if is_followup else False))
     # 归因意图跟着上一轮走（"9月为什么跌" → "那8月呢" 还是要归因）
     intent.attribution = bool(
         data.get("attribution", previous.attribution if is_followup else False)
@@ -227,7 +223,6 @@ def _to_intent(
         entity=entity,
         time=time_slot,
         dimensions=data.get("dimensions") or [],
-        explain=bool(data.get("explain")),
         attribution=bool(data.get("attribution")),
     )
     if not intent.metric:

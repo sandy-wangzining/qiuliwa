@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 
 from src.kb import KnowledgeBase
 from src.models import EntitySlot
@@ -40,13 +39,3 @@ def filter_fragments(filters: dict[str, str]) -> list[str]:
     return [f"{col} = '{value}'" for col, value in (filters or {}).items()]
 
 
-def render_filter(filters: dict[str, str]) -> str:
-    """把实体过滤渲染成 SQL 条件片段，供 prompt 引用。"""
-    return " AND ".join(filter_fragments(filters))
-
-
-def make_entity_parser(kb: KnowledgeBase) -> Callable[[EntitySlot | None], dict[str, str]]:
-    def _parse(slot: EntitySlot | None) -> dict[str, str]:
-        return resolve_entity(slot, kb)
-
-    return _parse

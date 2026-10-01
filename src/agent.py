@@ -198,6 +198,8 @@ def ask(
                 answer=result.message,
                 ok=result.ok,
                 is_followup=metric.is_followup if metric else False,
+                # 口径 / 注意事项 / 来源表也要留档：重开会话时它们和数字一样重要
+                meta=(metric.card.archive if metric and metric.card else {}),
             )
         )
     return result

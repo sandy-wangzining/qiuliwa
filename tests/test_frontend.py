@@ -93,6 +93,13 @@ if (!out.includes('<b>加粗</b>')) problems.push('加粗没渲染');
 if (evil.includes('<img')) problems.push('未转义：模型写 HTML 会注入');
 if (mod.looksLikeMarkdown('这个指标昨天是 103。')) problems.push('普通散文被误判成 markdown');
 if (!mod.looksLikeMarkdown('| a |\n| --- |')) problems.push('有表格却没识别');
+// 分隔行的**尾竖线可以省**（`| --- | ---` 是合法 markdown，模型常这么写）。
+// 旧判据要求首尾都有 `|`，不匹配时整张表会退化成一行行竖线包着的文字——
+// 而 looksLikeMarkdown 仍返回 true，于是它不走纯文本那条路，
+// 用户看到的正是这个渲染器当初要解决的东西。
+if (!/md-table/.test(mod.mdToHtml('| a | b\n| --- | ---\n| 1 | 2 |'))) {
+  problems.push('无尾竖线的表格没渲染出来（退化成竖线文字了）');
+}
 
 // 工具给模型的**数据材料**不能当报告渲染：它里面有 `## 模板标题` 和表格行，
 // 会被 looksLikeMarkdown 认成报告，于是占位符（`[根据用户问题填写标题]`）原样铺屏。

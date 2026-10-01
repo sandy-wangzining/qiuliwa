@@ -276,6 +276,12 @@ def _result_payload(result: agent.loop.AgentResult, conversation_id: str = "") -
             "name": result.card.qualified,
             "definition": result.card.definition,
             "table": result.card.source_table,
+            # 表名清单（`MetricCard.tables`：单表指标一张，多表指标是各分量表去重
+            # 后的列表）。**多表指标的 `table` 恒为空串**——只给 `table` 的话，
+            # 下游（飞书的分享卡片）会以为它没有来源表，而"这个数从哪来"正是
+            # 用户判断能不能用的第一条依据。
+            # 只加字段、不动已有的：前端和后端靠这份 payload 对话。
+            "tables": result.card.tables,
             "upstream": result.card.upstream,
             "refresh": result.card.refresh,
             "owner": result.card.owner,

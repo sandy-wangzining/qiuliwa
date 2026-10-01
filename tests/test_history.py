@@ -362,3 +362,36 @@ def test_写事务成功要提交(tmp_path):
             "INSERT INTO conversation (id, title, created_at, updated_at) VALUES ('ok', '正常', 1, 1)"
         )
     assert store.meta("ok") is not None
+
+
+def test_口径跟着轮次一起存下来(store):
+    """口径 / 注意事项 / 来源表要和数字一起留档。
+
+    它们此前**只活在当场那一屏**：重开会话就只剩一个数字，而用户正是拿它们判断
+    "这个数能不能用"。项目自己也写着「两处不一致比两处都不给更糟」。
+    """
+    conv = store.get_or_create(None)
+    turn = _turn("昨天的通话收入")
+    turn.meta = {
+        "name": "sitin.call_revenue",
+        "definition": "当日通话收入（美元）",
+        "tables": ["sitindw.dwd_social_call_di"],
+        "owner": "王某某",
+        "caveats": ["只算 status = 'PAID' 的通话"],
+    }
+    conv.add(turn)
+    store.save(conv)
+
+    meta = store.messages(conv.id)[0]["meta"]
+    assert meta["definition"] == "当日通话收入（美元）"
+    assert meta["caveats"] == ["只算 status = 'PAID' 的通话"]
+    assert meta["tables"] == ["sitindw.dwd_social_call_di"]
+
+
+def test_没有_meta_的老轮次照样能读(store):
+    """反向：老库里那些没有 meta 的行不能让会话打不开（`_loads_dict` 回落空 dict）。"""
+    conv = store.get_or_create(None)
+    conv.add(_turn("老问题"))
+    store.save(conv)
+
+    assert store.messages(conv.id)[0]["meta"] == {}

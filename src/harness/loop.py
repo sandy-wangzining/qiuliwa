@@ -28,6 +28,7 @@ from src.harness.metrics import (
     ERR_PROVIDER,
     ERR_RATE_LIMITED,
     ERR_TIMEOUT,
+    ERR_TOOL_FAILED,
     ERR_UNKNOWN_TOOL,
     TR_CLIENT_CANCELLED,
     TR_FINAL_ANSWER,
@@ -625,8 +626,11 @@ def _safe_run(tool, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         return tool.run(arguments or {}, ctx)
     except Exception as e:
         logger.exception("工具执行抛异常")
+        # 用常量而不是 `"tool_failed"` 字面量：值一样，但改了常量之后这一处会**静默漂移**，
+        # 治理大盘上同一个失败就被分进两个桶。这种地方测试钉不住（值相同时行为一样），
+        # 只能靠不写字面量。
         return ToolResult(
-            ok=False, message=f"工具执行出错：{e}", error_type="tool_failed"
+            ok=False, message=f"工具执行出错：{e}", error_type=ERR_TOOL_FAILED
         )
 
 

@@ -133,9 +133,9 @@ def build_prompt(
         table=ctx.table,
         layer=card.layer,
         partition_key=card.partition.key,
-        # 不传 card.partition.format：那个字段现在不生效（`format_partition` 恒返回
-        # yyyyMMdd，卡片写 yyyy-MM-dd 也不会变），原样写进 prompt 会让模型以为
-        # 分区字面量该带横线，而护栏只认 '\d{8}'——prompt 和护栏对不上，白烧一次重试
+        # 不传 card.partition.format：分区值恒为 8 位数字（`format_partition` 只认这一种，
+        # `PartitionSpec` 的校验器也把别的取值挡在卡片加载阶段了）。原样写进 prompt 会让
+        # 模型以为分区字面量该带横线，而护栏只认 '\d{8}'——白烧一次重试
         compute=card.compute.expression,
         compute_note=card.compute.note,
         # 过滤条件里的 {date} 这类占位符要换成真实日期再进 prompt——
