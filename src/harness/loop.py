@@ -35,7 +35,6 @@ from src.harness.metrics import (
     M_ATTRIBUTION_SLICES,
     M_REPORT_HEALTH_ISSUES,
     M_REPORT_NUMBERS_UNCHECKED,
-    M_TOOL_CALLS_TOTAL,
     TR_CLIENT_CANCELLED,
     TR_FINAL_ANSWER,
     TR_PROVIDER_NO_STOP_EVENT,
@@ -48,7 +47,7 @@ from src.harness.metrics import (
     record_tool_error,
     seal,
 )
-from src.harness.registry import ToolRegistry
+from src.harness.registry import ToolRegistry, record_tool_call
 from src.llm import LLMClient, normalize_messages, public_error_text
 # 归因轮只留给取数工具。名字从工具模块取，**不写字面量**——写死的话工具一改名，
 # 收窄就会静默失效，而失效的表现是"模型挑了知识库工具、用户拿到一段指标清单"，
@@ -496,8 +495,7 @@ def run(
 
             note(f"调用 {call.name}")
             called.append(call.name)
-            if entry.counts_in_cap:
-                budget.count_tool_call(call.name)
+            record_tool_call(budget, ctx.metrics, entry)
             result = _safe_run(entry.tool, call.arguments, ctx)
             # **工具比循环更清楚"这一轮是不是归因"**：循环只看用户这句话里有没有
             # 归因词，而工具看的是解析出来的意图——追问会继承上一轮的归因意图
@@ -521,8 +519,6 @@ def run(
                 tool_cap = budget.attribution_tool_calls
             if not result.ok and result.error_type:
                 record_tool_error(ctx.metrics, result.error_type, call.name)
-            if entry.emits_record:
-                ctx.metrics[M_TOOL_CALLS_TOTAL] = int(ctx.metrics.get("tool_calls_total", 0)) + 1
             budget.count_tokens(count_tokens_approx(result.message))
 
             last_tool_message = result.message

@@ -101,3 +101,19 @@ def default_registry() -> ToolRegistry:
             ToolEntry(name=QueryKnowledgeTool.name, tool=QueryKnowledgeTool()),
         ]
     )
+
+
+def record_tool_call(budget, metrics: dict, entry: "ToolEntry") -> None:
+    """记一次工具调用。**快路径与循环共用这一个入口。**
+
+    以前两处各记各的，规则还不一样：循环里 `count_tool_call` 受
+    `entry.counts_in_cap` 约束、`tool_calls_total` 受 `entry.emits_record` 约束，
+    而快路径两个都无条件 +1。同一份账两套规则，早晚分叉——而分叉的表现是
+    "治理大盘上的数字和实际对不上"，没人会想到是记账入口有两个。
+    """
+    if entry.counts_in_cap:
+        budget.count_tool_call(entry.name)
+    if entry.emits_record:
+        from src.harness.metrics import M_TOOL_CALLS_TOTAL
+
+        metrics[M_TOOL_CALLS_TOTAL] = int(metrics.get(M_TOOL_CALLS_TOTAL, 0)) + 1

@@ -721,3 +721,28 @@ def test_终局选择的真值表(state, expected_msg, expected_ok, expected_kin
     assert message == expected_msg, f"选了 {message!r}"
     assert ok is expected_ok
     assert kind == expected_kind
+
+
+@pytest.mark.parametrize("counts_in_cap,emits_record", [(True, True), (False, True), (True, False), (False, False)])
+def test_记账入口遵守两个策略位(counts_in_cap, emits_record):
+    """快路径和循环**共用** `record_tool_call`，两个策略位各自生效。
+
+    以前两处各记各的，规则还不一样：循环里 `count_tool_call` 受 `counts_in_cap`
+    约束、`tool_calls_total` 受 `emits_record` 约束，而快路径两个都无条件 +1。
+    同一份账两套规则，分叉的表现是"治理大盘上的数字和实际对不上"，
+    没人会想到是记账入口有两个。
+    """
+    from src.harness.budget import Budget
+    from src.harness.metrics import M_TOOL_CALLS_TOTAL
+    from src.harness.registry import ToolEntry, record_tool_call
+
+    class _Tool:
+        name = "t"
+
+    entry = ToolEntry(name="t", tool=_Tool(), counts_in_cap=counts_in_cap, emits_record=emits_record)
+    budget, metrics = Budget(), {}
+
+    record_tool_call(budget, metrics, entry)
+
+    assert bool(budget.tool_calls) is counts_in_cap, "配额计数该受 counts_in_cap 管"
+    assert (M_TOOL_CALLS_TOTAL in metrics) is emits_record, "总数该受 emits_record 管"

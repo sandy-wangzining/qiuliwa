@@ -42,13 +42,12 @@ from src.harness.base import ToolContext
 from src.harness.budget import Budget
 from src.harness.metrics import (
     M_ATTRIBUTION_RECORDS,
-    M_TOOL_CALLS_TOTAL,
     TR_FINAL_ANSWER,
     TR_TOOL_FAILED,
     log_summary,
     seal,
 )
-from src.harness.registry import ToolRegistry, default_registry
+from src.harness.registry import ToolRegistry, default_registry, record_tool_call
 from src.kb import KnowledgeBase
 from src.llm import LLMClient, build_llm
 from src.models import Intent
@@ -245,9 +244,9 @@ def _direct_query(
     # 让路时不记的话，循环那边的配额和 `tool_calls_total` 都少算一次——而让路之后
     # 循环还会把同一个切片再查一遍（实测两条 SQL 逐字相同），于是同一次提问白扫两遍
     # 分区，账上却只看得到一遍。
-    budget.count_tool_call(QUERY_METRIC_TOOL)
     metrics = ctx.metrics
-    metrics[M_TOOL_CALLS_TOTAL] = int(metrics.get("tool_calls_total", 0)) + 1
+    # 走**同一个记账入口**（循环那边也用它）：两处各记各的时规则会分叉
+    record_tool_call(budget, metrics, entry)
     if getattr(raw, "data_only", False):
         logger.info("快路径发现这一轮其实是归因，交给循环 keyword=fast_path_handover")
         return None
