@@ -78,6 +78,11 @@ class Conversation:
     # 下一个待分配的序号。`reset()` 不把它归零：新话题的轮次应该**追加**在
     # 历史后面，归零会让落库把旧轮次整片覆盖掉。
     _next_seq: int = 0
+    # **还没落库的轮次序号。** 让 `save()` 只写这些，而不是把整个会话逐轮 upsert——
+    # 每次追问都会 save 一次，161 轮的会话原本每问一句要重写 161 行（实测 26 ms，
+    # 而它随轮数线性涨）。全仓只有 `add()` 会改 `turns`，所以"只有新轮次是脏的"
+    # 这条前提成立。
+    _dirty: set[int] = field(default_factory=set)
 
     def last_turn(self) -> Turn | None:
         return self.turns[-1] if self.turns else None
@@ -102,7 +107,16 @@ class Conversation:
             turn.seq = self._next_seq
         self._next_seq = max(self._next_seq, turn.seq + 1)
         self.turns.append(turn)
+        self._dirty.add(turn.seq)
         self.updated_at = time.time()
+
+    def dirty_seqs(self) -> set[int]:
+        """还没写进库的轮次序号（`SqliteConversationStore.save` 用它做增量写）。"""
+        return set(self._dirty)
+
+    def mark_saved(self) -> None:
+        """标记"都写进去了"。**写完才调**——写失败时保持脏，下次还会重试。"""
+        self._dirty.clear()
 
     def reset(self) -> None:
         """清空上下文。**历史轮次本身不在这里删**——它是对外的事实来源，

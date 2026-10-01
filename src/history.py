@@ -252,6 +252,10 @@ class SqliteConversationStore:
         for item in turns:
             conversation.add(self._row_to_turn(item))
         conversation.updated_at = row["updated_at"]
+        # **从库里读回来的轮次不算脏**：它们本来就在库里。不标这一下的话，
+        # 每次"打开旧会话接着问"都会把整个会话重写一遍——`add()` 会把每一轮
+        # 都记进 `_dirty`，于是增量写在这个最该生效的场景（追问）里反而失效。
+        conversation.mark_saved()
         return conversation
 
     def _row_to_turn(self, row: sqlite3.Row) -> Turn:
@@ -379,6 +383,7 @@ class SqliteConversationStore:
         """整轮 upsert。按 `turn.seq` 写，所以重复保存同一轮是幂等的，
         也不会因为列表下标变了而把某一轮的正文写到别的行上。"""
         now = time.time()
+        dirty = conversation.dirty_seqs()   # 只写这些轮次，别把整个会话重写一遍
         with self._write():
             self._conn.execute(
                 """
@@ -392,6 +397,8 @@ class SqliteConversationStore:
             for index, turn in enumerate(conversation.turns):
                 # 正常情况下 add() 已经分配过序号；这个兜底是防调用方手工拼 Turn
                 seq = turn.seq if turn.seq >= 0 else index
+                if seq not in dirty:
+                    continue        # 没变过的轮次跳过——见 `Conversation._dirty`
                 self._conn.execute(
                     """
                     INSERT INTO turn (conversation_id, seq, question, message, sql, metric,
@@ -429,6 +436,9 @@ class SqliteConversationStore:
                         now,
                     ),
                 )
+        # **写完才清脏**：写失败时保持脏，下一次 save 还会带上它（配合 `_write` 的
+        # 回滚，不会出现"以为写了其实没写"）
+        conversation.mark_saved()
 
     def delete(self, conversation_id: str) -> None:
         with self._write():

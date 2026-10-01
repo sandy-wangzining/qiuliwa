@@ -422,3 +422,39 @@ def test_追问一轮不能把老轮次的口径抹掉(store):
     assert messages[0]["meta"].get("definition") == "当日通话收入", "追问一轮把老口径抹掉了"
     assert messages[0]["meta"].get("caveats") == ["只算 PAID"]
     assert messages[1]["meta"] == {}
+
+
+def test_追问只写新轮次而不是重写整个会话(store):
+    """`save()` 只写**新加的**轮次。
+
+    每次追问都会 save 一次,而以前是整轮 upsert——161 轮的会话每问一句要重写
+    161 行（实测 26 ms，随轮数线性涨）。全仓只有 `add()` 会改 `turns`，
+    所以"只有新轮次是脏的"这条前提成立。
+
+    **从库里读回来的轮次不算脏**——不标这一下的话，"打开旧会话接着问"这个
+    最该生效的场景反而会退化成全量重写（实测过：111 轮时脏集合是 112 个）。
+    """
+    conv = store.get_or_create(None)
+    for i in range(5):
+        conv.add(_turn(f"第{i}问"))
+    store.save(conv)
+
+    reopened = store.get_or_create(conv.id)          # 载入旧会话
+    assert reopened.dirty_seqs() == set(), "读回来的轮次不该被标成脏"
+    reopened.add(_turn("那近7天呢", is_followup=True))
+    assert reopened.dirty_seqs() == {5}, "只有新加那一轮该是脏的"
+
+    store.save(reopened)
+    assert reopened.dirty_seqs() == set(), "写完之后要清干净"
+    assert [m["question"] for m in store.messages(conv.id)] == [
+        "第0问", "第1问", "第2问", "第3问", "第4问", "那近7天呢",
+    ]
+
+
+def test_增量写不能漏掉轮次(store):
+    """一轮一轮地存，每一轮都要真的落库（增量写最怕"以为写了其实没写"）。"""
+    conv = store.get_or_create(None)
+    for i in range(6):
+        conv.add(_turn(f"第{i}问"))
+        store.save(conv)
+        assert len(store.messages(conv.id)) == i + 1, f"第{i}轮没落库"

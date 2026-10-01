@@ -54,6 +54,15 @@ class ToolRegistry:
     def register(self, entry: ToolEntry) -> None:
         if entry.name in self._entries:
             raise ValueError(f"工具名重复：{entry.name}")
+        # **`entry.name` 和 `tool.name` 必须一致**：分派用前者（`loop` 按模型给的
+        # 名字查注册表），而给模型看的名字来自 `tool.spec()`（后者）。不一致的话
+        # 模型永远调不到那个工具——它会收到"没有名为 X 的工具"，而没人会想到
+        # 是注册时写错了名字。
+        if getattr(entry.tool, "name", entry.name) != entry.name:
+            raise ValueError(
+                f"工具名对不上：注册的是 {entry.name!r}，而工具自己叫 "
+                f"{entry.tool.name!r}（模型看到的是后者，分派用的是前者）"
+            )
         self._entries[entry.name] = entry
 
     def get(self, name: str) -> ToolEntry | None:
