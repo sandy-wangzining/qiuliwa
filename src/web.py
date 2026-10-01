@@ -281,21 +281,15 @@ def _result_payload(result: agent.loop.AgentResult, conversation_id: str = "") -
         return payload
     result = metric
     if result.card:
-        payload["metric"] = {
-            "name": result.card.qualified,
-            "definition": result.card.definition,
-            "table": result.card.source_table,
-            # 表名清单（`MetricCard.tables`：单表指标一张，多表指标是各分量表去重
-            # 后的列表）。**多表指标的 `table` 恒为空串**——只给 `table` 的话，
-            # 下游（飞书的分享卡片）会以为它没有来源表，而"这个数从哪来"正是
-            # 用户判断能不能用的第一条依据。
-            # 只加字段、不动已有的：前端和后端靠这份 payload 对话。
-            "tables": result.card.tables,
-            "upstream": result.card.upstream,
-            "refresh": result.card.refresh,
-            "owner": result.card.owner,
-            "caveats": result.card.caveats,
-        }
+        # **用 `MetricCard.archive` 那一份投影，不再手写一遍。**
+        # 手写两份必然漂移——实测已经漂了（archive 有 `metric` 无 `table`，
+        # 这里反过来有 `table` 无 `metric`），而 `models.py` 那段注释的承诺
+        # 正是"放在一处，加字段时不会只加到一个通道上"。
+        #
+        # 多带一个 `table`：飞书的分享卡片读的是它（`MetricCard.archive` 里只有
+        # 表名清单 `tables`，而多表指标的 `source_table` 恒为空串——只给 tables
+        # 的话那份代码要改；给 table 是零成本的兼容）。
+        payload["metric"] = {**result.card.archive, "table": result.card.source_table}
     if result.result and not result.attribution:
         # 归因轮次不给数据表：那只是**最后一条切片**的行，标题却写着「数据（N 行）」，
         # 看着像这份报告的依据。凭据在 `queries` 对账区（每条都有 SQL + 类型）。
