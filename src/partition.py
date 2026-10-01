@@ -438,14 +438,35 @@ def _parse_token(
     return None
 
 
+def _endpoint_has_no_year(raw: str) -> bool:
+    """这句话里**最后一个**日期端点是不是没写年份。
+
+    `iso` / `compact` / `cn_full` / `cn_ym` / `cn_y` 这几种写法自带年份；`cn_md` /
+    `cn_m` / `cn_d` 不带（它们的年份是继承来的）。跨年那一步只对"没写年"的末段做。
+    """
+    matches = list(_DATE_TOKEN.finditer(raw or ""))
+    if not matches:
+        return False
+    last = matches[-1]
+    return not any(
+        last.group(name) for name in ("iso", "compact", "cn_full", "cn_ym", "cn_y")
+    )
+
+
+def _plus_one_year(value: date) -> date:
+    """加一年；`2月29日` 落到次年时退到 `2月28日`（那一天不存在，而整段的意思不变）。"""
+    try:
+        return value.replace(year=value.year + 1)
+    except ValueError:
+        return value.replace(year=value.year + 1, day=28)
+
+
 def parse_range_endpoints(raw: str, today: date) -> list[tuple[date, date]]:
     """按出现顺序返回端点列表。空列表表示这句话里没有日期端点。
 
-    **只继承、不推断跨年**：「2025年12月到2月」的「2月」按继承算出来是 2025-02，
-    早于起点 → 按既定契约报「起点晚于终点」（不猜时间，见 `resolve_time`）。
-    想跨年就写年份——「猜一个次年」会把一条真正写反了的区间
-    （「9月15日到9月1日」）悄悄变成跨年的一年区间，而那正是这里最不该做的：
-    宁可让用户重说一次，也不要给一个看着正常的错区间。
+    **只继承，不在这里推断跨年**：不带年的端点一律继承上一个端点的年（见
+    `_parse_token`），跨年那一步（「12月到2月」的末段要落到次年）在 `resolve_time`
+    里按"末段月份 < 起点月份"这个**窄条件**处理——见那里的说明。
     """
     found: list[tuple[date, date]] = []
     for match in _DATE_TOKEN.finditer(raw or ""):
@@ -477,6 +498,27 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
     endpoints = parse_range_endpoints(raw, today)
     if len(endpoints) >= 2:
         start, end = endpoints[0][0], endpoints[-1][1]
+        # **跨年**：末段没写年、而且它的月份**早于**起点月份时，按"跨到次年"读
+        # （「2025年12月到2月」= 2025-12 ~ 2026-02；「12月到2月」同理）。
+        # 不加这一步的话，这两种**正常写法**会被判成"起点晚于终点"，报错还让人
+        # "把顺序调一下"——而调顺序根本表达不出原意。
+        #
+        # 条件刻意收窄成"月份更小"，不是"end < start 就 +1 年"：
+        # 「9月15日到9月1日」那种**真写反**的区间（同月、日反了）在上一版会被
+        # 悄悄读成跨年的一年区间——区间写宽是这个项目明确列为成本事故的形态
+        # （数字错 + 扫描量按区间线性放大），宁可让用户重说一次。
+        note = ""
+        if end < start and _endpoint_has_no_year(raw) and endpoints[-1][0].month < start.month:
+            end = _plus_one_year(end)
+            # **推断就要说出来**（同 `_period_slot` 的约定）：末段没写年，是我们替它
+            # 选了"次年"。不说的话，用户在正文里只能看到一串分区字面量，得自己比对
+            # 日期才知道系统按什么读的——而"12月到11月"这种**起点月恰好比终点月大 1**
+            # 的写法，我们读成 12 个月，和"真写反"长得一模一样，判据分不开。
+            # 这句话会串进 SQL 生成的 prompt、回答正文和 `partition_note`（图表页也会渲染）。
+            note = (
+                f"「{raw}」的末段没写年份，代码按**跨到次年**读作 "
+                f"{_iso(start)} ~ {_iso(end)}"
+            )
         if end < start:
             raise ValueError(
                 f"时间区间「{raw}」的起点晚于终点（{_iso(start)} > {_iso(end)}），把顺序调一下"
@@ -488,6 +530,7 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
             is_range=True,
             range_start=_iso(start),
             range_end=_iso(end),
+            note=note,
         )
     if len(endpoints) == 1:
         start, end = endpoints[0]

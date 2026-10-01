@@ -518,7 +518,11 @@ def test_不接受代理转发头改写来源地址(monkeypatch):
         "host": "127.0.0.1", "port": 18050, "datasource": "fixture",
     })())
 
-    run.main([])
+    # **端口传 0**（内核挑一个空闲的）：`run.main` 会先探一次端口，探不到就直接
+    # `return 1`、走不到 `uvicorn.run`。写死 18050 的话，本机正跑着服务时这条必红——
+    # 而它守的是"别拿 X-Forwarded-For 当本机来源"这条安全防线，**长期红等于防线
+    # 悄悄消失**（下次真把它删掉，也没人会注意到）。`--port` 覆盖默认值，探测必过。
+    run.main(["--port", "0"])
 
     assert captured, "没走到 uvicorn.run"
     assert captured.get("proxy_headers") is False, (
