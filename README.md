@@ -131,6 +131,12 @@ MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张�
 
 本地开发全走 `fixture`，**零扫描成本**；命令行的 `--dry-run` 只花 LLM 的钱，不扫数据。
 
+**导入一律写 `from src.xxx import yyy`**，别把 `src/` 设成 IDE 的"源码根"（PyCharm：
+右键 `src` → Mark Directory as → Sources Root）。设了之后 IDE 里 `from partition import …`
+这种**顶层导入**也能跑，而 `python run.py` 与 `pytest` 跑不了——同一个文件在两边行为不同，
+最难查。仓库里 `.idea/qiuliwa.iml` 特意**没有**给 `src` 标源码根，就是为了让 IDE 与命令行
+只认这一种写法。
+
 ## 架构：两层，能力与约束分开
 
 ```
