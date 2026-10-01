@@ -340,16 +340,24 @@ def _period_slot(
     （9 月 30 天、8 月 31 天），在这里按天数硬推会推错月份边界。
     """
     last = min(end, today - timedelta(days=1))
+    note = ""
     if last < start:
         if previous is None:
-            # 调用方没给上一个周期（比如任意区间「1月到3月」）：保持老行为，
+            # 调用方没给上一个周期（比如显式区间「2027年1月到3月」）：保持老行为，
             # 交给下游的"未产出"路径，至少不会给出一个错的区间
             last = start
         else:
             start, last = previous
+            # **替换了就要说出来。** 不说的话：图表标题会写"今年"而数据是去年，
+            # 正文里唯一的线索是那串分区字面量——等于让用户自己去比对日期。
+            note = (
+                f"「{expr}」目前还没有已产出的分区，查的是**上一个完整周期**"
+                f"（{_iso(start)} ~ {_iso(last)}）"
+            )
     return TimeSlot(
         expr=expr,
         resolved=_iso(last),
+        note=note,
         is_range=True,
         range_start=_iso(start),
         range_end=_iso(last),
@@ -591,8 +599,16 @@ def resolve_partition_or_raise(
     """
     start, end = to_partition_literals(slot, DEFAULT_PARTITION_FORMAT)
 
+    # 时间被代码**替换**过时（问「今年」、而今年还没有已产出的分区 → 退到上一个
+    # 完整周期），那句话要跟着数走：它串进 `partition_note`，而后者进回答正文和
+    # 图表页的元信息。不串的话，图表标题会写"今年"而数据是去年。
+    _sub = slot.note
+
+    def _say(text: str) -> str:
+        return f"{_sub}；{text}" if _sub and text else (_sub or text)
+
     def _single(value: str, note: str) -> tuple[str, str, str]:
-        return value, value, note
+        return value, value, _say(note)
 
     # `and not slot.is_range`：区间问法会**塌成一天**——"本周""本月"在周一/月初
     # 的 range_start 就等于 range_end。那种情况下回退到前一天，就是拿上周日/上月末
@@ -616,7 +632,7 @@ def resolve_partition_or_raise(
     # 不能整体塌成一天——「本月」的末端必然是今天（永远未产出），
     # 塌缩会把 25 天的统计静默变成 1 天，而提示只说"回退了一天"，用户看不出区间被压缩了。
     if checker.partition_exists(table, partition_key, end, is_cancelled=is_cancelled):
-        return start, end, ""
+        return start, end, _say("")
 
     end_day = date.fromisoformat(slot.range_end)
     for offset in range(1, max(0, fallback_days) + 1):
@@ -627,9 +643,18 @@ def resolve_partition_or_raise(
             return (
                 start,
                 candidate,
-                f"{end} 分区尚未产出，统计区间已缩到 {start} ~ {candidate}",
+                _say(f"{end} 分区尚未产出，统计区间已缩到 {start} ~ {candidate}"),
             )
 
+    # 文案要**对上事实**：显式区间拿不到"上一个周期"的定义时会塌成单日
+    # （`_period_slot` 的 `previous is None` 分支），那时说"这个区间里没有"
+    # 会让用户去怀疑区间，而实际是**那一天**没产出。
+    if start == end:
+        raise PartitionNotReady(
+            f"{table} 的 {partition_key}={start} 分区还没有数据，"
+            f"往前回退 {fallback_days} 天也没有。请稍后再试，或指定更早的日期。"
+            f"注意：这不是 0，是查不到。"
+        )
     raise PartitionNotReady(
         f"{table} 在 {start} ~ {end} 这个区间里没有可用分区（末端 {end} 尚未产出，"
         f"往前回退 {fallback_days} 天也没有）。请稍后再试，或指定更早的区间。"

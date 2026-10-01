@@ -327,3 +327,36 @@ def test_任意区间没产出时不乱退(tmp_path):
     宁可交给下游报"未产出"，也不要给一个用户没要的区间。"""
     slot = resolve_time("2027年1月到2027年3月", today=date(2026, 9, 27))
     assert (slot.range_start, slot.range_end) == ("2027-01-01", "2027-03-31")
+
+
+def _always_exists():
+    class _Checker:
+        def partition_exists(self, table, key, value, *, is_cancelled=None):
+            return True
+
+    return _Checker()
+
+
+def test_周期被替换时要说明白():
+    """问「今年」而今年还没有已产出的分区 → 退到上一个完整周期。
+
+    退是对的，但**不能静默**：不说的话，图表标题会写"今年"而数据是去年，
+    正文里唯一的线索是那串分区字面量——等于让用户自己去比对日期。
+    这正是项目自己那条「两处不一致比两处都不给更糟」的反例。
+    """
+    slot = resolve_time("今年", today=date(2026, 1, 1))
+    assert slot.note, "替换了却没说"
+    assert "上一个完整周期" in slot.note and "2025-01-01" in slot.note
+
+    # 那句话要**跟着数走**（串进 partition_note，而后者进回答正文和图表页）
+    _start, _end, note = resolve_partition_or_raise(slot, "t", _always_exists())
+    assert "上一个完整周期" in note
+    assert "2025-01-01" in note
+
+
+def test_没被替换时不要多话():
+    """反向：周期正常（末端就是昨天）时说明必须是空的——多一句话也是噪音。"""
+    assert resolve_time("本月", today=date(2026, 9, 15)).note == ""
+    assert resolve_time("昨天", today=date(2026, 9, 15)).note == ""
+    # 显式区间拿不到"上一个周期"的定义，不许瞎退，也不该编说明
+    assert resolve_time("2027年1月到2027年3月", today=date(2026, 9, 27)).note == ""

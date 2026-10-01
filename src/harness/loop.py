@@ -184,6 +184,11 @@ def run(
     steps: list[str] = []
     final_message = ""  # 终局工具（is_final）的产物——优先用它
     final_raw: Any = None
+    # 终局产物是**哪个工具**给的。用它判"这一轮该不该用模型写的报告"，
+    # 而不是探 `raw` 上有没有某个属性名——属性改名/换类型时 `hasattr` 不会报错，
+    # 只会静默地不再收窄，而失效表现正是那个 bug：模型顺手查一次表结构，
+    # 把整份归因报告顶掉。
+    final_tool = ""
     # 任何工具的原话。工具没成终局（失败、被取消）时也要留着：
     # 否则模型会把「已取消执行」复述成「抱歉，这次查询被取消了，需要我重新查吗？」，
     # 而工具原文里带着生成的 SQL 和真实错因，比复述有用得多。
@@ -401,7 +406,10 @@ def run(
             # 两边判据不一致的后果很重：工具按归因回**数据**，循环却在等成品回答，
             # `is_final` 全为假 → 最后把那份给模型的材料当答案交出去了。
             # 所以工具一表态就跟着改：这一轮按归因走，后面的切片也一样。
-            if getattr(result.raw, "data_only", False) and not attribution_turn:
+            # 判据用 `attribution`（"这条出自归因分支"）而**不是 `data_only`**
+            # （"成功、且 message 是数据"）：后者在失败的切片上是 False，而失败的
+            # 切片同样是归因轮的一部分。同一件事两个说法，正是这几轮反复在修的模式。
+            if getattr(result.raw, "attribution", False) and not attribution_turn:
                 note("归因：工具回的是数据，本轮按归因处理")
                 attribution_turn = True
                 ctx.attribution_mode = True
@@ -427,6 +435,7 @@ def run(
                 if result.is_final:
                     final_message = result.message
                     final_raw = result.raw
+                    final_tool = call.name
 
             messages.append(_tool_message(call.id, call.name, result.message))
 
@@ -486,7 +495,7 @@ def run(
     # "知识库里共 N 张表……"，界面上完全看不出异常。
     # 判据用 duck typing：`PipelineResult` 上有 `data_only` / `attribution`，
     # 知识库工具的产物没有——只有取数工具知道这一轮是不是归因。
-    metric_final = final_raw is not None and hasattr(final_raw, "data_only")
+    metric_final = final_tool == QUERY_METRIC_TOOL
     model_wrote_answer = bool(
         attribution_turn
         and called

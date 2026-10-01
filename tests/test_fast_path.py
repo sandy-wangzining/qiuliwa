@@ -51,7 +51,10 @@ class _SpyTool:
         self.calls.append(args)
         raw = None
         if self._data_only:
-            raw = type("_Raw", (), {"data_only": True})()
+            # `attribution` 也要有：循环判断"这一轮是不是归因"用的是它
+            # （`data_only` 只在**成功**的切片上为真，失败的切片同样是归因轮的一部分）。
+            # 真实的 `PipelineResult` 两个字段都有。
+            raw = type("_Raw", (), {"data_only": True, "attribution": True})()
         return ToolResult(
             ok=self._ok,
             message="查到了：42" if self._ok else "查不到",
