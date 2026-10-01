@@ -45,7 +45,7 @@ from pathlib import Path
 
 import yaml
 
-from src.cardfile import extract_yaml_block, split_metrics, split_subsections
+from src.cardfile import extract_yaml_block, load_yaml, split_metrics, split_subsections
 from src.config import KB_DIR
 from src.kb import KnowledgeBase
 from src.llm import LLMClient, build_llm, extract_sql
@@ -158,7 +158,7 @@ def draft_block(title: str, content: str, kb: KnowledgeBase, llm: LLMClient, mod
         model=model,
         max_tokens=2000,
     )
-    data = yaml.safe_load(_strip_fence(raw))
+    data = load_yaml(_strip_fence(raw))
     if not isinstance(data, dict):
         raise TypeError(f"模型没吐出合法的 YAML：{raw[:200]}")
     return data

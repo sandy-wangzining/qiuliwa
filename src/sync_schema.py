@@ -36,6 +36,7 @@ from pathlib import Path
 
 import yaml
 
+from src.cardfile import load_yaml
 from src.config import KB_DIR, ROOT
 from src.models import ColumnSchema, PartitionSchema, TableSchema
 
@@ -440,7 +441,7 @@ def _yaml_scalar(value: str) -> str:
     try:
         # 用解析器自己跑一遍往返：解析回来不等于原值（被 `#` 截断 / 读成数字、布尔、
         # 列表、映射）就必须引号。比自己列黑名单可靠——漏掉一个就是又一次静默丢数据。
-        if yaml.safe_load(value) == value:
+        if load_yaml(value) == value:
             return value
     except yaml.YAMLError:
         pass  # 压根解析不了的（`a: b` 之类）走到下面加引号

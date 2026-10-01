@@ -180,7 +180,13 @@ _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
 # 一直转圈——既不知道自己排在第几，也不知道还要等多久。
 #
 # 超限**直接拒绝**（429）而不是排队：排队意味着"用户以为在跑"，而它其实还没开始。
-_MAX_CONCURRENT_ASKS = 8
+# **要跟着线程池走。** 默认 executor 是 `min(32, cpu+4)`，而写死的 8 只在 cpu=4
+# 的机器上恰好相等——cpu=1/2/3 的容器上 executor 只有 5/6/7，第 6~8 个请求会
+# **先拿到槽位（HTTP 200、SSE 已经开流）再在 executor 队列里排队**：用户看到的是
+# "页面在转、一条进度都没有"，正是这道闸想避免的那种体验。
+#
+# 上限仍是 8（那是**成本**约束，不随大机器放开），下限 2（至少能同时跑两个）。
+_MAX_CONCURRENT_ASKS = max(2, min(8, (os.cpu_count() or 4) + 4))
 _ask_slots = threading.Semaphore(_MAX_CONCURRENT_ASKS)
 
 
