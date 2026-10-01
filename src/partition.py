@@ -473,8 +473,16 @@ def parse_range_endpoints(raw: str, today: date) -> list[tuple[date, date]]:
         # 把上一个端点传进去：**所有不带年的写法**（「3月」「15日」「3月15日」）
         # 都要继承它的年份，不能各自回退到 today.year（见 `_parse_token` 的说明）
         parsed = _parse_token(match, today, prev=found[-1][0] if found else None)
-        if parsed:
-            found.append(parsed)
+        if parsed is None:
+            # **看起来像日期却算不出来时不能静默丢掉**（`2月29日` 落在非闰年、`2月30日`、
+            # `13月`）：丢掉一个端点会让区间**少一截或者换一个端点当终点**——
+            # 「2025年12月到2月29日」曾静默变成"只查 12 月"（数字偏小、界面毫无异常），
+            # 「2026年13月到2月」会拿第二个端点当起点。宁可说没看懂，让用户换一种写法。
+            raise ValueError(
+                f"时间「{match.group(0).strip()}」不是一个有效日期，请换一种写法"
+                f"（比如写明是哪一年，或者换一个日期）"
+            )
+        found.append(parsed)
     return found
 
 
@@ -516,7 +524,7 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
             # 的写法，我们读成 12 个月，和"真写反"长得一模一样，判据分不开。
             # 这句话会串进 SQL 生成的 prompt、回答正文和 `partition_note`（图表页也会渲染）。
             note = (
-                f"「{raw}」的末段没写年份，代码按**跨到次年**读作 "
+                f"「{raw}」的末段没写年份，按**跨到次年**读作 "
                 f"{_iso(start)} ~ {_iso(end)}"
             )
         if end < start:
@@ -687,9 +695,11 @@ def resolve_partition_or_raise(
             if checker.partition_exists(table, partition_key, candidate, is_cancelled=is_cancelled):
                 return _single(candidate, f"{end} 分区尚未产出，已回退到 {candidate}")
         raise PartitionNotReady(
-            f"{table} 的 {partition_key}={end} 分区还没有数据，"
-            f"通常是当天任务未跑完（{end} 的数据可能还没产出）。请稍后再试，或指定更早的日期。"
-            f"注意：这不是 0，是查不到。"
+            _say(
+                f"{table} 的 {partition_key}={end} 分区还没有数据，"
+                f"通常是当天任务未跑完（{end} 的数据可能还没产出）。"
+                f"请稍后再试，或指定更早的日期。注意：这不是 0，是查不到。"
+            )
         )
 
     # 区间：只从**末端**往回缩，起点保持不变。
@@ -715,14 +725,18 @@ def resolve_partition_or_raise(
     # 会让用户去怀疑区间，而实际是**那一天**没产出。
     if start == end:
         raise PartitionNotReady(
-            f"{table} 的 {partition_key}={start} 分区还没有数据，"
-            f"往前回退 {fallback_days} 天也没有。请稍后再试，或指定更早的日期。"
-            f"注意：这不是 0，是查不到。"
+            _say(
+                f"{table} 的 {partition_key}={start} 分区还没有数据，"
+                f"往前回退 {fallback_days} 天也没有。请稍后再试，或指定更早的日期。"
+                f"注意：这不是 0，是查不到。"
+            )
         )
     raise PartitionNotReady(
-        f"{table} 在 {start} ~ {end} 这个区间里没有可用分区（末端 {end} 尚未产出，"
-        f"往前回退 {fallback_days} 天也没有）。请稍后再试，或指定更早的区间。"
-        f"注意：这不是 0，是查不到。"
+        _say(
+            f"{table} 在 {start} ~ {end} 这个区间里没有可用分区（末端 {end} 尚未产出，"
+            f"往前回退 {fallback_days} 天也没有）。请稍后再试，或指定更早的区间。"
+            f"注意：这不是 0，是查不到。"
+        )
     )
 
 

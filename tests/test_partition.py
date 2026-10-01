@@ -462,3 +462,42 @@ def test_跨年推断要说出来():
     # 反向：**没推断就没有 note**（多一句话也是噪音）
     assert resolve_time("2026年1月到3月", today=date(2027, 5, 1)).note == ""
     assert resolve_time("9月1日到9月15日", today=date(2026, 6, 1)).note == ""
+
+
+@pytest.mark.parametrize(
+    "expr,why",
+    [
+        ("2025年12月到2月29日", "2月29日 落在非闰的 2025…… 端点的年份是继承来的，算不出这一天"),
+        ("2025年12月到2月30日", "2月30日 哪天都不存在"),
+        ("2026年13月到2月", "13 月不存在"),
+    ],
+)
+def test_算不出来的日期端点要报错_不能静默丢掉(expr, why):
+    """看起来像日期却算不出来的端点，**不能静默丢**——丢掉会让区间少一截。
+
+    实测过的形状：`2025年12月到2月29日` 里的 `2月29日` 按继承的年份（2025，非闰）算不出来，
+    端点被丢掉之后区间只剩 `2025年12月` 一个月——数字偏小、界面毫无异常，正是这个项目
+    最怕的那类静默错区间。`2026年13月到2月` 更离谱：丢掉第一个端点之后拿第二个端点当起点。
+    宁可说没看懂，让用户换一种写法（"不猜时间"）。
+    """
+    with pytest.raises(ValueError, match="不是一个有效日期"):
+        resolve_time(expr, today=date(2026, 6, 1))
+
+
+def test_区间没有可用分区时那句说明也要带上():
+    """跨年推断的 note 必须走进 `PartitionNotReady` 的文案里。
+
+    它是用户**唯一**能看见的反馈：问「12月到2月」而今天是 6 月时，区间被读成明年冬天
+    （全在未来），分区当然没有——只回一句"末端尚未产出、请指定更早的区间"，用户不知道
+    系统是按"跨到次年"读的，也就想不到该写"2025年12月到2026年2月"。
+    """
+    slot = resolve_time("12月到2月", today=date(2026, 1, 15))
+    assert slot.note, "推断出来了却没写说明"
+
+    class _None:
+        def partition_exists(self, table, key, value, *, is_cancelled=None):
+            return False
+
+    with pytest.raises(PartitionNotReady) as excinfo:
+        resolve_partition_or_raise(slot, "t", _None(), fallback_days=1, is_cancelled=None)
+    assert "跨到次年" in str(excinfo.value), str(excinfo.value)

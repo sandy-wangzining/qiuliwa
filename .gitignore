@@ -25,6 +25,10 @@ config.json
 .idea/usage.statistics.xml
 .idea/dictionaries/
 .idea/tasks.xml
+# 纯本机的 IDE 状态（`.idea/runConfigurations/` 是**有意提交**的共享运行配置，别一起忽略）
+.idea/.name
+.idea/vcs.xml
+.idea/inspectionProfiles/
 
 # 本地历史对话（含查询正文，不入库）
 data/

@@ -514,6 +514,9 @@ def test_不接受代理转发头改写来源地址(monkeypatch):
 
     captured: dict = {}
     monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: captured.update(kw))
+    # `run.main` 会往环境里写 `QIULIWA_ACTUAL_PORT`（给 `web.lifespan` 记日志用），
+    # 不隔离的话这个 `"0"` 会漏给同进程后面的用例。
+    monkeypatch.setenv("QIULIWA_ACTUAL_PORT", "0")
     monkeypatch.setattr(run, "load_settings", lambda: type("S", (), {
         "host": "127.0.0.1", "port": 18050, "datasource": "fixture",
     })())

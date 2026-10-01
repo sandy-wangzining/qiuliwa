@@ -19,37 +19,109 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 
+#: 取消回调必填的那两个入口（签名里不许有默认值）
+_REQUIRED_KWARG_FUNCS = ("resolve_partition_or_raise", "resolve_partition_multi")
+
 
 def _source_files() -> list[Path]:
     return sorted(p for p in SRC.rglob("*.py") if "__pycache__" not in p.parts)
 
 
+def _call_args(text: str, open_paren: int) -> str:
+    """从 `(` 的下标开始，取这次调用的实参文本（按括号配对，跳过字符串字面量）。"""
+    depth = 0
+    index = open_paren
+    while index < len(text):
+        char = text[index]
+        if char == "'":
+            index = text.find("'", index + 1)
+            index = len(text) if index < 0 else index + 1
+            continue
+        if char in "([":
+            depth += 1
+        elif char in ")]":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren + 1 : index]
+        index += 1
+    return text[open_paren + 1 :]
+
+
+def _split_args(args: str) -> list[str]:
+    """按**顶层逗号**把一个参数列表切开（先去掉注释）。
+
+    两件事都是踩过的：
+      - 注释要去掉，否则参数列表里那段解释 `is_cancelled` 为什么必填的注释会和它
+        拼成一段、`startswith("is_cancelled")` 认不出来（判据于是永远红）；
+      - 方括号也要计深度：`is_cancelled: Callable[[], bool]` 里的逗号不是分隔符，
+        只数圆括号的话会在这里切断，同样找不到那一段。
+    """
+    args = re.sub(r"#[^\n]*", "", args)
+    parts: list[str] = []
+    depth = 0
+    current: list[str] = []
+    index = 0
+    while index < len(args):
+        char = args[index]
+        if char == "'":
+            close = args.find("'", index + 1)
+            close = len(args) - 1 if close < 0 else close
+            current.append(args[index : close + 1])
+            index = close + 1
+            continue
+        if char in "([":
+            depth += 1
+        elif char in ")]":
+            depth -= 1
+        if char == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    parts.append("".join(current))
+    return [part.strip() for part in parts if part.strip()]
+
+
 def test_partition_exists_的调用点都传了_is_cancelled():
     """每个 `partition_exists(...)` 调用点都必须显式传 `is_cancelled=`。
 
-    这个参数现在是**必填关键字**（漏传直接 TypeError），这条断言是第二道网：
-    哪天有人为了"少改几处"给它加回默认值，这里会立刻红。
-    为什么值得两道网：漏传的后果是**用户关掉页面之后还在花钱**——分区检查里
-    最多 2 次重试往返照跑，而那条路没有任何别的护栏能拦。
+    两道网，各管一半（只做前一半会给人"已经守住了"的错觉）：
+      - 这条管**调用点**：漏传直接 TypeError，但有人可能顺手给参数加个默认值把它"修好"；
+      - 下面 `test_取消回调在签名里是必填的` 管**签名**：默认值加不回来。
+    为什么值得两道：漏传的后果是**用户关掉页面之后还在花钱**——分区检查里最多 2 次
+    重试往返照跑，而那条路没有任何别的护栏能拦。
     """
     offenders: list[str] = []
     for path in _source_files():
         text = path.read_text(encoding="utf-8")
         for match in re.finditer(r"\.partition_exists\(", text):
-            # 取这次调用的参数，直到配对的右括号
-            start = match.end()
-            depth = 1
-            index = start
-            while index < len(text) and depth:
-                if text[index] == "(":
-                    depth += 1
-                elif text[index] == ")":
-                    depth -= 1
-                index += 1
-            call = " ".join(text[start : index - 1].split())
+            call = " ".join(_call_args(text, match.end() - 1).split())
             if "is_cancelled" not in call:
                 offenders.append(f"{path.relative_to(ROOT)}: .partition_exists({call[:60]}…)")
     assert not offenders, "这些调用点没传 is_cancelled：\n" + "\n".join(offenders)
+
+
+def test_取消回调在签名里是必填的():
+    """`resolve_partition_or_raise` / `resolve_partition_multi` 的 `is_cancelled` 不许有默认值。
+
+    与其"补上漏传的那两处"，不如把不变量钉进签名（漏传即 TypeError）。这条断言防的是
+    **有人为了少改几处调用点把默认值加回来**——那会让上面那条测试变成永远绿。
+    """
+    text = (SRC / "partition.py").read_text(encoding="utf-8")
+    for name in _REQUIRED_KWARG_FUNCS:
+        match = re.search(rf"^def {name}\(", text, re.MULTILINE)
+        assert match, f"没找到 {name} 的定义，判据要跟着改"
+        params = _split_args(_call_args(text, match.end() - 1))
+        # 按**参数**找，不按整段找：整段里别的参数也可能带 `=`（`fallback_days: int = 1`），
+        # 拿它当"有没有默认值"的判据会恒真。
+        target = [p for p in params if p.startswith("is_cancelled")]
+        assert target, f"{name} 的 is_cancelled 不见了：{params}"
+        assert "=" not in target[0], (
+            f"{name} 的 is_cancelled 又有了默认值（{target[0]}）——漏传就变成静默失败，"
+            f"请保持必填（调用方确实没有取消通道时显式传 None）"
+        )
 
 
 def test_执行的那条_sql_就是校验过的那条():
@@ -57,22 +129,22 @@ def test_执行的那条_sql_就是校验过的那条():
 
     这条最容易在"重构时多包一层"里失守：比如校验 `clean`（去过注释/字面量的版本）
     却把原文送进执行层——两者只要差一点，"校验通过"就不再意味着"执行的没问题"。
-    判据看代码：执行调用拿到的变量名与护栏调用的是同一个。
+    `_generate_guard_execute` 就是把 `ensure_limit` 提到校验**之前**来守这条的。
+
+    判据是**全部**执行点（`== {checked}`），不是"存在一个"：后者抓不到"又加了一个
+    执行点"——而那才是这类后门最常见的形态。
     """
     text = (SRC / "tools" / "query_metric.py").read_text(encoding="utf-8")
     guard_match = re.search(r"verdict = check_sql\(\s*([A-Za-z_][\w.]*)\s*,", text)
     assert guard_match, "没找到 check_sql 的调用点，判据要跟着改"
     checked = guard_match.group(1)
 
-    # 执行层拿到的 sql：`datasource.execute(<名字>` 或 `execute_sql(<名字>` 之类的入口
     executed = {
         m.group(1)
-        for m in re.finditer(r"\.execute\(\s*([A-Za-z_][\w.]*)", text)
+        for m in re.finditer(r"\.datasource\.execute\(\s*([A-Za-z_][\w.]*)", text)
     }
-    assert executed, "没找到执行入口，判据要跟着改"
-    # **不留"只有一个调用点就算过"的后门**：那等于恒真。名字对不上就是没对上，
-    # 该做的是看一眼"校验之后有没有把字符串换过"（换过就必须让护栏也校验新那条）。
-    assert checked in executed, (
-        f"校验的是 `{checked}`，执行入口拿到的是 {sorted(executed)} —— "
-        f"两者必须是同一个字符串"
+    assert executed, "没找到 datasource.execute 的调用点，判据要跟着改"
+    assert executed == {checked}, (
+        f"校验的是 `{checked}`，而 datasource.execute 拿到的是 {sorted(executed)} —— "
+        f"每一个执行点都必须是校验过的那条 SQL"
     )
