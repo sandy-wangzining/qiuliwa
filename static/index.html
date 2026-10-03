@@ -827,7 +827,8 @@ function renderResult(body, r) {
       copyText(text).then(() => flash('已复制'), () => flash('复制失败，请手动选中'));
     };
     tableBox.querySelector('[data-act="csv"]').onclick = () => {
-      // **全量**（带 BOM），不是屏幕上截断的前 200 行
+      // 带 BOM；导的是服务端发来的全部行（`web.py` 钳在 500），不是屏幕上截断的前 200 行——
+      // 但也**不是结果全量**（`row_limit` 到 10000，全量出口还没有，见 README「还差什么」）
       downloadText(base + '.csv', '\ufeff' + csvText(columns, allRows), 'text/csv;charset=utf-8');
       flash('已导出');
     };
@@ -901,7 +902,16 @@ function fmtCell(v) {
 // 粘进表格软件没法算。`\r\n` 是 CSV 规范；开头那个 BOM 是为了 Excel 认 UTF-8
 // （不加的话中文列名在 Excel 里是乱码——而 Excel 正是这类文件的主要去处）。
 function csvCell(value) {
-  const s = value === null || value === undefined ? '' : String(value);
+  let s = value === null || value === undefined ? '' : String(value);
+  // **防公式注入**：以 `=` / `+` / `@` 开头的单元格，Excel / LibreOffice 打开时会当公式
+  // 执行（`=HYPERLINK(...)`、DDE 那条链都能从这儿进）。前面加一个单引号让表格软件当
+  // 纯文本读——OWASP 的推荐做法。**代价是那一格会变成文本**（有的表格软件还会把那个
+  // 单引号一起显示出来），所以只在真像公式时才加，不是无差别包一层。
+  //
+  // **`-` 只看后一个字符**：负数（`-1234.5`）是这份数据里正常的值，一律加引号会把金额
+  // 变成"不可计算的文本"，比它要防的风险更实际；而 `-` 只有在后面**不是数字**时（`-cmd`）
+  // 才有注入意义。所以 `-1234.5` 原样出去，`-cmd` 加引号。
+  if (/^[=+@\t\r]/.test(s) || /^-\D/.test(s)) s = "'" + s;
   return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 

@@ -244,6 +244,14 @@ want(!md.includes('\nL2'), '换行漏出去了：' + md);
 const piped = markdownTable(['a'], [['x|y']]);
 want(piped.includes('x\\|y'), '竖线没转义：' + piped);
 
+// ---- 防公式注入：= + @ 开头的单元格在 Excel 里会被当公式执行 ----
+const risky = csvText(['v'], [['=1+1'], ['@x'], ['-cmd'], ['-1234.5'], ['+1234']]);
+want(risky.includes("'=1+1"), '= 开头没加单引号（Excel 会当公式）：' + risky);
+want(risky.includes("'@x"), '@ 开头没加单引号：' + risky);
+want(risky.includes("'-cmd"), '- 后面不是数字时也要加单引号：' + risky);
+want(risky.includes('\r\n-1234.5'), '**负数**不该加单引号（会变成不可计算的文本）：' + risky);
+want(risky.includes("'+1234"), '+ 开头没加单引号：' + risky);
+
 console.log('OK');
 """
 

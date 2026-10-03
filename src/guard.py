@@ -1291,7 +1291,10 @@ def _filter_clause_segments(sql: str) -> list[tuple[str, str]]:
     分区义务那条只认 `WHERE`：`HAVING` 在分组**之后**才过滤，它不减少扫描量——
     对它要求"有分区裁剪"是**误拦一条正确的 SQL**（实测：`WHERE pt='x' GROUP BY pt
     HAVING sum(amount) > 0` 被判成"这一段里没有分区裁剪"）。
-    口径义务两条都认（`HAVING` 里改写口径同样改数字）。
+    口径义务**也只认 `WHERE`**（A3，2026-10-03）：`HAVING` 是分组之后再过滤，不减少扫描量，
+    也没法表达"只统计满足该条件的明细行"——被过滤列不在 `GROUP BY` 里时 MC 直接报语义错
+    （白烧一次真实提交），恰好在里面时结果形状又变成"按该列分组"（与用户问的不是同一件事）。
+    所以 `HAVING` 只在"多写的过滤"那条告警（`extra_filters`）里参与——那里漏掉更糟。
     """
     clauses: list[tuple[str, str]] = []
     for match in _WHERE_CLAUSE.finditer(sql):
@@ -2148,7 +2151,8 @@ def ensure_limit(sql: str, limit: int, partition_key: str = "pt") -> str:
     50 万行照样进 pandas。带子查询的 SQL（去重、取 topN）里这种形状很常见。
     比上限**小**的 LIMIT 不动：那是模型/卡片有意写窄的。
     """
-    body = sql.strip().rstrip().rstrip(";")
+    # `strip()` 已经去掉了尾部空白，后面那个 `rstrip()` 是空操作（逐行读时发现的多余调用）
+    body = sql.strip().rstrip(";")
     # 有没有 LIMIT 用去噪版本判（注释和字面量里的 `limit` 不算）；
     # 值的位置从**等长掩码**上取，才能安全地回原串上改写。
     if not _LIMIT_PRESENT.search(_strip_noise(body)):

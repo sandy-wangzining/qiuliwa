@@ -471,14 +471,19 @@ def _plus_one_year(value: date) -> date:
         return value.replace(year=value.year + 1, day=28)
 
 
-#: 自动推断"跨到次年"时允许的**最大区间长度**（天）。超过就不推了，要求写明年份。
+#: 自动推断"跨到次年"时允许的**最大跨月数**（`13 - 起点月 + 终点月`）。超过就不推了，
+#: 要求写明年份。
 #:
 #: 为什么要有它：跨年那条规则本意是兼容「12月到2月」这类正常写法，但它分不出"跨年"
 #: 和"把顺序写反了"——而代价不对称：一旦是笔误，「12月到11月」会被读成**近 12 个月**，
 #: 扫描量按区间线性放大，正是这个项目别处极力避免的成本事故形态。
-#: 90 天正好装得下"跨元旦的季度"（12-01 ~ 次年 02-28 是 89 天，闰年 02-29 是 90 天），
-#: 装不下"少写一年"的那种笔误（近一年）。超过就如实报错、让用户把年份写全——**不猜**。
-_MAX_INFERRED_SPAN_DAYS = 90
+#:
+#: **判据用"跨几个月"，不用"多少天"。** 按天数卡会留下一个用户看不见的悬崖：
+#: `11月到1月`（91 天）和 `12月到2月`（89 天）**都是三个月的跨年窗口**，却一个要补
+#: 年份、一个自动过。按跨月数算，`12→2` 与 `11→1` 都是 3 个月（都放行），
+#: `12→11` 与 `2→1` 都是 12 个月（都报错）。3 个月正好装得下"跨元旦的季度"，
+#: 装不下"少写一年"的笔误——超过就如实报错、让用户把年份写全，**不猜**。
+_MAX_INFERRED_MONTHS = 3
 
 
 #: 相对时间词 → (年偏移, 月偏移)。用于给**不带年份的端点**定基准。
@@ -747,13 +752,17 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
         note = ""
         if end < start and _endpoint_year_is_inherited(raw, today) and endpoints[-1][0].month < start.month:
             rolled = _plus_one_year(end)
-            if (rolled - start).days > _MAX_INFERRED_SPAN_DAYS:
+            # 跨了几个月：`13 - 起点月 + 终点月`（12→2 与 11→1 都算 3 个月，12→11 算 12 个月）。
+            # **不用天数**：按天数卡会让同为"三个月跨年窗口"的 11→1（91 天）被拒而
+            # 12→2（89 天）放行——一个用户看不见、也解释不清的悬崖。
+            months = 13 - start.month + endpoints[-1][0].month
+            if months > _MAX_INFERRED_MONTHS:
                 # 推断出来是个大区间（近一年）：多半是"少写一年"的笔误，也可能是真跨年。
                 # 判据分不开，而猜错的代价是一年的扫描量——那就**别猜**，把两种读法都摆出来。
                 raise ValueError(
                     f"时间区间「{raw}」的末段没写年份，按跨年读会是 "
-                    f"{_iso(start)} ~ {_iso(rolled)}（{(rolled - start).days} 天，超过 "
-                    f"{_MAX_INFERRED_SPAN_DAYS} 天不自动推断）。请把年份写全"
+                    f"{_iso(start)} ~ {_iso(rolled)}（跨 {months} 个月，超过 "
+                    f"{_MAX_INFERRED_MONTHS} 个月就不自动推断了）。请把年份写全"
                     f"（比如 {_iso(start)} 到 {_iso(rolled)}），或者确认是不是把起止写反了"
                 )
             end = rolled
