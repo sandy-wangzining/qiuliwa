@@ -217,7 +217,7 @@ def _numeric_columns(sample: list[dict[str, Any]]) -> list[str]:
 
 
 def _matches_column(points: list[Any], column: str, sample: list[dict[str, Any]]) -> bool:
-    return all(_same_number(actual, row.get(column)) for actual, row in zip(points, sample))
+    return all(_same_number(actual, row.get(column)) for actual, row in zip(points, sample, strict=False))
 
 
 def _target_column(
@@ -309,7 +309,7 @@ def _check_series_values(
         # "画的到底是不是用户要的那个指标"由 prompt 的 measure_hint 管，这里只管数对不对。
         return ""
     # 一列都对不上 → 报首选那一列的第一个不符点，模型照着改得回来
-    for row, (actual, expected_row) in enumerate(zip(points, sample), start=1):
+    for row, (actual, expected_row) in enumerate(zip(points, sample, strict=False), start=1):
         if not _same_number(actual, expected_row.get(target)):
             return _point_error(index, row, target, expected_row.get(target), actual)
     return ""  # 到不了：上面刚确认过没有任何一列逐点对得上
@@ -393,7 +393,7 @@ def make_option(
     measure_name: str = "",
 ) -> dict[str, Any]:
     rows = _truncate_rows(result)
-    payload = [dict(zip(result.columns, row)) for row in rows]
+    payload = [dict(zip(result.columns, row, strict=False)) for row in rows]
     # 多表指标的结果里不止一个数值列（退款率那张卡片会带出分子和分母）。
     # 不说清楚的话，模型可能画的是分子——图看着没问题，画的却不是用户要的指标。
     measure_hint = ""
@@ -417,7 +417,8 @@ def make_option(
 
     last_error = ""
     for attempt in range(retries):
-        raw = llm.complete(SYSTEM, prompt if not last_error else f"{prompt}\n\n【上次失败】{last_error}", model=model, max_tokens=3000)
+        user = prompt if not last_error else f"{prompt}\n\n【上次失败】{last_error}"
+        raw = llm.complete(SYSTEM, user, model=model, max_tokens=3000)
         try:
             option = extract_json(raw)
         except LLMError as e:

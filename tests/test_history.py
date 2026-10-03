@@ -128,8 +128,22 @@ def test_归因查询记录跟着轮次存取(store):
     就是这几条 SQL。只留在当场那一屏、重开就没了，等于没有。
     """
     queries = [
-        {"kind": "按期序列", "content": "订单为什么跌", "impact": "口径过滤完整", "sql": "SELECT 1", "ok": True, "error": ""},
-        {"kind": "维度拆解", "content": "各产品的通话订单数", "impact": "注：SQL 多加了 app_name = 'sitin'，口径比卡片声明的窄", "sql": "SELECT 2", "ok": True, "error": ""},
+        {
+            "kind": "按期序列",
+            "content": "订单为什么跌",
+            "impact": "口径过滤完整",
+            "sql": "SELECT 1",
+            "ok": True,
+            "error": "",
+        },
+        {
+            "kind": "维度拆解",
+            "content": "各产品的通话订单数",
+            "impact": "注：SQL 多加了 app_name = 'sitin'，口径比卡片声明的窄",
+            "sql": "SELECT 2",
+            "ok": True,
+            "error": "",
+        },
     ]
     conv = store.get_or_create(None)
     conv.add(_turn("订单为什么跌", queries=queries))
@@ -188,7 +202,8 @@ def test_老库自动补列且不丢数据(tmp_path):
     )
     conn.execute(
         "INSERT INTO turn (conversation_id, seq, question, message, metric, metric_name,"
-        " intent_json, created_at) VALUES ('old', 0, '老问题', '老回答', 'ug_spend', 'sitin.ug_spend', '{}', 0)"
+        " intent_json, created_at)"
+        " VALUES ('old', 0, '老问题', '老回答', 'ug_spend', 'sitin.ug_spend', '{}', 0)"
     )
     conn.commit()
     conn.close()
@@ -342,13 +357,12 @@ def test_写事务出错要回滚(tmp_path):
     class _Boom(RuntimeError):
         pass
 
-    with pytest.raises(_Boom):
-        with store._write():
-            store._conn.execute(
-                "INSERT INTO conversation (id, title, created_at, updated_at) "
-                "VALUES ('half', '写了一半', 1, 1)"
-            )
-            raise _Boom("模拟中途失败（磁盘满 / 序列化炸了）")
+    with pytest.raises(_Boom), store._write():
+        store._conn.execute(
+            "INSERT INTO conversation (id, title, created_at, updated_at) "
+            "VALUES ('half', '写了一半', 1, 1)"
+        )
+        raise _Boom("模拟中途失败（磁盘满 / 序列化炸了）")
 
     assert store.meta("half") is None, "失败的那批不该留在库里"
     assert not store._conn.in_transaction, "事务还开着 = 写锁没放，别的进程要等到超时"

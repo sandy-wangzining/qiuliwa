@@ -98,7 +98,7 @@ def test_渲染出的_html_里没有裸的_script_闭合标签(tmp_path):
 
 def _sample(**columns) -> list[dict]:
     """make_option 送进 prompt 的那份样本（列名 → 值）——数值校验拿它当基准。"""
-    return [dict(zip(columns, row)) for row in zip(*columns.values())]
+    return [dict(zip(columns, row, strict=False)) for row in zip(*columns.values(), strict=False)]
 
 
 def test_数据点数对不上要拦下():

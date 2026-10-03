@@ -290,6 +290,22 @@ def test_维度名反向包含要按词边界(spoken, expected):
     assert retrieve._normalize_dimension(spoken, card) == expected
 
 
+@pytest.mark.parametrize("spoken", ["拆", "拆分", "按", "各", "每"])
+def test_只剩壳子的维度串也要被拒(kb, spoken):
+    """「拆」「按」剥掉前后缀之后是**空串**，而 `"" in desc` 恒真——
+
+    它于是会静默落到"第一张能命中的列"上（只有一列的卡片必中，比如 dau 的
+    `last_visit_date`），而命中的是卡片真声明过的列，白名单拦不住：拆错维度，
+    数字看着完全正常。空壳不是任何维度，该拒。
+    """
+    from src import retrieve
+    from src.kb import KnowledgeBaseError
+
+    card = kb.match_metric("dau")
+    with pytest.raises(KnowledgeBaseError):
+        retrieve.resolve_dimensions(card, [spoken], kb)
+
+
 @pytest.mark.parametrize("spoken", ["用户等级", "不存在的维度", "各用户等级"])
 def test_真的没声明的维度仍然被拒(kb, spoken):
     """放宽的只是"说得不一样"，不是"可以瞎编"——白名单那条必须还守得住。"""

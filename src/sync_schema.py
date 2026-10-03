@@ -448,6 +448,19 @@ def _yaml_scalar(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _illegal_entity_value(value: str) -> str:
+    """字典值里**不该出现**的字符，返回第一个命中的（没有则空串）。
+
+    值会原样进 SQL 字面量（`col = 'value'`）、进提示词、进护栏的核对片段。单引号会把
+    字面量提前闭合（语义被改写）、换行/制表符会让"一个值"跨行（YAML 里也要额外处理）。
+    合法值是 slug（`haven`、`beth_android`、`facebook`），这些字符一个都不需要。
+    """
+    for char in (chr(39), chr(34), chr(10), chr(13), chr(9)):
+        if char in (value or ""):
+            return char
+    return ""
+
+
 def write_entities(entries: list[dict[str, str]], kind: str, column: str, path: Path) -> None:
     lines = [
         "# 业务字典：用户怎么说 → 库里哪一列等于什么值。",
@@ -459,6 +472,21 @@ def write_entities(entries: list[dict[str, str]], kind: str, column: str, path: 
         "entries:",
     ]
     for entry in entries:
+        # **同步这一层就挡住非法值**：字典里的值会同时进三处——提示词（模型照抄）、
+        # 护栏（`required_filters` 核对）、代码拼的 SQL（`_build_slice_sql`）。值里带
+        # 单引号/换行就是语法错或语义改写，而这一层没有任何地方拦得住（护栏只看形状）。
+        # 现在字典里的值都是 slug 所以没暴露，但"靠运气"和"钉住"是两回事：宁可在这里
+        # 跳过并告警，也不要写进一份会让取数静默出错的字典。
+        bad = _illegal_entity_value(entry.get("value", ""))
+        if bad:
+            logger.warning(
+                "跳过业务字典里的一条：%s=%r 含非法字符 %r（会进 SQL 字面量/提示词），"
+                "keyword=entity_value_rejected",
+                entry.get("key", ""),
+                entry.get("value", ""),
+                bad,
+            )
+            continue
         parts = [
             f"  - key: {_yaml_scalar(entry['key'])}",
             f"    value: {_yaml_scalar(entry['value'])}",

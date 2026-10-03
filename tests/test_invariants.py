@@ -148,3 +148,105 @@ def test_执行的那条_sql_就是校验过的那条():
         f"校验的是 `{checked}`，而 datasource.execute 拿到的是 {sorted(executed)} —— "
         f"每一个执行点都必须是校验过的那条 SQL"
     )
+
+
+# ---------------------------------------------------------------------------
+# 以下两条是"第四轮审查"补的：它们各自钉住一个**已经踩过、而且是静默错数**的坑
+# ---------------------------------------------------------------------------
+
+#: 名字边界里必须算作「名字字符」的集合。
+#: `_` 与 `-` 在这套命名里是**名字分隔符**（`beth_android` / `haven_pwa` / `calai_usa`），
+#: 不是边界；空格、中文、标点才是边界。
+_NAME_CHARS = "a-z0-9_-"
+
+
+def test_名字边界判据只有一份实现():
+    """名字匹配的「词边界」必须只有一处实现，而且必须把 `_` / `-` 算进名字字符。
+
+    为什么要钉这条：实体侧和维度侧**各自写过一遍**边界，实体那侧是 `(?<![a-z0-9])`
+    （漏了 `_`）、维度那侧是 `(?<![a-z0-9_])`，而**两边的注释都声称"与对方同款"**。
+    于是「`beth_ios` 静默解析成 `beth`」这个洞——查的是**另一个 app 的数**，
+    而界面上完全看不出来——在四个审查轮次里都没被看出来。
+
+    现在唯一实现是 `src/kb.py::name_boundary_re`（`resolve_entity` 与
+    `retrieve._normalize_dimension` 共用）。这条断言同时管两件事：
+      1. 不许再冒出第二份边界写法（判据按字符串扫，改名字也逃不掉）；
+      2. 那份实现必须还在 —— 否则这条会退化成永远绿。
+    """
+    found = 0
+    offenders: list[str] = []
+    for path in _source_files():
+        text = path.read_text(encoding="utf-8")
+        for literal in (f"(?<![{_NAME_CHARS}])", f"(?![{_NAME_CHARS}])"):
+            found += text.count(literal)
+        # 这些是"少算了名字字符"的历史写法，一个都不许再出现
+        for wrong in ("(?<![a-z0-9])", "(?![a-z0-9])", "(?<![a-z0-9_])", "(?![a-z0-9_])"):
+            if wrong in text:
+                offenders.append(f"{path.relative_to(ROOT)}: {wrong}")
+    assert found == 2, (
+        f"`name_boundary_re` 里应当前后各一条边界（期望 2 条，实际 {found} 条）——"
+        f"判据要跟着改，别让它变成永远绿"
+    )
+    assert not offenders, (
+        "冒出了第二份名字边界实现（会与实体解析漂移，`beth_ios` 那类洞会回来）。"
+        "请改用 `src.kb.name_boundary_re`：\n" + "\n".join(offenders)
+    )
+
+
+def test_相对时间词要先于日期端点解析():
+    """`resolve_time` 必须先试 `_match_relative`，再 `parse_range_endpoints`。
+
+    顺序反过来的后果**不是风格问题，是静默错数**：`_DATE_TOKEN` 的裸 `cn_d`
+    （`\\d{1,2}[日号]`）会把「近7日」里的「7日」当成日期端点，于是「近7日」被读成
+    "当月 7 号"**一天** —— 数字偏小 1/N，而扫描量同步偏小（成本门控抓不到），
+    SQL 合法、分区存在、图照出，界面上唯一的线索只有正文里那行分区字面量。
+
+    `_PATTERNS` 全是 `^...$` 全串锚定，永远匹配不上区间写法（区间里要么有
+    "到/~/至"，要么就是两端日期），所以"相对时间词排在前面"不会抢走任何区间。
+    """
+    text = (SRC / "partition.py").read_text(encoding="utf-8")
+    body = text[text.index("def resolve_time(") :]
+    end = body.find("\ndef ", 1)
+    if end > 0:
+        body = body[:end]
+
+    relative = body.find("_match_relative(")
+    endpoints = body.find("parse_range_endpoints(")
+    assert relative > 0, "`resolve_time` 里没有调用 `_match_relative` —— 判据要跟着改"
+    assert endpoints > 0, "`resolve_time` 里没有调用 `parse_range_endpoints` —— 判据要跟着改"
+    assert relative < endpoints, (
+        "`_match_relative` 必须排在 `parse_range_endpoints` **之前**："
+        "否则「近7日」会被当成「当月 7 号」单日（数字偏小，且成本门控抓不到）"
+    )
+
+
+def test_两处就地改写只动解析出来的位置():
+    """补表名前缀、替换 LIMIT 都是**改语义**的操作，只许动解析出来的那一段。
+
+    真实事故：字符串字面量里的 `'from haven'` 被补成了 `'sitindw.haven'`——过滤值
+    被静默改掉，查出来的数直接不同，而 SQL 看起来完全正常。这两处现在在改写前会断言
+    "这一段没被掩码涂过"（`_assert_span_is_verbatim`），这条测试从**行为**上再钉一遍：
+    字面量里的 `from` / `limit` 一个字符都不许动。
+    """
+    from src.guard import ensure_limit, qualify_tables
+
+    # 字面量里的 from：不许被当成表名补前缀
+    tricky = (
+        "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di "
+        "WHERE pt = '20260925' AND note = 'from haven'"
+    )
+    out = qualify_tables(tricky, "sitindw")
+    assert "'from haven'" in out, f"字面量被改写了：{out}"
+    assert "sitindw.dwd_trade_payment_di" in out, "该补的表名没补上"
+
+    # 字面量里的 limit：不许被当成 LIMIT 值替换
+    sql = (
+        "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di "
+        "WHERE pt = '20260925' AND note = 'limit 999999' LIMIT 500000"
+    )
+    out2 = ensure_limit(sql, 10000)
+    assert "'limit 999999'" in out2, f"字面量被改写了：{out2}"
+    assert out2.rstrip().endswith("LIMIT 10000"), out2
+
+    # 而且改写前后的**非目标字符**逐字不变：只差前缀与数字
+    assert tricky.replace("sitindw.", "") == out.replace("sitindw.", "")

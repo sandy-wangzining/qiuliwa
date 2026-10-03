@@ -338,7 +338,8 @@ def test_取消会打断分区检查(monkeypatch):
 def test_没取消时分区检查照常走(monkeypatch):
     """反向：加了取消检查不能把正常路径也挡掉。"""
     ds, _ = _ds_with_instance(_FakeInstance())
-    monkeypatch.setattr(ds, "_table", lambda name: type("T", (), {"exist_partition": lambda self, spec: True})())
+    fake = type("T", (), {"exist_partition": lambda self, spec: True})
+    monkeypatch.setattr(ds, "_table", lambda name: fake())
 
     assert ds.partition_exists("t", "pt", "20260925", is_cancelled=lambda: False) is True
 

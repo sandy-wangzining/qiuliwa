@@ -140,6 +140,7 @@ def _interactive(args, settings, approver) -> int:
                 emit=emit,
                 approve=approver,
                 conversation=conversation,
+                source="cli",
             )
         except Exception as e:  # noqa: BLE001 — 一轮出错不该把整个交互会话带走
             print(f"\n这一轮出错：{e}", file=sys.stderr)
@@ -182,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
             datasource=build_datasource(),
             emit=emit,
             approve=approver,
+            source="cli",
         )
         return _report(result, settings, args.dry_run)
     # 这里是命令行的最后一道网：知识库读不出来（卡片写坏了）、数据源建不起来

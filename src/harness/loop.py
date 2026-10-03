@@ -160,7 +160,9 @@ class AgentResult:
 class _FinalState:
     """终局选择的全部输入。**纯数据**——让那个函数能被穷举测试。"""
 
-    called: bool
+    # **是列表不是 bool**：真正传进来的是"这一轮调过哪些工具"（用它的地方都是真值判断，
+    # 但注解写成 bool 是错的——外部评审跑 mypy 时照出来了）
+    called: list[str]
     last_failed: bool
     last_tool_message: str
     last_tool_raw: Any
@@ -272,7 +274,11 @@ def run(
     ctx.attribution_mode = attribution_turn
     _sync_deadline(ctx, budget)
     if not specs:
-        return AgentResult(ok=False, message="没有可用的工具", metrics=seal(budget_metrics(budget), TR_TOOL_EXECUTION_DISABLED))
+        return AgentResult(
+            ok=False,
+            message="没有可用的工具",
+            metrics=seal(budget_metrics(budget), TR_TOOL_EXECUTION_DISABLED),
+        )
 
     messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
     steps: list[str] = []
@@ -735,7 +741,7 @@ def _ask_final(
     「工具会自己完成全部工作…直接回复已完成」，会让模型交一句「已完成」当答案。
     """
     try:
-        payload = normalize_messages(messages) + [{"role": "user", "content": hint}]
+        payload = [*normalize_messages(messages), {"role": "user", "content": hint}]
         reply = llm.complete_with_tools(
             SYSTEM_ATTRIBUTION if attribution else SYSTEM,
             payload,

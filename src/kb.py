@@ -21,6 +21,7 @@ from src.cardfile import load_yaml
 from src.config import KB_DIR
 from src.models import EntityEntry, MetricCard, TableSchema
 from src.sync_schema import SCHEMA_CACHE, load_cache
+import contextlib
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +165,28 @@ def load_schema_cache() -> dict[str, TableSchema]:
     return cache
 
 
+def name_boundary_re(name: str) -> re.Pattern[str]:
+    """匹配「一个名字」的正则，按**名字字符边界**卡住，而不是裸子串。
+
+    为什么必须有它：字典和卡片里的名字都很短（`af`、`os`、`id`），裸子串匹配会让
+    `afterpay` 命中 `af`、`cost` 命中 `os` —— 命中之后查的是**另一个** app / 另一个
+    维度的数据，而界面上完全看不出来。这是"绝不猜"要防的第一类错。
+
+    **`_` 和 `-` 也算名字字符，不算边界。** 这套命名里下划线是名字分隔符
+    （字典里真实存在 `beth_android` / `haven_pwa` / `doni_ios` / `calai_usa` … 25 个）。
+    把它们当边界的话，`beth_ios` 这种**字典里根本没有**的写法会静默命中 `beth`，
+    同样查错数据 —— 而它看起来"像是自动补全成功了"，用户不会察觉。
+    空格、中文、标点才是真边界，所以 `haven 昨天`、`看下 sitin` 照样命中。
+
+    **这是唯一实现。** 以前实体侧（`resolve_entity`）与维度侧
+    （`retrieve._normalize_dimension`）各写了一遍，其中实体侧漏掉了 `_`，
+    而两边的注释都声称"写法与对方同款"—— 于是这个洞在四个审查轮次里都没被看出来。
+    现在两边共用这一份，并有一条扫描断言（`tests/test_invariants.py`）钉住
+    "不许再出现别的词边界写法"。
+    """
+    return re.compile(rf"(?<![a-z0-9_-]){re.escape((name or '').lower())}(?![a-z0-9_-])")
+
+
 class KnowledgeBase:
     """一次加载、多次查询。流水线每一步都从这里取上下文。
 
@@ -221,18 +244,14 @@ class KnowledgeBase:
         """
         stamp: list[tuple[str, int]] = []
         if self._reload_cards:
-            try:
+            with contextlib.suppress(OSError):
                 stamp += [
                     (path.name, path.stat().st_mtime_ns)
                     for path in sorted(self._metrics_dir.glob("*.md"))
                 ]
-            except OSError:
-                pass
         if self._reload_schema:
-            try:
+            with contextlib.suppress(OSError):
                 stamp.append(("schema_cache", SCHEMA_CACHE.stat().st_mtime_ns))
-            except OSError:
-                pass
         return tuple(stamp)
 
     def refresh_if_changed(self) -> bool:
@@ -373,13 +392,8 @@ class KnowledgeBase:
 
         # 包含方向要按**词边界**，不能是裸子串：字典里的 `af` 是 "afterpay" 的子串，
         # 裸子串会让"afterpay"静默查成 af 那个 app 的数据——而界面上完全看不出来。
-        # 词边界用 [a-z0-9] 卡：`omigo 主应用`、`omigo主应用` 都算命中，
-        # `afterpay` 不算命中 `af`。
-        contained = [
-            e
-            for e in entries
-            if re.search(rf"(?<![a-z0-9]){re.escape(e.key.lower())}(?![a-z0-9])", needle)
-        ]
+        # 边界写法见 `name_boundary_re`（**唯一实现**，维度映射那边共用同一份）。
+        contained = [e for e in entries if name_boundary_re(e.key).search(needle)]
         if len(contained) > 1:
             # 取**最长**的那个键，而不是文件里的第一条：字典里 22 条是另一条的子串
             # （beth ⊂ beth_android、haven ⊂ haven_pwa），按顺序取会静默命中错的应用——

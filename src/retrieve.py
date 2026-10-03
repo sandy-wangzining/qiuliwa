@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 
 from src import multitable
-from src.kb import KnowledgeBase
+from src.kb import KnowledgeBase, name_boundary_re
 from src.models import MetricCard
 from src.partition import normalize_time_grain
 
@@ -117,11 +117,11 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     for column in card.entity_columns:
         if column.desc and column.desc.strip().lower() == needle:
             return column.name
-    # 包含关系："产品" ⊂ "产品名称"；"按国家拆" ⊃ "国家"
-    for column in card.entity_columns:
-        desc = column.desc.strip().lower()
-        if desc and (desc in needle or needle in desc):
-            return column.name
+    # 包含关系放在**列名词边界匹配之后**统一处理（见下面"描述匹配"那段）。
+    # 这里曾经有一段 `desc in needle or needle in desc` 就立即返回的裸子串匹配，
+    # 它比列名匹配更早，而且命中就返回第一个——于是「支付」会静默命中列序靠前的
+    # pay_source（而 pay_source / channel / pay_method 三条描述都含"支付"）。
+    # 现在合并成"只在唯一命中时才认"。
     # 模型是个会说话的 LLM，它写出来的维度名常带三层"人话壳子"（实测）：
     #   「各平台」/「按平台拆」  —— 前缀「各/按/分/依/每」+ 后缀「拆/拆分」
     #                              （思语那边也专门写了一张「"按平台" → ["os"]」
@@ -131,19 +131,42 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     # 白名单仍然守着，这里只是把"说得不一样"和"真没这个维度"分开）。
     stripped = re.sub(r"^[各按分依每]+", "", needle)
     stripped = re.sub(r"(拆|拆分)$", "", stripped.strip()).strip()
-    for column in card.entity_columns:
-        name = column.name.lower()
-        # 「括号里就写着字段名」这一种（`新老用户（is_new_user）`）要走**词边界**匹配，
-        # 不能用裸子串：`os` / `ct` / `id` 这种两字母列名会被 `cost`、`posts` 命中，
-        # 静默映射到错误的拆解维度——数字看着正常，维度不是你问的那个。
-        # 边界写法与 `kb.resolve_entity` 同款（那边防的是 `af` ⊂ `afterpay`）。
-        if re.search(rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", needle) or re.search(
-            rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", stripped
-        ):
-            return column.name
-        desc = column.desc.strip().lower()
-        if desc and (desc in stripped or stripped in desc):
-            return column.name
+    # **剥完只剩空串就别再往下匹配了**：`stripped in desc` 在空串时恒真——「拆」「按」
+    # 「拆分」这类空壳于是会静默落到**第一张能命中的列**上（只有一列的卡片，比如 dau，
+    # 必中）。白名单拦不住它（命中的是卡片真声明过的列），拆错维度界面上看不出来。
+    if not stripped:
+        return dim
+
+    # 列名按**词边界**匹配：`os` / `ct` / `id` 这种两字母列名不能被 `cost`、`posts`
+    # 命中——命中了就静默映射到错误的拆解维度，数字看着正常、维度不是你问的那个。
+    # 边界用 `kb.name_boundary_re`（与实体解析**共用同一份**，别在这里另写一个：
+    # 以前两边各写一遍、实体那侧漏了 `_`，注释还都声称"同款"，四个轮次都没看出来）。
+    named = [
+        column
+        for column in card.entity_columns
+        if name_boundary_re(column.name).search(needle)
+        or name_boundary_re(column.name).search(stripped)
+    ]
+    if len(named) == 1:
+        return named[0].name
+    if len(named) > 1:
+        # 多个列名同时被命中：说不出是哪个。**宁可让白名单去拒**（那句报错会带上
+        # "这张卡片能按什么拆"的清单），也不静默挑第一个——挑错了维度，界面看不出来。
+        return dim
+
+    # 描述匹配：**只在唯一命中时才认**。
+    # 以前这里是 `desc in stripped or stripped in desc` + 命中就返回第一个，于是
+    # 「支付」这种短词会静默命中**列序靠前**的那一个——而这张卡片上 pay_source /
+    # channel / pay_method 三条描述里都含"支付"，本来就分不出来。更麻烦的是命中的是
+    # **卡片声明过的**维度，白名单拦不住：拆错维度，数字看着完全正常。
+    described = [
+        column
+        for column in card.entity_columns
+        if column.desc
+        and (column.desc.strip().lower() in stripped or stripped in column.desc.strip().lower())
+    ]
+    if len(described) == 1:
+        return described[0].name
     return dim
 
 

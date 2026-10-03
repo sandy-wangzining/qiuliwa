@@ -125,7 +125,7 @@ class _ConversationLock:
     多写的 API 没人用就会被当成"支持"。
     """
 
-    __slots__ = ("_store", "_conversation_id", "_lock")
+    __slots__ = ("_conversation_id", "_lock", "_store")
 
     def __init__(
         self, store: SqliteConversationStore, conversation_id: str, lock: threading.Lock
@@ -310,7 +310,11 @@ class SqliteConversationStore:
         try:
             intent = Intent.model_validate(json.loads(raw))
         except Exception:  # noqa: BLE001 — 老数据格式变了不该让整个会话打不开
-            logger.warning("会话 %s 第 %s 轮的 intent 解析失败，按空槽位处理", row["conversation_id"], row["seq"])
+            logger.warning(
+                "会话 %s 第 %s 轮的 intent 解析失败，按空槽位处理",
+                row["conversation_id"],
+                row["seq"],
+            )
         return Turn(
             question=row["question"],
             intent=intent,
@@ -343,7 +347,11 @@ class SqliteConversationStore:
                 SELECT c.id, c.title, c.created_at, c.updated_at,
                        (SELECT COUNT(1) FROM turn t WHERE t.conversation_id = c.id) AS turn_count
                 FROM conversation c
-                ORDER BY c.updated_at DESC
+                -- `rowid` 是**并列时的兜底**：`updated_at` 存的是 `time.time()`，而
+                -- Windows 上它的粒度约 15.6ms——连着写两次完全可能取到同一个值，
+                -- 那时"谁更新"没有信息可依，返回顺序就成了随机（实测把同一条用例循环
+                -- 400 次有 131 次红）。按插入顺序倒序排，至少是确定的：新会话在前。
+                ORDER BY c.updated_at DESC, c.rowid DESC
                 LIMIT ?
                 """,
                 (limit,),

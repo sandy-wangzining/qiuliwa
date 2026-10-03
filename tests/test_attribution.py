@@ -135,7 +135,7 @@ class AttrLLM:
             groups.insert(0, dimension)
         measure = f"sum(if(status = 'PAID', 1, 0)) AS {metric}"
         sql = (
-            f"SELECT {', '.join(selects + [measure])} "
+            f"SELECT {', '.join([*selects, measure])} "
             f"FROM sitindw.dwd_social_call_di WHERE {where} AND status = 'PAID'{extra}"
         )
         if groups:

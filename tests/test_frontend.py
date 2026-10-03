@@ -198,3 +198,107 @@ def test_401_时弹出令牌输入框():
     assert "localStorage.getItem('qiuliwa_token')" in html
     # 别把令牌存到别处（cookie 那份是给独立页用的，值本来就是同一个）
     assert "sessionStorage" not in html
+
+
+_CSV_PROBE = r"""
+// 把 index.html 里的纯函数抽出来真跑一遍：CSV / Markdown 的转义规则全在这儿钉住。
+function grab(name) {
+  const re = new RegExp(`(^|\\n)function ${name}\\([\\s\\S]*?\\n\\}`, 'm');
+  const m = script.match(re);
+  if (!m) throw new Error('没找到函数 ' + name);
+  return m[0];
+}
+eval(grab('csvCell') + '\n' + grab('csvText') + '\n' + grab('markdownTable'));
+
+const columns = ['app_name', 'amount', 'note'];
+const rows = [
+  ['haven', 1234.5, 'a,b'],              // 逗号：CSV 里必须加引号
+  ['sugo', null, 'say "hi"'],            // 引号：要写两遍
+  ['x', 3, 'L1\nL2'],                    // 换行：也要加引号，否则一个字段被拆成两行
+];
+
+const csv = csvText(columns, rows);
+const md = markdownTable(columns, rows);
+
+function want(condition, message) { if (!condition) throw new Error(message); }
+
+// 期望值用拼的：源码里出现连续三个双引号会把上面那层三引号字符串截断
+const escaped = '"' + 'say ' + '""' + 'hi' + '""' + '"';
+
+want(csv.split('\r\n')[0] === 'app_name,amount,note', 'CSV 表头不对：' + csv);
+want(csv.split('\r\n').length === 4, 'CSV 行数不对（换行没被引号包住？）：' + csv);
+want(csv.includes('"a,b"'), '含逗号的字段没加引号：' + csv);
+want(csv.includes(escaped), '引号没写成两个：' + csv);
+want(csv.includes('"L1\nL2"'), '含换行的字段没加引号：' + csv);
+want(csv.includes('sugo,,'), 'null 应该是空单元格：' + csv);
+
+const mdLines = md.split('\n');
+want(mdLines[0] === '| app_name | amount | note |', 'Markdown 表头不对：' + md);
+want(mdLines[1] === '| --- | --- | --- |', 'Markdown 分隔行不对：' + md);
+want(md.includes('| haven | 1234.5 | a,b |'), 'Markdown 数据行不对：' + md);
+want(md.includes('| sugo |  | say "hi" |'), 'null 在 Markdown 里该是空单元格：' + md);
+want(md.includes('| x | 3 | L1 L2 |'), '换行该换成空格（否则表格被拆散）：' + md);
+want(!md.includes('\nL2'), '换行漏出去了：' + md);
+
+// 竖线会拆散表格，必须转义
+const piped = markdownTable(['a'], [['x|y']]);
+want(piped.includes('x\\|y'), '竖线没转义：' + piped);
+
+// ---- 防公式注入：= + @ 开头的单元格在 Excel 里会被当公式执行 ----
+const risky = csvText(['v'], [['=1+1'], ['@x'], ['-cmd'], ['-1234.5'], ['+1234']]);
+want(risky.includes("'=1+1"), '= 开头没加单引号（Excel 会当公式）：' + risky);
+want(risky.includes("'@x"), '@ 开头没加单引号：' + risky);
+want(risky.includes("'-cmd"), '- 后面不是数字时也要加单引号：' + risky);
+want(risky.includes('\r\n-1234.5'), '**负数**不该加单引号（会变成不可计算的文本）：' + risky);
+want(risky.includes("'+1234"), '+ 开头没加单引号：' + risky);
+
+console.log('OK');
+"""
+
+
+def test_复制与导出_转义规则(tmp_path):
+    """「复制 Markdown / 导出 CSV」的两个纯函数要在 node 里真跑一遍。
+
+    为什么不只扫源码：这两段逻辑全是**转义**（逗号 / 引号 / 换行 / 竖线 / null），
+    而它们的失败形态是「看着导出了、粘进表格就错列」。后端测不到（它在网页里），
+    扫源码也测不出规则对不对——只有真跑。
+    """
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("这台机器没装 node，跳过（它不是运行时依赖）")
+
+    script = tmp_path / "probe.js"
+    script.write_text(
+        "const script = " + repr(_inline_script()) + ";\n" + _CSV_PROBE, encoding="utf-8"
+    )
+    result = subprocess.run(
+        [node, str(script)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, f"探针跑不起来：{result.stderr[:500]}"
+    assert result.stdout.strip() == "OK", result.stdout[:500]
+
+
+def test_复制导出_接线():
+    """按钮要真的接上：数据表标题旁边两个按钮，分别调复制 / 下载，且用**全量**行。
+
+    这条是源码扫描（DOM 行为要靠真浏览器，见 `tests/web_smoke.py` 那条路）——
+    它拦的是「函数写了但没接上」「接上了却只导前 200 行」这类。
+    """
+    html = INDEX.read_text(encoding="utf-8")
+
+    assert "复制 Markdown" in html and "导出 CSV" in html, "数据表旁边没有复制/导出入口"
+    assert "copyText(text).then(" in html, "复制按钮没接到 copyText"
+    assert "downloadText(base + '.csv'" in html, "导出按钮没接到 downloadText"
+    # **全量**导出：`allRows` 而不是屏幕上截断的 200 行
+    assert "csvText(columns, allRows)" in html, "导出只导了屏幕上那 200 行？"
+    # BOM：不加的话 Excel 打开中文列名是乱码（Excel 正是这类文件的主要去处）
+    assert "ufeff' + csvText" in html, "CSV 少了 BOM，Excel 里中文会乱码"
+    # 剪贴板要留退路：`navigator.clipboard` 只在安全上下文里有，而这份服务常是 http://内网IP
+    assert "navigator.clipboard && window.isSecureContext" in html
+    assert "document.execCommand('copy')" in html, "非安全上下文下复制会失败"

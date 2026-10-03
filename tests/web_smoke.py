@@ -123,7 +123,11 @@ def main(argv: list[str] | None = None) -> int:
         smoke.check(st["canvases"] >= 1, "出了图表", str(st))
         smoke.check(st["tables"] >= 1 and st["rows"] > 1, "数据表直接可见", str(st))
         body = smoke.table_text()
-        smoke.check(not re.search(r"\d\.\d{6,}", body), "表里没有浮点尾巴（如 479.23859999999996）", body[:120])
+        smoke.check(
+            not re.search(r"\d\.\d{6,}", body),
+            "表里没有浮点尾巴（如 479.23859999999996）",
+            body[:120],
+        )
         smoke.check(not st["go_disabled"] and st["busy"] is False, "按钮可用、busy 已复位", str(st))
 
         print("2) 连着问第二句")

@@ -428,7 +428,11 @@ def test_loop_reports_an_empty_provider_reply():
     完全看不出是模型一个字都没吐。
     """
     result = loop.run(
-        "问点什么", registry=_registry(SpyTool("q")), ctx=ToolContext(), llm=StubLLM([LLMReply(text="")]), model="stub"
+        "问点什么",
+        registry=_registry(SpyTool("q")),
+        ctx=ToolContext(),
+        llm=StubLLM([LLMReply(text="")]),
+        model="stub",
     )
     assert result.metrics["termination_reason"] == "provider_no_stop_event"
     assert "没有返回任何内容" in result.message
@@ -486,7 +490,13 @@ def test_loop_chains_two_tools():
     """模型可以先查结构再查数——这是引入 loop 的核心价值。"""
     a = SpyTool("knowledge")
     b = SpyTool("metric")
-    llm = StubLLM([_call("knowledge", kind="tables"), _call("metric", question="昨天花费"), LLMReply(text="好了")])
+    llm = StubLLM(
+        [
+            _call("knowledge", kind="tables"),
+            _call("metric", question="昨天花费"),
+            LLMReply(text="好了"),
+        ]
+    )
     result = loop.run("先看表再查数", registry=_registry(a, b), ctx=ToolContext(), llm=llm, model="stub")
     assert result.tool_calls == ["knowledge", "metric"]
     assert a.calls and b.calls
@@ -688,7 +698,10 @@ def test_后面的失败不能顶掉前面真取到的数():
     现在只有"一次都没成功过"时，最后一次失败才算结论。
     """
     metric = SpyTool("metric", ToolResult(ok=True, message="数字：42", raw={"rows": 1}, is_final=True))
-    knowledge = SpyTool("knowledge", ToolResult(ok=False, message="知识库里没有表 foo", error_type="tool_failed"))
+    knowledge = SpyTool(
+        "knowledge",
+        ToolResult(ok=False, message="知识库里没有表 foo", error_type="tool_failed"),
+    )
     llm = StubLLM([_call("metric"), _call("knowledge"), LLMReply(text="收尾")])
     result = loop.run(
         "先查数再看表", registry=_registry(metric, knowledge), ctx=ToolContext(), llm=llm, model="stub"
@@ -708,19 +721,19 @@ def test_后面的失败不能顶掉前面真取到的数():
 # 每修一次 bug 就多一个——抽成纯函数之后，这里把**每一格**都钉住。
 # ---------------------------------------------------------------------------
 
-_BASE = dict(
-    called=True,
-    last_failed=False,
-    last_tool_message="工具原话：42",
-    last_tool_raw="raw:metric",
-    best_raw="raw:metric",
-    final_message="工具原话：42",
-    final_raw="raw:metric",
-    final_tool="query_metric",
-    attribution_turn=False,
-    reply_text="已完成",
-    termination="final_answer",
-)
+_BASE = {
+    "called": True,
+    "last_failed": False,
+    "last_tool_message": "工具原话：42",
+    "last_tool_raw": "raw:metric",
+    "best_raw": "raw:metric",
+    "final_message": "工具原话：42",
+    "final_raw": "raw:metric",
+    "final_tool": "query_metric",
+    "attribution_turn": False,
+    "reply_text": "已完成",
+    "termination": "final_answer",
+}
 
 
 def _state(**kw):
@@ -813,7 +826,10 @@ def test_终局选择的真值表(state, expected_msg, expected_ok, expected_kin
     assert kind == expected_kind
 
 
-@pytest.mark.parametrize("counts_in_cap,emits_record", [(True, True), (False, True), (True, False), (False, False)])
+@pytest.mark.parametrize(
+    "counts_in_cap,emits_record",
+    [(True, True), (False, True), (True, False), (False, False)],
+)
 def test_记账入口遵守两个策略位(counts_in_cap, emits_record):
     """快路径和循环**共用** `record_tool_call`，两个策略位各自生效。
 

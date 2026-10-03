@@ -274,6 +274,30 @@ def test_last_n_days_is_a_closed_range():
     assert (slot.range_start, slot.range_end) == ("2026-09-17", "2026-09-23")
 
 
+@pytest.mark.parametrize(
+    "expr",
+    ["近7日", "最近7日", "过去7日", "前7日", "近 7日", "近7天", "最近7天", "过去7天", "前7天"],
+)
+def test_近N日不能退化成当月某一天(expr: str):
+    """「近7日」和「近7天」必须**完全等价**，都不能退化成"当月 7 号"单日。
+
+    踩过的坑：`_DATE_TOKEN` 的裸 `cn_d`（`\\d{1,2}[日号]`）会把「近7日」里的「7日」
+    当成日期端点，而 `parse_range_endpoints` 当时排在 `_PATTERNS` **之前**——
+    于是「近7日」被读成**一天**（2026-09-07）而不是 7 天。
+
+    为什么这个错特别坏：数字偏小 1/N，而**扫描量同步偏小**，所以成本门控抓不到；
+    SQL 合法、分区存在、图表照出，界面上唯一的线索只有正文里那行
+    "统计范围：`pt = '20260907'`"。属于这个项目定义的头号失败形态——跑通了但数不对。
+
+    修法：`_match_relative` 排在端点解析**之前**。`_PATTERNS` 全是 `^...$` 全串锚定，
+    区间写法（含"到/~/至"或两端日期）一条都匹配不上，所以先后换过来不会抢走区间。
+    顺序本身另有扫描断言钉住（`tests/test_invariants.py`）。
+    """
+    slot = resolve_time(expr, today=TODAY)
+    assert slot.is_range, f"{expr} 应该是一段区间，不是单日"
+    assert (slot.range_start, slot.range_end) == ("2026-09-17", "2026-09-23"), expr
+
+
 def test_last_week_is_closed_range():
     slot = resolve_time("上周", today=TODAY)
     assert (slot.range_start, slot.range_end) == ("2026-09-14", "2026-09-20")
@@ -428,6 +452,11 @@ def test_跨年区间要读成次年而不是判成写反(expr, today, expected)
         ("9月15日到9月1日", date(2026, 6, 1)),
         # 年份是显式写的、还写反了：用户说了年份，不许替他改
         ("2025年12月到2025年2月", date(2027, 1, 10)),
+        # **末段自己带相对词**（"上月"）：年份是它给的，不是继承来的，同样不许替他改。
+        # 把它当"没写年份"去 +1 年，会静默放宽成 2026-09-15 ~ 2027-08-03（322 天），
+        # 还附一句假的"末段没写年份"。
+        ("9月15日到上月3日", date(2026, 9, 24)),
+        ("12月1日到上月3日", date(2026, 12, 31)),
     ],
 )
 def test_真写反的区间仍然报错而不是猜成跨年(expr, today):
@@ -441,12 +470,79 @@ def test_真写反的区间仍然报错而不是猜成跨年(expr, today):
         resolve_time(expr, today=today)
 
 
+@pytest.mark.parametrize(
+    "expr,months",
+    [
+        ("12月到11月", 12),
+        ("2月到1月", 12),
+        ("9月15日到8月1日", 12),
+        # 跨 4 个月：不是笔误、但也不是"跨元旦的季度"，同样不推（边界要一致）
+        ("10月到1月", 4),
+        ("12月到3月", 4),
+    ],
+)
+def test_超过上限的跨年区间不许猜(expr: str, months: int):
+    """「12月到11月」这类**分不清跨年还是写反**的写法，跨月数超过上限就不再自动推断。
+
+    跨年那条规则本意是兼容「12月到2月」，但它分不出"跨年"和"把顺序写反了"——
+    而代价不对称：一旦是笔误，区间被放到**近一年**，扫描量按区间线性放大，正是这个项目
+    别处极力避免的成本事故形态。
+
+    **判据是"跨几个月"（`13 - 起点月 + 终点月`），不是"多少天"。** 按天数卡会留下一个
+    用户看不见的悬崖：`11月到1月`（91 天）和 `12月到2月`（89 天）都是三个月的跨年窗口，
+    却一个要补年份、一个自动过。按跨月数算两条都是 3 个月，结论一致。
+    见 `test_三个月的跨年窗口一律放行`。
+    """
+    with pytest.raises(ValueError) as excinfo:
+        resolve_time(expr, today=date(2026, 9, 24))
+    message = str(excinfo.value)
+    assert "不自动推断" in message, message
+    assert f"跨 {months} 个月" in message, "报错要把推断出来的跨月数说清楚"
+    assert "写反" in message, "也要提示另一种可能（顺序写反了）"
+
+
+@pytest.mark.parametrize(
+    "expr,expected",
+    [
+        # 都是**三个月的跨年窗口**，必须**一律**自动推断（不能一个过一个不过）
+        ("12月到2月", ("2026-12-01", "2027-02-28")),
+        ("11月到1月", ("2026-11-01", "2027-01-31")),
+        ("2025年12月到2月", ("2025-12-01", "2026-02-28")),
+        ("2025年11月到1月", ("2025-11-01", "2026-01-31")),
+    ],
+)
+def test_三个月的跨年窗口一律放行(expr: str, expected: tuple[str, str]):
+    """同为"三个月的跨年窗口"，不能因为跨的月份不同就一个自动、一个要补年份。
+
+    这条是防**回归**的：上一版按"天数 <= 90"卡，于是 `12月到2月`（89 天）过、
+    `11月到1月`（91 天）被拒——两个都是正常的三个月跨年写法，用户看不出为什么。
+    """
+    slot = resolve_time(expr, today=date(2026, 9, 24))
+    assert (slot.range_start, slot.range_end) == expected, expr
+
+
+def test_相对词取文本里最靠左的那个():
+    """同一句里有多个相对词时，基准取**文本里最靠前**的那个。
+
+    按词表顺序取"第一个命中的"会看词表排列而不是用户怎么说：`今年和去年12月` 会拿
+    "去年"当基准（词表里它靠前），而"今年"在文本里更靠前。同一个位置的相对词有时被用、
+    有时被丢，用户完全看不出来。
+    """
+    from src.partition import _relative_base
+
+    today = date(2026, 9, 24)
+    assert _relative_base("今年和去年12月", today) == date(2026, 9, 1), "没取最靠左的"
+    assert _relative_base("去年和今年12月", today) == date(2025, 9, 1)
+    # 同一位置并列时取更长的词（`上一年` ⊂ `上一年度`）
+    assert _relative_base("上一年度", today) == date(2025, 9, 1)
+    assert _relative_base("上一年", today) == date(2025, 9, 1)
+    assert _relative_base("没有相对词", today) is None
+
+
 def test_跨年推断要说出来():
     """推断出来的年份必须写进 `note`——「替换了就要说出来」是这个项目自己的约定。
 
     不说的话，用户在正文里只看到一串分区字面量，得自己比对日期才知道系统按什么读的。
-    更要紧的是「12月到11月」：起点月恰好比终点月大 1，读出来是 **12 个月**的区间，
-    和"真写反"长得一模一样、判据分不开——那种更要说出来。
     """
     slot = resolve_time("2025年12月到2月", today=date(2027, 1, 10))
     assert "跨到次年" in slot.note and "2026-02-28" in slot.note, slot.note
@@ -454,10 +550,6 @@ def test_跨年推断要说出来():
     # 这句话要**跟着数走**（串进 partition_note，而后者进回答正文和图表页）
     _start, _end, note = resolve_partition_or_raise(slot, "t", _always_exists(), is_cancelled=None)
     assert "跨到次年" in note
-
-    # 歧义写法（起点月 = 终点月 + 1）同样要说
-    ambiguous = resolve_time("12月到11月", today=date(2026, 6, 1))
-    assert ambiguous.note, "读成 12 个月却一声不吭"
 
     # 反向：**没推断就没有 note**（多一句话也是噪音）
     assert resolve_time("2026年1月到3月", today=date(2027, 5, 1)).note == ""
@@ -484,6 +576,75 @@ def test_算不出来的日期端点要报错_不能静默丢掉(expr, why):
         resolve_time(expr, today=date(2026, 6, 1))
 
 
+def test_报错建议要分两种情况给():
+    """带年份的报"这一天不存在"，**只有**不带年份的才提"写明是哪一年"。
+
+    旧文案一律说"请换一种写法（比如写明是哪一年）"——对 `2026年2月29日`
+    （年份已经写明了）就是废话，用户照着做也没用。而 `2月29日` 恰恰是
+    **继承来的年份**不是闰年，写明哪一年就真能用。
+    """
+    with pytest.raises(ValueError) as with_year:
+        resolve_time("2026年2月29日", today=date(2026, 6, 1))
+    assert "不是一个有效日期" in str(with_year.value)      # 既有测试按这句匹配
+    assert "写明是哪一年" not in str(with_year.value), "年份已经写明了，这句是废话"
+
+    with pytest.raises(ValueError) as no_year:
+        resolve_time("2月29日", today=date(2026, 6, 1))
+    assert "写明是哪一年" in str(no_year.value), "没写年份时才该给这条建议"
+
+    # 但"写明哪一年"**只对闰日成立**：`2月30日` / `13月` 哪一年都没有，说了是白搭
+    for expr in ("2月30日", "13月", "32日"):
+        with pytest.raises(ValueError) as impossible:
+            resolve_time(expr, today=date(2026, 6, 1))
+        assert "写明是哪一年" not in str(impossible.value), f"{expr} 哪一年都不存在"
+
+
+@pytest.mark.parametrize(
+    "expr,expected",
+    [
+        # 带「上个月 / 上月」：日期必须落在**上个月**，而不是本月同一天
+        ("上个月30日", ("2026-08-30", "2026-08-30")),
+        ("上月7日", ("2026-08-07", "2026-08-07")),
+        ("上个月的1号", ("2026-08-01", "2026-08-01")),
+        # 带「去年 / 上一年」：年份必须退一年
+        ("去年12月31日", ("2025-12-31", "2025-12-31")),
+        ("上一年3月5日", ("2025-03-05", "2025-03-05")),
+        ("去年7日", ("2025-09-07", "2025-09-07")),
+        # 回归：本来就对的写法不许被改坏
+        ("今年1月1日", ("2026-01-01", "2026-01-01")),
+        ("这个月3号", ("2026-09-03", "2026-09-03")),
+        ("本月1号", ("2026-09-01", "2026-09-01")),
+    ],
+)
+def test_相对词加裸日期要用相对词做基准(expr: str, expected: tuple[str, str]):
+    """`上月7日` 的「7日」、`去年12月31日` 的「12月31日」都是**不带年份**的端点。
+
+    它们原先一律拿 `today` 兜底，于是「上个月的1号」查的是**本月**1号、
+    「去年12月31日」查的是**今年**12月31日 —— 差一个月、甚至差一年。
+    而界面上完全看不出来：那一问的 SQL、口径、图表全正常，**只有分区字面量**
+    能看出查的是哪天。属于"静默错日期"，和「近7日」被读成当月 7 号同一类。
+
+    修法：`_relative_base` 把「去年 / 上个月」这类相对词折算成**基准日**再兜底。
+    这不是猜——`去年` 本身就是用户给出的年份信息。
+    """
+    slot = resolve_time(expr, today=TODAY)
+    got = (slot.range_start, slot.range_end) if slot.is_range else (slot.resolved, slot.resolved)
+    assert got == expected, expr
+
+
+@pytest.mark.parametrize(
+    "expr,expected",
+    [
+        ("去年12月", ("2025-12-01", "2025-12-31")),
+        ("前年12月", ("2024-12-01", "2024-12-31")),
+        ("今年12月", ("2026-12-01", "2026-12-01")),   # 未来月份：塌成单日（既有行为，会走"分区未产出"）
+    ],
+)
+def test_相对词加裸月份也用相对词做基准(expr: str, expected: tuple[str, str]):
+    slot = resolve_time(expr, today=TODAY)
+    assert (slot.range_start, slot.range_end) == expected, expr
+
+
 def test_区间没有可用分区时那句说明也要带上():
     """跨年推断的 note 必须走进 `PartitionNotReady` 的文案里。
 
@@ -501,3 +662,67 @@ def test_区间没有可用分区时那句说明也要带上():
     with pytest.raises(PartitionNotReady) as excinfo:
         resolve_partition_or_raise(slot, "t", _None(), fallback_days=1, is_cancelled=None)
     assert "跨到次年" in str(excinfo.value), str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "expr,expected",
+    [
+        # 两个端点各带各的相对词：第二个端点**不能**沿用第一个的年份
+        ("去年6月到今年12月", ("2025-06-01", "2026-12-31")),
+        ("去年12月到今年1月", ("2025-12-01", "2026-01-31")),
+        ("前年12月到去年6月", ("2024-12-01", "2025-06-30")),
+        # 第二个端点自己带相对词时，**不继承上一个端点的月份**
+        ("上个月1号到本月1号", ("2026-08-01", "2026-09-01")),
+        ("上月3日到上月10日", ("2026-08-03", "2026-08-10")),
+        # 回归：第二个端点没写相对词时照旧继承上一个端点
+        ("上月3日到10日", ("2026-08-03", "2026-08-10")),
+        ("去年12月到2月", ("2025-12-01", "2026-02-28")),
+    ],
+)
+def test_每个端点各归各段里的相对词(expr: str, expected: tuple[str, str]):
+    """相对词的作用范围是**它自己那一段**，不是一个（第一个命中的）全局基准。
+
+    只算一个全局基准时的静默错区间：`去年6月到今年12月` 读成
+    2025-06 ~ **2025**-12——用户问的是到今年 12 月，少了一整年。
+    另一种是"继承"盖过"本段相对词"：`上个月1号到本月1号` 里第二个端点的「本月」，
+    被上一个端点的年月盖掉，读成 8-01 ~ **8-01**（塌成一天）。
+    两种都只有分区字面量能看出来，SQL / 口径 / 图表全正常。
+    """
+    slot = resolve_time(expr, today=TODAY)
+    assert slot.is_range, f"{expr} 应该是一段区间"
+    assert (slot.range_start, slot.range_end) == expected, expr
+
+
+@pytest.mark.parametrize(
+    "expr,today,hint_days",
+    [
+        ("近7天", date(2026, 9, 24), 0),
+        ("近90天", date(2026, 9, 24), 0),
+        ("2026年1月到3月", date(2026, 9, 24), 0),
+        ("近120天", date(2026, 9, 24), 120),
+        ("2026年1月1日到2026年6月30日", date(2026, 9, 24), 181),
+    ],
+)
+def test_扫的分区多到一定程度要先说一声(expr: str, today: date, hint_days: int):
+    """事前成本预估：区间两端都是代码算的，"要扫几个分区"是确定性可算的。
+
+    50GB 那道门控是**事后**的（MC 拒掉才生效、虽然不计费）；这条是**事前**的提醒——
+    用户看到"要扫 181 个分区"还有机会把问题问窄。阈值取 90 个分区（日分区表上一个季度），
+    低于它不吭声（多一句话也是噪音）。
+    """
+    slot = resolve_time(expr, today=today)
+    _start, _end, note = resolve_partition_or_raise(slot, "t", _always_exists(), is_cancelled=None)
+    if hint_days:
+        assert f"{hint_days} 个分区" in note, note
+        assert "扫描量" in note
+    else:
+        assert "个分区" not in note, f"没到阈值却提醒了：{note}"
+
+
+def test_成本提醒与别的说明可以叠加():
+    """一句是"时间被代码替换过"、一句是"要扫多少分区"——两句都要在，不能互相盖掉。"""
+    # `今年` 在年初会被替换成"上一个完整周期"（带说明），而它又是 365 天的大区间
+    slot = resolve_time("今年", today=date(2026, 1, 1))
+    assert slot.note, "这条本来就会替换周期并说明"
+    _s, _e, note = resolve_partition_or_raise(slot, "t", _always_exists(), is_cancelled=None)
+    assert "完整周期" in note and "个分区" in note, note

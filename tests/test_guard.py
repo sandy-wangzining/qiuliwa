@@ -1108,6 +1108,49 @@ def test_合法的等价写法一个都不许误拦(sql: str):
     assert result.ok, result.reason
 
 
+@pytest.mark.parametrize(
+    "where",
+    [
+        # **A1**：顶层是 OR，每个分支各自带括号、各自完整 —— 曾经被判成"缺少口径过滤"
+        "WHERE (pt = '20260925' AND status = 'PAID' AND app_name = 'haven')"
+        "   OR (pt = '20260925' AND status = 'PAID' AND app_name = 'sugo')",
+        # 同上但分支**不**带括号（一直能过）—— 两条必须结论一致
+        "WHERE pt = '20260925' AND status = 'PAID' AND app_name = 'haven'"
+        "   OR pt = '20260925' AND status = 'PAID' AND app_name = 'sugo'",
+        # 整体带括号
+        "WHERE (pt = '20260925' AND status = 'PAID' AND app_name = 'haven')",
+        # 单条件带括号
+        "WHERE pt = '20260925' AND (status = 'PAID')",
+        # 两支各自不完整但**各自都有**分区与口径（换行/缩进也要认）
+        "WHERE (pt = '20260925' AND status = 'PAID')\n"
+        "   OR (pt = '20260925' AND status = 'PAID' AND app_name = 'sugo')",
+    ],
+)
+def test_顶层OR每支带括号与不带括号必须等价(where: str):
+    """**A1（外部评审认定的功能错误）**：语义完全相同的 SQL，只因括号位置不同而结论相反。
+
+    `WHERE (A AND 口径 AND B) OR (C AND 口径 AND D)` 曾经被拒收，理由是"缺少口径过滤"——
+    "整段认领"那条判据只按顶层 AND 下钻、**不进 OR**：每个分支被括号包住时，顶层 AND
+    切不出任何合取项，函数直接返回"认不出"，于是这条**先**报错返回，后面本来能正确
+    处理的"逐分支认领"判据根本轮不到执行。而把分支括号去掉，顶层 AND 切分恰好会把
+    `status = 'PAID'` 切成一个独立片段，所以同一条 SQL 反而能过。
+
+    为什么必须钉住：误拦会被转成**重试**——模型带着一条与问题无关的报错重新生成 SQL，
+    最多三轮；三次都撞上同一判据，用户看到的是"重试仍未成功"，而根因不在模型。
+
+    外部评审原话："同时补齐参数化测试，把下列四种写法钉成等价：
+    每支带括号 / 每支不带括号 / 整体带括号 / 单条件带括号。"
+    （本条就是按那四种写的；改 `_mentions` / `_contains_atom` 时先看这里会不会红。）
+    """
+    result = check_sql(
+        f"{_SELECT_PREFIX} {where}",
+        ALLOWED,
+        required_filters=["status = 'PAID'"],
+        partition_range=("20260925", "20260925"),
+    )
+    assert result.ok, f"{where}\n{result.reason}"
+
+
 def test_已知边界_外层过滤叠内层子查询会被判拦_fail_closed():
     """**这是一条有意保留的过度拦截**，钉在这里是为了它不会被悄悄改掉。
 
@@ -1296,11 +1339,11 @@ def test_护栏结果带回被满足的义务():
 # `_mask_negated`（方向）与 `_mask_subqueries`（作用域）。
 # ---------------------------------------------------------------------------
 
-_OBLIGATIONS = dict(
-    required_filters=["status = 'PAID'"],
-    partition_range=("20260925", "20260925"),
-    required_measure="sum(amount) AS payment_amount",
-)
+_OBLIGATIONS = {
+    "required_filters": ["status = 'PAID'"],
+    "partition_range": ("20260925", "20260925"),
+    "required_measure": "sum(amount) AS payment_amount",
+}
 _TABLE = "sitindw.dwd_trade_payment_di"
 
 

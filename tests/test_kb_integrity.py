@@ -414,3 +414,50 @@ def test_业务字典的类型大小写不敏感():
 
     assert _entities_path("", ENTITIES_DIR) is None
     assert _entities_path("no_such_kind", ENTITIES_DIR) is None
+
+
+# ---------------------------------------------------------------------------
+# 实体解析的词边界：字典里没有的名字**不许**被静默解析成别的 app
+#
+# 下划线在这套命名里是**名字分隔符**，不是词边界——字典里真实存在
+# `beth_android` / `haven_pwa` / `doni_ios` / `calai_usa` … 二十多个下划线变体。
+# 边界写成 `[a-z0-9]`（漏掉 `_`）时，`beth_ios` 这种**字典里没有**的写法会静默命中
+# `beth` —— 查出来的是另一个 app 的数据，而界面上完全看不出来。
+# 这是 `resolve_entity` docstring 里"绝不猜"要防的第一类错。
+# 边界现在只有一份实现（`src/kb.py::name_boundary_re`），实体与维度共用。
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "beth_ios",         # 字典里只有 beth / beth_android
+        "beth_web",
+        "haven_ios",        # 字典里只有 haven / haven_pwa
+        "haven_android",
+        "sitin_ios",
+        "aura_tv",
+        "doni_web",         # 这条本来就对（没有裸 doni），留着防回归
+        "facebook_app",
+        "afterpay",         # `af` ⊂ afterpay，最早踩到的那个
+    ],
+)
+def test_字典里没有的名字不能静默解析成别的_app(kb, value: str):
+    with pytest.raises(KnowledgeBaseError):
+        kb.resolve_entity("app", value)
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("beth", "beth"),
+        ("beth_android", "beth_android"),   # 带下划线的真条目必须精确命中自己
+        ("haven_pwa", "haven_pwa"),
+        ("doni_ios", "doni_ios"),
+        ("haven 昨天", "haven"),             # 自然语言里嵌着名字，空格是边界
+        ("看下 sitin", "sitin"),
+        ("beth_android 的收入", "beth_android"),  # 不能退化成 beth
+    ],
+)
+def test_真实条目和自然语言写法都要命中(kb, value: str, expected: str):
+    assert kb.resolve_entity("app", value).value == expected

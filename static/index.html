@@ -276,6 +276,14 @@
     font-family: ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap;
   }
 
+  .table-tools { margin-left: 10px; display: inline-flex; gap: 6px; align-items: center; font-weight: 400; }
+  .table-tools button {
+    font: inherit; font-size: 12px; padding: 2px 8px; cursor: pointer;
+    color: var(--fg-2); background: var(--bg-2, transparent);
+    border: 1px solid var(--line, #ddd); border-radius: 6px;
+  }
+  .table-tools button:hover { color: var(--fg); }
+  .table-tools .table-status { color: var(--fg-2); font-size: 12px; font-style: normal; }
   .refs { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 6px; }
   .refs span {
     font-size: 11.5px; color: var(--fg-3); background: var(--bg-sub);
@@ -800,8 +808,30 @@ function renderResult(body, r) {
   if ((d.columns || []).length && (d.rows || []).length) {
     const tableBox = document.createElement('div');
     tableBox.className = 'datatable';
-    tableBox.innerHTML = '<h4>数据（' + (Number(d.row_count) || 0) + ' 行）</h4>' + dataTableHtml(d, 200);
+    const columns = d.columns || [], allRows = d.rows || [];
+    const stamp = (d.partition || '').replace(/[^0-9]/g, '') || 'data';
+    const base = (m.metric || 'qiuliwa') + '-' + stamp;
+    tableBox.innerHTML =
+      '<h4>数据（' + (Number(d.row_count) || 0) + ' 行）' +
+      '<span class="table-tools">' +
+      '<button data-act="md">复制 Markdown</button>' +
+      '<button data-act="csv">导出 CSV</button>' +
+      '<em class="table-status"></em></span></h4>' + dataTableHtml(d, 200);
     body.appendChild(tableBox);
+
+    const status = tableBox.querySelector('.table-status');
+    const flash = (text) => { status.textContent = text; setTimeout(() => { status.textContent = ''; }, 2500); };
+    tableBox.querySelector('[data-act="md"]').onclick = () => {
+      // 回答正文 + 数据表：粘到飞书/文档里就是"结论 + 可核对的数"，一次到位
+      const text = (r.message || '') + '\n\n' + markdownTable(columns, allRows);
+      copyText(text).then(() => flash('已复制'), () => flash('复制失败，请手动选中'));
+    };
+    tableBox.querySelector('[data-act="csv"]').onclick = () => {
+      // 带 BOM；导的是服务端发来的全部行（`web.py` 钳在 500），不是屏幕上截断的前 200 行——
+      // 但也**不是结果全量**（`row_limit` 到 10000，全量出口还没有，见 README「还差什么」）
+      downloadText(base + '.csv', '\ufeff' + csvText(columns, allRows), 'text/csv;charset=utf-8');
+      flash('已导出');
+    };
   }
 
   // 归因：每次查询的类型/内容/影响 + SQL 原文。放在数据表之后、脚注之前。
@@ -860,6 +890,79 @@ function fmtCell(v) {
     return frac ? grouped + '.' + frac : grouped;
   }
   return String(v);
+}
+
+// ---- 把这屏数据带走：复制 Markdown / 导出 CSV ----
+//
+// 为什么要有：`output/*.html` 是**唯一**能把结果带走的载体，而它绑在这台机器的磁盘上、
+// 还会被 LRU 清掉（老链接 404）。用户真实需求是"把这个数发给同事"——数据本来就在手里，
+// 缺的只是出口。
+//
+// CSV 用**原值**不用显示格式：表格里的千分位、百分比是给人看的，进了 CSV 反而变成文本，
+// 粘进表格软件没法算。`\r\n` 是 CSV 规范；开头那个 BOM 是为了 Excel 认 UTF-8
+// （不加的话中文列名在 Excel 里是乱码——而 Excel 正是这类文件的主要去处）。
+function csvCell(value) {
+  let s = value === null || value === undefined ? '' : String(value);
+  // **防公式注入**：以 `=` / `+` / `@` 开头的单元格，Excel / LibreOffice 打开时会当公式
+  // 执行（`=HYPERLINK(...)`、DDE 那条链都能从这儿进）。前面加一个单引号让表格软件当
+  // 纯文本读——OWASP 的推荐做法。**代价是那一格会变成文本**（有的表格软件还会把那个
+  // 单引号一起显示出来），所以只在真像公式时才加，不是无差别包一层。
+  //
+  // **`-` 只看后一个字符**：负数（`-1234.5`）是这份数据里正常的值，一律加引号会把金额
+  // 变成"不可计算的文本"，比它要防的风险更实际；而 `-` 只有在后面**不是数字**时（`-cmd`）
+  // 才有注入意义。所以 `-1234.5` 原样出去，`-cmd` 加引号。
+  if (/^[=+@\t\r]/.test(s) || /^-\D/.test(s)) s = "'" + s;
+  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function csvText(columns, rows) {
+  return [columns.map(csvCell).join(',')]
+    .concat(rows.map(row => columns.map((_, i) => csvCell(row[i])).join(',')))
+    .join('\r\n');
+}
+
+// Markdown 表格：粘进飞书文档/群消息就是一张真表格（不用截图）。
+function markdownTable(columns, rows) {
+  const cell = (value) => {
+    const s = value === null || value === undefined ? '' : String(value);
+    // 竖线会把表格拆散、换行会把一行变成两行——两个都要处理
+    return s.replace(/\|/g, '\\|').replace(/\n/g, ' ');
+  };
+  const line = (cells) => '| ' + cells.join(' | ') + ' |';
+  return [line(columns.map(cell)), line(columns.map(() => '---'))]
+    .concat(rows.map(row => line(columns.map((_, i) => cell(row[i])))))
+    .join('\n');
+}
+
+function copyText(text) {
+  // **两条路都要有**：`navigator.clipboard` 只在安全上下文（https / localhost）里存在，
+  // 而这份服务常常是 http://内网IP 打开的——那条路上它直接是 undefined。
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(text);
+  }
+  return new Promise((resolve, reject) => {
+    const box = document.createElement('textarea');
+    box.value = text;
+    box.style.position = 'fixed';
+    box.style.opacity = '0';
+    document.body.appendChild(box);
+    box.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(box);
+    ok ? resolve() : reject(new Error('复制失败'));
+  });
+}
+
+function downloadText(filename, text, mime) {
+  const blob = new Blob([text], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }
 
 function dataTableHtml(d, limit) {

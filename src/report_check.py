@@ -234,7 +234,7 @@ def unverified_numbers(report: str, allowed_values: Iterable[float]) -> list[str
     if not allowed:
         return []
     # 全量合计与日均一并算进"允许集合"——那是模型最常写、也最合法的两个派生量。
-    allowed = allowed + [sum(allowed), sum(allowed) / len(allowed)]
+    allowed = [*allowed, sum(allowed), sum(allowed) / len(allowed)]
     suspicious: list[str] = []
     for raw in _candidates(report):
         value = float(raw.replace(",", ""))

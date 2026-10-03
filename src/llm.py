@@ -378,7 +378,9 @@ def extract_json(text: str) -> dict[str, Any]:
         # 退一步：抓第一个 { 到最后一个 }，容忍模型在 JSON 前后加话
         start, end = body.find("{"), body.rfind("}")
         if start < 0 or end <= start:
-            raise LLMError(f"模型没有返回 JSON：{text[:200]}")
+            # `from None`：这条是**替换**掉原始异常（原始的是 JSONDecodeError，对用户没意义），
+            # 不写的话回溯里会挂一句"处理上面那个异常时又出错了"，把人引到错方向
+            raise LLMError(f"模型没有返回 JSON：{text[:200]}") from None
         try:
             value = json.loads(body[start : end + 1])
         except json.JSONDecodeError as e:
