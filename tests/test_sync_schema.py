@@ -608,3 +608,30 @@ def test_这个模块里的写文件都走原子写():
     ]
     assert not offenders, f"这些写文件的地方绕过了 write_text_atomic：{offenders}"
     assert source.count("write_text_atomic(") >= 5, "原子写入口被谁撤掉了？"
+
+
+def test_业务字典里的非法值不许落盘(tmp_path, caplog):
+    """值里带单引号/换行就不写进字典——它会同时进提示词、护栏和代码拼的 SQL。
+
+    现状词典里全是 slug 所以没暴露，但那是**运气**不是保证：值一旦带 `'`，SQL 字面量
+    提前闭合，查出来的东西静默变样（真实事故形态：`'from haven'` 被改写）。同步这一层
+    是唯一能挡住它的地方——护栏只看形状，拦不住"值本身带引号"。
+    """
+    import logging
+
+    path = tmp_path / "apps.yaml"
+    caplog.set_level(logging.WARNING, logger="src.sync_schema")
+    write_entities(
+        [
+            {"key": "haven", "value": "haven"},
+            {"key": "bad", "value": "x' OR '1'='1"},
+            {"key": "multiline", "value": "a\nb"},
+        ],
+        kind="app",
+        column="app_name",
+        path=path,
+    )
+    text = path.read_text(encoding="utf-8")
+    assert "haven" in text, "合法的那条要照写"
+    assert "OR" not in text and "multiline" not in text, f"非法值被写进去了：{text}"
+    assert "entity_value_rejected" in caplog.text, "跳过要留痕（别静默丢）"

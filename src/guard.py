@@ -573,6 +573,20 @@ def extract_tables(sql: str) -> list[str]:
     return tables
 
 
+def _assert_span_is_verbatim(sql: str, start: int, end: int, what: str) -> None:
+    """要改写的那一段必须是**原样**的（没被掩码涂掉）。
+
+    掩码（`_mask_literals`）是**等长**的，所以"掩码后的这一段"与"原文的同一段"必须逐字
+    相同；不相同就说明偏移落进了字符串字面量或注释里——那正是真实踩过的事故形态：
+    字面量里的 `'from haven'` 被补成了 `'sitindw.haven'`，过滤值被静默改掉、查出来的数
+    直接不同。改写是**改语义**的操作，判错只是误拦，改错没人看得出来，所以这里当场炸。
+    """
+    if _mask_literals(sql)[start:end] != sql[start:end]:
+        raise AssertionError(
+            f"{what} 的改写位置落进了字面量/注释：{sql[start:end]!r}（这一段被掩码涂过）"
+        )
+
+
 def qualify_tables(sql: str, project: str) -> str:
     """把裸表名补成全限定名（`dwd_x` → `sitindw.dwd_x`）。
 
@@ -597,13 +611,20 @@ def qualify_tables(sql: str, project: str) -> str:
     for start, end, name in _table_matches(_mask_literals(sql)):
         if not name or "." in name or name.lower() in cte_names:
             continue
+        _assert_span_is_verbatim(sql, start, end, "补表名前缀")
         pieces.append(sql[cursor:start])
         pieces.append(f"{project}.{sql[start:end]}")
         cursor = end
     if not pieces:
         return sql
     pieces.append(sql[cursor:])
-    return "".join(pieces)
+    out = "".join(pieces)
+    # 再确认一次：补前缀只该改**名字的写法**，不该多出或少掉任何一张表
+    before_names = sorted(t.split(".")[-1].lower() for t in extract_tables(sql))
+    after_names = sorted(t.split(".")[-1].lower() for t in extract_tables(out))
+    if before_names != after_names:
+        raise AssertionError(f"补表名前缀改动了表清单：{before_names} → {after_names}")
+    return out
 
 
 # 卡片里跟在口径片段后面的说明：`status = 'PAID'（只有已接通并计费的通话才算）`。
@@ -662,12 +683,23 @@ def _check_required_filters(
 
     归一化时统一处理空白/反引号/大小写/单值 IN，所以"写法不一样"一律放行，
     而"列名更长""集合取值不同"照样拦。
+
+    **这条只管"出现过没有"，"生效了没有"交给 `_check_filters_in_every_branch`。**
+    分工是踩出来的：这条原来用 `_claims`（整段蕴含）做否决，而 `_claims` 只按顶层 AND
+    下钻、不进 OR 分支——于是「`WHERE (… AND status='PAID' …) OR (… AND status='PAID' …)`」
+    （每个 OR 分支各自带括号、各自完整）被判成"缺少口径过滤"，而同一条 SQL 把分支括号
+    去掉就放行：语义完全一样，因为括号位置得到相反结论，这是判据缺陷不是策略取舍。
+    现在这条只问"整段里有没有出现过这个原子"（见 `_mentions`，任意层级的 AND/OR 叶子都算），
+    真正的"每个顶层析取分支各自认领"由 `_check_filters_in_every_branch` 判——它本来就能
+    正确处理带括号的分支，只是以前被这条提前否决、轮不到执行。
     """
-    clauses = _where_clauses(literal_sql)
+    # **只认 WHERE 段**：`HAVING` 是分组之后再过滤，不减少扫描量，也没法表达"只统计满足
+    # 该条件的明细行"——被过滤的列不在 GROUP BY 里时 MC 直接报语义错（白烧一次真实提交），
+    # 恰好在 GROUP BY 里时结果形状又变成"按该列分组"（和用户问的不是同一件事）。
+    clauses = _where_only_clauses(literal_sql)
     for fragment in fragments:
-        if not any(
-            _claims(clause, fragment, strip_qualifier=strip_qualifier) for clause in clauses
-        ):
+        # **这里只问"出现过没有"**，不是"整体认领了没有"——两层判据的分工见下面那段说明。
+        if not any(_mentions(clause, fragment, strip_qualifier=strip_qualifier) for clause in clauses):
             return (
                 f"缺少口径要求的过滤条件：{fragment}。"
                 f"这个条件是卡片声明的口径，不能省略或改写——缺了它结果不对，但看起来是正常的"
@@ -1074,7 +1106,7 @@ def _unclaimed_reason(
 
     返回的是"某个段的某个 OR 分支认不出来"的描述，`label` 是给报错加的定位前缀。
     """
-    clauses = [clause for text in texts for clause in _where_clauses(text)]
+    clauses = [clause for text in texts for clause in _where_only_clauses(text)]
     if not clauses:
         return f"{label}里没有任何 WHERE 段能认领 `{fragment}`"
     failure = ""
@@ -1223,6 +1255,18 @@ _ON_END = re.compile(
 # "带字面量的条件"：`a.app_name = 'sitin'`、`amount > 100`。
 # 用来把 ON 段里的**关联键**（`t1.uid = t2.uid`，列对列的比较）排除掉。
 _LITERAL_IN_CONDITION = re.compile(r"'[^']*'|\b\d+(?:\.\d+)?\b")
+
+
+def _where_only_clauses(sql: str) -> list[str]:
+    """**只** WHERE 段（不含 HAVING）——口径义务只认这个。
+
+    为什么和 `_where_clauses` 分开：口径义务要的是"过滤明细行"，`HAVING` 是分组之后再
+    过滤——它不减少扫描量，也没法表达"只统计满足该条件的行"。被过滤的列不在 GROUP BY 里
+    时 MaxCompute 直接报语义错（白烧一次真实提交）；恰好在 GROUP BY 里时结果形状又变成
+    "按该列分组"（与用户问的不是同一件事）。而"多写的过滤"那条告警（`extra_filters`）
+    仍然要认 HAVING：那里只是提示"你多写了一个条件"，反过来漏掉更糟。
+    """
+    return [text for kind, text in _filter_clause_segments(sql) if kind == "WHERE"]
 
 
 def _where_clauses(sql: str) -> list[str]:
@@ -1617,6 +1661,43 @@ def _contains_atom(condition: str, wanted: tuple[str, ...], *, strip_qualifier: 
     if len(conjuncts) > 1:
         return any(
             _contains_atom(part, wanted, strip_qualifier=strip_qualifier) for part in conjuncts
+        )
+    return False
+
+
+def _atom_leaves(condition: str) -> list[str]:
+    """把一条条件拆到**原子级**：任意层级的 AND / OR 都下钻，返回最细的那些条件。"""
+    inner = _unwrap(condition)
+    if not inner:
+        return []
+    parts = _split_top_level(inner, on=("AND", "OR"))
+    if len(parts) > 1:
+        leaves: list[str] = []
+        for part in parts:
+            leaves.extend(_atom_leaves(part))
+        return leaves
+    return [inner]
+
+
+def _mentions(condition: str, fragment: str, *, strip_qualifier: bool) -> bool:
+    """这段条件里**出现过**这个口径吗——任意层级的 AND / OR 叶子都算。
+
+    与 `_claims` 的分工：`_claims` 问"这一段**整体蕴含**该条件吗"（逐分支判定用）；
+    这里只问"有没有出现过"，**故意宽松**：口径写在 OR 的一支里、被 `(A OR B)` 稀释、
+    方向被 NOT 反了——那些都不是"缺少"，该由 `_check_filters_in_every_branch` 给出
+    更准的报错（"被架空了"而不是"缺少"）。反过来，只要这里说"没有"，就是真的没写。
+    """
+    wanted = _norm_atom(fragment, strip_qualifier=strip_qualifier)
+    leaves = [
+        _norm_atom(leaf, strip_qualifier=strip_qualifier) for leaf in _atom_leaves(condition)
+    ]
+    if wanted in leaves:
+        return True
+    # 口径本身是合取（`a = 1 AND b = 2`）时，要求每一项都出现过
+    parts = _split_top_level(_unwrap(fragment), on=("AND",))
+    if len(parts) > 1:
+        return all(
+            _norm_atom(part, strip_qualifier=strip_qualifier) in leaves for part in parts
         )
     return False
 
@@ -2081,6 +2162,7 @@ def ensure_limit(sql: str, limit: int, partition_key: str = "pt") -> str:
     for match in _LIMIT_VALUE.finditer(masked):
         if int(match.group(1)) <= limit:
             continue
+        _assert_span_is_verbatim(body, match.start(1), match.end(1), "替换 LIMIT")
         pieces.append(body[cursor : match.start(1)])
         pieces.append(str(limit))
         cursor = match.end(1)

@@ -470,6 +470,29 @@ def test_真写反的区间仍然报错而不是猜成跨年(expr, today):
         resolve_time(expr, today=today)
 
 
+@pytest.mark.parametrize(
+    "expr,today,days",
+    [
+        ("12月到11月", date(2026, 9, 24), 364),
+        ("9月15日到8月1日", date(2026, 9, 24), 320),
+    ],
+)
+def test_超过上限的跨年区间不许猜(expr: str, today: date, days: int):
+    """「12月到11月」这类**分不清跨年还是写反**的写法，超过 90 天就不再自动推断。
+
+    跨年那条规则本意是兼容「12月到2月」，但它分不出"跨年"和"把顺序写反了"——
+    而代价不对称：一旦是笔误，区间被放到**近一年**，扫描量按区间线性放大，正是这个项目
+    别处极力避免的成本事故形态。90 天正好装得下"跨元旦的季度"（12-01 ~ 次年 02-28 是
+    89 天、闰年 02-29 是 90 天），装不下少写一年的笔误——超过就如实报错，让用户写全年份。
+    """
+    with pytest.raises(ValueError) as excinfo:
+        resolve_time(expr, today=today)
+    message = str(excinfo.value)
+    assert "不自动推断" in message, message
+    assert f"{days} 天" in message, "报错要把推断出来的天数说清楚"
+    assert "写反" in message, "也要提示另一种可能（顺序写反了）"
+
+
 def test_相对词取文本里最靠左的那个():
     """同一句里有多个相对词时，基准取**文本里最靠前**的那个。
 
@@ -492,8 +515,6 @@ def test_跨年推断要说出来():
     """推断出来的年份必须写进 `note`——「替换了就要说出来」是这个项目自己的约定。
 
     不说的话，用户在正文里只看到一串分区字面量，得自己比对日期才知道系统按什么读的。
-    更要紧的是「12月到11月」：起点月恰好比终点月大 1，读出来是 **12 个月**的区间，
-    和"真写反"长得一模一样、判据分不开——那种更要说出来。
     """
     slot = resolve_time("2025年12月到2月", today=date(2027, 1, 10))
     assert "跨到次年" in slot.note and "2026-02-28" in slot.note, slot.note
@@ -501,10 +522,6 @@ def test_跨年推断要说出来():
     # 这句话要**跟着数走**（串进 partition_note，而后者进回答正文和图表页）
     _start, _end, note = resolve_partition_or_raise(slot, "t", _always_exists(), is_cancelled=None)
     assert "跨到次年" in note
-
-    # 歧义写法（起点月 = 终点月 + 1）同样要说
-    ambiguous = resolve_time("12月到11月", today=date(2026, 6, 1))
-    assert ambiguous.note, "读成 12 个月却一声不吭"
 
     # 反向：**没推断就没有 note**（多一句话也是噪音）
     assert resolve_time("2026年1月到3月", today=date(2027, 5, 1)).note == ""

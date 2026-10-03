@@ -218,3 +218,29 @@ def test_相对时间词要先于日期端点解析():
         "`_match_relative` 必须排在 `parse_range_endpoints` **之前**："
         "否则「近7日」会被当成「当月 7 号」单日（数字偏小，且成本门控抓不到）"
     )
+
+
+def test_两处就地改写只动解析出来的位置():
+    """补表名前缀、替换 LIMIT 都是**改语义**的操作，只许动解析出来的那一段。
+
+    真实事故：字符串字面量里的 `'from haven'` 被补成了 `'sitindw.haven'`——过滤值
+    被静默改掉，查出来的数直接不同，而 SQL 看起来完全正常。这两处现在在改写前会断言
+    "这一段没被掩码涂过"（`_assert_span_is_verbatim`），这条测试从**行为**上再钉一遍：
+    字面量里的 `from` / `limit` 一个字符都不许动。
+    """
+    from src.guard import ensure_limit, qualify_tables
+
+    # 字面量里的 from：不许被当成表名补前缀
+    tricky = "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt = '20260925' AND note = 'from haven'"
+    out = qualify_tables(tricky, "sitindw")
+    assert "'from haven'" in out, f"字面量被改写了：{out}"
+    assert "sitindw.dwd_trade_payment_di" in out, "该补的表名没补上"
+
+    # 字面量里的 limit：不许被当成 LIMIT 值替换
+    sql = "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt = '20260925' AND note = 'limit 999999' LIMIT 500000"
+    out2 = ensure_limit(sql, 10000)
+    assert "'limit 999999'" in out2, f"字面量被改写了：{out2}"
+    assert out2.rstrip().endswith("LIMIT 10000"), out2
+
+    # 而且改写前后的**非目标字符**逐字不变：只差前缀与数字
+    assert tricky.replace("sitindw.", "") == out.replace("sitindw.", "")

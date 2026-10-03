@@ -470,6 +470,16 @@ def _plus_one_year(value: date) -> date:
         return value.replace(year=value.year + 1, day=28)
 
 
+#: 自动推断"跨到次年"时允许的**最大区间长度**（天）。超过就不推了，要求写明年份。
+#:
+#: 为什么要有它：跨年那条规则本意是兼容「12月到2月」这类正常写法，但它分不出"跨年"
+#: 和"把顺序写反了"——而代价不对称：一旦是笔误，「12月到11月」会被读成**近 12 个月**，
+#: 扫描量按区间线性放大，正是这个项目别处极力避免的成本事故形态。
+#: 90 天正好装得下"跨元旦的季度"（12-01 ~ 次年 02-28 是 89 天，闰年 02-29 是 90 天），
+#: 装不下"少写一年"的那种笔误（近一年）。超过就如实报错、让用户把年份写全——**不猜**。
+_MAX_INFERRED_SPAN_DAYS = 90
+
+
 #: 相对时间词 → (年偏移, 月偏移)。用于给**不带年份的端点**定基准。
 #: 顺序在这里**不表示优先级**（取值看文本位置，同一位置取更长的词）——留着按词长
 #: 降序只是便于人读（`上一年` ⊂ `上一年度`）。
@@ -735,7 +745,17 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
         # （数字错 + 扫描量按区间线性放大），宁可让用户重说一次。
         note = ""
         if end < start and _endpoint_year_is_inherited(raw, today) and endpoints[-1][0].month < start.month:
-            end = _plus_one_year(end)
+            rolled = _plus_one_year(end)
+            if (rolled - start).days > _MAX_INFERRED_SPAN_DAYS:
+                # 推断出来是个大区间（近一年）：多半是"少写一年"的笔误，也可能是真跨年。
+                # 判据分不开，而猜错的代价是一年的扫描量——那就**别猜**，把两种读法都摆出来。
+                raise ValueError(
+                    f"时间区间「{raw}」的末段没写年份，按跨年读会是 "
+                    f"{_iso(start)} ~ {_iso(rolled)}（{(rolled - start).days} 天，超过 "
+                    f"{_MAX_INFERRED_SPAN_DAYS} 天不自动推断）。请把年份写全"
+                    f"（比如 {_iso(start)} 到 {_iso(rolled)}），或者确认是不是把起止写反了"
+                )
+            end = rolled
             # **推断就要说出来**（同 `_period_slot` 的约定）：末段没写年，是我们替它
             # 选了"次年"。不说的话，用户在正文里只能看到一串分区字面量，得自己比对
             # 日期才知道系统按什么读的——而"12月到11月"这种**起点月恰好比终点月大 1**
