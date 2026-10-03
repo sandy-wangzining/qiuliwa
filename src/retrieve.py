@@ -131,6 +131,11 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     # 白名单仍然守着，这里只是把"说得不一样"和"真没这个维度"分开）。
     stripped = re.sub(r"^[各按分依每]+", "", needle)
     stripped = re.sub(r"(拆|拆分)$", "", stripped.strip()).strip()
+    # **剥完只剩空串就别再往下匹配了**：`stripped in desc` 在空串时恒真——「拆」「按」
+    # 「拆分」这类空壳于是会静默落到**第一张能命中的列**上（只有一列的卡片，比如 dau，
+    # 必中）。白名单拦不住它（命中的是卡片真声明过的列），拆错维度界面上看不出来。
+    if not stripped:
+        return dim
 
     # 列名按**词边界**匹配：`os` / `ct` / `id` 这种两字母列名不能被 `cost`、`posts`
     # 命中——命中了就静默映射到错误的拆解维度，数字看着正常、维度不是你问的那个。

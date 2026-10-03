@@ -440,19 +440,26 @@ def _parse_token(
     return None
 
 
-def _endpoint_has_no_year(raw: str) -> bool:
-    """这句话里**最后一个**日期端点是不是没写年份。
+def _endpoint_year_is_inherited(raw: str, today: date) -> bool:
+    """末段的年份是不是**继承来的**（没写年、也没带相对词）——只有那种才允许推次年。
 
-    `iso` / `compact` / `cn_full` / `cn_ym` / `cn_y` 这几种写法自带年份；`cn_md` /
-    `cn_m` / `cn_d` 不带（它们的年份是继承来的）。跨年那一步只对"没写年"的末段做。
+    两种"有年份来源"的写法都不算继承：
+      - 端点自己写了年（`2025年12月`）；
+      - 端点那一段带了相对词（`到上月3日` 的「上月」就是年份信息）。
+
+    第二种是踩过的：`9月15日到上月3日` 里末段是 2026-08-03，早于起点，本来是**写反了**
+    该报错；把它当"没写年份"去 +1 年，会静默放宽成 2026-09-15 ~ **2027**-08-03
+    （322 天），还附一句假的"末段没写年份"。
     """
     matches = list(_DATE_TOKEN.finditer(raw or ""))
     if not matches:
         return False
     last = matches[-1]
-    return not any(
-        last.group(name) for name in ("iso", "compact", "cn_full", "cn_ym", "cn_y")
-    )
+    if any(last.group(name) for name in ("iso", "compact", "cn_full", "cn_ym", "cn_y")):
+        return False
+    # 末段那一段（上一个端点之后、这个端点之前）里有相对词 → 年份是它给的，不是继承
+    previous_end = matches[-2].end() if len(matches) >= 2 else 0
+    return _relative_base(raw[previous_end : last.start()], today) is None
 
 
 def _plus_one_year(value: date) -> date:
@@ -464,7 +471,8 @@ def _plus_one_year(value: date) -> date:
 
 
 #: 相对时间词 → (年偏移, 月偏移)。用于给**不带年份的端点**定基准。
-#: 按词长从长到短列，免得短的先命中（`上一年` ⊂ `上一年度`）。
+#: 顺序在这里**不表示优先级**（取值看文本位置，同一位置取更长的词）——留着按词长
+#: 降序只是便于人读（`上一年` ⊂ `上一年度`）。
 _RELATIVE_BASES: tuple[tuple[str, int, int], ...] = (
     ("上一年度", -1, 0),
     ("上一年", -1, 0),
@@ -511,12 +519,20 @@ def _relative_base(raw: str, today: date) -> date | None:
     而 `date()` 要求日是合法的——取 1 号最稳，不会因为"3 月 31 日往回一个月"炸掉。
     """
     text = raw or ""
-    for word, year_offset, month_offset in _RELATIVE_BASES:
-        if word in text:
-            total = (today.year + year_offset) * 12 + (today.month - 1) + month_offset
-            year, month = divmod(total, 12)
-            return date(year, month + 1, 1)
-    return None
+    # **取文本里最靠左的那个相对词**（同一位置并列时取更长的词，`上一年度` 优先于
+    # `上一年`）。按词表顺序取第一个命中的话，`今年和去年12月` 会拿"去年"当基准——
+    # 而"今年"在文本里更靠前；同一个位置的相对词有时被用、有时被丢，用户看不出来。
+    hits = [
+        (text.find(word), -len(word), year_offset, month_offset)
+        for word, year_offset, month_offset in _RELATIVE_BASES
+        if word in text
+    ]
+    if not hits:
+        return None
+    _, _, year_offset, month_offset = min(hits)
+    total = (today.year + year_offset) * 12 + (today.month - 1) + month_offset
+    year, month = divmod(total, 12)
+    return date(year, month + 1, 1)
 
 
 def parse_range_endpoints(raw: str, today: date) -> list[tuple[date, date]]:
@@ -562,11 +578,21 @@ def parse_range_endpoints(raw: str, today: date) -> list[tuple[date, date]]:
                 match.group(name) for name in ("iso", "compact", "cn_full", "cn_ym", "cn_y")
             )
             hint = "这一天在那一年里不存在（2 月只有 28 天、闰年才 29 天；4/6/9/11 月没有 31 日）"
-            if has_year:
+            # **"写明是哪一年就能用"只对闰日成立**：`2月29日` 换个闰年就有了，
+            # 而 `2月30日` / `13月` / `32日` 哪一年都没有——对它们说"写明哪一年"是白搭。
+            nums = [int(n) for n in re.findall(r"\d+", token)]
+            only_missing_in_that_year = False
+            if len(nums) >= 2:
+                try:
+                    date(2024, nums[-2], nums[-1])  # 2024 是闰年：能构造出来说明只是那一年没有
+                    only_missing_in_that_year = True
+                except ValueError:
+                    only_missing_in_that_year = False
+            if has_year or not only_missing_in_that_year:
                 raise ValueError(f"时间「{token}」不是一个有效日期——{hint}。请换一个日期")
             raise ValueError(
                 f"时间「{token}」不是一个有效日期——按继承来的年份算不出来，{hint}。"
-                f"写明是哪一年就能用，或者换一个日期"
+                f"写明是哪一年（或者换一个闰年日期）就能用"
             )
         found.append(parsed)
     return found
@@ -701,12 +727,14 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
         # 不加这一步的话，这两种**正常写法**会被判成"起点晚于终点"，报错还让人
         # "把顺序调一下"——而调顺序根本表达不出原意。
         #
-        # 条件刻意收窄成"月份更小"，不是"end < start 就 +1 年"：
+        # 两道条件都刻意收窄：① 末段的年份必须是**继承**来的（自己写了年、或那一段
+        # 带了「上月 / 去年」这种相对词的，都不许改）；② 月份要比起点小。
+        # 不是"end < start 就 +1 年"：
         # 「9月15日到9月1日」那种**真写反**的区间（同月、日反了）在上一版会被
         # 悄悄读成跨年的一年区间——区间写宽是这个项目明确列为成本事故的形态
         # （数字错 + 扫描量按区间线性放大），宁可让用户重说一次。
         note = ""
-        if end < start and _endpoint_has_no_year(raw) and endpoints[-1][0].month < start.month:
+        if end < start and _endpoint_year_is_inherited(raw, today) and endpoints[-1][0].month < start.month:
             end = _plus_one_year(end)
             # **推断就要说出来**（同 `_period_slot` 的约定）：末段没写年，是我们替它
             # 选了"次年"。不说的话，用户在正文里只能看到一串分区字面量，得自己比对

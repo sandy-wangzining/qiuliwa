@@ -20,7 +20,7 @@
 | [三个入口](#三个入口) · [现在能问什么](#现在能问什么) | 网页 / 命令行 / HTTP API，已录入的指标清单，以及「为什么会跌」怎么答 |
 | [一次问答花几次调用、扫多少数据](#一次问答花几次调用扫多少数据) | 成本与时延画像（含实测数字） |
 | [实现细节](#实现细节) | 8 步各自的坑：别名喂给模型、为什么不做向量检索、护栏四个易错点…… |
-| [模块职责](#模块职责) · [测试怎么组织的](#测试怎么组织的) | 每个文件的职责与行数；961 个测试各钉住什么 |
+| [模块职责](#模块职责) · [测试怎么组织的](#测试怎么组织的) | 每个文件的职责与行数；969 个测试各钉住什么 |
 | [知识库](#知识库) · [知识库怎么长大](#知识库怎么长大) | 卡片怎么写、缺口怎么变成需求 |
 | [失败路径](#失败路径一半的代码在处理失败) · [防护三层](#防护三层) | 十几种失败各自的处置，以及绝不做什么 |
 | [接 MaxCompute](#接-maxcompute) | 换数据源、AK 只读、先 fixture 再 odps |
@@ -238,7 +238,7 @@ qiuliwa/
 │   └── sitin_指标 wiki.md       ★ 手写：人读的口径文档
 │
 ├── static/                     网页前端（index.html + echarts.min.js）
-├── tests/                      961 个测试 + 三个需要真模型的验收脚本
+├── tests/                      969 个测试 + 三个需要真模型的验收脚本
 ├── output/                     图表 HTML（gitignore，按 QIULIWA_OUTPUT_KEEP 保留最新 500 个）
 └── data/                       历史对话 history.db / 缺口台账 gaps.db（gitignore）
 ```
@@ -1040,13 +1040,13 @@ LIMIT 10000
 ## 测试怎么组织的
 
 ```
-pytest                          # 961 个（2026-10-03），不依赖网络和 LLM
+pytest                          # 969 个（2026-10-03），不依赖网络和 LLM
 python tests/acceptance_sql.py  # 10 个典型问题，用真实 LLM，验 SQL 正确率
 python tests/probe_retrieval.py # 10 个口语问法，验指标定位命中率
 python tests/web_smoke.py       # 网页端冒烟：真浏览器点一遍（需要起服务，见下）
 ```
 
-961 个测试（2026-10-03）全部不依赖网络和 LLM。`pytest` 用桩 LLM 驱动整条链路，**fixture 数据源是 SQLite 真跑 SQL**，所以断言验的是真行为。重点覆盖失败路径——正常路径只有一条，失败方式有十几种：
+969 个测试（2026-10-03）全部不依赖网络和 LLM。`pytest` 用桩 LLM 驱动整条链路，**fixture 数据源是 SQLite 真跑 SQL**，所以断言验的是真行为。重点覆盖失败路径——正常路径只有一条，失败方式有十几种：
 
 | 测试 | 钉住的约定 |
 |---|---|
@@ -1356,7 +1356,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 
 | 项 | 标准 | 实测 | 怎么跑的 |
 |---|---|---|---|
-| 单元测试 | 全绿 | **961 个** | `pytest`（不依赖网络和 LLM） |
+| 单元测试 | 全绿 | **969 个** | `pytest`（不依赖网络和 LLM） |
 | 静态检查 | 无告警 | **干净** | `ruff check src tests scripts run.py`（规则集钉在 pyproject 里，不随 ruff 版本漂移） |
 | 指标定位 | 口语问法落到正确的卡片 | **10/10，误路由 0** | `python tests/probe_retrieval.py`（真模型，10 次调用） |
 | SQL 生成 | ≥ 8/10 | **10/10** | `python tests/acceptance_sql.py`（真模型 + fixture 执行） |
@@ -1372,7 +1372,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 两处**已知没验证**：`playwright` 出图（可选依赖，没装）、`lark-oapi` 的端到端（缺 SDK）。
 
 **2026-09-30 在一台干净机器上复验过**（macOS + Python 3.14 + 全新 venv，无 .env）：
-`pytest` **961 个**、`ruff check` 干净、服务能用 fixture 起起来（`/api/health`、
+`pytest` **969 个**、`ruff check` 干净、服务能用 fixture 起起来（`/api/health`、
 `/api/catalog`、首页都正常）。上面那些需要真模型 / 真 MaxCompute 的行没有复验条件，
 数字保持原样。
 

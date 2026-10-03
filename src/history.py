@@ -343,7 +343,11 @@ class SqliteConversationStore:
                 SELECT c.id, c.title, c.created_at, c.updated_at,
                        (SELECT COUNT(1) FROM turn t WHERE t.conversation_id = c.id) AS turn_count
                 FROM conversation c
-                ORDER BY c.updated_at DESC
+                -- `rowid` 是**并列时的兜底**：`updated_at` 存的是 `time.time()`，而
+                -- Windows 上它的粒度约 15.6ms——连着写两次完全可能取到同一个值，
+                -- 那时"谁更新"没有信息可依，返回顺序就成了随机（实测把同一条用例循环
+                -- 400 次有 131 次红）。按插入顺序倒序排，至少是确定的：新会话在前。
+                ORDER BY c.updated_at DESC, c.rowid DESC
                 LIMIT ?
                 """,
                 (limit,),

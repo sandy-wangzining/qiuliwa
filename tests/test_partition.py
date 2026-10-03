@@ -452,6 +452,11 @@ def test_跨年区间要读成次年而不是判成写反(expr, today, expected)
         ("9月15日到9月1日", date(2026, 6, 1)),
         # 年份是显式写的、还写反了：用户说了年份，不许替他改
         ("2025年12月到2025年2月", date(2027, 1, 10)),
+        # **末段自己带相对词**（"上月"）：年份是它给的，不是继承来的，同样不许替他改。
+        # 把它当"没写年份"去 +1 年，会静默放宽成 2026-09-15 ~ 2027-08-03（322 天），
+        # 还附一句假的"末段没写年份"。
+        ("9月15日到上月3日", date(2026, 9, 24)),
+        ("12月1日到上月3日", date(2026, 12, 31)),
     ],
 )
 def test_真写反的区间仍然报错而不是猜成跨年(expr, today):
@@ -463,6 +468,24 @@ def test_真写反的区间仍然报错而不是猜成跨年(expr, today):
     """
     with pytest.raises(ValueError, match="起点晚于终点"):
         resolve_time(expr, today=today)
+
+
+def test_相对词取文本里最靠左的那个():
+    """同一句里有多个相对词时，基准取**文本里最靠前**的那个。
+
+    按词表顺序取"第一个命中的"会看词表排列而不是用户怎么说：`今年和去年12月` 会拿
+    "去年"当基准（词表里它靠前），而"今年"在文本里更靠前。同一个位置的相对词有时被用、
+    有时被丢，用户完全看不出来。
+    """
+    from src.partition import _relative_base
+
+    today = date(2026, 9, 24)
+    assert _relative_base("今年和去年12月", today) == date(2026, 9, 1), "没取最靠左的"
+    assert _relative_base("去年和今年12月", today) == date(2025, 9, 1)
+    # 同一位置并列时取更长的词（`上一年` ⊂ `上一年度`）
+    assert _relative_base("上一年度", today) == date(2025, 9, 1)
+    assert _relative_base("上一年", today) == date(2025, 9, 1)
+    assert _relative_base("没有相对词", today) is None
 
 
 def test_跨年推断要说出来():
@@ -523,6 +546,12 @@ def test_报错建议要分两种情况给():
     with pytest.raises(ValueError) as no_year:
         resolve_time("2月29日", today=date(2026, 6, 1))
     assert "写明是哪一年" in str(no_year.value), "没写年份时才该给这条建议"
+
+    # 但"写明哪一年"**只对闰日成立**：`2月30日` / `13月` 哪一年都没有，说了是白搭
+    for expr in ("2月30日", "13月", "32日"):
+        with pytest.raises(ValueError) as impossible:
+            resolve_time(expr, today=date(2026, 6, 1))
+        assert "写明是哪一年" not in str(impossible.value), f"{expr} 哪一年都不存在"
 
 
 @pytest.mark.parametrize(
