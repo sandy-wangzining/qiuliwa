@@ -397,7 +397,9 @@ def _parse_token(
     "分区写宽"明确列为成本事故。today 早于端点年份时还会反过来抛
     "起点晚于终点"，把一条合法请求判成看不懂。
     """
-    # 不带年的写法继承上一个端点的年；没有上一个端点才回退到 today
+    # 不带年的写法继承上一个端点的年；没有上一个端点才回退到 `today`——
+    # 而 `today` 这里是**基准日**（`_relative_base` 已把「去年 / 上个月」这类
+    # 相对词折算进去），不是字面上的"今天"。见 `_relative_base` 的说明。
     year_hint = prev.year if prev else today.year
     try:
         if match.group("iso"):
@@ -461,6 +463,62 @@ def _plus_one_year(value: date) -> date:
         return value.replace(year=value.year + 1, day=28)
 
 
+#: 相对时间词 → (年偏移, 月偏移)。用于给**不带年份的端点**定基准。
+#: 按词长从长到短列，免得短的先命中（`上一年` ⊂ `上一年度`）。
+_RELATIVE_BASES: tuple[tuple[str, int, int], ...] = (
+    ("上一年度", -1, 0),
+    ("上一年", -1, 0),
+    ("上个月", 0, -1),
+    ("这个月", 0, 0),
+    ("本年度", 0, 0),
+    ("前年", -2, 0),
+    ("去年", -1, 0),
+    ("今年", 0, 0),
+    ("上月", 0, -1),
+    ("本月", 0, 0),
+    ("当月", 0, 0),
+)
+
+
+def _relative_base(raw: str, today: date) -> date | None:
+    """`raw` 里有「去年 / 上个月」这类相对时间词时，算出**基准日**用作兜底。
+
+    调用方要**逐端点**传自己那一段（见 `parse_range_endpoints`）：只算一个全局基准
+    的话，`去年6月到今年12月` 会拿"去年"当两个端点的基准，第二个端点静默差一整年。
+
+    为什么需要它：不带年份的端点（`上个月7日` 的「7日」、`去年12月` 的「12月」）
+    原先一律回退到 `today`，于是
+
+        上个月的1号   → 查的是**本月** 1 号
+        上月7日       → 查的是**本月** 7 号
+        去年12月31日  → 查的是**今年** 12 月 31 日
+        上一年3月5日  → 查的是**今年** 3 月 5 日
+
+    —— 差一个月、甚至差一年，而界面上完全看不出来：那一问的 SQL、口径、图表
+    全都正常，**只有分区字面量**能看出查的是哪天。和「近7日」被读成当月 7 号
+    是同一类"静默错日期"。
+
+    **这里不是猜**：`去年` 本身就是用户给出的年份信息、`上个月` 就是月份信息，
+    按它算出来是确定的（`去年12月31日` 只可能是 2025-12-31）。
+    **这一段里没有相对词时返回 `None`**（调用方自己决定回退到什么）——区分的必要见
+    `parse_range_endpoints`：有相对词的那一段要以它为准、不能再继承上一个端点。
+
+    **`today` 始终是那个"锚点日"，偏移只作用在它身上**：逐端点调用时传的是同一个
+    `today`。把已经偏移过的基准当 `today` 会**叠两次偏移**（`上月7日` 变成上上个月
+    7 号，静默差一个月）。
+
+    返回值的"日"统一取 1 号：调用方只用它的**年/月**（`cn_d` 的日来自 token 本身），
+    而 `date()` 要求日是合法的——取 1 号最稳，不会因为"3 月 31 日往回一个月"炸掉。
+    """
+    text = raw or ""
+    for word, year_offset, month_offset in _RELATIVE_BASES:
+        if word in text:
+            total = (today.year + year_offset) * 12 + (today.month - 1) + month_offset
+            year, month = divmod(total, 12)
+            return date(year, month + 1, 1)
+    return None
+
+
 def parse_range_endpoints(raw: str, today: date) -> list[tuple[date, date]]:
     """按出现顺序返回端点列表。空列表表示这句话里没有日期端点。
 
@@ -469,84 +527,62 @@ def parse_range_endpoints(raw: str, today: date) -> list[tuple[date, date]]:
     里按"末段月份 < 起点月份"这个**窄条件**处理——见那里的说明。
     """
     found: list[tuple[date, date]] = []
+    # **基准日**：句子里有「去年 / 上个月」时把它折算进去，再拿去补不带年份的端点。
+    # 不折算的话「上个月的1号」会查成本月 1 号、「去年12月31日」会查成本年——静默错日期。
+    base = _relative_base(raw, today) or today
+    cursor = 0
     for match in _DATE_TOKEN.finditer(raw or ""):
-        # 把上一个端点传进去：**所有不带年的写法**（「3月」「15日」「3月15日」）
-        # 都要继承它的年份，不能各自回退到 today.year（见 `_parse_token` 的说明）
-        parsed = _parse_token(match, today, prev=found[-1][0] if found else None)
+        # **每个端点各归各段里的相对词**：`去年6月到今年12月` 里「6月」的基准是去年、
+        # 「12月」的基准是今年；`上个月1号到本月1号` 同理。只用一个全局基准（第一个
+        # 相对词）的话，第二个端点会静默差一整年——2025-06 ~ **2025**-12，而用户问的
+        # 是到今年 12 月。
+        segment = _relative_base(raw[cursor : match.start()], today)
+        cursor = match.end()
+        if segment is not None:
+            # 这一段自己写了相对词（"今年12月"、"本月1号"）——那**就是**它要的年份/月份，
+            # 比"继承上一个端点"更权威，所以不传 `prev`（否则 `cn_m` / `cn_d` 会沿用
+            # 上一个端点的年月，把 `到本月1号` 读成上个月 1 号）。
+            parsed = _parse_token(match, segment, prev=None)
+        else:
+            # 没有相对词：把上一个端点传进去，让**所有不带年的写法**（「3月」「15日」
+            # 「3月15日」）继承它的年份（见 `_parse_token` 的说明）
+            parsed = _parse_token(match, base, prev=found[-1][0] if found else None)
         if parsed is None:
             # **看起来像日期却算不出来时不能静默丢掉**（`2月29日` 落在非闰年、`2月30日`、
             # `13月`）：丢掉一个端点会让区间**少一截或者换一个端点当终点**——
             # 「2025年12月到2月29日」曾静默变成"只查 12 月"（数字偏小、界面毫无异常），
             # 「2026年13月到2月」会拿第二个端点当起点。宁可说没看懂，让用户换一种写法。
+            #
+            # 建议要分两种情况给，否则会自相矛盾：`2026年2月29日` 年份已经写明了，
+            # 再说"写明是哪一年"就是废话；而不带年份的 `2月29日` 恰恰是**继承来的年份**
+            # 不是闰年，写明哪一年就能用。
+            # 两句话都保留"不是一个有效日期"这个稳定说法（既有测试按它匹配）。
+            token = match.group(0).strip()
+            has_year = any(
+                match.group(name) for name in ("iso", "compact", "cn_full", "cn_ym", "cn_y")
+            )
+            hint = "这一天在那一年里不存在（2 月只有 28 天、闰年才 29 天；4/6/9/11 月没有 31 日）"
+            if has_year:
+                raise ValueError(f"时间「{token}」不是一个有效日期——{hint}。请换一个日期")
             raise ValueError(
-                f"时间「{match.group(0).strip()}」不是一个有效日期，请换一种写法"
-                f"（比如写明是哪一年，或者换一个日期）"
+                f"时间「{token}」不是一个有效日期——按继承来的年份算不出来，{hint}。"
+                f"写明是哪一年就能用，或者换一个日期"
             )
         found.append(parsed)
     return found
 
 
-def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot:
-    """把自然语言时间表达解析成具体日期。
+def _match_relative(raw: str, today: date) -> TimeSlot | None:
+    """「相对时间」词表：昨天 / 本周 / 近 N 天 / 上月 / 今天今年……匹配不上返回 None。
 
-    解析不了就抛错让上游反问用户——不猜时间，猜错的时间比缺时间更糟。
+    **必须在 `parse_range_endpoints` 之前试**（见 `resolve_time` 里的顺序说明）：
+    `近N日` 的「N日」会被 `_DATE_TOKEN` 的裸 `cn_d` 当成日期端点抢走，
+    于是「近7日」被读成"当月 7 号"一天——数字偏小，而扫描量同步偏小，
+    成本门控抓不到，界面上毫无异常。
 
-    tz 是这批数据所属数仓的时区，来自指标卡片的 partition.timezone。
-    数仓里的表按哪个时区切分区是逐表定的，所以时区是卡片属性而不是全局配置。
+    这些正则都是 `^...$` **全串**锚定：区间写法（含"到/~/至"或两端日期）一条都匹配不上，
+    所以放在端点解析之前不会抢走任何区间。
     """
-    today = today or today_in(tz)
-    raw = (expr or "").strip()
-    if not raw:
-        # 没给时间：按数据产出的常识默认到昨天，并在输出里说明
-        return TimeSlot(expr="（未指定，默认昨天）", resolved=_iso(today - timedelta(days=1)))
-
-    # 先把日期端点抓出来（**任意区间都从这儿来**）：
-    #   两个以上端点 → 区间（第一个当起点、最后一个当终点），"到/至/~/-"甚至没分隔符都认
-    #   一个端点 → 是完整一天就是单日；是月/年就是那个周期
-    endpoints = parse_range_endpoints(raw, today)
-    if len(endpoints) >= 2:
-        start, end = endpoints[0][0], endpoints[-1][1]
-        # **跨年**：末段没写年、而且它的月份**早于**起点月份时，按"跨到次年"读
-        # （「2025年12月到2月」= 2025-12 ~ 2026-02；「12月到2月」同理）。
-        # 不加这一步的话，这两种**正常写法**会被判成"起点晚于终点"，报错还让人
-        # "把顺序调一下"——而调顺序根本表达不出原意。
-        #
-        # 条件刻意收窄成"月份更小"，不是"end < start 就 +1 年"：
-        # 「9月15日到9月1日」那种**真写反**的区间（同月、日反了）在上一版会被
-        # 悄悄读成跨年的一年区间——区间写宽是这个项目明确列为成本事故的形态
-        # （数字错 + 扫描量按区间线性放大），宁可让用户重说一次。
-        note = ""
-        if end < start and _endpoint_has_no_year(raw) and endpoints[-1][0].month < start.month:
-            end = _plus_one_year(end)
-            # **推断就要说出来**（同 `_period_slot` 的约定）：末段没写年，是我们替它
-            # 选了"次年"。不说的话，用户在正文里只能看到一串分区字面量，得自己比对
-            # 日期才知道系统按什么读的——而"12月到11月"这种**起点月恰好比终点月大 1**
-            # 的写法，我们读成 12 个月，和"真写反"长得一模一样，判据分不开。
-            # 这句话会串进 SQL 生成的 prompt、回答正文和 `partition_note`（图表页也会渲染）。
-            note = (
-                f"「{raw}」的末段没写年份，按**跨到次年**读作 "
-                f"{_iso(start)} ~ {_iso(end)}"
-            )
-        if end < start:
-            raise ValueError(
-                f"时间区间「{raw}」的起点晚于终点（{_iso(start)} > {_iso(end)}），把顺序调一下"
-            )
-        # 显式区间不裁剪：用户写的就是他要的。末端没产出时由分区检查回退并明确告知
-        return TimeSlot(
-            expr=raw,
-            resolved=_iso(end),
-            is_range=True,
-            range_start=_iso(start),
-            range_end=_iso(end),
-            note=note,
-        )
-    if len(endpoints) == 1:
-        start, end = endpoints[0]
-        if start == end:
-            return TimeSlot(expr=raw, resolved=_iso(start))
-        # 月 / 年这类"未结束的周期"末端取昨天，见 _period_slot
-        return _period_slot(raw, start, end, today)
-
     for pattern, kind in _PATTERNS:
         match = pattern.match(raw)
         if not match:
@@ -626,7 +662,83 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
                 range_start=_iso(start),
                 range_end=_iso(last_month_end),
             )
+    return None
 
+
+def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot:
+    """把自然语言时间表达解析成具体日期。
+
+    解析不了就抛错让上游反问用户——不猜时间，猜错的时间比缺时间更糟。
+
+    tz 是这批数据所属数仓的时区，来自指标卡片的 partition.timezone。
+    数仓里的表按哪个时区切分区是逐表定的，所以时区是卡片属性而不是全局配置。
+    """
+    today = today or today_in(tz)
+    raw = (expr or "").strip()
+    if not raw:
+        # 没给时间：按数据产出的常识默认到昨天，并在输出里说明
+        return TimeSlot(expr="（未指定，默认昨天）", resolved=_iso(today - timedelta(days=1)))
+
+    # ---- 顺序：先「相对时间」词，再日期端点 ----
+    # `_PATTERNS` 全是 `^...$` 全串锚定，永远不会和「区间」写法冲突（区间里要么有
+    # "到/~/至"，要么就是两端日期，一条相对时间词都匹配不上），所以它放在前面是安全的。
+    # **反过来放会静默错数**：`_PATTERNS` 里 `近N日` 的「7日」会被 `_DATE_TOKEN` 的
+    # 裸 `cn_d` 抢走，把「近7日」读成"当月 7 号"**一天**——数字偏小 1/N，而扫描量
+    # 同步偏小（成本门控抓不到），SQL 合法、分区存在、图照出，界面上毫无异常。
+    # 钉住它的测试：`tests/test_partition.py::test_近N日不能退化成当月某一天`。
+    relative = _match_relative(raw, today)
+    if relative is not None:
+        return relative
+
+    # 再抓日期端点（**任意区间都从这儿来**）：
+    #   两个以上端点 → 区间（第一个当起点、最后一个当终点），"到/至/~/-"甚至没分隔符都认
+    #   一个端点 → 是完整一天就是单日；是月/年就是那个周期
+    endpoints = parse_range_endpoints(raw, today)
+    if len(endpoints) >= 2:
+        start, end = endpoints[0][0], endpoints[-1][1]
+        # **跨年**：末段没写年、而且它的月份**早于**起点月份时，按"跨到次年"读
+        # （「2025年12月到2月」= 2025-12 ~ 2026-02；「12月到2月」同理）。
+        # 不加这一步的话，这两种**正常写法**会被判成"起点晚于终点"，报错还让人
+        # "把顺序调一下"——而调顺序根本表达不出原意。
+        #
+        # 条件刻意收窄成"月份更小"，不是"end < start 就 +1 年"：
+        # 「9月15日到9月1日」那种**真写反**的区间（同月、日反了）在上一版会被
+        # 悄悄读成跨年的一年区间——区间写宽是这个项目明确列为成本事故的形态
+        # （数字错 + 扫描量按区间线性放大），宁可让用户重说一次。
+        note = ""
+        if end < start and _endpoint_has_no_year(raw) and endpoints[-1][0].month < start.month:
+            end = _plus_one_year(end)
+            # **推断就要说出来**（同 `_period_slot` 的约定）：末段没写年，是我们替它
+            # 选了"次年"。不说的话，用户在正文里只能看到一串分区字面量，得自己比对
+            # 日期才知道系统按什么读的——而"12月到11月"这种**起点月恰好比终点月大 1**
+            # 的写法，我们读成 12 个月，和"真写反"长得一模一样，判据分不开。
+            # 这句话会串进 SQL 生成的 prompt、回答正文和 `partition_note`（图表页也会渲染）。
+            note = (
+                f"「{raw}」的末段没写年份，按**跨到次年**读作 "
+                f"{_iso(start)} ~ {_iso(end)}"
+            )
+        if end < start:
+            raise ValueError(
+                f"时间区间「{raw}」的起点晚于终点（{_iso(start)} > {_iso(end)}），把顺序调一下"
+            )
+        # 显式区间不裁剪：用户写的就是他要的。末端没产出时由分区检查回退并明确告知
+        return TimeSlot(
+            expr=raw,
+            resolved=_iso(end),
+            is_range=True,
+            range_start=_iso(start),
+            range_end=_iso(end),
+            note=note,
+        )
+    if len(endpoints) == 1:
+        start, end = endpoints[0]
+        if start == end:
+            return TimeSlot(expr=raw, resolved=_iso(start))
+        # 月 / 年这类"未结束的周期"末端取昨天，见 _period_slot
+        return _period_slot(raw, start, end, today)
+
+    # 相对时间词已经在函数开头试过了（`_match_relative`）——这里再没有别的可试，
+    # 只能如实说"没看懂"，绝不猜时间。
     raise ValueError(
         f"没看懂时间「{expr}」。可以说：昨天、近 7 天、上周、上月，或具体日期 2026-09-23"
     )

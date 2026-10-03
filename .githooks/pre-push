@@ -36,10 +36,14 @@ done
 
 # ---- 推送前自检 ----
 #
-# 为什么放在这里：GitHub Actions 在这个仓库上**跑不了**——不是代码问题，是账户
-# 账单（两次运行都在 3 秒内被跳过，注解写着 "recent account payments have failed
-# or your spending limit needs to be increased"）。`.github/workflows/tests.yml`
-# 留着等账单理清后自动生效，在那之前"推之前验一遍"只能落在本地。
+# 为什么放在这里：让"推上去才发现是红的"不发生。等价的那道闸在
+# `.github/workflows/tests.yml`（PR → main、以及 main 的合并上跑 ruff + pytest，
+# Python 3.10 / 3.12 两个版本），但 CI 要排队，本地跑一遍几十秒就能得到同样的结论。
+#
+# **历史（别再照着旧说法写）**：2026-09-30 那两次运行确实是 3 秒失败被跳过的，原因是
+# 账户账单（"recent account payments have failed or your spending limit needs to be
+# increased"）。**账单已经理清**——2026-10-01 03:30 起 18 次运行全部 success
+# （单次 60~205 秒）。所以现在 CI 是正常在跑的，这里**不是**"唯一的闸"。
 #
 # 它拦的是"推上去才发现是红的"，挡不住蓄意绕过：`SKIP_TESTS=1 git push …`。
 if [ -z "${SKIP_TESTS:-}" ]; then
