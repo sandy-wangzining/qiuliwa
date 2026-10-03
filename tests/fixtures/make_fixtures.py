@@ -64,8 +64,10 @@ def _call_rows(day: date, rng: random.Random, count: int) -> list[dict]:
                 "amount": amount,
                 "price": price,
                 "call_order_rank": rng.choices([0, 1, 2, 3, 4, 5], weights=[30, 5, 10, 15, 20, 20], k=1)[0],
-                "created_at": f"{day.strftime('%Y-%m-%d')} {rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:00",
-                "updated_at": f"{day.strftime('%Y-%m-%d')} {rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:00",
+                "created_at": f"{day:%Y-%m-%d} "
+                f"{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:00",
+                "updated_at": f"{day:%Y-%m-%d} "
+                f"{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:00",
                 "pt": day.strftime("%Y%m%d"),
             }
         )
@@ -103,7 +105,8 @@ def _payment_rows(day: date, rng: random.Random, count: int) -> list[dict]:
                 "currency": currency,
                 "amount": amount,
                 "is_new_user": 1 if rng.random() < 0.22 else 0,
-                "pay_time": f"{day.strftime('%Y-%m-%d')} {rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:00",
+                "pay_time": f"{day:%Y-%m-%d} "
+                f"{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:00",
                 "pt": day.strftime("%Y%m%d"),
             }
         )
@@ -138,7 +141,8 @@ def _refund_rows(day: date, rng: random.Random, payments: list[dict]) -> list[di
                 "currency": payment["currency"],
                 "amount": round(payment["amount"] * rng.uniform(0.3, 1.0), 4),
                 "is_new_user": payment["is_new_user"],
-                "refund_time": f"{day.strftime('%Y-%m-%d')} {rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:00",
+                "refund_time": f"{day:%Y-%m-%d} "
+                f"{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:00",
                 "pt": day.strftime("%Y%m%d"),
             }
         )
@@ -241,7 +245,7 @@ def main() -> int:
         "dws_ug_level_stat_di",
     )
     (HERE / "partitions.json").write_text(
-        json.dumps({n: days for n in tables}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(dict.fromkeys(tables, days), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     print(f"日期范围 {days[0]} ~ {days[-1]}（分区字段 pt）")

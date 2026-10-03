@@ -38,7 +38,12 @@ ORDER BY call_revenue DESC
 class StubLLM:
     """按 system prompt 分派响应。sql_sequence 用来测重试：每次调用往后取一条。"""
 
-    def __init__(self, sql: str | list[str] = CALL_SQL, intent: dict | None = None, answer: str = "昨天通话收入是这个数。"):
+    def __init__(
+        self,
+        sql: str | list[str] = CALL_SQL,
+        intent: dict | None = None,
+        answer: str = "昨天通话收入是这个数。",
+    ):
         self.sql_sequence = sql if isinstance(sql, list) else [sql]
         self.calls = 0
         self.intent = intent or {
@@ -95,7 +100,9 @@ def out(tmp_path):
 
 def test_happy_path_end_to_end(kb, ds, out):
     llm = StubLLM()
-    result = pipeline.run("查一下 sitin 昨天的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
+    result = pipeline.run(
+        "查一下 sitin 昨天的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
+    )
 
     assert result.ok, result.message
     assert result.result is not None and result.result.row_count == 1
@@ -145,7 +152,10 @@ def test_dimension_split_produces_multiple_rows(kb, ds, out):
             "dimensions": ["app_name"],
         },
     )
-    result = pipeline.run("拆一下 sitin 昨天各产品的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
+    result = pipeline.run(
+        "拆一下 sitin 昨天各产品的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY,
+        output_dir=out,
+    )
 
     assert result.ok, result.message
     assert result.result.row_count > 1
@@ -178,7 +188,10 @@ def test_分区条件以代码算的为准_问题里的日期不能覆盖它(kb,
     assert "以这一条为准" in sql_prompts[-1], "分区条件必须被声明为权威来源"
 
     # 第二层保险：照着问题里的日期写（和算出来的不符）→ 护栏拦下
-    wrong = "SELECT sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di WHERE pt = '20260924' AND status = 'PAID'"
+    wrong = (
+        "SELECT sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260924' AND status = 'PAID'"
+    )
     llm2 = StubLLM(sql=wrong)
     result = pipeline.run("sitin 昨天的通话收入", llm=llm2, kb=kb, datasource=ds, today=TODAY, output_dir=out)
     assert not result.ok
@@ -235,7 +248,9 @@ def test_missing_metric_asks_instead_of_assuming(kb, ds, out):
 def test_partition_not_ready_says_so_and_never_reports_zero(kb, ds, out):
     """最危险的失败方式：分区没产出却报 0。这里断言它明确说查不到。"""
     llm = StubLLM(intent={"metric": "call_revenue", "time": {"expr": "2026-09-01"}, "dimensions": []})
-    result = pipeline.run("sitin 2026-09-01 的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
+    result = pipeline.run(
+        "sitin 2026-09-01 的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
+    )
 
     assert not result.ok
     assert "没有数据" in result.message or "查不到" in result.message
@@ -251,7 +266,9 @@ def test_unknown_entity_is_rejected_not_fuzzy_matched(kb, ds, out):
             "dimensions": [],
         }
     )
-    result = pipeline.run("不存在的应用 昨天的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
+    result = pipeline.run(
+        "不存在的应用 昨天的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
+    )
 
     assert not result.ok
     assert "业务字典里没有" in result.message
@@ -267,7 +284,10 @@ def test_dimension_not_declared_on_card_is_rejected(kb, ds, out):
             "dimensions": ["country"],
         }
     )
-    result = pipeline.run("按国家拆 sitin 昨天的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
+    result = pipeline.run(
+        "按国家拆 sitin 昨天的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY,
+        output_dir=out,
+    )
 
     assert not result.ok
     assert "不支持按 country 拆分" in result.message
@@ -387,7 +407,7 @@ def test_多表指标的值和独立计算一致(kb, ds, out):
     result = pipeline.run("昨天的退款率", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
 
     refund_sum, payment_sum = _fixture_sums()
-    row = dict(zip(result.result.columns, result.result.rows[0]))
+    row = dict(zip(result.result.columns, result.result.rows[0], strict=False))
     assert row["refund"] == pytest.approx(refund_sum, rel=1e-9)
     assert row["payment"] == pytest.approx(payment_sum, rel=1e-9)
     assert row["refund_rate"] == pytest.approx(refund_sum / payment_sum, rel=1e-9)
@@ -799,7 +819,7 @@ def test_多表指标按月要明确说不支持(kb, ds, out):
     assert "sum(refund) / sum(payment)" in result.sql, "月度比率要从分量的合计重算"
     assert "GROUP BY substr(pt, 1, 6)" in result.sql
     # 月度值必须等于"月度分子 / 月度分母"，而不是每天比率的平均
-    row = dict(zip(result.result.columns, result.result.rows[0]))
+    row = dict(zip(result.result.columns, result.result.rows[0], strict=False))
     assert row["refund_rate"] == pytest.approx(row["refund"] / row["payment"], rel=1e-9)
 
 

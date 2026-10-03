@@ -171,7 +171,11 @@ def _default_zone() -> ZoneInfo:
     try:
         return ZoneInfo(DEFAULT_TIMEZONE)
     except Exception as e:  # noqa: BLE001
-        logger.warning("拿不到时区 %s（%s），退回 UTC——日期边界可能差一天，建议装 tzdata", DEFAULT_TIMEZONE, e)
+        logger.warning(
+            "拿不到时区 %s（%s），退回 UTC——日期边界可能差一天，建议装 tzdata",
+            DEFAULT_TIMEZONE,
+            e,
+        )
         return ZoneInfo("UTC")
 
 
@@ -430,10 +434,7 @@ def _parse_token(
         if match.group("cn_d"):
             # 「9月1日到15日」的第二个端点：年月都沿用上一个端点
             day = int(re.findall(r"\d+", match.group("cn_d"))[0])
-            if prev:
-                single = date(prev.year, prev.month, day)
-            else:
-                single = date(today.year, today.month, day)
+            single = date(prev.year, prev.month, day) if prev else date(today.year, today.month, day)
             return single, single
     except ValueError:  # 2026-02-30 这种不存在的日期：当没写，交给上层报"没看懂"
         return None
@@ -807,6 +808,31 @@ def to_partition_literals(slot: TimeSlot, fmt: str = DEFAULT_PARTITION_FORMAT) -
     return value, value
 
 
+#: 扫多少个分区就该提醒一句（事前成本预估）。日分区表上 90 天 = 一个季度。
+#: `QIULIWA_ODPS_MAX_SCAN_BYTES`（默认 50GB）是**事后**的硬门控（MC 拒掉、不计费），
+#: 这条是**事前**的提醒——用户看到"要扫 180 个分区"还有机会把问题问窄一点。
+_COST_WARN_PARTITIONS = 90
+
+
+def _cost_hint(start: str, end: str) -> str:
+    """要扫的分区多到值得提醒时给一句，否则空串。
+
+    区间两端都是**代码算出来**的（`resolve_time` → `to_partition_literals`），所以
+    "要扫几个分区"是确定性可算的——不必等接了 MC 的成本接口才知道。一条日分区表上的
+    大区间，扫描量是按区间线性放大的。
+    """
+    try:
+        days = (datetime.strptime(end, "%Y%m%d") - datetime.strptime(start, "%Y%m%d")).days + 1
+    except ValueError:  # 非 yyyyMMdd 的分区格式（少数表按月）——算不出来就别说
+        return ""
+    if days <= _COST_WARN_PARTITIONS:
+        return ""
+    return (
+        f"这一问要扫 {days} 个分区（{start} ~ {end}），扫描量按区间线性放大——"
+        f"能把时间问窄一点就问窄一点"
+    )
+
+
 def resolve_partition_or_raise(
     slot: TimeSlot,
     table: str,
@@ -835,9 +861,12 @@ def resolve_partition_or_raise(
     # 完整周期），那句话要跟着数走：它串进 `partition_note`，而后者进回答正文和
     # 图表页的元信息。不串的话，图表标题会写"今年"而数据是去年。
     _sub = slot.note
+    # 事前成本预估：区间大得离谱时先说一句（它和"时间被替换过"的说明一样，跟着数走）
+    _cost = _cost_hint(start, end)
 
     def _say(text: str) -> str:
-        return f"{_sub}；{text}" if _sub and text else (_sub or text)
+        parts = [part for part in (_sub, _cost, text) if part]
+        return "；".join(parts)
 
     def _single(value: str, note: str) -> tuple[str, str, str]:
         return value, value, _say(note)

@@ -1396,7 +1396,7 @@ def _run_impl(
                 )
                 note("attribution", "卡片没有可拆维度，改为给趋势")
             else:
-                outcome = _run_attribution(
+                attribution_outcome = _run_attribution(
                     question=question,
                     card=card,
                     intent=intent,
@@ -1416,15 +1416,15 @@ def _run_impl(
                     queried_slices=attribution_slices or [],
                     deadline=deadline,
                 )
-                outcome.is_followup = is_followup
-                outcome.resolved_time = resolved_time
-                outcome.conversation_id = conversation.id if conversation else ""
-                # 这条路径**不经过 `_result` 工厂**（`_run_attribution` 有自己的
-                # outcome 对象），所以"走了归因分支"这个标记得在这里补上——
+                attribution_outcome.is_followup = is_followup
+                attribution_outcome.resolved_time = resolved_time
+                attribution_outcome.conversation_id = conversation.id if conversation else ""
+                # 这条路径**不经过 `_result` 工厂**（`_run_attribution` 自己造对象），
+                # 所以"走了归因分支"这个标记得在这里补上——
                 # 漏掉它的后果很具体：这条给模型看的材料会被当成报告写进会话，
                 # 而模型随后真正写的那份报告反而进不了历史。
-                outcome.attribution = is_attribution_round
-                return outcome
+                attribution_outcome.attribution = is_attribution_round
+                return attribution_outcome
         try:
             if card.is_multi_table:
                 # 每张分量表都要确认产出——一边有数一边没数时算出来的比率
@@ -1689,9 +1689,11 @@ def _run_impl(
         try:
             # 排行要排除"已经补上"的旧记录——别名也算补上了，
             # 否则用户按别名问过的那条会永远挂在待办里
-            resolved = {card.metric for card in kb.cards}
-            resolved |= {alias for card in kb.cards for alias in card.aliases}
-            notify.notify_missing_metric(e.metric, question, resolved=resolved)
+            # 起个和上面 `resolved`（维度解析结果）不撞的名字：同名两种类型，
+            # 读的人要回头看三行才知道这是哪个
+            resolved_metrics = {card.metric for card in kb.cards}
+            resolved_metrics |= {alias for card in kb.cards for alias in card.aliases}
+            notify.notify_missing_metric(e.metric, question, resolved=resolved_metrics)
         except Exception as err:  # noqa: BLE001 — 通知失败绝不能影响给用户回话
             logger.warning("推送未录入指标通知失败：%s", err)
         note("retrieve", f"「{e.metric}」未录入，已通知维护者补充")

@@ -1274,7 +1274,8 @@ def _where_clauses(sql: str) -> list[str]:
 
     段的作用域要按**每一段**算，不能假设"只有顶层那一个 WHERE"，也不能一路扫到句子末尾：
 
-    - **UNION 是另一个轴**：`... WHERE pt = 'x' AND status = 'PAID' UNION ALL SELECT ... WHERE pt = '20200101'`
+    - **UNION 是另一个轴**：
+      `... WHERE pt = 'x' AND status = 'PAID' UNION ALL SELECT ... WHERE pt = '20200101'`
       的第二段同样要被约束（`_WHERE_END` 已经把 UNION 当成段的结束）；
     - **闭合括号也要当结束**：`(SELECT ... WHERE pt='x' AND status='PAID') a JOIN (...) b`
       里第一段的结尾是那个 `)`，不认它的话段文本会把后面的 `JOIN`、`ON`、
@@ -1471,7 +1472,8 @@ def _union_pieces(sql: str) -> list[tuple[str, str, int, int]]:
     注释，`-- UNION` 会被当成分隔符。
 
     返回 `[(标签, 文本, 起点, 终点)]`：标签进报错，要能说准是**哪一类位置**
-    （`最外层` / `子查询块` / `UNION 第 N 条分支`）——**块数不等于分支数**（一条没有 UNION 的 CTE 也会切出好几块），
+    （`最外层` / `子查询块` / `UNION 第 N 条分支`）——**块数不等于分支数**
+    （一条没有 UNION 的 CTE 也会切出好几块），
     把"第 2 块"说成"UNION 第 2 条分支"会让模型去数不存在的分支。两个子查询里各有一段
     UNION 时标签会重名（都是"子查询里的 UNION 第 1 条分支"），定位靠报错里带的原文片段。
     """
@@ -1549,10 +1551,7 @@ def _has_base_table(texts: list[str], allowed_tables: set[str]) -> bool:
     只认 `FROM / JOIN <名字>`：比 `extract_tables` 省掉一次逗号 join 的字符级扫描，
     而这里只要"找到一个就够"。
     """
-    for text in texts:
-        if _table_names_fast(text) & allowed_tables:
-            return True
-    return False
+    return any(_table_names_fast(text) & allowed_tables for text in texts)
 
 
 def _table_names_fast(text: str) -> set[str]:

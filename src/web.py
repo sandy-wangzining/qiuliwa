@@ -352,6 +352,9 @@ def _start_ask(req: AskRequest, request: Request, *, conversation_id: str) -> St
                     emit=emit,
                     conversation=conversation,
                     cancel=cancel,
+                    # 审计里的"谁"。未配令牌时它也是鉴权依据（本机来源），配了令牌则
+                    # 只作记录——真按人区分要等接 auth-manager（README「还差什么」）。
+                    source=(request.client.host if request.client else ""),
                 )
                 # 存历史。失败的轮次也存——用户回来能看到"上次为什么没成"
                 try:
@@ -541,5 +544,7 @@ async def index():
     page = STATIC_DIR / "index.html"
     if not page.exists():
         logger.error("static/index.html 不存在（%s），部署包是不是漏了 static/？", STATIC_DIR)
-        return PlainTextResponse("前端文件缺失：static/index.html 不在部署包里，请联系维护者", status_code=500)
+        return PlainTextResponse(
+            "前端文件缺失：static/index.html 不在部署包里，请联系维护者", status_code=500
+        )
     return FileResponse(page)

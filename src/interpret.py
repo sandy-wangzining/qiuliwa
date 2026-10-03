@@ -218,7 +218,7 @@ def build_headline(
     if result.row_count == 1:
         if measure is None:
             pairs = "｜".join(
-                f"{c} = {format_number(v)}" for c, v in zip(result.columns, result.rows[0])
+                f"{c} = {format_number(v)}" for c, v in zip(result.columns, result.rows[0], strict=False)
             )
             return f"{definition}：{pairs}"
         return f"{definition}：{format_number(result.rows[0][measure])}"

@@ -231,13 +231,19 @@ def test_两处就地改写只动解析出来的位置():
     from src.guard import ensure_limit, qualify_tables
 
     # 字面量里的 from：不许被当成表名补前缀
-    tricky = "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt = '20260925' AND note = 'from haven'"
+    tricky = (
+        "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di "
+        "WHERE pt = '20260925' AND note = 'from haven'"
+    )
     out = qualify_tables(tricky, "sitindw")
     assert "'from haven'" in out, f"字面量被改写了：{out}"
     assert "sitindw.dwd_trade_payment_di" in out, "该补的表名没补上"
 
     # 字面量里的 limit：不许被当成 LIMIT 值替换
-    sql = "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt = '20260925' AND note = 'limit 999999' LIMIT 500000"
+    sql = (
+        "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di "
+        "WHERE pt = '20260925' AND note = 'limit 999999' LIMIT 500000"
+    )
     out2 = ensure_limit(sql, 10000)
     assert "'limit 999999'" in out2, f"字面量被改写了：{out2}"
     assert out2.rstrip().endswith("LIMIT 10000"), out2

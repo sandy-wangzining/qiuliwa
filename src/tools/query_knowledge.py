@@ -45,10 +45,10 @@ def _match_table(kb: KnowledgeBase, target: str):
     for name, schema in kb.schema.items():
         if name.lower() == needle:
             return schema
-    for name, schema in kb.schema.items():
+    for _name, schema in kb.schema.items():
         if schema.bare_name.lower() == needle:
             return schema
-    for name, schema in kb.schema.items():
+    for _name, schema in kb.schema.items():
         if schema.bare_name.lower().endswith(needle) or needle.endswith(schema.bare_name.lower()):
             return schema
     # 最后一级是"随手写的半个表名"（`social_call` 这种）。**多个候选就不猜**：
@@ -156,9 +156,13 @@ class QueryKnowledgeTool:
 
     def _tables(self, kb: KnowledgeBase, target: str) -> ToolResult:
         if not kb.schema:
-            return ToolResult(ok=False, message="表结构缓存是空的，先跑 sync_schema 同步", error_type=ERR_TOOL_FAILED)
+            return ToolResult(
+                ok=False,
+                message="表结构缓存是空的，先跑 sync_schema 同步",
+                error_type=ERR_TOOL_FAILED,
+            )
         lines = [f"知识库里共 {len(kb.schema)} 张表：", ""]
-        for name, schema in sorted(kb.schema.items()):
+        for _name, schema in sorted(kb.schema.items()):
             parts = "、".join(f"{p.name}" for p in schema.partitions) or "无分区"
             comment = schema.comment or "（无表注释）"
             lines.append(f"- {schema.bare_name}（{len(schema.columns)} 字段，分区 {parts}）：{comment}")

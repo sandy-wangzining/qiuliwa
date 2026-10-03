@@ -33,7 +33,7 @@ import re
 from datetime import date
 from pathlib import Path
 
-from src import pipeline
+from src import audit, pipeline
 from src.config import OUTPUT_DIR, get_settings
 from src.conversation import Conversation, Turn
 from src.datasource import DataSource
@@ -107,11 +107,15 @@ def ask(
     conversation: Conversation | None = None,
     budget: Budget | None = None,
     cancel=None,
+    source: str = "",
 ) -> loop.AgentResult:
     """跑一轮 agent。
 
     `cancel` 是个 `threading.Event`：客户端断开时置位，循环和工具会在下一个
     检查点退出（取数要花钱，用户走了就不该接着烧）。
+
+    `source` 是审计里的"谁"：网页传来源 IP、飞书传 `lark:<chat_id>`、命令行传 `cli`。
+    审计表只回答"谁在什么时候查了什么"，不存 SQL 与结果（那些在 history 里）。
     """
     settings = get_settings()
     try:
@@ -185,6 +189,17 @@ def ask(
     if metric is not None and records:
         metric.queries = list(records)
 
+    # 审计是**旁路**：`record_turn` 内部吞掉所有异常，磁盘满 / 库锁住都只留告警，
+    # 绝不能让"记一笔账"把这一轮取数带崩（`web.work` 里存历史也是同样的处置）。
+    audit.record_turn(
+        question=question,
+        result_metrics=result.metrics,
+        ok=result.ok,
+        source=source,
+        conversation_id=conversation.id if conversation is not None else "",
+        elapsed_ms=int(turn_budget.elapsed_seconds * 1000),
+    )
+
     if conversation is not None and len(conversation.turns) == before:
         # 归因轮次没有"这一条回答的那条 SQL"——那几条都在 `queries` 对账区里。
         # 留最后一条切片的 SQL 会被读成"整份报告的依据就是它"（现在它只是模型
@@ -210,7 +225,11 @@ def ask(
                 intent=turn_intent,
                 metric=metric.card.metric if metric and metric.card else "",
                 metric_name=metric.card.qualified if metric and metric.card else "",
-                partition_clause="" if attribution_turn else (metric.result.partition if metric and metric.result else ""),
+                partition_clause=(
+                    ""
+                    if attribution_turn
+                    else (metric.result.partition if metric and metric.result else "")
+                ),
                 resolved_time=metric.resolved_time if metric else "",
                 sql="" if attribution_turn else (metric.sql if metric else ""),
                 # 图也要带上：归因轮那条「卡片没有可拆维度 → 改给趋势」的回答是走

@@ -1296,11 +1296,11 @@ def test_护栏结果带回被满足的义务():
 # `_mask_negated`（方向）与 `_mask_subqueries`（作用域）。
 # ---------------------------------------------------------------------------
 
-_OBLIGATIONS = dict(
-    required_filters=["status = 'PAID'"],
-    partition_range=("20260925", "20260925"),
-    required_measure="sum(amount) AS payment_amount",
-)
+_OBLIGATIONS = {
+    "required_filters": ["status = 'PAID'"],
+    "partition_range": ("20260925", "20260925"),
+    "required_measure": "sum(amount) AS payment_amount",
+}
 _TABLE = "sitindw.dwd_trade_payment_di"
 
 

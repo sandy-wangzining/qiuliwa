@@ -663,3 +663,38 @@ def test_每个端点各归各段里的相对词(expr: str, expected: tuple[str,
     slot = resolve_time(expr, today=TODAY)
     assert slot.is_range, f"{expr} 应该是一段区间"
     assert (slot.range_start, slot.range_end) == expected, expr
+
+
+@pytest.mark.parametrize(
+    "expr,today,hint_days",
+    [
+        ("近7天", date(2026, 9, 24), 0),
+        ("近90天", date(2026, 9, 24), 0),
+        ("2026年1月到3月", date(2026, 9, 24), 0),
+        ("近120天", date(2026, 9, 24), 120),
+        ("2026年1月1日到2026年6月30日", date(2026, 9, 24), 181),
+    ],
+)
+def test_扫的分区多到一定程度要先说一声(expr: str, today: date, hint_days: int):
+    """事前成本预估：区间两端都是代码算的，"要扫几个分区"是确定性可算的。
+
+    50GB 那道门控是**事后**的（MC 拒掉才生效、虽然不计费）；这条是**事前**的提醒——
+    用户看到"要扫 181 个分区"还有机会把问题问窄。阈值取 90 个分区（日分区表上一个季度），
+    低于它不吭声（多一句话也是噪音）。
+    """
+    slot = resolve_time(expr, today=today)
+    _start, _end, note = resolve_partition_or_raise(slot, "t", _always_exists(), is_cancelled=None)
+    if hint_days:
+        assert f"{hint_days} 个分区" in note, note
+        assert "扫描量" in note
+    else:
+        assert "个分区" not in note, f"没到阈值却提醒了：{note}"
+
+
+def test_成本提醒与别的说明可以叠加():
+    """一句是"时间被代码替换过"、一句是"要扫多少分区"——两句都要在，不能互相盖掉。"""
+    # `今年` 在年初会被替换成"上一个完整周期"（带说明），而它又是 365 天的大区间
+    slot = resolve_time("今年", today=date(2026, 1, 1))
+    assert slot.note, "这条本来就会替换周期并说明"
+    _s, _e, note = resolve_partition_or_raise(slot, "t", _always_exists(), is_cancelled=None)
+    assert "完整周期" in note and "个分区" in note, note

@@ -125,7 +125,7 @@ class _ConversationLock:
     多写的 API 没人用就会被当成"支持"。
     """
 
-    __slots__ = ("_store", "_conversation_id", "_lock")
+    __slots__ = ("_conversation_id", "_lock", "_store")
 
     def __init__(
         self, store: SqliteConversationStore, conversation_id: str, lock: threading.Lock
@@ -310,7 +310,11 @@ class SqliteConversationStore:
         try:
             intent = Intent.model_validate(json.loads(raw))
         except Exception:  # noqa: BLE001 — 老数据格式变了不该让整个会话打不开
-            logger.warning("会话 %s 第 %s 轮的 intent 解析失败，按空槽位处理", row["conversation_id"], row["seq"])
+            logger.warning(
+                "会话 %s 第 %s 轮的 intent 解析失败，按空槽位处理",
+                row["conversation_id"],
+                row["seq"],
+            )
         return Turn(
             question=row["question"],
             intent=intent,

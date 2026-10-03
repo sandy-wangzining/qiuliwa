@@ -735,7 +735,7 @@ def test_等宽表按显示宽度对齐():
     # （行尾空格会被 rstrip 掉，所以不能比整行宽度）
     offsets = [
         lark._display_width(line[: line.rfind(cell)])
-        for line, cell in zip(lines, ["花费", "1,234.50", "6.70"])
+        for line, cell in zip(lines, ["花费", "1,234.50", "6.70"], strict=False)
     ]
     assert len(set(offsets)) == 1, f"第二列没对齐：{offsets}"
     assert "1,234.50" in table, "表格里的数字也要格式化"

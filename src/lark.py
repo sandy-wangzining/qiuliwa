@@ -30,6 +30,7 @@ from src.datasource import build_datasource
 from src.history import SqliteConversationStore
 from src.kb import KnowledgeBase
 from src.llm import public_error_text
+import contextlib
 
 logger = logging.getLogger(__name__)
 
@@ -105,20 +106,15 @@ def _release_single_instance(sock: socket.socket | None = None) -> None:
     于是"单实例"在最需要它的重启场景里失效）。
     """
     if sock is not None:
-        try:
+        # 已经不是自己登记的那把了，别动
+        with contextlib.suppress(ValueError):
             _INSTANCE_GUARD.remove(sock)
-        except ValueError:  # 已经不是自己登记的那把了，别动
-            pass
-        try:
+        with contextlib.suppress(OSError):
             sock.close()
-        except OSError:
-            pass
         return
     while _INSTANCE_GUARD:
-        try:
+        with contextlib.suppress(OSError):
             _INSTANCE_GUARD.pop().close()
-        except OSError:
-            pass
 
 
 def is_configured() -> bool:
@@ -291,7 +287,7 @@ def _mono_table(
     # 宽度按"表头和所有行里最宽的那一行"算。只看表头的话，某行多出一列
     # （数据源换了、手写的 payload 不一致）就会在 line() 里取到不存在的
     # widths[index]，直接抛 IndexError——整段兜底文本也跟着没了。
-    all_rows = [header] + body
+    all_rows = [header, *body]
     widths = [
         max(_display_width(row[index] if index < len(row) else "") for row in all_rows)
         for index in range(max(len(row) for row in all_rows))
@@ -562,7 +558,8 @@ def answer_card(result: pipeline.PipelineResult, img_key: str = "") -> dict:
     if card_meta and card_meta.owner:
         footer.append(f"口径 owner：{card_meta.owner}")
     if footer:
-        elements.append({"tag": "markdown", "content": "\n".join(f"<font color='grey'>{line}</font>" for line in footer)})
+        grey = "\n".join(f"<font color='grey'>{line}</font>" for line in footer)
+        elements.append({"tag": "markdown", "content": grey})
 
     return {
         "schema": "2.0",
@@ -583,7 +580,9 @@ def render_reply(result: pipeline.PipelineResult) -> str:
         lines.append(f"口径：{result.card.definition}")
         if result.card.upstream:
             lines.append(f"链路：{result.card.upstream}")
-        lines.append(f"来源：{' + '.join(result.card.tables)}｜分区 {result.result.partition if result.result else ''}")
+        tables = " + ".join(result.card.tables)
+        partition = result.result.partition if result.result else ""
+        lines.append(f"来源：{tables}｜分区 {partition}")
     if result.result and result.result.row_count > 1:
         lines.append("")
         lines.append("数据：")
@@ -603,7 +602,10 @@ def _chart_png(result: pipeline.PipelineResult) -> bytes | None:
         from src import render
 
         if not render.is_available():
-            logger.info("未安装 playwright，跳过出图（装法：uv pip install playwright && playwright install chromium）")
+            logger.info(
+                "未安装 playwright，跳过出图"
+                "（装法：uv pip install playwright && playwright install chromium）"
+            )
             return None
         html_path = Path(result.html_path)
         # 落到临时目录再删掉：这张 PNG 只是为了发给飞书，没必要在 output/ 里
@@ -661,7 +663,13 @@ def handle_question(question: str, chat_id: str) -> None:
         with store.lock_for(_chat_conversation_id(chat_id)):
             conversation = store.get_or_create(_chat_conversation_id(chat_id))
             result = pipeline.run(
-                question, kb=kb, datasource=datasource, emit=emit, conversation=conversation
+                question,
+                kb=kb,
+                datasource=datasource,
+                emit=emit,
+                conversation=conversation,
+                # 审计里的"谁"：飞书这边是群/人（`chat_id`），和网页的 IP 一个用途
+                source=f"lark:{chat_id}",
             )
             try:
                 store.save(conversation)
@@ -696,7 +704,7 @@ def handle_question(question: str, chat_id: str) -> None:
             # 那会把已经付费拿到的数说成失败，用户还会因此重问一次（再花一次扫描量）
             try:
                 reply_text(chat_id, render_reply(result))
-            except Exception as inner:  # noqa: BLE001
+            except Exception as inner:
                 logger.exception("纯文本也没发出去：%s", inner)
     except Exception as e:
         logger.exception("处理飞书问题失败")
@@ -940,7 +948,10 @@ def start(*, force: bool = False, acquired: threading.Event | None = None) -> No
 
     if settings.lark_mode == "ws":
         client = lark.ws.Client(
-            settings.lark_app_id, settings.lark_app_secret, event_handler=handler, log_level=lark.LogLevel.INFO
+            settings.lark_app_id,
+            settings.lark_app_secret,
+            event_handler=handler,
+            log_level=lark.LogLevel.INFO,
         )
         logger.info("飞书机器人以长连接方式启动")
         if acquired is not None:

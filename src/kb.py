@@ -21,6 +21,7 @@ from src.cardfile import load_yaml
 from src.config import KB_DIR
 from src.models import EntityEntry, MetricCard, TableSchema
 from src.sync_schema import SCHEMA_CACHE, load_cache
+import contextlib
 
 logger = logging.getLogger(__name__)
 
@@ -243,18 +244,14 @@ class KnowledgeBase:
         """
         stamp: list[tuple[str, int]] = []
         if self._reload_cards:
-            try:
+            with contextlib.suppress(OSError):
                 stamp += [
                     (path.name, path.stat().st_mtime_ns)
                     for path in sorted(self._metrics_dir.glob("*.md"))
                 ]
-            except OSError:
-                pass
         if self._reload_schema:
-            try:
+            with contextlib.suppress(OSError):
                 stamp.append(("schema_cache", SCHEMA_CACHE.stat().st_mtime_ns))
-            except OSError:
-                pass
         return tuple(stamp)
 
     def refresh_if_changed(self) -> bool:
