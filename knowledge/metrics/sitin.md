@@ -518,7 +518,7 @@ where {partition}
 metric: message_count
 aliases: [消息条数, 消息量, 发消息数, 消息总数, 聊天消息数]
 domain: sitin
-definition: 当日发送的消息条数（一条消息一行，含入站/出站、真人/DH、文本/图片/语音等全部内容类型）
+definition: 当日发送的消息条数（一条消息一行，含入站/出站、真人女/真人男/DH/unknown、文本/图片/语音等全部内容类型）
 source_table: sitindw.dwd_social_message_di
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
@@ -555,11 +555,12 @@ where {partition}
 
 #### 坑
 
-- **一条消息 ≠ 一个消息单元**：本卡片按 `dwd_social_message_di` 的原始消息计数；`dws_sitin_message_di` 把多气泡回复合并成一个消息单元，`count(1)` 会比本卡片小，按气泡数还原要用 `sum(bubble_cnt)`
+- **一条消息 ≠ 一个消息单元**：本卡片按 `dwd_social_message_di` 的原始消息计数；`dws_sitin_message_di` 把多气泡回复合并成一个消息单元，`count(1)` 是消息单元数，通常比本卡片的消息条数小，按气泡数还原要用 `sum(bubble_cnt)`
 - 包含入站、出站、真人、DH 的全部消息；只看真人男/女或只看文本要显式过滤 `from_role` / `content_type`
 - `from_app_name` 是**发送方**所属产品（发送日快照），不是接收方；DH 消息通常没有产品归属，落 `unknown`
 - `source_platform` 是消息发送端（RESTAPI = 服务端代发），不是用户客户端的平台；代发链路占比高，别拿它当用户设备分布
 - 数据从 20260901 起；分区 `pt` = 发送时刻的美东日期，不是落库日期
+- `dws_sitin_message_di` 的分区按**首条气泡 created_at** 落（本表按 `send_time` 落），同日对比会有少量边界差；跨表对账要按 `message_id` 关联，不要直接比日汇总
 
 ### message_uv 发消息用户数
 
@@ -567,7 +568,7 @@ where {partition}
 metric: message_uv
 aliases: [发消息用户数, 发消息人数, 消息用户数, 聊天用户数, 发消息去重人数]
 domain: sitin
-definition: 当日发送过消息的去重用户数（按消息发送方 from_user_id 去重，含真人女 / 真人男 / DH）
+definition: 当日发送过消息的去重用户数（按消息发送方 from_user_id 去重，含全部发送方角色：真人女 / 真人男 / DH / unknown）
 source_table: sitindw.dwd_social_message_di
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
@@ -604,7 +605,7 @@ where {partition}
 
 - **含 DH/数字人**：`from_role = 'dh'` 的发送方也会计入；只统计真人要显式过滤，否则「发消息用户数」会被数字人账号放大
 - 不是 DAU：只统计当天**发过消息**的用户，没发消息但登录/浏览的用户不算；日活看 dau
-- 同一个 user_id 在不同 App 下会被分别计入；按 `from_app_name` 拆时各 App 人数之和大于总数（跨 App 用户重复）
+- `from_app_name` 是**发送方的用户 App 归属**（发送日快照，一个用户当天只归一个 App），不是消息发送端；按 `from_app_name` 拆不会重复计数。消息发送端看 `source_platform`（iOS / Android / iPad / Web / RESTAPI），它才是每条消息的端
 - 数据从 20260901 起；`pt` 是发送日，不是落库日
 
 ### multi_bubble_rate 多气泡占比
@@ -653,6 +654,9 @@ where {partition}
 - 入站消息和人工直发消息恒为单气泡（`bubble_cnt = 1`），所以这个比率天然只反映**出站代发**的多气泡行为
 - 同一组多气泡的 `content` 是合并后的整段文本；按 `content` 去重/匹配会把整组当成一条
 - 分组字段取首条气泡：组内 `sender_role` / `content_type` / `strategy` 实测 0 组不一致，但 `dedup_key` / `message_id` / `out_idem_key` 组内每条都不同，要明细用对应的 `*_list`
+- 分区按**首条气泡 `created_at`** 的美东业务日落，不是 `send_time`；跨日组只落在首条气泡那一天（源窗口两端各留 1 天余量）
+- `dws_sitin_message_di` 当前分区从 20261014 起（实测 20261014~20261027）；更早日期查不到，不是 0
+- `dws_sitin_message_di` 没有 `app_name`；`source_app` 是 App 枚举码（0 = unknown），不能直接当产品名，按产品拆需先确认它与 `dim_pub_app_df.app_id` 的映射
 
 ### green_light_rate 绿灯率
 
@@ -668,7 +672,6 @@ compute: {expression: 'sum(if(real_light = ''G'', 1, 0)) / count(1) AS green_lig
 entity_columns:
 - {name: content_type, desc: 归一化内容类型：1 文本 / 2 图片 / 3 语音 / 4 视频预留 / 5 自定义 / 6 礼物 / 99 其它}
 - {name: source_platform, desc: TIM OptPlatform：RESTAPI / Android / iOS / Web / iPad}
-- {name: strategy, desc: 消息策略标签：normal_reply / male_dh_reply / timed_followup_* / chase_followup / pity_random* / greeting / manual_human 等}
 required_filters: [is_judged = TRUE（只算进过判分的消息；未判分的消息不是绿，不能进分母）]
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
@@ -701,6 +704,9 @@ where {partition}
 - `real_light ≠ raw`：`raw` 是模型原始判分，`real_light` 是决策表折算；用哪个要按业务问题选，不能混
 - 人工回退是**事后**事件：分区跑完后才发生的回退不会自动更新，要最新回退信息需重跑该业务日分区
 - 判分只覆盖入站男方真人消息；女方/DH/出站消息没有判分，不能用本卡片回答「全部消息的绿灯率」
+- 分区按**首条气泡 `created_at`** 的美东业务日落，不是 `send_time`；跨天消息可能落在落库日而非发送日
+- `dws_sitin_message_di` 当前分区从 20261014 起（实测 20261014~20261027）；更早日期查不到，不是 0
+- `dws_sitin_message_di` 没有 `app_name`；`source_app` 是 App 枚举码（0 = unknown），不能直接当产品名，按产品拆需先确认它与 `dim_pub_app_df.app_id` 的映射
 
 ## 用户域
 
@@ -858,7 +864,7 @@ layer: DWS
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: 'sum(replied_msg_cnt) / nullif(sum(recieve_msg_cnt), 0) AS female_reply_rate'}
 required_filters: []
-refresh: 每日产出 T-1
+refresh: 每小时重算（覆盖 bizdate 分区）
 owner: 待口径 owner 确认
 ```
 
@@ -870,7 +876,8 @@ owner: 待口径 owner 确认
 
 #### 上游
 
-`dws_female_profile_df` 的女端用户池来自 `dws_user_profile_df`（`gender = 'female'`、`cai_user_type = 'user'`、`deleted_at IS NULL`），消息侧取 `dwd_sitin_message_hi` 近 4 天窗口，任务侧取 `ods_prod_pg_dora_archat_anomaly_task_rt` + 归档表。
+`dws_female_profile_df` 的女端用户池来自 `dws_user_profile_df`（`gender = 'female'`、`cai_user_type = 'user'`、`deleted_at IS NULL`）；消息侧取 `dwd_sitin_message_hi` 的 `pt` 近 7 天窗口（`bizdate-6 00` ~ `bizdate 23`，美东），任务侧取 `ods_prod_pg_dora_archat_anomaly_task_rt` + 归档表（任务时间界放宽到 `-9` 天，用来兜住这 7 天）。
+男方侧只取 `sender_role = 'real_male'` 且剔除 `sub_type` 为 `Status` / `av_call` / `IncreaseChatRound` 的三种信令；女方侧只取 `sender_role IN ('female_host','dh')`、`source_tag = 'report-reply'` 且 `fromMessageId` 非空；同时剔除 `recalled = true`。
 窗口是**近 7 天滚动**，不是当天；换分区只移动窗口右端。
 
 #### 参考 SQL
@@ -883,12 +890,16 @@ where {partition}
 
 #### 坑
 
+- **方向别弄反**：本卡片是「女方回复男方消息」的回复率；`dws_female_profile_df.reply_rate` 是「女方发言被男方接上」的被回复率（`reply_uv / chat_uv`），两者分母和方向都不同，不能互相验证
+- **不能跨天求和**：`recieve_msg_cnt` / `replied_msg_cnt` 是每行用户近 7 天的滚动计数，相邻分区的 7 天窗口大面积重叠；跨天区间直接 `sum` 会把同一条消息重复计入。只能按单个分区看，或按天分组看趋势，不要把多天汇总成一个总回复率
 - **分母是消息数，不是人数**：不要用 `count(user_id)` 或全量女端用户数当分母；没收到消息的女端 `recieve_msg_cnt` 为 NULL（20261027 实测只有 1,650/970,850 个女端用户有消息）
 - **探针超时算未回复**：即使她后来打了字，只要探针任务超时未处理，就不算已回复；这与「有没有回消息」的直觉口径不同（实测旧口径 64.5% → 新口径 17.0%）
 - block 用户当前**未实现**（数仓无 user_block 表），block 后仍可能被算作已回复
 - `avg_reply_interval_sec` 跨天回复会把均值拉爆（实测单人可达 42,618 秒 ≈ 11.8 小时）；它只能看单用户，不能直接 `avg` 汇总
+- `dws_female_profile_df` 没有 `app_name` / `channel` 等业务维度，不能按产品/渠道拆；要按产品拆需另行关联用户维表的 App 归属（女端用户所属产品）
+- `dws_female_profile_df` 当前分区从 20261013 起（实测 20261013~20261028）；更早日期查不到，不是 0
 - 与 `dwd_social_message_di` 的消息量不是同一套：本卡片是任务/探针口径，只覆盖黄/红/探针/社交消息，不是全部消息明细
-- 窗口是近 7 天滚动，不是当天；`dws_female_profile_df` 每日重算，分区 `pt` 是产出日/业务日，不是消息发送日
+- 窗口是近 7 天滚动，不是当天；`dws_female_profile_df` 每小时重算并覆盖 `bizdate` 分区（不是每天只算一次），分区 `pt` 是批次日期（`bizdate`），不是单条消息的发送日；消息窗口是 `bizdate-6` ~ `bizdate`
 
 ## 投放域
 
@@ -1024,7 +1035,7 @@ owner: 待口径 owner 确认
 #### 上游
 
 XMP 三渠道（Facebook / Google / TikTok）广告 API 的广告层数据，经 `dim_pub_app_df` 按 `store_package_id + platform` 映射产品名；不含 geo 维度。
-XMP 每次写入最近 15 天窗口，按广告日期动态分区覆盖；历史全量在 `pt = 'backfill_20250729_20261025'`（Facebook/TikTok 从 2025-07-29，Google 从 2026-03-28 起）。
+XMP 每次写入最近 15 天窗口，按广告日期动态分区覆盖；`dwd_traffic_xmp_ad_di` 的历史全量在 `pt = 'backfill_20250729_20261021'`（Facebook/TikTok 从 2025-07-29，Google 从 2026-03-28 起；`adset` / `campaign` 表对应 `backfill_20250729_20261025`）。
 
 #### 参考 SQL
 
