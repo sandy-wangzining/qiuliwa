@@ -136,7 +136,8 @@ class AttrLLM:
         measure = f"sum(if(status = 'PAID', 1, 0)) AS {metric}"
         sql = (
             f"SELECT {', '.join([*selects, measure])} "
-            f"FROM sitindw.dwd_social_call_di WHERE {where} AND status = 'PAID'{extra}"
+            f"FROM sitindw.dwd_social_call_di WHERE {where} AND status = 'PAID' "
+            f"AND order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO'){extra}"
         )
         if groups:
             sql += f" GROUP BY {', '.join(groups)}"

@@ -401,8 +401,8 @@ partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: 'sum(if(status = ''PAID'', 1, 0)) AS call_orders'}
 entity_columns:
 - {name: app_name, desc: 产品名称（男方用户所属产品）}
-- {name: order_type, desc: 通话类型：VIDEO_CALL 真人视频，MOCK_VIDEO 模拟或数字人}
-required_filters: [status = 'PAID'（只有已结算（PAID）的通话才算；PAID 不是接通状态，0 秒空单也会计入）]
+- {name: order_type, desc: 通话类型：VIDEO_CALL 真人视频，VOICE_CALL 真人语音，MOCK_VIDEO 模拟或数字人；REFERRAL_BONUS / UNRECOGNIZED 是非通话值}
+required_filters: [status = 'PAID'（只有已结算（PAID）的通话才算；PAID 不是接通状态，0 秒空单也会计入）, "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')（排除 REFERRAL_BONUS / UNRECOGNIZED 等非通话值；表注释说部分分区会出现）"]
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
 ```
@@ -422,13 +422,14 @@ select sum(if(status = 'PAID', 1, 0)) AS call_orders
 from sitindw.dwd_social_call_di
 where {partition}
   and status = 'PAID'
+  and order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')
 ```
 
 #### 坑
 
 - 必须过滤 status = 'PAID'。**PAID 是结算状态，不是接通状态**：20261027 实测 5,295 笔 PAID 里有 2,247 笔（42.4%）`call_duration = 0`。不过滤会把 INIT（未接通）和 MISS_CALL（漏接）算进来。
 - 要看真正接通的通话数，用 `sum(if(status = 'PAID' AND call_duration > 0, 1, 0))`，不要用本卡片的订单数。
-- order_type 含 MOCK_VIDEO（模拟/数字人），只看真人通话要显式过滤。
+- order_type 含 MOCK_VIDEO（模拟/数字人）和 VOICE_CALL（真人语音）；只看真人**视频**过滤 VIDEO_CALL，真人通话（视频+语音）用 `order_type IN ('VIDEO_CALL','VOICE_CALL')`。
 - 只看收费用量时段的话，还要注意免费额度内 amount 为 0 但订单仍是 PAID。
 
 ### call_payers 通话付费用户数
@@ -444,8 +445,8 @@ partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: 'count(distinct if(status = ''PAID'', male_user_id, null)) AS call_payers'}
 entity_columns:
 - {name: app_name, desc: 产品名称（男方用户所属产品）}
-- {name: order_type, desc: 通话类型：VIDEO_CALL 真人视频，MOCK_VIDEO 模拟或数字人}
-required_filters: [status = 'PAID'（只有已结算（PAID）的通话才算；含 0 秒空单/0 金额订单）]
+- {name: order_type, desc: 通话类型：VIDEO_CALL 真人视频，VOICE_CALL 真人语音，MOCK_VIDEO 模拟或数字人；REFERRAL_BONUS / UNRECOGNIZED 是非通话值}
+required_filters: [status = 'PAID'（只有已结算（PAID）的通话才算；含 0 秒空单/0 金额订单）, "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')（排除 REFERRAL_BONUS / UNRECOGNIZED 等非通话值）"]
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
 ```
@@ -466,6 +467,7 @@ select count(distinct if(status = 'PAID', male_user_id, null)) AS call_payers
 from sitindw.dwd_social_call_di
 where {partition}
   and status = 'PAID'
+  and order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')
 ```
 
 #### 坑
@@ -489,9 +491,9 @@ partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: sum(amount) AS call_revenue}
 entity_columns:
 - {name: app_name, desc: 产品名称（男方用户所属产品，由 dim_pub_app_df 映射）}
-- {name: order_type, desc: 通话类型：VIDEO_CALL 真人视频，MOCK_VIDEO 模拟或数字人}
+- {name: order_type, desc: 通话类型：VIDEO_CALL 真人视频，VOICE_CALL 真人语音，MOCK_VIDEO 模拟或数字人；REFERRAL_BONUS / UNRECOGNIZED 是非通话值}
 - {name: call_order_rank, desc: 下单时女方视频质量等级快照，0-5}
-required_filters: [status = 'PAID'（只有已结算（PAID）的通话产生收入；INIT 未接通、MISS_CALL 漏接的 amount 都是 0；0 秒空单金额为 0）]
+required_filters: [status = 'PAID'（只有已结算（PAID）的通话产生收入；INIT 未接通、MISS_CALL 漏接的 amount 都是 0；0 秒空单金额为 0）, "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')（排除 REFERRAL_BONUS / UNRECOGNIZED 等非通话值）"]
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
 ```
@@ -499,7 +501,7 @@ owner: 待口径 owner 确认
 #### 口径
 
 同一张卡片上的兄弟表达：已结算订单数 = sum(if(status = 'PAID', 1, 0))， 通话总时长分钟 = sum(if(status = 'PAID', call_duration, 0)) / 60， 付费用户数 = count(distinct if(status = 'PAID', male_user_id, null))， 真正接通的通话数 = sum(if(status = 'PAID' AND call_duration > 0, 1, 0))。
-按通话类型拆：order_type = 'VIDEO_CALL' 真人视频 / 'MOCK_VIDEO' 模拟或数字人视频。
+按通话类型拆：order_type = 'VIDEO_CALL' 真人视频 / 'VOICE_CALL' 真人语音 / 'MOCK_VIDEO' 模拟或数字人视频。
 
 #### 上游
 
@@ -513,6 +515,7 @@ select sum(amount) AS call_revenue
 from sitindw.dwd_social_call_di
 where {partition}
   and status = 'PAID'
+  and order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')
 ```
 
 #### 坑
@@ -520,7 +523,7 @@ where {partition}
 - 必须过滤 status = 'PAID'。**PAID 是结算状态，不是接通状态**：20261027 实测 5,295 笔 PAID 中 2,247 笔为 0 秒、3,861 笔 amount = 0；`sum(amount)` 仍正确，但不能拿订单数当计费通话数。
 - 不过滤 status 虽然金额仍是 0，但用它统计通话数会把 INIT（未接通）和 MISS_CALL（漏接）算进来，虚高。
 - amount 是女方收入，不是男方支付金额——两者因平台抽成不同而不相等，别人为它们应该对得上。
-- order_type 含 MOCK_VIDEO（模拟/数字人通话）。只看真人通话时必须显式过滤 order_type = VIDEO_CALL。
+- order_type 含 MOCK_VIDEO（模拟/数字人通话）和 VOICE_CALL（真人语音）。只看真人**视频**必须过滤 `VIDEO_CALL`；真人通话（视频+语音）用 `order_type IN ('VIDEO_CALL','VOICE_CALL')`。
 - app_name 是**男方**用户所属产品。按产品拆分时口径是「男方归属的产品」。
 - 分区时区按美东（依据：同域结算表注释明确写美东），ETL 未对该表做时区换算，待 owner 确认。
 

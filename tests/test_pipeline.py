@@ -24,12 +24,12 @@ TODAY = date(2026, 9, 26)  # 样例数据覆盖到 20260925
 CALL_SQL = """
 SELECT sum(amount) AS call_revenue
 FROM sitindw.dwd_social_call_di
-WHERE pt = '20260925' AND status = 'PAID'
+WHERE pt = '20260925' AND status = 'PAID' AND order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')
 """
 CALL_BY_APP_SQL = """
 SELECT app_name, sum(amount) AS call_revenue
 FROM sitindw.dwd_social_call_di
-WHERE pt = '20260925' AND status = 'PAID'
+WHERE pt = '20260925' AND status = 'PAID' AND order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')
 GROUP BY app_name
 ORDER BY call_revenue DESC
 """
@@ -110,7 +110,7 @@ def test_happy_path_end_to_end(kb, ds, out):
     assert result.card is not None and result.card.metric == "call_revenue"
     assert result.option is not None and result.option["series"]
     assert result.html_path is not None and Path(result.html_path).exists()
-    assert "status = 'PAID'" in result.sql
+    assert "status = 'PAID' AND order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')" in result.sql
     assert "pt = '20260925'" in result.sql
 
 
@@ -169,6 +169,7 @@ def test_required_filter_is_injected_into_prompt(kb, ds, out):
     pipeline.run("sitindw 昨天的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
     sql_prompts = [p for p in llm.prompts if "硬性约束" in p]
     assert "status = 'PAID'" in sql_prompts[-1]
+    assert "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')" in sql_prompts[-1]
     assert "pt = '20260925'" in sql_prompts[-1]
 
 
@@ -190,7 +191,7 @@ def test_分区条件以代码算的为准_问题里的日期不能覆盖它(kb,
     # 第二层保险：照着问题里的日期写（和算出来的不符）→ 护栏拦下
     wrong = (
         "SELECT sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
-        "WHERE pt = '20260924' AND status = 'PAID'"
+        "WHERE pt = '20260924' AND status = 'PAID' AND order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')"
     )
     llm2 = StubLLM(sql=wrong)
     result = pipeline.run("sitin 昨天的通话收入", llm=llm2, kb=kb, datasource=ds, today=TODAY, output_dir=out)
@@ -984,7 +985,10 @@ def test_普通取数里多写的过滤条件要写在回答里(kb, ds, out):
     sql = """
     SELECT app_name, sum(amount) AS call_revenue
     FROM sitindw.dwd_social_call_di
-    WHERE pt = '20260925' AND status = 'PAID' AND app_name = 'sitin'
+    WHERE pt = '20260925'
+      AND status = 'PAID'
+      AND order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')
+      AND app_name = 'sitin'
     GROUP BY app_name
     """
     result = pipeline.run(

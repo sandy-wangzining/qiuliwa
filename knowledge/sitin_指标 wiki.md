@@ -27,7 +27,7 @@
 | 男方用户ID | 发起或付费方，同时作为用户归属关联键 | `male_user_id` | `sitindw.dwd_social_call_di.male_user_id` |
 | 女方用户ID | 被叫或收益方 | `female_user_id` | `sitindw.dwd_social_call_di.female_user_id` |
 | 产品名称 | **男方用户所属产品**，由 userinfo 经 `dim_pub_app_df` 映射，无匹配为 `unknown` | `app_name` | `sitindw.dwd_social_call_di.app_name` |
-| 通话类型 | `VIDEO_CALL` 真人视频；`MOCK_VIDEO` 模拟或数字人 | `order_type` | `sitindw.dwd_social_call_di.order_type` |
+| 通话类型 | `VIDEO_CALL` 真人视频；`VOICE_CALL` 真人语音；`MOCK_VIDEO` 模拟或数字人；`REFERRAL_BONUS` / `UNRECOGNIZED` 是非通话值 | `order_type` | `sitindw.dwd_social_call_di.order_type` |
 | 订单状态 | `PAID` 已结算关闭（**不是接通状态**；0 秒空单也是 PAID）；`INIT` 已发起未接通；`MISS_CALL` 未接或漏接 | `status` | `sitindw.dwd_social_call_di.status` |
 | 通话时长 | 总时长（秒），免费时长不额外叠加 | `call_duration` | `sitindw.dwd_social_call_di.call_duration` |
 | 免费额度 | 单位秒，先抵扣后计费 | `free_call_duration` | `sitindw.dwd_social_call_di.free_call_duration` |
@@ -51,6 +51,7 @@
 ```sql
 where pt = '${bizdate}'
   and status = 'PAID'      -- 只有已结算（PAID）的通话产生收入；PAID 不是接通状态
+  and order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')  -- 排除 REFERRAL_BONUS / UNRECOGNIZED 等非通话值
 ```
 
 ### 注意事项
@@ -64,7 +65,7 @@ where pt = '${bizdate}'
 
 > ⚠️ 不过滤 `status` 虽然金额仍是 0（未接通的订单 amount 为 0），但用它统计**通话数**会虚高。
 
-> ⚠️ `order_type` 含 `MOCK_VIDEO`（模拟/数字人）。只看真人通话时必须显式过滤 `order_type = 'VIDEO_CALL'`。
+> ⚠️ `order_type` 含 `MOCK_VIDEO`（模拟/数字人）和 `VOICE_CALL`（真人语音）。只看真人**视频**过滤 `VIDEO_CALL`；真人通话（视频+语音）用 `order_type IN ('VIDEO_CALL','VOICE_CALL')`。`REFERRAL_BONUS` / `UNRECOGNIZED` 是非通话值，通话指标要显式排除。
 
 > 💡 `app_name` 是**男方**用户所属产品。用它按产品拆分时，口径是「男方归属的产品」。
 
@@ -78,6 +79,7 @@ select pt,
 from sitindw.dwd_social_call_di
 where pt = '20260925'
   and status = 'PAID'
+  and order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')
 group by pt, app_name, order_type
 order by `通话收入` desc
 ```

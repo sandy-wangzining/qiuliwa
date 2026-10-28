@@ -27,14 +27,16 @@ TODAY = date(2026, 9, 26)
 CALL_SQL = """
 SELECT app_name, sum(amount) AS call_revenue
 FROM sitindw.dwd_social_call_di
-WHERE pt = '20260925' AND status = 'PAID'
+WHERE pt = '20260925' AND status = 'PAID' AND order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')
 GROUP BY app_name
 ORDER BY call_revenue DESC
 """
 CALL_RANGE_SQL = """
 SELECT app_name, sum(amount) AS call_revenue
 FROM sitindw.dwd_social_call_di
-WHERE pt >= '20260919' AND pt <= '20260925' AND status = 'PAID'
+WHERE pt >= '20260919' AND pt <= '20260925'
+  AND status = 'PAID'
+  AND order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')
 GROUP BY app_name
 ORDER BY call_revenue DESC
 """
