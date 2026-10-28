@@ -30,7 +30,10 @@ CREATE TABLE IF NOT EXISTS sitindw.dwd_trade_clink_settlement_di(
     tax_currency STRING COMMENT '税币种（源 Tax currency）',
     tax_exchange_rate STRING COMMENT '税汇率（源 Tax exchange rate，原样保留）',
     payout_batch_number STRING COMMENT '打款批次号（源 Payout batch number）',
-    description STRING COMMENT '备注（源 Description）'
+    description STRING COMMENT '备注（源 Description）',
+    order_status STRING COMMENT '订单状态：Success 等（源 Order status，20260929 起有值）',
+    customer_id STRING COMMENT 'Clink 客户号（源 Customer ID，可能为空，20260929 起有值）',
+    ip_country STRING COMMENT 'IP 国家（源 IP country，可能为空，20260929 起有值）'
 )
 PARTITIONED BY (
     pt STRING COMMENT '交易日期（美东），yyyyMMdd'

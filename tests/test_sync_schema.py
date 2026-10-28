@@ -96,6 +96,22 @@ def test_ads_表不进知识库(tmp_path):
     assert list(cache) == ["dwd_demo_di"]
 
 
+def test_临时备份表不进知识库(tmp_path):
+    """`_bak_YYYYMMDD` 是改表前的临时备份，不是数仓模型。
+
+    收进来会让 agent 把备份当正式表查；它通常没有字段注释，还会把
+    「缺注释字段数」的告警淹没。
+    """
+    (tmp_path / "dwd_ok.sql").write_text(DDL, encoding="utf-8")
+    (tmp_path / "dwd_bak.sql").write_text(
+        DDL.replace("dwd_demo_di", "dwd_demo_di_bak_20261020"), encoding="utf-8"
+    )
+
+    cache, _ = sync_from_ddl(tmp_path)
+
+    assert list(cache) == ["dwd_demo_di"]
+
+
 def _pager(pages: list[tuple[list[dict], int]]):
     """按页返回的假接口，顺便记下被请求了哪些页。"""
     asked: list[int] = []

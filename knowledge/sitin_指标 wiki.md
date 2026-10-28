@@ -1,6 +1,6 @@
 # 数据指标知识库 — sitindw
 
-> 口径来源：从 DataWorks 拉取的线上 ETL 脚本（项目 `sitindw`，共 49 个节点，见 `knowledge/tables/etl/`）。
+> 口径来源：从 DataWorks 拉取的线上 ETL 脚本（项目 `sitindw`，共 62 个节点，见 `knowledge/tables/etl/`）。
 > 本文档是**取数 agent 的知识来源**，改这里就等于改 agent 的回答口径。
 > 与 `knowledge/metrics/*.yaml` 保持一致——卡片是机器读的，本文是人读的。
 

@@ -21,9 +21,9 @@ CREATE TABLE IF NOT EXISTS sitindw.dwd_trade_waffo_settlement_di(
     payment_method STRING COMMENT '支付方式（源 Payment Method）：DC_VISA、CC_MASTERCARD 等',
     payment_option STRING COMMENT '支付子方式（源 Payment Option），如 CROSSBORDER',
     payment_request_datetime STRING COMMENT '支付请求时间（UTC+8，源值原样保留），yyyy-MM-dd HH:mm:ss',
-    payment_request_datetime_et STRING COMMENT '支付请求时间（美东），由 UTC+8 换算，yyyy-MM-dd HH:mm:ss',
     payment_date STRING COMMENT '支付日期（UTC+8，源值原样保留），yyyy-MM-dd',
     payment_time STRING COMMENT '支付时间（UTC+8，源值原样保留），HH:mm:ss',
+    payment_datetime_et STRING COMMENT '支付时间（美东），由 payment_date + payment_time 按 UTC+8 换算，yyyy-MM-dd HH:mm:ss',
     product_name STRING COMMENT '产品名（源 Product Name）：SUBSCRIPTION / ONE_TIME_PAYMENT',
     forex_currency_pair STRING COMMENT '结算汇兑币对（源 Forex Currency Pair），无换汇为空',
     forex_rate DECIMAL(19,10) COMMENT '汇率（源 Forex Rate）',
@@ -35,9 +35,14 @@ CREATE TABLE IF NOT EXISTS sitindw.dwd_trade_waffo_settlement_di(
     tax_currency STRING COMMENT '税费币种（源 Tax Currency）',
     settlement_amount DECIMAL(19,10) COMMENT '结算净额，结算币（源 Settlement Amount）',
     settlement_currency STRING COMMENT '结算币种（源 Settlement Currency）',
-    comments STRING COMMENT '备注（源 Comments）'
+    comments STRING COMMENT '备注（源 Comments）',
+    tax_type STRING COMMENT '????? Tax type?',
+    iof_amount DECIMAL(19,10) COMMENT 'IOF ??????? IOF Amount?',
+    iof_amount_settle DECIMAL(19,10) COMMENT 'IOF ???????? IOF Amount (Settlement Currency)?',
+    iof_currency STRING COMMENT 'IOF ???? IOF Currency?',
+    payment_method_country STRING COMMENT '支付方式国家（源 Payment Method Country）'
 )
 PARTITIONED BY (
-    pt STRING COMMENT '交易日期（美东），yyyyMMdd'
+    pt STRING COMMENT '支付日期（美东），yyyyMMdd'
 )
 STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='Waffo 结算明细：按结算批次展开的逐笔交易，含手续费、税费与结算净额') LIFECYCLE 36500;

@@ -508,6 +508,200 @@ where {partition}
 - app_name 是**男方**用户所属产品。按产品拆分时口径是「男方归属的产品」
 - 分区时区按美东（依据：同域结算表注释明确写美东），ETL 未对该表做时区换算，待 owner 确认
 
+## 消息域
+
+消息中心全量明细与日报汇总。`dwd_social_message_di` 一条消息一行；`dws_sitin_message_di` 一个消息单元（多气泡合并）一行，并带 checker 判灯结果。
+
+### message_count 消息条数
+
+```yaml
+metric: message_count
+aliases: [消息条数, 消息量, 发消息数, 消息总数, 聊天消息数]
+domain: sitin
+definition: 当日发送的消息条数（一条消息一行，含入站/出站、真人/DH、文本/图片/语音等全部内容类型）
+source_table: sitindw.dwd_social_message_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS message_count}
+entity_columns:
+- {name: from_role, desc: 发送方角色：real_male 真人男 / female_host 真人女 / dh 数字人 / unknown}
+- {name: from_gender, desc: 发送方性别（发送日快照）：male / female / non_binary / unknown}
+- {name: from_app_name, desc: 发送方所属产品名称（发送日快照）；无匹配为 unknown}
+- {name: content_type, desc: 内容类型：text / image / voice / video / custom / gift / other}
+- {name: source_platform, desc: 消息发送端：iOS / Android / iPad / Web / RESTAPI（服务端代发）}
+- {name: channel, desc: 渠道，当前只有 tim}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+底表是消息中心明细，`message_id` 全局唯一、一条消息一行，所以 `count(1)` 就是消息条数。
+兄弟表达：发消息用户数 = `count(distinct from_user_id)`（message_uv）；按发送方角色拆 = `from_role`；按内容拆 = `content_type`。
+
+#### 上游
+
+来源 `dwd_social_message_di`：aichat-msgcenter 消息主表 PG `message_center.message` 的贴源实时表，按发送日（`sent_at`）美东业务日分区。
+每日重写最近 8 天分区，不回填超过 7 天的晚到消息。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS message_count
+from sitindw.dwd_social_message_di
+where {partition}
+```
+
+#### 坑
+
+- **一条消息 ≠ 一个消息单元**：本卡片按 `dwd_social_message_di` 的原始消息计数；`dws_sitin_message_di` 把多气泡回复合并成一个消息单元，`count(1)` 会比本卡片小，按气泡数还原要用 `sum(bubble_cnt)`
+- 包含入站、出站、真人、DH 的全部消息；只看真人男/女或只看文本要显式过滤 `from_role` / `content_type`
+- `from_app_name` 是**发送方**所属产品（发送日快照），不是接收方；DH 消息通常没有产品归属，落 `unknown`
+- `source_platform` 是消息发送端（RESTAPI = 服务端代发），不是用户客户端的平台；代发链路占比高，别拿它当用户设备分布
+- 数据从 20260901 起；分区 `pt` = 发送时刻的美东日期，不是落库日期
+
+### message_uv 发消息用户数
+
+```yaml
+metric: message_uv
+aliases: [发消息用户数, 发消息人数, 消息用户数, 聊天用户数, 发消息去重人数]
+domain: sitin
+definition: 当日发送过消息的去重用户数（按消息发送方 from_user_id 去重，含真人女 / 真人男 / DH）
+source_table: sitindw.dwd_social_message_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(distinct from_user_id) AS message_uv}
+entity_columns:
+- {name: from_role, desc: 发送方角色：real_male / female_host / dh / unknown}
+- {name: from_gender, desc: 发送方性别（发送日快照）}
+- {name: from_app_name, desc: 发送方所属产品名称（发送日快照）}
+- {name: source_platform, desc: 消息发送端：iOS / Android / iPad / Web / RESTAPI}
+- {name: channel, desc: 渠道，当前只有 tim}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+同一发送方当天发多条消息只算一个。要看真人男用户，加 `from_role = 'real_male'`；要看真人女，加 `from_role = 'female_host'`。
+兄弟表达：消息条数 = `count(1)`（message_count），人均消息条数 = `count(1) / count(distinct from_user_id)`。
+
+#### 上游
+
+同 message_count：`dwd_social_message_di` 按发送日美东分区，一条消息一行。
+
+#### 参考 SQL
+
+```sql
+select count(distinct from_user_id) AS message_uv
+from sitindw.dwd_social_message_di
+where {partition}
+```
+
+#### 坑
+
+- **含 DH/数字人**：`from_role = 'dh'` 的发送方也会计入；只统计真人要显式过滤，否则「发消息用户数」会被数字人账号放大
+- 不是 DAU：只统计当天**发过消息**的用户，没发消息但登录/浏览的用户不算；日活看 dau
+- 同一个 user_id 在不同 App 下会被分别计入；按 `from_app_name` 拆时各 App 人数之和大于总数（跨 App 用户重复）
+- 数据从 20260901 起；`pt` 是发送日，不是落库日
+
+### multi_bubble_rate 多气泡占比
+
+```yaml
+metric: multi_bubble_rate
+aliases: [多气泡占比, 多气泡率, 多气泡消息占比, 气泡合并率]
+domain: sitin
+definition: 当日消息单元中，由 2 条及以上气泡合并的多气泡单元占比（按消息单元计数，不按气泡条数）
+source_table: sitindw.dws_sitin_message_di
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: 'sum(if(bubble_cnt >= 2, 1, 0)) / count(1) AS multi_bubble_rate'}
+entity_columns:
+- {name: sender_role, desc: 发件人身份：real_male / female_host / dh / unknown}
+- {name: content_type, desc: 归一化内容类型：1 文本 / 2 图片 / 3 语音 / 4 视频预留 / 5 自定义 / 6 礼物 / 99 其它}
+- {name: source_platform, desc: TIM OptPlatform：RESTAPI / Android / iOS / Web / iPad}
+- {name: strategy, desc: 消息策略标签：normal_reply / male_dh_reply / timed_followup_* / chase_followup / pity_random* / greeting / manual_human 等}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+`dws_sitin_message_di` 一行 = 一个消息单元：出站多气泡回复按 `out_idem_key` 的前缀和组 id 合并，入站/直发消息 1:1 透传。
+多气泡单元 = `bubble_cnt >= 2`；分母是全部消息单元，所以这个比率的分母不是消息条数。
+兄弟表达：消息条数 = `sum(bubble_cnt)`；消息单元数 = `count(1)`；多气泡单元数 = `sum(if(bubble_cnt >= 2, 1, 0))`。
+
+#### 上游
+
+`dwd_sitin_message_hi`（美东小时分区）按 `created_at` 的美东业务日聚合；`content` / `transcript` 组内按气泡序用单个空格合并，其余字段取首条气泡，`is_last_seg` 取最后一条气泡。
+多气泡只发生在出站代发（`task-reply` / `auto-send` / `male-dh-reply` 三类前缀），入站消息恒为单气泡。
+
+#### 参考 SQL
+
+```sql
+select sum(if(bubble_cnt >= 2, 1, 0)) / count(1) AS multi_bubble_rate
+from sitindw.dws_sitin_message_di
+where {partition}
+```
+
+#### 坑
+
+- **分母是消息单元，不是气泡条数**：直接拿 `count(1)` 当消息条数会少算多气泡里的后续气泡；要消息条数用 `sum(bubble_cnt)`
+- 入站消息和人工直发消息恒为单气泡（`bubble_cnt = 1`），所以这个比率天然只反映**出站代发**的多气泡行为
+- 同一组多气泡的 `content` 是合并后的整段文本；按 `content` 去重/匹配会把整组当成一条
+- 分组字段取首条气泡：组内 `sender_role` / `content_type` / `strategy` 实测 0 组不一致，但 `dedup_key` / `message_id` / `out_idem_key` 组内每条都不同，要明细用对应的 `*_list`
+
+### green_light_rate 绿灯率
+
+```yaml
+metric: green_light_rate
+aliases: [绿灯率, 真实绿灯率, 判绿率, 消息绿灯占比]
+domain: sitin
+definition: 当日进入 checker 判分的消息中，真实灯（real_light）为 G 的占比；只统计 is_judged = TRUE 的入站男方真人消息
+source_table: sitindw.dws_sitin_message_di
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: 'sum(if(real_light = ''G'', 1, 0)) / count(1) AS green_light_rate'}
+entity_columns:
+- {name: content_type, desc: 归一化内容类型：1 文本 / 2 图片 / 3 语音 / 4 视频预留 / 5 自定义 / 6 礼物 / 99 其它}
+- {name: source_platform, desc: TIM OptPlatform：RESTAPI / Android / iOS / Web / iPad}
+- {name: strategy, desc: 消息策略标签：normal_reply / male_dh_reply / timed_followup_* / chase_followup / pity_random* / greeting / manual_human 等}
+required_filters: [is_judged = TRUE（只算进过判分的消息；未判分的消息不是绿，不能进分母）]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+分母 = `is_judged = TRUE` 的消息单元数；分子 = 其中 `real_light = 'G'` 的数量。
+`real_light` 是 checker 决策表折算出的**真实灯**，不是模型原始判分 `raw`；两者不一致是预期行为（决策表可能比模型严）。
+兄弟表达：黄灯数 = `sum(if(real_light = 'Y', 1, 0))`，红灯数 = `sum(if(real_light = 'R', 1, 0))`，判分消息数 = `count(1)`（在 `is_judged = TRUE` 下）。
+
+#### 上游
+
+`dws_sitin_message_di` 左关联 `checker.risk_eval` 的 model 行（`verdict_source = model`），按代表消息 `message_id` 关联；人工回退单独聚合，不进 `raw` / `level` / `real_light`。
+判分只覆盖入站男方真人消息（`out_idem_key IS NULL` 且 `sender_role = 'real_male'`）；气泡组、女方、DH、出站消息恒为 `is_judged = FALSE`。
+
+#### 参考 SQL
+
+```sql
+select sum(if(real_light = 'G', 1, 0)) / count(1) AS green_light_rate
+from sitindw.dws_sitin_message_di
+where {partition}
+  and is_judged = TRUE
+```
+
+#### 坑
+
+- **未命中 ≠ 判绿**：`is_judged = FALSE` 是从未进判分，不是绿；把它算进分母会把绿灯率稀释到几个百分点
+- `is_judged = TRUE` 但 `real_light IS NULL` 是进了判分但双分缺失、决策表算不出灯（20261027 实测 4,589/33,205 ≈ 13.8%）；这些行在分母里、但不算 G，不能补成 G
+- `real_light ≠ raw`：`raw` 是模型原始判分，`real_light` 是决策表折算；用哪个要按业务问题选，不能混
+- 人工回退是**事后**事件：分区跑完后才发生的回退不会自动更新，要最新回退信息需重跑该业务日分区
+- 判分只覆盖入站男方真人消息；女方/DH/出站消息没有判分，不能用本卡片回答「全部消息的绿灯率」
+
 ## 用户域
 
 活跃与女端行为。基于用户日快照表，一人一行；恋爱铃和视频通话是**滚动近 7 日**窗口。
@@ -652,6 +846,50 @@ where {partition}
 - 收到来电次数为 0 时返回 NULL，不是 0
 - 和 dwd_social_call_di 的通话订单不是一套：那张是交易域的订单明细（有金额），这张是 PG 侧的呼叫行为统计，同一时段两边对不上是正常的，别互相验证
 
+### female_reply_rate 女方消息回复率
+
+```yaml
+metric: female_reply_rate
+aliases: [女方回复率, 女端回复率, 消息回复率, 女号回复率, 女方消息回复率]
+domain: sitin
+definition: 近 7 天女端收到的黄/红/探针/社交消息中，未让探针超时的比例（已回复 = 文字回复 / 红黄回复 / 探针回复）
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: 'sum(replied_msg_cnt) / nullif(sum(recieve_msg_cnt), 0) AS female_reply_rate'}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+底表一行 = 一个女端用户，`recieve_msg_cnt` / `replied_msg_cnt` 是每行用户近 7 天的滚动计数；聚合时必须 `sum(分子) / sum(分母)`，不能 `avg(行级回复率)`。
+`replied_msg_cnt` 的「已回复」由业务 2026-10-26 定：文字回复 / 红黄回复 / 探针回复三者之一；**探针任务超时未处理算未回复**，即使她后来打了字。
+兄弟表达：收到消息数 = `sum(recieve_msg_cnt)`，回复消息数 = `sum(replied_msg_cnt)`。
+
+#### 上游
+
+`dws_female_profile_df` 的女端用户池来自 `dws_user_profile_df`（`gender = 'female'`、`cai_user_type = 'user'`、`deleted_at IS NULL`），消息侧取 `dwd_sitin_message_hi` 近 4 天窗口，任务侧取 `ods_prod_pg_dora_archat_anomaly_task_rt` + 归档表。
+窗口是**近 7 天滚动**，不是当天；换分区只移动窗口右端。
+
+#### 参考 SQL
+
+```sql
+select sum(replied_msg_cnt) / nullif(sum(recieve_msg_cnt), 0) AS female_reply_rate
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- **分母是消息数，不是人数**：不要用 `count(user_id)` 或全量女端用户数当分母；没收到消息的女端 `recieve_msg_cnt` 为 NULL（20261027 实测只有 1,650/970,850 个女端用户有消息）
+- **探针超时算未回复**：即使她后来打了字，只要探针任务超时未处理，就不算已回复；这与「有没有回消息」的直觉口径不同（实测旧口径 64.5% → 新口径 17.0%）
+- block 用户当前**未实现**（数仓无 user_block 表），block 后仍可能被算作已回复
+- `avg_reply_interval_sec` 跨天回复会把均值拉爆（实测单人可达 42,618 秒 ≈ 11.8 小时）；它只能看单用户，不能直接 `avg` 汇总
+- 与 `dwd_social_message_di` 的消息量不是同一套：本卡片是任务/探针口径，只覆盖黄/红/探针/社交消息，不是全部消息明细
+- 窗口是近 7 天滚动，不是当天；`dws_female_profile_df` 每日重算，分区 `pt` 是产出日/业务日，不是消息发送日
+
 ## 投放域
 
 买量花费与回报。**时区是北京时间**（投放账号挂在北京时区下），和其他域不一样。
@@ -752,3 +990,54 @@ where {partition}
 - ROAS 是归因口径（AF 付费归因事件），与支付表里的实际到账金额不是一回事，不要拿两边互相验证
 - new_revenue 的「新用户」口径由 ETL 固定为安装→付费 < 24 小时，取数侧不要再加条件
 - 分区按北京时间
+
+### xmp_spend XMP 投放花费
+
+```yaml
+metric: xmp_spend
+aliases: [XMP投放花费, XMP花费, XMP消耗, XMP广告花费]
+domain: sitin
+definition: 当日 XMP 三渠道广告消耗（账户币种，一般为 USD，未做汇率换算）
+source_table: sitindw.dwd_traffic_xmp_ad_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
+compute: {expression: sum(spend) AS xmp_spend}
+entity_columns:
+- {name: channel, desc: 渠道：facebook / google / tiktok}
+- {name: app_name, desc: 产品名称，由 dim_pub_app_df 按 store_package_id + platform 映射}
+- {name: platform, desc: 应用平台：ios / android}
+- {name: product_name, desc: XMP 产品名称}
+- {name: account_name, desc: 广告账户名称}
+- {name: campaign_name, desc: 广告系列名称}
+- {name: adset_name, desc: 广告组名称}
+- {name: ad_name, desc: 广告名称}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+`dwd_traffic_xmp_ad_di` 是广告粒度明细，一行 = 广告日期 × 账户 × 系列 × 广告组 × 广告 × 产品 × 平台 × 包名；同一广告可能有多行（不同产品/平台），`sum(spend)` 就是总消耗，不需要像 `dws_ug_level_stat_di` 那样锁 `level = 'account'`。
+兄弟表达：曝光 = `sum(impressions)`，点击 = `sum(clicks)`，安装 = `sum(installs)`；CTR / CPC / CPM 不能对行级值求和或平均，必须用 `sum(clicks)/sum(impressions)`、`sum(spend)/sum(clicks)`、`sum(spend)/sum(impressions)*1000` 重算。
+
+#### 上游
+
+XMP 三渠道（Facebook / Google / TikTok）广告 API 的广告层数据，经 `dim_pub_app_df` 按 `store_package_id + platform` 映射产品名；不含 geo 维度。
+XMP 每次写入最近 15 天窗口，按广告日期动态分区覆盖；历史全量在 `pt = 'backfill_20250729_20261025'`（Facebook/TikTok 从 2025-07-29，Google 从 2026-03-28 起）。
+
+#### 参考 SQL
+
+```sql
+select sum(spend) AS xmp_spend
+from sitindw.dwd_traffic_xmp_ad_di
+where {partition}
+```
+
+#### 坑
+
+- **与 ug_spend 不是同一套口径**：`ug_spend` 来自 `dws_ug_level_stat_di`（UG API 链路），XMP 表来自 XMP 三渠道 API；同日同渠道的 spend 可能对不上（实测 20261025 Facebook 4,260.73 vs 5,348.00，TikTok 4,490.84 vs 4,033.89），不要拿两张表互相验证
+- XMP 表保留零消耗行（广告结构/素材分析需要），所以「有行」不等于「有花费」；统计有花费的广告数要加 `spend > 0`
+- `spend` 是账户币种原值，未做汇率换算；跨币种相加前先确认 `currency` 一致（当前均为 USD）
+- 分区 `pt` 是广告日期，按账户时区 UTC+8 切；不是美东
+- 不含 geo；Google 广告报表带 geo 时广告层会退化为系列级，故统一不取
