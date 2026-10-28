@@ -816,7 +816,7 @@ def test_多表指标按月要明确说不支持(kb, ds, out):
     )
 
     assert result.ok, result.message
-    assert "sum(refund) / sum(payment)" in result.sql, "月度比率要从分量的合计重算"
+    assert "coalesce(sum(refund), 0) / sum(payment)" in result.sql, "月度比率要从分量的合计重算"
     assert "GROUP BY substr(pt, 1, 6)" in result.sql
     # 月度值必须等于"月度分子 / 月度分母"，而不是每天比率的平均
     row = dict(zip(result.result.columns, result.result.rows[0], strict=False))

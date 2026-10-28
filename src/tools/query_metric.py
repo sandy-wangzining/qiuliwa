@@ -1830,6 +1830,20 @@ def _ratio_hint(card: MetricCard, result: QueryResult) -> tuple[bool, tuple[str,
     if not is_ratio:
         return False, None
     numerator, _, denominator = (part.strip() for part in expression.partition("/"))
+    if card.is_multi_table:
+        # 多表卡片的分子/分母是分量 key，结果里一定有这两列；表达式可能套了
+        # coalesce（如 refund_rate 的 `coalesce(refund, 0) / payment`），不能只做
+        # 字符串相等匹配，否则会把「能算整体值」误判成「算不出」。
+        known = [component.key for component in card.components]
+        num_keys = [key for key in known if re.search(rf"\b{re.escape(key)}\b", numerator)]
+        den_keys = [key for key in known if re.search(rf"\b{re.escape(key)}\b", denominator)]
+        if (
+            len(num_keys) == 1
+            and len(den_keys) == 1
+            and num_keys[0] in result.columns
+            and den_keys[0] in result.columns
+        ):
+            return True, (num_keys[0], den_keys[0])
     if numerator in result.columns and denominator in result.columns:
         return True, (numerator, denominator)
     return True, None

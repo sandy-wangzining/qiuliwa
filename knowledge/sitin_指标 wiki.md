@@ -28,7 +28,7 @@
 | 女方用户ID | 被叫或收益方 | `female_user_id` | `sitindw.dwd_social_call_di.female_user_id` |
 | 产品名称 | **男方用户所属产品**，由 userinfo 经 `dim_pub_app_df` 映射，无匹配为 `unknown` | `app_name` | `sitindw.dwd_social_call_di.app_name` |
 | 通话类型 | `VIDEO_CALL` 真人视频；`MOCK_VIDEO` 模拟或数字人 | `order_type` | `sitindw.dwd_social_call_di.order_type` |
-| 订单状态 | `PAID` 已接通并计费；`INIT` 已发起未接通；`MISS_CALL` 未接或漏接 | `status` | `sitindw.dwd_social_call_di.status` |
+| 订单状态 | `PAID` 已结算关闭（**不是接通状态**；0 秒空单也是 PAID）；`INIT` 已发起未接通；`MISS_CALL` 未接或漏接 | `status` | `sitindw.dwd_social_call_di.status` |
 | 通话时长 | 总时长（秒），免费时长不额外叠加 | `call_duration` | `sitindw.dwd_social_call_di.call_duration` |
 | 免费额度 | 单位秒，先抵扣后计费 | `free_call_duration` | `sitindw.dwd_social_call_di.free_call_duration` |
 | 女方收入 | 单位美元；约等于 `price` × 计费分钟数；免费窗口内为 0 | `amount` | `sitindw.dwd_social_call_di.amount` |
@@ -39,16 +39,18 @@
 
 | 指标名称 | 字段定义 | SQL定义 |
 | --- | --- | --- |
-| 通话收入 | 当日已接通并计费的通话中，女方获得的总收入 | `sum(amount)` |
-| 已接通通话数 | 状态为 PAID 的通话笔数 | `sum(if(status = 'PAID', 1, 0))` |
-| 通话总时长（分钟） | 已接通通话的总时长 | `sum(if(status = 'PAID', call_duration, 0)) / 60` |
-| 付费用户数 | 有已接通通话的男方用户去重数 | `count(distinct if(status = 'PAID', male_user_id, null))` |
+| 通话收入 | 当日已结算（PAID）的通话中，女方获得的总收入（0 秒空单/免费额度金额为 0） | `sum(amount)` |
+| 已结算通话数 | 状态为 PAID 的通话笔数（含 0 秒空单） | `sum(if(status = 'PAID', 1, 0))` |
+| 真正接通通话数 | 已结算且通话时长 > 0 的通话笔数 | `sum(if(status = 'PAID' AND call_duration > 0, 1, 0))` |
+| 通话总时长（分钟） | 已结算通话的总时长 | `sum(if(status = 'PAID', call_duration, 0)) / 60` |
+| 通话下单用户数 | 有已结算（PAID）通话订单的男方用户去重数（含 0 秒空单；不要求 amount > 0） | `count(distinct if(status = 'PAID', male_user_id, null))` |
+| 有收入通话用户数 | 已结算且女方收入 > 0 的男方用户去重数 | `count(distinct if(status = 'PAID' AND amount > 0, male_user_id, null))` |
 
 ### 筛选条件
 
 ```sql
 where pt = '${bizdate}'
-  and status = 'PAID'      -- 只有已接通并计费的通话产生收入
+  and status = 'PAID'      -- 只有已结算（PAID）的通话产生收入；PAID 不是接通状态
 ```
 
 ### 注意事项
@@ -57,6 +59,8 @@ where pt = '${bizdate}'
 > 也就是说过滤条件必须由取数侧自己加——底表不做筛选。
 
 > ⚠️ `amount` 是**女方收入**，不是男方支付金额。两者因平台抽成不同而不相等，不要互相验证。
+
+> ⚠️ `status` 是**结算状态，不是接通状态**：20261027 实测 5,295 笔 PAID 中 2,247 笔为 0 秒、3,861 笔 `amount = 0`。要真正接通数用 `call_duration > 0`，要有收入用户用 `amount > 0`。
 
 > ⚠️ 不过滤 `status` 虽然金额仍是 0（未接通的订单 amount 为 0），但用它统计**通话数**会虚高。
 

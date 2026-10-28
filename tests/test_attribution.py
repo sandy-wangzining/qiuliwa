@@ -865,7 +865,7 @@ def test_普通取数仍然是工具原文当回答(kb, ds, out):
 
     assert result.ok, result.message
     assert "我编的" not in result.message, "普通取数不许模型复述数字"
-    assert "当日已接通并计费的通话订单数" in result.message, "用的是工具原文"
+    assert "当日已结算（PAID）的通话订单数" in result.message, "用的是工具原文"
     assert result.raw is not None and not result.raw.data_only
 
 
