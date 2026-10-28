@@ -637,7 +637,7 @@ owner: 待口径 owner 确认
 
 #### 上游
 
-`dwd_sitin_message_hi`（美东小时分区）按 `created_at` 的美东业务日聚合；`content` / `transcript` 组内按气泡序用单个空格合并，其余字段取首条气泡，`is_last_seg` 取最后一条气泡。
+`dwd_sitin_message_hi`（美东小时分区）按 `created_at` 的美东业务日聚合；`content` / `transcript` 多气泡时按气泡序用单个空格合并，单气泡原样返回、组内全空保持 NULL；其余字段取首条气泡，`is_last_seg` 取最后一条气泡。
 多气泡只发生在出站代发（`task-reply` / `auto-send` / `male-dh-reply` 三类前缀），入站消息恒为单气泡。
 
 #### 参考 SQL
@@ -858,7 +858,7 @@ where {partition}
 metric: female_reply_rate
 aliases: [女方回复率, 女端回复率, 消息回复率, 女号回复率, 女方消息回复率]
 domain: sitin
-definition: 近 7 天女端收到的黄/红/探针/社交消息中，未让探针超时的比例（已回复 = 文字回复 / 红黄回复 / 探针回复）
+definition: 近 7 天女端收到的黄/红/探针/社交消息中，「有回复且探针未超时」的消息占比（探针超时即使后来打了字也算未回复）
 source_table: sitindw.dws_female_profile_df
 layer: DWS
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
@@ -876,7 +876,7 @@ owner: 待口径 owner 确认
 
 #### 上游
 
-`dws_female_profile_df` 的女端用户池来自 `dws_user_profile_df`（`gender = 'female'`、`cai_user_type = 'user'`、`deleted_at IS NULL`）；消息侧取 `dwd_sitin_message_hi` 的 `pt` 近 7 天窗口（`bizdate-6 00` ~ `bizdate 23`，美东），任务侧取 `ods_prod_pg_dora_archat_anomaly_task_rt` + 归档表（任务时间界放宽到 `-9` 天，用来兜住这 7 天）。
+`dws_female_profile_df` 的女端用户池来自 `dws_user_profile_df`（`gender = 'female'`、`cai_user_type = 'user'`、`deleted_at IS NULL`）；消息侧取 `dwd_sitin_message_hi` 的 `pt` 近 7 天窗口（`bizdate-6 00` ~ `bizdate 23`，美东）；主任务侧（`pending` 黄/红 + `probe`）取 `ods_prod_pg_dora_archat_anomaly_task_rt` + 归档表，时间界放宽到 `-9` 天以兜住 7 天消息窗口；社交任务按近 7 天（`-6`）从同一对任务表取。
 男方侧只取 `sender_role = 'real_male'` 且剔除 `sub_type` 为 `Status` / `av_call` / `IncreaseChatRound` 的三种信令；女方侧只取 `sender_role IN ('female_host','dh')`、`source_tag = 'report-reply'` 且 `fromMessageId` 非空；同时剔除 `recalled = true`。
 窗口是**近 7 天滚动**，不是当天；换分区只移动窗口右端。
 
@@ -1015,7 +1015,7 @@ partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
 compute: {expression: sum(spend) AS xmp_spend}
 entity_columns:
 - {name: channel, desc: 渠道：facebook / google / tiktok}
-- {name: app_name, desc: 产品名称，由 dim_pub_app_df 按 store_package_id + platform 映射}
+- {name: app_name, desc: 产品名称，由 dim_pub_app_df 最新分区按 store_package_id + platform 映射；同一包名多个 appid 取 app_name 字典序最大者}
 - {name: platform, desc: 应用平台：ios / android}
 - {name: product_name, desc: XMP 产品名称}
 - {name: account_name, desc: 广告账户名称}
@@ -1029,12 +1029,12 @@ owner: 待口径 owner 确认
 
 #### 口径
 
-`dwd_traffic_xmp_ad_di` 是广告粒度明细，一行 = 广告日期 × 账户 × 系列 × 广告组 × 广告 × 产品 × 平台 × 包名；同一广告可能有多行（不同产品/平台），`sum(spend)` 就是总消耗，不需要像 `dws_ug_level_stat_di` 那样锁 `level = 'account'`。
+`dwd_traffic_xmp_ad_di` 是广告粒度明细，一行 = 广告日期 × 账户 × 系列 × 广告组 × 广告 × 产品 × 平台 × 包名；同一维度组合可能有多行（接口分页的完全重复行已按整行 JSON 去重，不是按业务键去重），`sum(spend)` 就是总消耗，不需要像 `dws_ug_level_stat_di` 那样锁 `level = 'account'`。
 兄弟表达：曝光 = `sum(impressions)`，点击 = `sum(clicks)`，安装 = `sum(installs)`；CTR / CPC / CPM 不能对行级值求和或平均，必须用 `sum(clicks)/sum(impressions)`、`sum(spend)/sum(clicks)`、`sum(spend)/sum(impressions)*1000` 重算。
 
 #### 上游
 
-XMP 三渠道（Facebook / Google / TikTok）广告 API 的广告层数据，经 `dim_pub_app_df` 按 `store_package_id + platform` 映射产品名；不含 geo 维度。
+XMP 三渠道（Facebook / Google / TikTok）广告 API 的广告层数据，经 `dim_pub_app_df` **最新分区**按 `store_package_id + platform` 映射产品名（同一包名多个 appid 取 `app_name` 字典序最大者）；不含 geo 维度。
 XMP 每次写入最近 15 天窗口，按广告日期动态分区覆盖；`dwd_traffic_xmp_ad_di` 的历史全量在 `pt = 'backfill_20250729_20261021'`（Facebook/TikTok 从 2025-07-29，Google 从 2026-03-28 起；`adset` / `campaign` 表对应 `backfill_20250729_20261025`）。
 
 #### 参考 SQL
