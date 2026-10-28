@@ -8,8 +8,14 @@ entries:
   - key: af
     value: af
     platform: ios
+  - key: answered
+    value: answered
+    platform: ios
   - key: aura
     value: aura
+    platform: ios
+  - key: bala
+    value: bala
     platform: ios
   - key: balafriends
     value: balafriends
@@ -19,6 +25,15 @@ entries:
     platform: ios
   - key: beth_android
     value: beth_android
+    platform: android
+  - key: between
+    value: between
+    platform: ios
+  - key: blok
+    value: blok
+    platform: ios
+  - key: blush_android
+    value: blush_android
     platform: android
   - key: buzzme
     value: buzzme
@@ -44,9 +59,33 @@ entries:
   - key: dudu
     value: dudu
     platform: ios
+  - key: earningai
+    value: earningai
+    platform: ios
+  - key: earningai_android
+    value: earningai_android
+    platform: android
   - key: elara
     value: elara
     platform: ios
+  - key: ellie
+    value: ellie
+    platform: ios
+  - key: ember_android
+    value: ember_android
+    platform: android
+  - key: faceher
+    value: faceher
+    platform: ios
+  - key: fav
+    value: fav
+    platform: ios
+  - key: flicker_android
+    value: flicker_android
+    platform: ios
+  - key: flux_android
+    value: flux_android
+    platform: android
   - key: gcv2
     value: gcv2
     platform: ios
@@ -58,6 +97,15 @@ entries:
     platform: ios
   - key: haven_pwa
     value: haven_pwa
+    platform: ios
+  - key: hazel
+    value: hazel
+    platform: ios
+  - key: howsy
+    value: howsy
+    platform: ios
+  - key: hush
+    value: hush
     platform: ios
   - key: intro
     value: intro
@@ -98,12 +146,21 @@ entries:
   - key: lira_android
     value: lira_android
     platform: android
+  - key: lobby
+    value: lobby
+    platform: ios
+  - key: loveyoda
+    value: loveyoda
+    platform: ios
   - key: lovia
     value: lovia
     platform: ios
   - key: luka
     value: luka
     platform: ios
+  - key: luka_android
+    value: luka_android
+    platform: android
   - key: luma
     value: luma
     platform: ios
@@ -113,14 +170,35 @@ entries:
   - key: lumi_android
     value: lumi_android
     platform: android
+  - key: lynx
+    value: lynx
+    platform: ios
+  - key: memories
+    value: memories
+    platform: ios
   - key: mila
     value: mila
     platform: ios
   - key: mila_android
     value: mila_android
     platform: android
+  - key: minutes
+    value: minutes
+    platform: ios
   - key: mora
     value: mora
+    platform: ios
+  - key: murmur
+    value: murmur
+    platform: ios
+  - key: myisland
+    value: myisland
+    platform: ios
+  - key: myislang
+    value: myislang
+    platform: ios
+  - key: nabo
+    value: nabo
     platform: ios
   - key: nalo
     value: nalo
@@ -134,11 +212,26 @@ entries:
   - key: naya_android
     value: naya_android
     platform: android
+  - key: niknok
+    value: niknok
+    platform: ios
+  - key: niknok_android
+    value: niknok_android
+    platform: android
+  - key: nina
+    value: nina
+    platform: ios
+  - key: noa
+    value: noa
+    platform: ios
   - key: nugget
     value: nugget
     platform: ios
   - key: nugget_android
     value: nugget_android
+    platform: android
+  - key: pingr_android
+    value: pingr_android
     platform: android
   - key: pitch
     value: pitch
@@ -149,8 +242,20 @@ entries:
   - key: pogo
     value: pogo
     platform: ios
+  - key: pogo_android
+    value: pogo_android
+    platform: android
   - key: poka
     value: poka
+    platform: ios
+  - key: popmate
+    value: popmate
+    platform: ios
+  - key: pulse_android
+    value: pulse_android
+    platform: android
+  - key: quad
+    value: quad
     platform: ios
   - key: riva
     value: riva
@@ -179,14 +284,38 @@ entries:
   - key: savvy_android
     value: savvy_android
     platform: android
+  - key: season
+    value: season
+    platform: ios
   - key: sitin
     value: sitin
     platform: ios
   - key: sitin_android
     value: sitin_android
     platform: android
+  - key: sofia
+    value: sofia
+    platform: ios
+  - key: sofia_android
+    value: sofia_android
+    platform: android
+  - key: somora
+    value: somora
+    platform: ios
   - key: soria
     value: soria
+    platform: ios
+  - key: synca_android
+    value: synca_android
+    platform: android
+  - key: talkmatch
+    value: talkmatch
+    platform: ios
+  - key: theo
+    value: theo
+    platform: ios
+  - key: titalk
+    value: titalk
     platform: ios
   - key: vera
     value: vera
@@ -200,11 +329,17 @@ entries:
   - key: waffle
     value: waffle
     platform: ios
+  - key: waffle_android
+    value: waffle_android
+    platform: android
   - key: wave
     value: wave
     platform: ios
   - key: yoki
     value: yoki
+    platform: ios
+  - key: youare
+    value: youare
     platform: ios
   - key: yula
     value: yula

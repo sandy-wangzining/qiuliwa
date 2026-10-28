@@ -283,8 +283,10 @@ def test_左连接不需要_coalesce(kb):
     left = copy.deepcopy(kb.match_metric("退款率"))  # 别改到 kb 里的那张卡（module 级 fixture）
     left.join.type = "left"
     sql = multitable.build_sql(left, "pt = '20260915'", kb)
-    assert "coalesce" not in sql
-    assert "t1.pt" in sql
+    # 关联键不能用 coalesce（左表恒定有值）；度量里的 coalesce(refund, 0) 是退款率
+    # 卡片自己的口径（全外连接可能缺退款），不要一起判掉。
+    assert "coalesce(t1.pt" not in sql
+    assert "t1.pt AS pt" in sql
 
 
 # ---------------------------------------------------------------------------

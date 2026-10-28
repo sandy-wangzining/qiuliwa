@@ -15,11 +15,11 @@ CREATE TABLE IF NOT EXISTS sitindw.dwd_trade_refund_di(
     channel STRING COMMENT '退款渠道：内购为 apple pay/google pay，unified 为网关名：waffo、onerway、payer_max、clink',
     pay_method STRING COMMENT '支付方式，仅 Unified 有值：APPLE_PAY、GOOGLE_PAY、CREDIT_CARD 等',
     currency STRING COMMENT '交易币种，仅 Unified 有值，如 USD',
-    amount DECIMAL(19,4) COMMENT '退款金额，美元，正数；Unified 为真实金额，IAP 取自商品价目表，未命中为 0',
+    amount DECIMAL(19,4) COMMENT '退款金额，美元，正数；Unified 为真实金额，IAP 取自商品价格维表最新分区（2026-09-29 起），未命中为 0',
     is_new_user INT COMMENT '是否新用户：1 是，0 否（退款日与 userinfo.created_at 同天）',
     refund_time STRING COMMENT '退款时间，yyyy-MM-dd HH:mi:ss'
 )
 PARTITIONED BY (
     pt STRING COMMENT '退款日期，yyyyMMdd'
 )
-STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='退款交易明细') LIFECYCLE 36500;
+STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='商业化营收的退款明细事实表：把三条链路的退款（iOS 内购退款、Android 内购退款、 unified 网关退款）union all 成同构明细，供 ads_core_index_di / ads_commercialization_di 计算 refund_amount / refund_count / refund_rate / 净营收。') LIFECYCLE 36500;

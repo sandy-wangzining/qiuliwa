@@ -136,7 +136,8 @@ class AttrLLM:
         measure = f"sum(if(status = 'PAID', 1, 0)) AS {metric}"
         sql = (
             f"SELECT {', '.join([*selects, measure])} "
-            f"FROM sitindw.dwd_social_call_di WHERE {where} AND status = 'PAID'{extra}"
+            f"FROM sitindw.dwd_social_call_di WHERE {where} AND status = 'PAID' "
+            f"AND order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO'){extra}"
         )
         if groups:
             sql += f" GROUP BY {', '.join(groups)}"
@@ -865,7 +866,7 @@ def test_普通取数仍然是工具原文当回答(kb, ds, out):
 
     assert result.ok, result.message
     assert "我编的" not in result.message, "普通取数不许模型复述数字"
-    assert "当日已接通并计费的通话订单数" in result.message, "用的是工具原文"
+    assert "当日已结算（PAID）的通话订单数" in result.message, "用的是工具原文"
     assert result.raw is not None and not result.raw.data_only
 
 

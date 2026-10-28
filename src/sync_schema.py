@@ -49,6 +49,9 @@ ETL_DIR = KB_DIR / "tables" / "etl"
 # 上都能跑，写死一个 G: 盘路径在 Mac 上直接跑不起来。
 DEFAULT_DDL_DIR = Path(os.environ.get("QIULIWA_DDL_DIR", ""))
 ALLOWED_PREFIXES = ("dim_", "dwd_", "dws_")
+# 临时备份表（如 dwd_trade_waffo_settlement_di_bak_20261020）不是数仓模型的一部分：
+# 口径与主表相同、通常没有注释，收进数据字典只会让 agent 把备份当正式表去查。
+_BACKUP_TABLE = re.compile(r"_bak_\d{8}$", re.IGNORECASE)
 
 _CREATE = re.compile(
     r"create\s+(?:external\s+)?table\s+(?:if\s+not\s+exists\s+)?([\w.`]+)\s*\(",
@@ -245,6 +248,8 @@ def sync_from_ddl(ddl_dir: Path) -> tuple[dict[str, TableSchema], list[str]]:
             continue
         if not schema.bare_name.startswith(ALLOWED_PREFIXES):
             continue
+        if _BACKUP_TABLE.search(schema.bare_name):
+            continue
         # 用裸表名当 key，和 odps 源、和现网的 schema_cache.json 保持一致——
         # 用 DDL 里的 `sitindw.xxx` 当 key 会让所有按裸名查表的地方
         # （kb.table / 完整性测试 / card_draft）都找不到表
@@ -267,6 +272,8 @@ def sync_from_odps(project: str, endpoint: str, prefixes: tuple[str, ...] = ALLO
     cache: dict[str, TableSchema] = {}
     for prefix in prefixes:
         for t in o.list_tables(prefix=prefix):
+            if _BACKUP_TABLE.search(t.name):
+                continue
             schema = o.get_table(t.name)
             cache[schema.name] = TableSchema(
                 name=schema.name,
