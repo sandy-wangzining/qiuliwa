@@ -156,6 +156,7 @@ where {partition}
 
 - **这是支付口径的付费用户数，不是通话口径。** 通话付费用户数（call_payers）只统计有已结算（PAID）通话订单的男方用户，比这个小得多，两者不可互相验证
 - `app_name` 是用户所属 App（`userinfo.app_name` 经 `dim_pub_app_df` 映射），一个用户只归一个 App；按 `app_name` 拆时各 App 用户数之和 = 总数，不会跨 App 重复计数（`unknown` 单独一组）
+- 按 `product_type` / `pay_source` / `channel` / `is_new_user` 拆时，一个用户可能落在多个组里（如同时买订阅和金币），各组人数之和会大于总数；按 `app_name` 拆不会，因为 App 是用户归属
 - inner join userinfo 关联不上的记录整条丢弃，人数会略小于实际
 - 分区时区按美东推断，待 owner 确认
 
@@ -314,6 +315,7 @@ FULL OUTER JOIN (SELECT pt, sum(amount) AS payment
 
 - **这是同日口径，不是同批订单口径。** 今天的退款里包含昨天甚至上个月下单的订单，分子分母不是同一批订单
 - 分子为零要兜底：某天没有退款时 `refund` 是 NULL，不 `coalesce` 会得到 NULL；正确的退款率是 0%。
+- 按天/月/维度汇总时，退款率要用 `sum(refund) / sum(payment)` 重算，不能把每天的退款率平均；卡片的多表拼装已经按这个规则做
 - 分母（当日支付金额）为 0 时结果是 null，不是 0——没有支付就没有退款率可言。
   **这里和 ads_commercialization_di 不一致**：那张报表的兜底策略是「营收为 0 就给 0」，本卡片给 null。
   0% 是个看着完全合理的值，而「那天没支付」和「退款率 0%」是两件事
@@ -390,7 +392,7 @@ FULL OUTER JOIN (SELECT pt, sum(amount) AS refund
 
 ```yaml
 metric: call_orders
-aliases: [通话订单数, 通话次数, 通话笔数, 已结算通话笔数]
+aliases: [通话订单数, 通话笔数, 已结算通话笔数, 已结算通话次数]
 domain: sitin
 definition: 当日已结算（PAID）的通话订单数（含 0 秒空单；PAID 是结算状态，不是接通状态）
 source_table: sitindw.dwd_social_call_di
@@ -471,6 +473,7 @@ where {partition}
 - 必须过滤 status = 'PAID'。PAID 是结算状态，不是接通状态；0 秒空单也会计入。
 - 一个用户一天可以有多笔订单，所以是 count(distinct) 不是 count。
 - 本卡片的「付费」按 PAID 订单定义，**不等于 amount > 0**：20261027 实测 2,406 个 PAID 男方用户中只有 945 个 amount > 0。只看有收入用户用上面的「有收入通话用户数」表达。
+- 按 `order_type` 拆时，一个用户可能同时有 VIDEO_CALL 和 MOCK_VIDEO，两组人数之和会大于总数；`app_name` 是用户归属，不会。
 - 这是**通话场景**的付费用户数，比支付口径的 pay_uv 小得多——只有有已结算订单的男方才算。两者不可互相验证。
 
 ### call_revenue 通话收入
@@ -619,6 +622,7 @@ where {partition}
 - **含 DH/数字人**：`from_role = 'dh'` 的发送方也会计入；只统计真人要显式过滤，否则「发消息用户数」会被数字人账号放大
 - 不是 DAU：只统计当天**发过消息**的用户，没发消息但登录/浏览的用户不算；日活看 dau
 - `from_app_name` 是**发送方的用户 App 归属**（发送日快照，一个用户当天只归一个 App），不是消息发送端；按 `from_app_name` 拆不会重复计数。消息发送端看 `source_platform`（iOS / Android / iPad / Web / RESTAPI），它才是每条消息的端
+- 按 `source_platform` 拆时，一个用户可能从多个端发消息，各组人数之和会大于总数；`from_app_name` / `from_gender` 是用户归属，不会重复；`from_role` 通常一用户一角色，但以实际数据为准
 - 数据从 20260901 起；`pt` 是发送日，不是落库日
 
 ### multi_bubble_rate 多气泡占比
@@ -667,6 +671,7 @@ where {partition}
 - 入站消息和人工直发消息恒为单气泡（`bubble_cnt = 1`），所以这个比率天然只反映**出站代发**的多气泡行为
 - 同一组多气泡的 `content` 是合并后的整段文本；按 `content` 去重/匹配会把整组当成一条
 - 分组字段取首条气泡：组内 `sender_role` / `content_type` / `strategy` 实测 0 组不一致，但 `dedup_key` / `message_id` / `out_idem_key` 组内每条都不同，要明细用对应的 `*_list`
+- 按 `sender_role` / `content_type` / `source_platform` / `strategy` 拆时，子组占比不能直接平均；整体或多组汇总要用 `sum(多气泡单元) / sum(消息单元)` 重算
 - 分区按**首条气泡 `created_at`** 的美东业务日落，不是 `send_time`；跨日组只落在首条气泡那一天（源窗口两端各留 1 天余量）
 - `dws_sitin_message_di` 当前分区从 20261014 起（实测 20261014~20261027）；更早日期查不到，不是 0
 - `dws_sitin_message_di` 没有 `app_name`；`source_app` 是 App 枚举码（0 = unknown），不能直接当产品名，按产品拆需先确认它与 `dim_pub_app_df.app_id` 的映射
@@ -714,6 +719,7 @@ where {partition}
 
 - **未命中 ≠ 判绿**：`is_judged = FALSE` 是从未进判分，不是绿；把它算进分母会把绿灯率稀释到几个百分点
 - `is_judged = TRUE` 但 `real_light IS NULL` 是进了判分但双分缺失、决策表算不出灯（20261027 实测 4,589/33,205 ≈ 13.8%）；这些行在分母里、但不算 G，不能补成 G
+- 按 `content_type` / `source_platform` 拆时，子组绿灯率不能直接平均；整体或多组汇总要用 `sum(G) / sum(is_judged)` 重算
 - `real_light ≠ raw`：`raw` 是模型原始判分，`real_light` 是决策表折算；用哪个要按业务问题选，不能混
 - 人工回退是**事后**事件：分区跑完后才发生的回退不会自动更新，要最新回退信息需重跑该业务日分区
 - 判分只覆盖入站男方真人消息；女方/DH/出站消息没有判分，不能用本卡片回答「全部消息的绿灯率」
@@ -736,8 +742,6 @@ source_table: sitindw.dws_user_active_profile_df
 layer: DWS
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: count(distinct user_id) AS dau}
-entity_columns:
-- {name: last_visit_date, desc: 末次活跃日期，美东时间 yyyy-MM-dd 格式（只用于锁当天，不是业务维度）}
 required_filters: ['last_visit_date = ''{date}''（必须锁当天。不加这个条件统计的是所有有档案的用户，不是活跃用户）']
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认

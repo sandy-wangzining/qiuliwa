@@ -737,6 +737,19 @@ def _slot_days(slot) -> int:
 _GRAIN_DAYS = {"day": 1, "week": 7, "month": 28, "quarter": 91, "year": 365}
 
 
+
+def _date_anchored(card, slot) -> bool:
+    """卡片是否按某一天锚定（`{date}` 过滤）且本次要跨多天。"""
+    return any("{date" in f for f in card.required_filters) and _slot_days(slot) > 1
+
+
+def _date_anchored_message(card) -> str:
+    return (
+        f"「{card.qualified}」的口径是**按某一天**锚定的（过滤条件里有 `{{date}}`），"
+        f"跨多天分组时每一期都会拿同一个日期去算，序列没有意义——"
+        f"这个指标只能一天一天地问，做不了跨期归因。"
+    )
+
 def _attribution_grain(slot, grain_hint: str) -> str:
     """归因按什么粒度看序列。
 
@@ -925,15 +938,11 @@ def _run_attribution(
     # 时输入只有一天（`_slot_days == 1`）→ 保护不触发 → 紧接着扩窗成 7 天 →
     # 第 7 期全用同一个 `last_visit_date`。而「昨天 X 为什么跌」正是最常见的归因问法，
     # 也正是 `_widen_for_series` 文档里举的那个例子。
-    if any("{date" in f for f in card.required_filters) and _slot_days(time_slot) > 1:
+    if _date_anchored(card, time_slot):
         return PipelineResult(
             ok=False,
             question=question,
-            message=(
-                f"「{card.qualified}」的口径是**按某一天**锚定的（过滤条件里有 `{{date}}`），"
-                f"跨多天分组时每一期都会拿同一个日期去算，序列没有意义——"
-                f"这个指标只能一天一天地问，做不了跨期归因。"
-            ),
+            message=_date_anchored_message(card),
             card=card,
             intent=intent,
             steps=steps,
@@ -1368,6 +1377,15 @@ def _run_impl(
             # 走同一个 helper，别在这里再抄一遍"哪些维度能用"——菜单、
             # "还没查"清单、可拆判定三处必须永远一致
             splittable = _usable_dimensions(card, entity_filters)
+            if _date_anchored(card, time_slot):
+                return PipelineResult(
+                    ok=False,
+                    question=question,
+                    message=_date_anchored_message(card),
+                    card=card,
+                    intent=intent,
+                    steps=steps,
+                )
             if not loop_driven:
                 # **没有循环驱动**（飞书那条直接调 `pipeline.run`）：归因要"工具回材料、
                 # 模型读完写报告"，而这条路上没有人读材料、也没有人写报告——返回的
