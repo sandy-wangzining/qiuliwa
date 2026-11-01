@@ -200,7 +200,11 @@ class MetricCard(BaseModel):
     partition: PartitionSpec = Field(default_factory=PartitionSpec)
     compute: ComputeSpec
     entity_columns: list[EntityColumn] = Field(default_factory=list)
-    # 口径要求的固定过滤（如 status=5）。模型不得添加此处未声明的过滤条件。
+    # 底表的指标值是**近 N 天滚动窗口**（video_ring_ctr / female_reply_rate 这类）：
+    # 相邻分区大面积重叠，跨多天求和会把同一批明细重复计入。跨天查询只允许按天分组
+    # （每行是当天的滚动值），否则取数层会明确拒绝，别让 sum 跨分区跑。
+    rolling_window: bool = False
+    # 口径要求的固定过滤（如 status=5）不可遗漏，用户指定的额外筛选可在其基础上收窄。
     required_filters: list[str] = Field(default_factory=list)
     # 已验证过的 SQL 写法，会作为例子进 prompt（单表指标）。
     # 用 {partition} 占位分区条件——**不能写死日期**，否则模型会照着抄一个过期日期，

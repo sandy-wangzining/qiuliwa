@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversation (
     id          TEXT PRIMARY KEY,
+    owner_id    TEXT NOT NULL DEFAULT 'local',
     title       TEXT NOT NULL DEFAULT '',
     created_at  REAL NOT NULL,
     updated_at  REAL NOT NULL
@@ -65,6 +66,10 @@ _ADDED_COLUMNS = (
 )
 
 TITLE_MAX = 40
+
+
+class ConversationAccessDenied(PermissionError):
+    """会话不属于当前身份。"""
 
 
 @dataclass
@@ -121,8 +126,7 @@ class _ConversationLock:
     **两把不同的锁**上，两个请求同时改同一份历史、后写的把先写的整轮盖掉。
     租约在 `lock_for` 里就登记（早于返回），调用方 `with` 结束时还掉。
 
-    只实现 `with` 需要的那两个方法：全仓只有一处调用（`web.py` 的 `work`），
-    多写的 API 没人用就会被当成"支持"。
+    只实现 `with` 需要的那两个方法，供会话请求和删除共用。
     """
 
     __slots__ = ("_conversation_id", "_lock", "_store")
@@ -199,6 +203,19 @@ class SqliteConversationStore:
                     # `duplicate column name` = 别人抢先补好了，不是错
                     if "duplicate column" not in str(e).lower():
                         raise
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(conversation)")}
+            if "owner_id" not in columns:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE conversation ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local'"
+                    )
+                    self._conn.execute("UPDATE conversation SET owner_id = id WHERE id GLOB 'lark:*'")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e).lower():
+                        raise
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conversation_owner ON conversation(owner_id, updated_at DESC)"
+            )
         except sqlite3.Error as e:
             logger.warning("会话库补列失败（不影响读写已有历史）：%s", e)
 
@@ -216,14 +233,8 @@ class SqliteConversationStore:
         日志说"落库失败"，库里其实有，两边对不上；而进程若在下次写入前退出，
         那批又真的丢了。
         """
-        with self._lock:
-            try:
-                yield
-            except BaseException:  # Ctrl-C 也要回滚：半截事务留着比没写更糟
-                self._conn.rollback()
-                raise
-            else:
-                self._conn.commit()
+        with self._lock, self._conn:
+            yield
 
     def lock_for(self, conversation_id: str) -> _ConversationLock:
         """取该会话的互斥锁（拿到的是**租约**，用 `with` 用）。
@@ -274,27 +285,29 @@ class SqliteConversationStore:
 
     # ---- 读 ----
 
-    def get_or_create(self, conversation_id: str | None) -> Conversation:
+    def get_or_create(self, conversation_id: str | None, *, owner_id: str = "local") -> Conversation:
         if conversation_id:
-            loaded = self.load(conversation_id)
+            loaded = self.load(conversation_id, owner_id=owner_id)
             if loaded is not None:
                 return loaded
-        return Conversation(id=conversation_id or Conversation().id)
+        return Conversation(id=conversation_id or Conversation().id, owner_id=owner_id)
 
-    def load(self, conversation_id: str) -> Conversation | None:
+    def load(self, conversation_id: str, *, owner_id: str = "local") -> Conversation | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, created_at, updated_at FROM conversation WHERE id = ?",
+                "SELECT id, owner_id, created_at, updated_at FROM conversation WHERE id = ?",
                 (conversation_id,),
             ).fetchone()
             if row is None:
                 return None
+            if row["owner_id"] != owner_id:
+                raise ConversationAccessDenied("会话不存在或无访问权限")
             turns = self._conn.execute(
                 "SELECT * FROM turn WHERE conversation_id = ? ORDER BY seq",
                 (conversation_id,),
             ).fetchall()
 
-        conversation = Conversation(id=row["id"])
+        conversation = Conversation(id=row["id"], owner_id=row["owner_id"])
         for item in turns:
             conversation.add(self._row_to_turn(item))
         conversation.updated_at = row["updated_at"]
@@ -340,13 +353,14 @@ class SqliteConversationStore:
             meta=_loads_dict(row["meta_json"], "卡片元信息"),
         )
 
-    def list_recent(self, limit: int = 50) -> list[ConversationMeta]:
+    def list_recent(self, limit: int = 50, *, owner_id: str = "local") -> list[ConversationMeta]:
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT c.id, c.title, c.created_at, c.updated_at,
                        (SELECT COUNT(1) FROM turn t WHERE t.conversation_id = c.id) AS turn_count
                 FROM conversation c
+                WHERE c.owner_id = ?
                 -- `rowid` 是**并列时的兜底**：`updated_at` 存的是 `time.time()`，而
                 -- Windows 上它的粒度约 15.6ms——连着写两次完全可能取到同一个值，
                 -- 那时"谁更新"没有信息可依，返回顺序就成了随机（实测把同一条用例循环
@@ -354,7 +368,7 @@ class SqliteConversationStore:
                 ORDER BY c.updated_at DESC, c.rowid DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (owner_id, limit),
             ).fetchall()
         return [
             ConversationMeta(
@@ -367,7 +381,7 @@ class SqliteConversationStore:
             for r in rows
         ]
 
-    def meta(self, conversation_id: str) -> ConversationMeta | None:
+    def meta(self, conversation_id: str, *, owner_id: str = "local") -> ConversationMeta | None:
         """单个会话的元信息。
 
         **别用 `list_recent(N)` 去找一个会话**：那是"最近 N 条"，第 N+1 条以前的
@@ -380,9 +394,9 @@ class SqliteConversationStore:
                 SELECT c.id, c.title, c.created_at, c.updated_at,
                        (SELECT COUNT(1) FROM turn t WHERE t.conversation_id = c.id) AS turn_count
                 FROM conversation c
-                WHERE c.id = ?
+                WHERE c.id = ? AND c.owner_id = ?
                 """,
-                (conversation_id,),
+                (conversation_id, owner_id),
             ).fetchone()
         if row is None:
             return None
@@ -394,7 +408,9 @@ class SqliteConversationStore:
             turn_count=row["turn_count"],
         )
 
-    def messages(self, conversation_id: str, limit: int = 500) -> list[dict[str, Any]]:
+    def messages(
+        self, conversation_id: str, limit: int = 500, *, owner_id: str = "local"
+    ) -> list[dict[str, Any]]:
         """给前端渲染历史用的扁平结构：返回**最近 `limit` 轮**，按 seq 升序。
 
         **要有上限**：这些行里带着 `message` / `sql` / `chart_json` / `queries_json` /
@@ -405,8 +421,9 @@ class SqliteConversationStore:
         """
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM turn WHERE conversation_id = ? ORDER BY seq DESC LIMIT ?",
-                (conversation_id, max(1, int(limit))),
+                "SELECT t.* FROM turn t JOIN conversation c ON c.id = t.conversation_id "
+                "WHERE c.id = ? AND c.owner_id = ? ORDER BY t.seq DESC LIMIT ?",
+                (conversation_id, owner_id, max(1, int(limit))),
             ).fetchall()
         rows.reverse()  # 上面为了取"最近 N 轮"倒着查，这里转回升序——前端按下标渲染
         return [
@@ -439,15 +456,19 @@ class SqliteConversationStore:
         now = time.time()
         dirty = conversation.dirty_seqs()   # 只写这些轮次，别把整个会话重写一遍
         with self._write():
-            self._conn.execute(
+            cursor = self._conn.execute(
                 """
-                INSERT INTO conversation (id, title, created_at, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO conversation (id, owner_id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at
+                WHERE conversation.owner_id = excluded.owner_id
                 """,
-                (conversation.id, make_title(conversation.turns[0].question if conversation.turns else ""),
+                (conversation.id, conversation.owner_id,
+                 make_title(conversation.turns[0].question if conversation.turns else ""),
                  now, now),
             )
+            if cursor.rowcount != 1:
+                raise ConversationAccessDenied("会话不存在或无访问权限")
             for index, turn in enumerate(conversation.turns):
                 # 正常情况下 add() 已经分配过序号；这个兜底是防调用方手工拼 Turn
                 seq = turn.seq if turn.seq >= 0 else index
@@ -494,7 +515,11 @@ class SqliteConversationStore:
         # 回滚，不会出现"以为写了其实没写"）
         conversation.mark_saved()
 
-    def delete(self, conversation_id: str) -> None:
-        with self._write():
-            self._conn.execute("DELETE FROM turn WHERE conversation_id = ?", (conversation_id,))
-            self._conn.execute("DELETE FROM conversation WHERE id = ?", (conversation_id,))
+    def delete(self, conversation_id: str, *, owner_id: str = "local") -> bool:
+        with self.lock_for(conversation_id), self._write():
+            cursor = self._conn.execute(
+                "DELETE FROM conversation WHERE id = ? AND owner_id = ?", (conversation_id, owner_id)
+            )
+            if cursor.rowcount:
+                self._conn.execute("DELETE FROM turn WHERE conversation_id = ?", (conversation_id,))
+            return bool(cursor.rowcount)

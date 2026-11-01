@@ -607,18 +607,8 @@ def test_attribution_narrows_tools_to_the_data_tool():
     assert names == ["query_metric"], "归因这一轮不该把 query_knowledge 一起给模型"
 
 
-def test_中途纠正成归因轮时_截止时刻也要跟着放宽():
-    """追问把归因意图继承过来时，这一轮是**在循环中途**才被认定成归因的。
-
-    那一处放宽了两样东西：`budget`（步数 + 墙钟）和 `tool_cap`。但执行层拿的是
-    `ctx.deadline` —— 它若不跟着重算，循环以为还有一半时间，而
-    `datasource.execute` 到点会直接拒绝提交查询（"这一轮的墙钟预算已经用完"），
-    于是切片半路失败、报告少一节。**和"只抬工具次数不抬步数"是同一个错法**
-    （放宽了一半），只是换了个面。
-
-    这里直接钉住那个值：放宽之后它必须按**新的** `max_seconds` 算，而且起点是
-    这一轮的开跑时刻（`budget.started_at`），跟 `Budget.exceeded()` 同源。
-    """
+def test_中途纠正成归因轮时_不能延长截止时刻():
+    """归因可增加工具额度，但不得延长调用方已经限定的整轮时间。"""
     from types import SimpleNamespace
 
     # 工具表态"这一轮是归因"（`raw.attribution`），但问句里没有归因词——
@@ -627,6 +617,7 @@ def test_中途纠正成归因轮时_截止时刻也要跟着放宽():
     tool = SpyTool("query_metric", ToolResult(ok=True, message="数据", raw=raw, is_final=False))
     ctx = ToolContext()
     budget = Budget(max_seconds=300, attribution_tool_calls=12, max_steps=8)
+    ctx.deadline = budget.started_at + 120
     llm = StubLLM([_call("query_metric"), LLMReply(text="报告")])
     question = "那2026-09-12到2026-09-20呢"  # 一个归因词都没有
     assert not loop._looks_like_attribution(question), "前提：进门时判不出是归因轮"
@@ -635,7 +626,7 @@ def test_中途纠正成归因轮时_截止时刻也要跟着放宽():
 
     assert ctx.attribution_mode is True, "工具表态之后这一轮该被改判成归因轮"
     elapsed = ctx.deadline - budget.started_at
-    assert elapsed > 500, f"预算放宽了，截止时刻还停在旧的 300 秒：{elapsed:.0f}"
+    assert elapsed == pytest.approx(120)
 
 
 def test_plain_question_keeps_all_tools():

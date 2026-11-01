@@ -163,9 +163,8 @@ def test_followup_merges_previous_slots(kb, ds, tmp_path):
     assert second.ok, second.message
     assert second.is_followup
     # 指标和维度从上一轮继承过来，时间用这一句的原话
-    sql_prompt = [p for p in llm.prompts if "硬性约束" in p][-1]
-    assert "app_name" in sql_prompt, "维度应从上一轮继承"
-    assert "20260919" in sql_prompt and "20260925" in sql_prompt, "时间应换成近7天"
+    assert "GROUP BY app_name" in second.sql, "维度应从上一轮继承"
+    assert "20260919" in second.sql and "20260925" in second.sql, "时间应换成近7天"
 
 
 def test_new_topic_does_not_inherit(kb, ds, tmp_path):
@@ -296,14 +295,25 @@ def test_维度名反向包含要按词边界(spoken, expected):
 def test_只剩壳子的维度串也要被拒(kb, spoken):
     """「拆」「按」剥掉前后缀之后是**空串**，而 `"" in desc` 恒真——
 
-    它于是会静默落到"第一张能命中的列"上（只有一列的卡片必中，比如 dau 的
-    `last_visit_date`），而命中的是卡片真声明过的列，白名单拦不住：拆错维度，
-    数字看着完全正常。空壳不是任何维度，该拒。
+    它于是会静默落到"唯一能命中的列"上，而命中的是卡片真声明过的列，白名单
+    拦不住：拆错维度，数字看着完全正常。空壳不是任何维度，该拒。
+
+    卡片必须**只有一列**：多列时空串会命中多列，走的是"分不清就拒"那条路，
+    测不到这里要钉的 `if not stripped: return dim`（`dau` 已经删空，不能再拿它测）。
     """
     from src import retrieve
     from src.kb import KnowledgeBaseError
+    from src.models import EntityColumn, MetricCard
 
-    card = kb.match_metric("dau")
+    card = MetricCard(
+        metric="dau",
+        domain="sitin",
+        definition="一句话口径",
+        layer="DWS",
+        source_table="sitindw.dws_user_active_profile_df",
+        compute={"expression": "count(distinct user_id) AS dau"},
+        entity_columns=[EntityColumn(name="last_visit_date", desc="末次活跃日期")],
+    )
     with pytest.raises(KnowledgeBaseError):
         retrieve.resolve_dimensions(card, [spoken], kb)
 

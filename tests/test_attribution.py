@@ -393,7 +393,7 @@ def test_期列标了天数且不会被加千分位(kb, ds, out):
 
 
 def test_切片SQL由代码拼_模型没机会加过滤(kb, ds, out):
-    """切片的 SQL 由代码按卡片声明拼（`_build_slice_sql`），**模型一个字都插不进去**。
+    """切片的 SQL 由代码按卡片声明拼（`_build_query_sql`），**模型一个字都插不进去**。
 
     以前是让模型写：`WHERE` 里多一句 `AND app_name = 'sitin'`，护栏只核"声明的过滤
     有没有漏"、不核"有没有多"，于是用户以为在看全平台、实际看的是窄口径——
@@ -467,7 +467,7 @@ def test_卡片拼不出切片SQL时退回让模型写(kb, ds, out, monkeypatch)
     """
     from src.tools import query_metric as qm
 
-    monkeypatch.setattr(qm, "_build_slice_sql", lambda **kw: "")
+    monkeypatch.setattr(qm, "_build_query_sql", lambda **kw: "")
     llm = _attr_llm(extra_where="app_name = 'sitin'")
     result = _ask("订单为什么跌", llm, kb, ds, out)
 
@@ -484,7 +484,7 @@ def test_拼出来的没过护栏时也退回让模型写(kb, ds, out, monkeypat
     """
     from src.tools import query_metric as qm
 
-    monkeypatch.setattr(qm, "_build_slice_sql", lambda **kw: "SELECT 1 FROM 不许查的表")
+    monkeypatch.setattr(qm, "_build_query_sql", lambda **kw: "SELECT 1 FROM 不许查的表")
     llm = _attr_llm()
     result = _ask("订单为什么跌", llm, kb, ds, out)
 
@@ -514,6 +514,18 @@ def test_date_锚定的卡片不做多天归因(kb, ds, out):
     result = _ask("日活为什么跌", llm, kb, ds, out)
 
     assert "只能一天一天地问" in result.message
+
+
+def test_date_锚定的卡片单天归因也要说清(kb, ds, out):
+    """「昨天日活为什么跌」的时间槽只有一天，但归因会在内部扩成 7 天——
+    判据必须看卡片，不看这次的时间槽。`dau` 删掉 entity_columns 之后，按
+    「有没有可拆维度」判会给出「去加 entity_columns」这种错误的建议。
+    """
+    llm = AttrLLM([_call("昨天日活为什么跌")], _intent("昨天", metric="dau"))
+    result = _ask("昨天日活为什么跌", llm, kb, ds, out)
+
+    assert "只能一天一天地问" in result.message
+    assert "加 entity_columns" not in result.message
 
 
 def test_没有可拆维度的卡片不做归因并说明(kb, ds, out):

@@ -7,7 +7,7 @@
      "长度对、数全是自己编的"那张图：它看着完全正常，数字却和查出来的对不上
 
 echarts.min.js 引本地路径，不用 CDN：内网环境 CDN 大概率不通，图会是一片空白。
-路径是 `../static/echarts.min.js`——HTML 落在 `output/`，**HTTP 访问和 file:// 打开
+路径按 `output/` 下的目录深度计算——HTML 无论位于根目录还是个人子目录，**HTTP 访问和 file:// 打开
 都要能加载到**：HTTP 下解析成 `/static/echarts.min.js`，file:// 下解析成同级的 static 目录。
 写死 `echarts.min.js` 会变成 `/output/echarts.min.js`（404），独立图表页和飞书出图都会没有图。
 """
@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from src import interpret
-from src.config import get_settings
+from src.config import OUTPUT_DIR, get_settings
 from src.llm import LLMClient, LLMError, extract_json
 from src.models import QueryResult
 
@@ -472,24 +472,26 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
-def prune_artifacts(directory: Path, keep: int | None = None) -> int:
-    """清 `directory` 里的历史 HTML 产物，只留最新的 `keep` 个（0 = 不清理）。
+def prune_artifacts(directory: Path, keep: int | None = None, *, suffix: str = ".html") -> int:
+    """清目录内指定类型的产物，只留最新的 `keep` 个（0 = 不清理）。
 
     **写在产物写完之后调用**（`render_html` 自己调）：只在服务启动时扫一遍的话，
     长驻进程两次重启之间 `output_keep` 完全不生效——而这些产物每次取数新增一个、
     从不过期（实测 49 个 / ~292KB 起，只增不减）。
 
     严格有界，绝不误删：
-      - 只 `*.html`，**不做递归**——临时文件（`.tmp` 后缀）与子目录一律不碰；
+      - 只清指定的 HTML 或 CSV，**不做递归**——临时文件与子目录一律不碰；
       - 按 mtime 从新到旧，保留前 `keep` 个，其余 `unlink()`；
       - 取 mtime 时被并发删掉的文件直接跳过，不放弃整次清理。
     """
+    if suffix not in {".html", ".csv"}:
+        raise ValueError("只能清理 HTML 或 CSV 产物")
     if keep is None:
         keep = get_settings().output_keep
     if keep <= 0:
         return 0
     stamped: list[tuple[float, Path]] = []
-    for path in directory.glob("*.html"):
+    for path in directory.glob(f"*{suffix}"):
         try:
             stamped.append((path.stat().st_mtime, path))
         except OSError:
@@ -521,6 +523,9 @@ def render_html(
     echarts_src: str = "../static/echarts.min.js",
 ) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if echarts_src == "../static/echarts.min.js" and out_path.is_relative_to(OUTPUT_DIR):
+        # 个人产物多一层目录，HTTP 与本地打开都要仍能找到同一份静态脚本。
+        echarts_src = "../" * len(out_path.relative_to(OUTPUT_DIR).parts) + "static/echarts.min.js"
     payload = HTML_TEMPLATE.format(
         echarts_src=echarts_src,
         # 标题和解读里带的是模型生成 + 数据里的文本，直接拼进 HTML 等于把

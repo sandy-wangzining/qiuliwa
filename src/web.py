@@ -9,6 +9,7 @@ SSE 事件用到底，是为了让用户**看到系统在做什么**：解析中
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -19,7 +20,7 @@ import urllib.parse
 from contextlib import asynccontextmanager
 from queue import Empty, Queue
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -27,7 +28,8 @@ from pydantic import BaseModel, Field
 from src import agent, chart, pipeline
 from src.config import OUTPUT_DIR, STATIC_DIR, get_settings
 from src.conversation import Conversation
-from src.datasource import build_datasource
+from src.datasource import FixtureDataSource, build_datasource
+from src.export import write_csv
 from src.history import SqliteConversationStore
 from src.kb import KnowledgeBase
 from src.llm import public_error_text
@@ -89,6 +91,7 @@ def _prune_output() -> None:
     """
     try:
         chart.prune_artifacts(OUTPUT_DIR)
+        chart.prune_artifacts(OUTPUT_DIR, suffix=".csv")
     except Exception as e:  # noqa: BLE001 - 启动路径绝不能因清理失败而起不来
         logger.warning("清理 output 产物时出错（已忽略，不影响启动）：%s", e)
 
@@ -168,9 +171,22 @@ _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
 # 再在 executor 排队"——正是这段注释想消除的那种体验。跟 executor 用同一个基数。
 _MAX_CONCURRENT_ASKS = max(2, min(8, (os.cpu_count() or 1) + 4))
 _ask_slots = threading.Semaphore(_MAX_CONCURRENT_ASKS)
+_owner_slots: dict[str, int] = {}
+_owner_slots_lock = threading.Lock()
+_MAX_CONCURRENT_PER_OWNER = 2
 
 
-def require_token(request: Request) -> None:
+def _release_ask(owner_id: str) -> None:
+    with _owner_slots_lock:
+        left = _owner_slots[owner_id] - 1
+        if left:
+            _owner_slots[owner_id] = left
+        else:
+            del _owner_slots[owner_id]
+    _ask_slots.release()
+
+
+def require_token(request: Request, response: Response) -> str:
     """统一鉴权闸：凡是会泄露数据或产生副作用的接口都挂它。
 
     默认安全——**没配置令牌 ≠ 不设防**：
@@ -183,8 +199,12 @@ def require_token(request: Request) -> None:
     用 `dependencies=[Depends(require_token)]` 挂在路由上——它在**进入**处理函数
     之前就跑完，所以 `/api/ask` 的 SSE 生成器不会因为鉴权失败而被污染半截。
     """
-    token = get_settings().api_token
-    if token:
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Vary"] = "Cookie, X-QIULIWA-Token"
+    settings = get_settings()
+    token = settings.api_token
+    personal_tokens = getattr(settings, "api_tokens", {})
+    if token or personal_tokens:
         supplied = (
             request.headers.get("X-QIULIWA-Token")
             # Cookie 是给**浏览器直接打开产物页**用的：`<a href="/output/x.html">`
@@ -201,18 +221,19 @@ def require_token(request: Request) -> None:
         )
         # 先编码成 bytes 再比：`compare_digest` 对 str 只接受 ASCII，令牌含非 ASCII
         # 时会抛 TypeError——那会在请求里炸，而不是干脆地回 401。
-        if not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
-            raise HTTPException(
-                status_code=401,
-                detail=(
-                    "无访问权限：请带上请求头 X-QIULIWA-Token 再试"
-                    "（手工测试也可用 URL 查询参数 ?token=…）。"
-                    "令牌由部署者通过 QIULIWA_API_TOKEN 配置。"
-                    "浏览器用户可在控制台执行 "
-                    "localStorage.setItem('qiuliwa_token','<令牌>') 后刷新页面。"
-                ),
-            )
-        return
+        identities = [("local", token)] if token else []
+        identities += [(f"user:{name}", value) for name, value in personal_tokens.items()]
+        for owner_id, expected in identities:
+            if hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+                return owner_id
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                "无访问权限：请带上请求头 X-QIULIWA-Token 再试"
+                "（手工测试也可用 URL 查询参数 ?token=…）。"
+                "请使用管理员分配的个人访问令牌。"
+            ),
+        )
     host = request.client.host if request.client else None
     if host not in _LOCAL_HOSTS:
         raise HTTPException(
@@ -222,6 +243,11 @@ def require_token(request: Request) -> None:
                 "要把服务开放给他人，请先设置 QIULIWA_API_TOKEN 后重启。"
             ),
         )
+    return "local"
+
+
+def _output_scope(owner_id: str) -> str:
+    return "" if owner_id == "local" else hashlib.sha256(owner_id.encode("utf-8")).hexdigest()[:32]
 
 
 class AskRequest(BaseModel):
@@ -234,7 +260,9 @@ class AskRequest(BaseModel):
     conversation_id: str | None = Field(default=None, max_length=64)
 
 
-def _result_payload(result: agent.loop.AgentResult, conversation_id: str = "") -> dict:
+def _result_payload(
+    result: agent.loop.AgentResult, conversation_id: str = "", *, output_scope: str = ""
+) -> dict:
     """agent 的结果。取数那条路会在 raw 里带上 PipelineResult，图表和口径都从它取。
 
     `conversation_id` 由调用方传进来：查知识库那条路（raw 不是 PipelineResult）没有
@@ -296,7 +324,8 @@ def _result_payload(result: agent.loop.AgentResult, conversation_id: str = "") -
     if result.option:
         payload["option"] = result.option
     if result.html_path:
-        payload["html_url"] = f"/output/{result.html_path.name}"
+        prefix = f"/output/{output_scope}" if output_scope else "/output"
+        payload["html_url"] = f"{prefix}/{result.html_path.name}"
     return payload
 
 
@@ -311,25 +340,42 @@ async def health() -> dict:
 
 
 @app.post("/api/ask", dependencies=[Depends(require_token)])
-async def ask(req: AskRequest, request: Request) -> StreamingResponse:
+async def ask(req: AskRequest, request: Request, owner_id: str = Depends(require_token)) -> StreamingResponse:
+    if req.conversation_id:
+        meta = await asyncio.to_thread(_conversations.meta, req.conversation_id, owner_id=owner_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail="会话不存在或无访问权限")
     # 并发闸放在**开流之前**：超限时给一个干脆的 429，而不是先 200 开流、
     # 再让用户对着一个永远不动的页面等下去。
     if not _ask_slots.acquire(blocking=False):
         raise HTTPException(
             status_code=429,
             detail=f"同时进行的取数已经有 {_MAX_CONCURRENT_ASKS} 个，请过一会儿再试",
+            headers={"Retry-After": "5"},
         )
+    with _owner_slots_lock:
+        if _owner_slots.get(owner_id, 0) >= _MAX_CONCURRENT_PER_OWNER:
+            _ask_slots.release()
+            raise HTTPException(
+                status_code=429, detail="你的账号已有两个问题正在查询，请完成后再试。",
+                headers={"Retry-After": "5"},
+            )
+        _owner_slots[owner_id] = _owner_slots.get(owner_id, 0) + 1
     # **槽位拿到之后的所有事都在 try 里**：这几行现在都不会抛，但将来谁把
     # `get_or_create` 之类挪上来，一次异常就永久少一个槽位——攒够 8 次之后
     # 服务对新请求全部 429，只能重启。
     try:
-        return _start_ask(req, request, conversation_id=req.conversation_id or Conversation().id)
+        return _start_ask(
+            req, request, conversation_id=req.conversation_id or Conversation().id, owner_id=owner_id
+        )
     except BaseException:
-        _ask_slots.release()
+        _release_ask(owner_id)
         raise
 
 
-def _start_ask(req: AskRequest, request: Request, *, conversation_id: str) -> StreamingResponse:
+def _start_ask(
+    req: AskRequest, request: Request, *, conversation_id: str, owner_id: str = "local"
+) -> StreamingResponse:
     loop = asyncio.get_running_loop()
     queue: Queue = Queue()
     # 客户端断开时置位：后台线程不再继续花钱（LLM 调用 + MaxCompute 扫描量）
@@ -344,7 +390,8 @@ def _start_ask(req: AskRequest, request: Request, *, conversation_id: str) -> St
         try:
             # 同一个会话串行：并发请求各自读一份、各自写回，后写的会盖掉先写的
             with _conversations.lock_for(conversation_id):
-                conversation = _conversations.get_or_create(conversation_id)
+                conversation = _conversations.get_or_create(conversation_id, owner_id=owner_id)
+                before = len(conversation.turns)
                 result = agent.ask(
                     req.question,
                     kb=_kb,
@@ -352,17 +399,36 @@ def _start_ask(req: AskRequest, request: Request, *, conversation_id: str) -> St
                     emit=emit,
                     conversation=conversation,
                     cancel=cancel,
-                    # 审计里的"谁"。未配令牌时它也是鉴权依据（本机来源），配了令牌则
-                    # 只作记录——真按人区分要等接 auth-manager（README「还差什么」）。
-                    source=(request.client.host if request.client else ""),
+                    output_dir=OUTPUT_DIR / _output_scope(owner_id),
+                    # 审计同时记录认证身份和来源地址，便于追溯个人令牌对应的请求。
+                    source=f"{owner_id}@{request.client.host if request.client else ''}",
                 )
+                payload = _result_payload(
+                    result, conversation_id=conversation_id, output_scope=_output_scope(owner_id)
+                )
+                metric = result.raw if isinstance(result.raw, pipeline.PipelineResult) else None
+                if metric is not None and metric.result is not None and not metric.attribution:
+                    try:
+                        scope = _output_scope(owner_id)
+                        path = write_csv(metric.result, OUTPUT_DIR / scope)
+                        prefix = f"/output/{scope}/" if scope else "/output/"
+                        export = {
+                            "url": prefix + path.name, "row_count": metric.result.row_count,
+                            "truncated": metric.result.truncated,
+                        }
+                        payload["export"] = export
+                        if len(conversation.turns) > before:
+                            conversation.turns[-1].meta = {**conversation.turns[-1].meta, "export": export}
+                    except Exception as error:  # noqa: BLE001 - 导出失败不丢弃取数结果
+                        logger.warning("本次 CSV 导出失败：%s", error)
+                        payload["export_error"] = "导出文件准备失败，请稍后重试。"
                 # 存历史。失败的轮次也存——用户回来能看到"上次为什么没成"
                 try:
                     _conversations.save(conversation)
                 except Exception as e:  # noqa: BLE001
                     logger.warning("会话落库失败（不影响本次结果）：%s", e)
             loop.call_soon_threadsafe(
-                queue.put_nowait, _result_payload(result, conversation_id=conversation_id)
+                queue.put_nowait, payload
             )
         except Exception as e:  # 兜底：任何未捕获异常都要如实告诉用户，不能静默
             logger.exception("取数失败")
@@ -377,7 +443,7 @@ def _start_ask(req: AskRequest, request: Request, *, conversation_id: str) -> St
         finally:
             # 槽位在这里还（不是 ask 里）：提问真正结束才释放，否则"线程池里排着队"
             # 的那几个请求会一起挤进闸门，闸就没意义了
-            _ask_slots.release()
+            _release_ask(owner_id)
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
     # 提交给线程池。**这里不再自己释放槽位**：`work` 的 finally 会释放，
@@ -418,7 +484,7 @@ def _start_ask(req: AskRequest, request: Request, *, conversation_id: str) -> St
     return StreamingResponse(
         events(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
 
 
@@ -436,6 +502,7 @@ async def catalog() -> dict:
     却和"这家公司在算哪些经营指标"一样属于不该无条件外泄的基建信息。前端
     `loadCatalog()` 只读 `metrics`，删掉它不影响页面。
     """
+    await asyncio.to_thread(_kb.refresh_if_changed)
     metrics = []
     for card in _kb.cards:
         label = card.aliases[0] if card.aliases else card.metric
@@ -446,6 +513,12 @@ async def catalog() -> dict:
                 "metric": card.metric,
                 "definition": card.definition,
                 "source_table": card.source_table,
+                "dimensions": [column.desc or column.name for column in card.entity_columns],
+                "refresh": card.refresh,
+                "owner": card.owner,
+                "example_date": _datasource.sample_date(card.tables) if isinstance(
+                    _datasource, FixtureDataSource
+                ) else "昨天",
             }
         )
     tables = [
@@ -458,7 +531,15 @@ async def catalog() -> dict:
         "metrics": metrics,
         "tables": tables,
         "table_count": len(tables),
+        "query_ready": bool(
+            getattr(settings, "llm_api_key", "") and getattr(settings, "model_sql", "")
+        ),
     }
+
+
+@app.get("/api/me")
+def current_identity(owner_id: str = Depends(require_token)) -> dict:
+    return {"id": owner_id}
 
 
 # 定义成**同步**函数：这三个都要拿 SQLite 的锁，而 `save()` 可能正持有它
@@ -467,7 +548,9 @@ async def catalog() -> dict:
 # 而中间层的 proxy_read_timeout 默认 60 秒，心跳一停就有被掐断的危险。
 # FastAPI 会把同步路由自动丢进线程池，这里什么都不用做。
 @app.get("/api/conversations", dependencies=[Depends(require_token)])
-def list_conversations(limit: int = Query(50, ge=1, le=200)) -> dict:
+def list_conversations(
+    limit: int = Query(50, ge=1, le=200), owner_id: str = Depends(require_token)
+) -> dict:
     """左侧历史列表。
 
     `limit` 有上下界：以前传负数等于不限量（SQLite 的 `LIMIT -1`），
@@ -482,56 +565,71 @@ def list_conversations(limit: int = Query(50, ge=1, le=200)) -> dict:
                 "updated_at_text": m.updated_at_text,
                 "turn_count": m.turn_count,
             }
-            for m in _conversations.list_recent(limit)
+            for m in _conversations.list_recent(limit, owner_id=owner_id)
         ]
     }
 
 
 @app.get("/api/conversations/{conversation_id}", dependencies=[Depends(require_token)])
-def get_conversation(conversation_id: str) -> dict:
+def get_conversation(conversation_id: str, owner_id: str = Depends(require_token)) -> dict:
     """打开一个旧对话：返回它的全部轮次，前端直接渲染。
 
     意图槽位也在库里，所以接着这个会话继续问时，多轮继承照常工作。
     """
     # 直接按 id 查，不要"从最近 200 条里找"：更早的会话会被判成不存在，
     # 而它的数据还在库里——前端点旧会话什么都不发生，用户以为数据丢了
-    meta = _conversations.meta(conversation_id)
+    meta = _conversations.meta(conversation_id, owner_id=owner_id)
     if meta is None:
         return {"found": False, "id": conversation_id, "title": "", "messages": []}
     return {
         "found": True,
         "id": conversation_id,
         "title": meta.title,
-        "messages": _conversations.messages(conversation_id),
+        "messages": _conversations.messages(conversation_id, owner_id=owner_id),
     }
 
 
 @app.delete("/api/conversations/{conversation_id}", dependencies=[Depends(require_token)])
-def delete_conversation(conversation_id: str) -> dict:
+def delete_conversation(conversation_id: str, owner_id: str = Depends(require_token)) -> dict:
     """删除一个会话。
 
     这是**破坏性**操作：以前它无鉴权，局域网上任何人能删任何人的历史。现在挂在
     `require_token` 后面——未配令牌时至少只对本机开放。
     """
-    _conversations.delete(conversation_id)
-    return {"deleted": True, "id": conversation_id}
+    deleted = _conversations.delete(conversation_id, owner_id=owner_id)
+    return {"deleted": deleted, "id": conversation_id}
 
 
 @app.get("/output/{name}", dependencies=[Depends(require_token)])
-async def output_artifact(name: str) -> FileResponse:
+@app.get("/output/{scope}/{name}", dependencies=[Depends(require_token)])
+async def output_artifact(
+    name: str, scope: str = "", owner_id: str = Depends(require_token)
+) -> FileResponse:
     """取数产物的独立页（图表 HTML）。
 
     **这里装的是最该保护的东西**：完整 SQL 原文（含工程名、表名、过滤条件）、
     数据表、口径与来源说明。以前它挂在 `StaticFiles` 上是裸的——配没配令牌都能
     匿名取回，而产品设计上这些链接本来就是拿去分享的（前端那个「独立页」按钮）。
     """
-    target = (OUTPUT_DIR / name).resolve()
+    if scope != _output_scope(owner_id):
+        raise HTTPException(status_code=404, detail="产物不存在或无访问权限")
+    directory = (OUTPUT_DIR / scope).resolve()
+    target = (directory / name).resolve()
     # 路径穿越（`%2e%2e%2f` 之类）用 resolve 之后判前缀挡掉，符号链接一并覆盖——
     # `StaticFiles` 内部也是这么做的。另外 `{name}` 这个路径参数本身不匹配 `/`，
     # 带斜杠的请求根本到不了这里，两层是叠加的。
-    if not target.is_relative_to(OUTPUT_DIR.resolve()) or not target.is_file():
+    if (
+        not directory.is_relative_to(OUTPUT_DIR.resolve())
+        or not target.is_relative_to(directory)
+        or not target.is_file()
+        or target.suffix not in {".html", ".csv"}
+    ):
         raise HTTPException(status_code=404, detail="产物不存在，或已被保留策略清理")
-    return FileResponse(target, media_type="text/html")
+    return FileResponse(
+        target, media_type="text/csv; charset=utf-8" if target.suffix == ".csv" else "text/html",
+        filename=target.name if target.suffix == ".csv" else None,
+        headers={"Cache-Control": "private, no-store", "Vary": "Cookie, X-QIULIWA-Token"},
+    )
 
 
 @app.get("/")

@@ -40,6 +40,7 @@ from src.harness.metrics import (
     TR_FINAL_ANSWER,
     TR_PROVIDER_NO_STOP_EVENT,
     TR_REPEAT_DETECTED,
+    TR_TIME_BUDGET_REACHED,
     TR_TOOL_EXECUTION_DISABLED,
     TR_TOOL_NOT_CALLED,
     TR_TOOL_PARSE_ERROR,
@@ -49,6 +50,7 @@ from src.harness.metrics import (
 )
 from src.harness.registry import ToolRegistry, record_tool_call
 from src.llm import LLMClient, normalize_messages, public_error_text
+from src.budgeted_llm import ModelCallCancelled, ModelDeadlineExceeded, with_budget
 # 归因轮只留给取数工具。名字从工具模块取，**不写字面量**——写死的话工具一改名，
 # 收窄就会静默失效，而失效的表现是"模型挑了知识库工具、用户拿到一段指标清单"，
 # 界面上完全看不出异常。
@@ -84,6 +86,7 @@ _NO_ANSWER_REASONS = frozenset(
     {
         TR_PROVIDER_NO_STOP_EVENT,
         TR_CLIENT_CANCELLED,
+        TR_TIME_BUDGET_REACHED,
         TR_TOOL_PARSE_ERROR,
         TR_TOOL_NOT_CALLED,
         # 打转被中止：这一轮是在"重复同一个口径"，除非之前已经取到过终局产物，
@@ -201,6 +204,7 @@ def select_final_answer(state: _FinalState) -> tuple[str, bool, Any, str]:
         and state.called
         and not (state.final_message and metric_final)
         and state.reply_text.strip()
+        and state.termination not in {TR_TIME_BUDGET_REACHED, TR_CLIENT_CANCELLED}
     )
 
     # 归因轮里，模型写的报告优先于"最后一次工具失败"——但只在**这一轮真取到数**时。
@@ -273,6 +277,8 @@ def run(
     # 都要回数据而不是成品回答（`ctx` 是这一轮的对象，run() 每轮调一次）
     ctx.attribution_mode = attribution_turn
     _sync_deadline(ctx, budget)
+    llm = with_budget(llm, ctx.deadline, ctx.cancelled)
+    ctx.llm = llm
     if not specs:
         return AgentResult(
             ok=False,
@@ -371,6 +377,10 @@ def run(
                 max_tokens=_ATTRIBUTION_MAX_TOKENS if attribution_turn else max_tokens,
                 tool_choice="required" if force else "auto",
             )
+        except (ModelCallCancelled, ModelDeadlineExceeded) as e:
+            reply_text = str(e)
+            termination = TR_CLIENT_CANCELLED if isinstance(e, ModelCallCancelled) else TR_TIME_BUDGET_REACHED
+            break
         except Exception as e:  # noqa: BLE001 — provider 的异常类型各家 SDK 都不一样
             # provider 调用本身失败（网关不通、超时、限流、key 错）。
             #
@@ -528,10 +538,7 @@ def run(
                 # 报告少一节（这正是本函数开头那段注释描述的失败，只是换了个触发形状）。
                 budget = _widen_for_attribution(budget)
                 tool_cap = budget.attribution_tool_calls
-                # **截止时刻必须跟着重算**：执行层拿它当 MC 侧超时、预算用完就
-                # 直接不提交查询。只放宽 `budget` 不动 `ctx.deadline` 的话，
-                # 循环这边以为还有一半时间，执行层已经拒绝提交了——
-                # 和上面那条"只抬工具次数不抬步数"是同一个错法（放宽了一半）。
+                # 归因只放宽步数和工具额度，沿用原截止时刻。
                 _sync_deadline(ctx, budget)
             if not result.ok and result.error_type:
                 record_tool_error(ctx.metrics, result.error_type, call.name)
@@ -637,16 +644,12 @@ def run(
 
 
 def _widen_for_attribution(budget: Budget) -> Budget:
-    """归因轮的预算：步数与墙钟都要跟着放宽。
+    """归因轮按工具额度放宽步数，时间仍遵守配置的整轮上限。
 
     **步数才是真天花板**：每调一次工具占一步，而 `exceeded()` 在计数之后判，
     所以 `max_steps=8` 只够查 7 片——额度写着 12 却永远用不到，模型会在
     "还有维度没查"的地方被拉去收尾，报告于是少一节（实测过）。
     `+1` 是留给"看完数写报告"那一回合。
-
-    时间上限同理：一次切片 = 一次生成 + 一次真扫分区，生产上单次扫描可能几十秒，
-    12 片排在 300 秒里必然被砍在半路。钱不是这里的约束（用户明确过），
-    **被砍在半路拿到的半截结论才是**。
 
     抽成函数是因为它有**两个**触发点：一进门就是归因轮（问题里有归因词），
     以及循环中途被工具纠正成归因轮（追问把归因意图继承了过来）。两条路都要放宽——
@@ -655,7 +658,6 @@ def _widen_for_attribution(budget: Budget) -> Budget:
     return replace(
         budget,
         max_steps=max(budget.max_steps, budget.attribution_tool_calls + 1),
-        max_seconds=max(budget.max_seconds, budget.max_seconds * 2),
     )
 
 
@@ -665,10 +667,7 @@ def _sync_deadline(ctx: ToolContext, budget: Budget) -> None:
     执行层要用它当 MC 侧超时（`datasource.execute` 取 `min(配置超时, 剩余预算)`，
     预算用完就不提交查询），否则"300 秒预算"在一次 900 秒的查询面前是句空话。
 
-    **凡是改过 `budget.max_seconds` 的地方都要再调一次**——目前有两处
-    （一进门就是归因轮、循环中途被纠正成归因轮）。漏掉后者的症状很隐蔽：
-    循环以为还有一半时间，执行层已经按旧截止时刻拒绝了提交，切片半路失败、
-    报告少一节，而日志里看不出是"预算的两半没对齐"。
+    调用方已给出更早的截止时间时保留它，嵌套调用不能延长预算。
 
     用 `started_at + max_seconds` 而不是 `now + max_seconds`：`Budget.exceeded()`
     量的是前者（`elapsed_seconds >= max_seconds`），两个判据必须同源——
@@ -676,7 +675,8 @@ def _sync_deadline(ctx: ToolContext, budget: Budget) -> None:
     而那正是这一处要消灭的不一致。`started_at` 是 `time.monotonic()` 下的绝对时刻，
     不受系统时钟调整影响。
     """
-    ctx.deadline = budget.started_at + budget.max_seconds
+    deadline = budget.started_at + budget.max_seconds
+    ctx.deadline = min(ctx.deadline or deadline, deadline)
 
 
 def _looks_like_data_question(question: str) -> bool:

@@ -480,7 +480,7 @@ def write_entities(entries: list[dict[str, str]], kind: str, column: str, path: 
     ]
     for entry in entries:
         # **同步这一层就挡住非法值**：字典里的值会同时进三处——提示词（模型照抄）、
-        # 护栏（`required_filters` 核对）、代码拼的 SQL（`_build_slice_sql`）。值里带
+        # 护栏（`required_filters` 核对）、代码拼的 SQL（`_build_query_sql`）。值里带
         # 单引号/换行就是语法错或语义改写，而这一层没有任何地方拦得住（护栏只看形状）。
         # 现在字典里的值都是 slug 所以没暴露，但"靠运气"和"钉住"是两回事：宁可在这里
         # 跳过并告警，也不要写进一份会让取数静默出错的字典。

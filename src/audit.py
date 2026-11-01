@@ -84,7 +84,7 @@ class AuditLog:
     ) -> None:
         """记一轮。**任何异常都只告警**——审计是旁路，不能让它把取数带崩。"""
         try:
-            with self._lock:
+            with self._lock, self._conn:
                 self._conn.execute(
                     "INSERT INTO audit (at, source, conversation_id, question, ok, termination,"
                     " rounds, tool_calls, tool_errors, elapsed_ms)"
@@ -102,7 +102,6 @@ class AuditLog:
                         int(elapsed_ms),
                     ),
                 )
-                self._conn.commit()
                 self._prune_locked()
         except Exception as e:  # noqa: BLE001 - 审计写失败绝不能影响这一轮
             logger.warning("审计落库失败（不影响本次结果）：%s", e)
@@ -130,7 +129,6 @@ class AuditLog:
         ).fetchone()
         if row is not None:
             self._conn.execute("DELETE FROM audit WHERE id < ?", (row[0],))
-            self._conn.commit()
 
     def recent(self, limit: int = 20) -> list[dict]:
         with self._lock:
@@ -172,7 +170,12 @@ def record_turn(
     **谁都能调、谁都别怕调**：内部吞掉所有异常（见 `AuditLog.record`）。
     """
     metrics = result_metrics or {}
-    default_log().record(
+    try:
+        log = default_log()
+    except Exception as e:  # noqa: BLE001 - 审计初始化失败也不能丢掉已经查到的结果
+        logger.warning("审计初始化失败（不影响本次结果）：%s", e)
+        return
+    log.record(
         question=question,
         source=source,
         conversation_id=conversation_id,

@@ -142,6 +142,32 @@ def test_单发调用不会把内部材料当回答发出去(kb, ds, out):
     assert result.result is not None, "该给的数还是要给"
 
 
+@pytest.mark.parametrize("wrong_source", ["dwd_social_call_di", "other_project.dwd_trade_payment_di"])
+def test_metric_cannot_switch_to_another_source(kb, ds, out, monkeypatch, wrong_source):
+    executed = []
+    execute = ds.execute
+
+    def record(sql, **kwargs):
+        executed.append(sql)
+        return execute(sql, **kwargs)
+
+    monkeypatch.setattr(ds, "execute", record)
+    llm = StubLLM(
+        sql=[
+            f"SELECT count(1) AS pay_count FROM {wrong_source} WHERE pt = '20260925'",
+            "SELECT count(1) AS pay_count FROM sitindw.dwd_trade_payment_di WHERE pt = '20260925'",
+        ],
+        intent={"metric": "pay_count", "time": {"expr": "昨天"}},
+    )
+    result = pipeline.run(
+        "昨天的付费笔数", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
+    )
+    assert result.ok, result.message
+    assert llm.calls == 2, "来源错误应在执行前拒绝，并带错误回灌给模型"
+    assert len(executed) == 1
+    assert "FROM sitindw.dwd_trade_payment_di" in executed[0]
+
+
 def test_dimension_split_produces_multiple_rows(kb, ds, out):
     llm = StubLLM(
         sql=CALL_BY_APP_SQL,
@@ -160,7 +186,8 @@ def test_dimension_split_produces_multiple_rows(kb, ds, out):
     assert result.ok, result.message
     assert result.result.row_count > 1
     assert result.result.columns[0] == "app_name"
-    assert any("按 app_name 分组" in p for p in llm.prompts)
+    assert "GROUP BY app_name" in result.sql
+    assert llm.calls == 1
 
 
 def test_required_filter_is_injected_into_prompt(kb, ds, out):
@@ -197,6 +224,87 @@ def test_分区条件以代码算的为准_问题里的日期不能覆盖它(kb,
     result = pipeline.run("sitin 昨天的通话收入", llm=llm2, kb=kb, datasource=ds, today=TODAY, output_dir=out)
     assert not result.ok
     assert "超出了统计区间" in result.message
+
+
+def test_date_锚定的卡片普通跨天取数要明确拒绝(kb, ds, out):
+    """`last_visit_date = '{date}'` 只能锚一天。普通跨天取数以前会拿起始日算，
+    正文却把整个区间写成「统计范围」——数字是单日的、标签是一周的。
+    """
+    llm = StubLLM(
+        intent={
+            "metric": "dau",
+            "entity": None,
+            "time": {"expr": "2026-09-19到2026-09-25"},
+            "dimensions": [],
+        }
+    )
+    result = pipeline.run("9月19到25的日活", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
+
+    assert not result.ok
+    assert "只能一天一天地问" in result.message
+    assert not llm.calls, "被拒的查询不该再让模型写 SQL"
+
+
+def test_滚动窗口卡片跨天不分组要明确拒绝(kb, ds, out):
+    """近 7 天滚动计数的分区不能跨天相加：相邻窗口大面积重叠，sum 会把同一批
+    消息重复计入。按天分组是安全的（每行是当天分区的值），所以只拦不分组的多天查询。
+    """
+    llm = StubLLM(
+        intent={
+            "metric": "female_reply_rate",
+            "entity": None,
+            "time": {"expr": "2026-09-19到2026-09-25"},
+            "dimensions": [],
+        }
+    )
+    result = pipeline.run(
+        "上周的女方回复率", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
+    )
+
+    assert not result.ok
+    assert "按天分组" in result.message
+    assert not llm.calls, "被拒的查询不该再让模型写 SQL"
+
+
+def test_滚动窗口只在按天分组时放行():
+    """跨天允许的唯一粒度是「按天」：每行是当天分区的滚动值，逐日可比。
+
+    按周/月汇总会把 7 个重叠窗口加起来，不分组则是整段求和——两种都没有含义。
+    """
+    from src.tools.query_metric import _daily_series_only
+
+    assert _daily_series_only(["day"])
+    assert not _daily_series_only([])
+    assert not _daily_series_only(["week"])
+    assert not _daily_series_only(["day", "month"])
+
+
+def test_渠道实体过滤按_lower_比较(kb, ds, out):
+    """渠道字典给的是 `Facebook`，XMP 表里却是 `facebook`——同一个渠道两种写法。
+
+    实体过滤如果按原样比较大小写，换一张表就查 0 行；这里钉住生成的片段是
+    `lower(channel) = lower('Facebook')`，并且护栏认这个写法。
+    """
+    sql = (
+        "SELECT sum(spend) AS ug_spend FROM sitindw.dws_ug_level_stat_di "
+        "WHERE pt = '20260925' AND level = 'account' AND lower(channel) = lower('Facebook')"
+    )
+    llm = StubLLM(
+        sql=sql,
+        intent={
+            "metric": "ug_spend",
+            "entity": {"type": "channel", "value": "Facebook"},
+            "time": {"expr": "昨天"},
+            "dimensions": [],
+        },
+    )
+    result = pipeline.run(
+        "Facebook 昨天的投放花费", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
+    )
+
+    assert result.ok, result.message
+    assert "lower(channel) = lower('Facebook')" in result.sql
+    assert llm.calls == 1
 
 
 def test_guard_failure_feeds_error_back_and_retries(kb, ds, out):
@@ -730,8 +838,8 @@ def test_按月汇总能正常取数(kb, ds, out):
 
     assert result.ok, result.message
     assert result.result.columns[0] == "stat_month"
-    sql_prompt = [p for p in llm.prompts if "硬性约束" in p][-1]
-    assert "substr(pt, 1, 6)" in sql_prompt, "分组表达式要写进 prompt 让模型照抄"
+    assert "GROUP BY substr(pt, 1, 6)" in result.sql
+    assert any("硬性约束" in prompt for prompt in llm.prompts), "时间粒度和分区必须传给 SQL 模型"
     assert "pt >= '20260101'" in result.sql, "年份区间要落到 SQL 里"
 
 
@@ -1000,7 +1108,7 @@ def test_普通取数里多写的过滤条件要写在回答里(kb, ds, out):
         output_dir=out,
     )
     assert result.ok, result.message
-    assert "多加了卡片没声明的过滤条件" in result.message
+    assert "附加筛选" in result.message
     assert "app_name = 'sitin'" in result.message
 
 
@@ -1015,7 +1123,7 @@ def test_没多写过滤条件时一句提示都不加(kb, ds, out):
         output_dir=out,
     )
     assert result.ok, result.message
-    assert "多加了卡片没声明的过滤条件" not in result.message
+    assert "附加筛选" not in result.message
 
 
 def test_sql_自带的_limit_也要标成截断(kb, ds, out):

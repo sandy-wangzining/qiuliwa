@@ -24,6 +24,7 @@ from typing import Protocol
 import pandas as pd
 
 from src.config import get_settings
+from src.execution import run_bounded
 from src.models import QueryResult
 from src.partition import PartitionCheckUnavailable
 
@@ -79,6 +80,53 @@ class DataSource(Protocol):
         *,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> bool: ...
+
+
+class BudgetedDataSource:
+    """元数据、SQL 提交和结果下载都计入同一轮时间；超时后通知底层停查询。"""
+
+    def __init__(self, source: DataSource, deadline: float, cancelled) -> None:
+        self.source = source
+        self.deadline = deadline
+        self.cancelled = cancelled
+        if isinstance(source, BudgetedDataSource):
+            self.source = source.source
+            self.deadline = min(deadline, source.deadline)
+
+            def combined():
+                return cancelled() or source.cancelled()
+
+            self.cancelled = combined
+
+    def execute(self, sql: str, *, is_cancelled=None, deadline: float = 0.0) -> pd.DataFrame:
+        finish_by = min(self.deadline, deadline or self.deadline)
+        stop = threading.Event()
+
+        def abandoned():
+            return self.cancelled() or (is_cancelled is not None and is_cancelled())
+
+        def cancelled():
+            return stop.is_set() or time.monotonic() >= finish_by or abandoned()
+
+        try:
+            return run_bounded(
+                lambda: self.source.execute(sql, is_cancelled=cancelled, deadline=finish_by),
+                finish_by, abandoned,
+            )
+        finally:
+            stop.set()
+
+    def partition_exists(self, table: str, partition_key: str, value: str, *, is_cancelled=None) -> bool:
+        def abandoned():
+            return self.cancelled() or (is_cancelled is not None and is_cancelled())
+
+        def cancelled():
+            return time.monotonic() >= self.deadline or abandoned()
+
+        return run_bounded(
+            lambda: self.source.partition_exists(table, partition_key, value, is_cancelled=cancelled),
+            self.deadline, abandoned,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -169,6 +217,16 @@ class FixtureDataSource:
         path = self.dir / "partitions.json"
         if path.exists():
             self._partitions = json.loads(path.read_text(encoding="utf-8"))
+
+    def sample_date(self, tables: list[str]) -> str:
+        """首页示例用所有来源表共有的最新分区，不把历史样例误当成昨天。"""
+        dates = [set(self._partitions.get(table.split(".")[-1], [])) for table in tables]
+        common = set.intersection(*dates) if dates else set()
+        common = {value for value in common if len(value) == 8 and value.isdigit()}
+        if not common:
+            return ""
+        value = max(common)
+        return f"{value[:4]}-{value[4:6]}-{value[6:]}"
 
     def _ensure_loaded(self, bare_name: str) -> None:
         if bare_name in self._loaded:
@@ -316,6 +374,8 @@ class OdpsDataSource:
         """
         settings = get_settings()
         cancelled = is_cancelled or (lambda: False)
+        if cancelled():
+            raise QueryCancelled("这一轮已经取消，查询没有提交")
         # **MC 侧超时跟着这一轮的剩余预算走。** 循环的 `max_seconds`（默认 300）
         # 只在两次 think **之间**检查，而这里一次查询能阻塞到
         # `odps_query_timeout_seconds`（默认 900）——不压的话，"预算是建议、

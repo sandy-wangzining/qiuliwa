@@ -251,6 +251,8 @@ want(risky.includes("'@x"), '@ 开头没加单引号：' + risky);
 want(risky.includes("'-cmd"), '- 后面不是数字时也要加单引号：' + risky);
 want(risky.includes('\r\n-1234.5'), '**负数**不该加单引号（会变成不可计算的文本）：' + risky);
 want(risky.includes("'+1234"), '+ 开头没加单引号：' + risky);
+want(csvText(['v'], [['-1+cmd'], ['  =1']]).includes("'-1+cmd"), '数字开头的公式也要转义');
+want(csvText(['v'], [['  =1']]).includes("'  =1"), '空格开头的公式也要转义');
 
 console.log('OK');
 """

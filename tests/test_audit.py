@@ -25,6 +25,34 @@ def log(tmp_path: Path) -> AuditLog:
     return AuditLog(tmp_path / "audit.db", keep=5)
 
 
+def test_commit_failure_does_not_leave_audit_transaction_open(log):
+    log._conn.execute("PRAGMA foreign_keys=ON")
+    log._conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+    log._conn.execute(
+        "CREATE TABLE child (parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)"
+    )
+    log._conn.execute(
+        "CREATE TRIGGER fail_commit AFTER INSERT ON audit BEGIN INSERT INTO child VALUES (99); END"
+    )
+    log.record(question="提交失败")
+    assert not log._conn.in_transaction
+    assert log.count() == 0
+    log._conn.execute("DROP TRIGGER fail_commit")
+    log.record(question="恢复后")
+    assert log.count() == 1
+
+
+def test_audit_initialization_failure_does_not_escape(monkeypatch, caplog):
+    from src import audit
+
+    def fail():
+        raise OSError("磁盘不可写")
+
+    monkeypatch.setattr(audit, "default_log", fail)
+    audit.record_turn(question="昨天的通话收入", result_metrics={}, ok=True)
+    assert "审计" in caplog.text and "磁盘不可写" in caplog.text
+
+
 def test_一问一行且字段对得上(log: AuditLog):
     log.record(
         question="昨天各渠道的投放花费",

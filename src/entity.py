@@ -29,6 +29,13 @@ def resolve_entity(slot: EntitySlot | None, kb: KnowledgeBase) -> dict[str, str]
     return filters
 
 
+# 渠道是跨表枚举，大小写不统一：UG 表写 `Facebook`，XMP 表写 `facebook`。同一个渠道
+# 在两张表里是两种写法，而 SQL 的字符串相等区分大小写——不归一的话「Facebook 的
+# XMP 花费」查 0 行，回答只会说"分区里没有数据"，看不出是大小写。app 字典的取值
+# 全是小写 slug，和表里一致，不需要这条。
+_CASE_INSENSITIVE_COLUMNS = frozenset({"channel"})
+
+
 def filter_fragments(filters: dict[str, str]) -> list[str]:
     """每个条件单独成一个 SQL 片段。
 
@@ -36,7 +43,14 @@ def filter_fragments(filters: dict[str, str]) -> list[str]:
     逐个拆开是为了护栏能指出"漏的是哪一个"——合成 `a = 'x' AND b = 'y'` 的话，
     缺其中一个整条都对不上，报错指不出方向。
     """
-    return [f"{col} = {_sql_literal(value)}" for col, value in (filters or {}).items()]
+    fragments: list[str] = []
+    for column, value in (filters or {}).items():
+        literal = _sql_literal(value)
+        if column.strip().lower() in _CASE_INSENSITIVE_COLUMNS:
+            fragments.append(f"lower({column}) = lower({literal})")
+        else:
+            fragments.append(f"{column} = {literal}")
+    return fragments
 
 
 def _sql_literal(value: object) -> str:
@@ -44,7 +58,7 @@ def _sql_literal(value: object) -> str:
 
     **当前不是活跃漏洞**——现有字典 68 个 app + 3 个 channel，值都是 slug，没有含
     单引号的。但这条路径同时喂 prompt（`generate.build_prompt` 里由模型照抄）、
-    护栏（`required_filters` 那一路核对）和代码拼的 SQL（`_build_slice_sql`），
+    护栏（`required_filters` 那一路核对）和代码拼的 SQL（`_build_query_sql`），
     值一旦出现 `'` 就是语法错或语义改写，而这一层没有任何地方拦得住。
     `sync_schema` 写回 YAML 时早就用了同样的转义（`value.replace("'", "''")`）。
     """

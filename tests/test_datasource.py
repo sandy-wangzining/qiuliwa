@@ -156,12 +156,13 @@ def test_取消不会变成一次重试(monkeypatch):
     monkeypatch.setattr(get_settings(), "odps_query_timeout_seconds", 300)
     monkeypatch.setattr(datasource.OdpsDataSource, "_POLL_SECONDS", 0.01)
     instance = _FakeInstance(fail=True)
-    ds, _ = _ds_with_instance(instance)
+    ds, fake = _ds_with_instance(instance)
 
     with pytest.raises(datasource.QueryCancelled):
         ds.execute("SELECT 1", is_cancelled=lambda: True)
 
-    assert instance.stopped is True
+    assert fake.sql == "", "取消发生在提交前时，不应该创建计费实例"
+    assert instance.stopped is False
 
 
 class _FakeTable:
@@ -374,19 +375,18 @@ def test_下载前的取消会被拦住(monkeypatch):
     这条路径和轮询循环里的取消是两个检查点，只测一个会漏掉另一个。
     """
     monkeypatch.setattr(datasource.OdpsDataSource, "_POLL_SECONDS", 0.01)
-    # 假实例第一次查状态就返回"已结束"，所以走不到轮询循环——这一次检查必然是
-    # "下载之前"那一处
+    # 提交前还没取消；假实例随后直接结束，第二个检查点应在下载之前。
     ds, _ = _ds_with_instance(_FakeInstance())
     calls = {"n": 0}
 
     def cancelled() -> bool:
         calls["n"] += 1
-        return True
+        return calls["n"] > 1
 
     with pytest.raises(datasource.QueryCancelled, match="不再下载"):
         ds.execute("SELECT 1", is_cancelled=cancelled)
 
-    assert calls["n"] == 1, "这次检查该发生在轮询之后、下载之前"
+    assert calls["n"] == 2, "除了提交前检查，还必须检查下载前的取消"
 
 
 def test_mc_超时跟着这一轮的剩余预算走(monkeypatch):

@@ -28,6 +28,14 @@ if str(ROOT) not in sys.path:
 # 环境变量，所以这里设的值不会被用户的 .env 顶掉。
 _TEST_DATA_DIR = Path(tempfile.mkdtemp(prefix="qiuliwa-tests-"))
 os.environ["QIULIWA_DATA_DIR"] = str(_TEST_DATA_DIR)
+# 本机可能有真实 .env；测试不继承生产数据源、凭证或通知收件人。
+os.environ["QIULIWA_DATASOURCE"] = "fixture"
+os.environ["QIULIWA_API_TOKENS"] = "{}"
+for _test_key in (
+    "QIULIWA_API_TOKEN", "QIULIWA_LLM_API_KEY", "QIULIWA_LARK_APP_ID", "QIULIWA_LARK_APP_SECRET",
+    "QIULIWA_LARK_WEBHOOK", "QIULIWA_LARK_NOTIFY_TO", "ALIYUN_AK_ID", "ALIYUN_AK_SECRET",
+):
+    os.environ[_test_key] = ""
 atexit.register(shutil.rmtree, _TEST_DATA_DIR, ignore_errors=True)
 
 

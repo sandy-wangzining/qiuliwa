@@ -242,8 +242,9 @@ _DATE_LITERAL = re.compile(r"'(\d{8})'")
 def partition_start(partition_clause: str) -> str:
     """从 `pt = '20260925'` 或 `pt >= '..' AND pt <= '..'` 里取起始日期。
 
-    区间取的是起始那天——跨天的区间本来就不适合按"当天"算的指标，
-    取起始日至少是个确定的行为（DAU 卡片自己也声明了只能单天）。
+    区间取的是起始那天。跨天的区间对 `{date}` 锚定的指标没有意义——取数层会直接
+    拒绝（`_date_anchored_card`），所以这里实际只用于单天；保留取起始日只是给
+    防御性路径一个确定的行为，不要拿它当"区间用第一天代替"的许可。
     """
     match = _DATE_LITERAL.search(partition_clause or "")
     return match.group(1) if match else ""

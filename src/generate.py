@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 
+from src.entity import filter_fragments
 from src.llm import LLMClient, extract_sql
 from src.models import Intent, MetricCard
 from src.partition import GRAIN_LABELS, render_card_filters, render_reference_sql, time_grain_sql
@@ -72,8 +73,10 @@ PROMPT = """根据下面的信息生成一条 MaxCompute SQL。
 2. 只允许 SELECT，禁止 DDL / DML，禁止 SELECT *，**禁止 WITH / CTE**
    （需要中间结果就写成派生表：`FROM (SELECT … WHERE pt = '…') a JOIN …`。
    护栏会直接拒掉 WITH，白烧一轮重试）
-3. 只能使用上面列出的表和字段；WHERE / GROUP BY 里只能出现上面列出的字段，
-   不要自己添加任何未声明的过滤条件——多加一个条件就会改变口径
+3. 只能使用上面列出的表和字段；固定过滤条件必须完整保留。
+   用户明确提出的额外筛选必须落实，不要自行添加卡片和用户都没声明的过滤条件。
+   对聚合结果的筛选（如「各产品收入少于1美元」「收入非零」）应在聚合后用 HAVING，
+   不得改成按明细金额过滤，否则会改变每个产品的收入
 4. **只算【指标名称】这一个度量。** 用户问题里可能还提到别的指标，那些没有卡片、
    口径未知，一律不要写进 SQL。不要用已知字段自己拼一个比率、增长率或汇总顶上——
    宁可少给一个数，也不要给一个口径是你当场发明的数：它和别的数长得一模一样，
@@ -119,7 +122,10 @@ def build_prompt(
 
     entity_hint = ""
     if entity_filters:
-        conditions = " 且 ".join(f"{col} = '{value}'" for col, value in entity_filters.items())
+        # 片段必须和护栏核对的是**同一份**（`filter_fragments` 的唯一实现）。
+        # 这里以前自己拼 `col = 'value'`，改了归一化规则（如 channel 按小写比较）
+        # 就会变成"提示词让写等值、护栏要求 lower()"，模型照着写也被拦。
+        conditions = " 且 ".join(filter_fragments(entity_filters))
         entity_hint = f"【实体过滤】用户指定了实体，必须带上：{conditions}\n"
 
     # 卡片自己的注意事项接着硬性约束往下编号。以前固定写成 "6."，和约束 6

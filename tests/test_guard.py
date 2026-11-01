@@ -8,6 +8,8 @@ sitindw 的分区字段是 pt（不是 dt），格式 yyyyMMdd。
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 from src import guard
@@ -219,6 +221,23 @@ def test_required_filter_tolerates_punctuation_spacing(written: str):
         f"WHERE pt = '20260925' AND {written}",
         ALLOWED,
         required_filters=["status in ('PAID', 'REFUNDED')（口径要求）"],
+    )
+    assert result.ok, result.reason
+
+
+def test_required_filter_tolerates_in_value_order():
+    """多值 `IN` 的取值顺序不是口径：`('B','A')` 和 `('A','B')` 语义完全一样。
+
+    通话卡片的口径过滤是 `order_type IN (...)` 这种三值白名单，模型换个顺序
+    不该被拦——按 token 序列相等判的话，正确的 SQL 会被打回重写，白烧一轮重试。
+    """
+    result = check_sql(
+        "SELECT app_name FROM sitindw.dwd_social_call_di "
+        "WHERE pt = '20260925' AND order_type IN ('MOCK_VIDEO','VIDEO_CALL','VOICE_CALL')",
+        ALLOWED,
+        required_filters=[
+            "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')（排除非通话值）"
+        ],
     )
     assert result.ok, result.reason
 
@@ -588,6 +607,21 @@ def test_missing_limit_is_appended():
     assert out.endswith("LIMIT 10000")
 
 
+def test_inner_limit_does_not_bound_outer_result():
+    with sqlite3.connect(":memory:") as conn:
+        conn.execute("CREATE TABLE sample (n INTEGER)")
+        conn.executemany("INSERT INTO sample VALUES (?)", [(n,) for n in range(20)])
+        sql = "SELECT a.n FROM sample a CROSS JOIN (SELECT n FROM sample LIMIT 1) b"
+        limited = ensure_limit(sql, 5)
+        assert len(conn.execute(limited).fetchall()) == 5
+        assert "LIMIT 1)" in limited
+
+
+def test_trailing_comment_does_not_hide_appended_limit():
+    sql = "SELECT app_name FROM dwd_social_call_di -- LIMIT 1"
+    assert ensure_limit(sql, 5).endswith("\nLIMIT 5")
+
+
 # ---------------------------------------------------------------------------
 # 多表：每张表都要有分区过滤（成本）
 #
@@ -617,6 +651,47 @@ def test_join_with_every_table_constrained_passes():
         partition_range=("20260925", "20260925"),
     )
     assert ok.ok, ok.reason
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "a.pt = '20260925' AND a.pt = '20260925'",
+        "a.pt = '20260925' AND a.pt >= '20260925' AND a.pt <= '20260925'",
+    ],
+)
+def test_repeated_partition_on_one_table_does_not_cover_join(condition):
+    result = check_sql(
+        "SELECT a.app_name FROM dwd_social_call_di a "
+        "JOIN dwd_trade_payment_di b ON a.app_name = b.app_name WHERE " + condition,
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+    )
+    assert not result.ok
+    assert "每张表都要有" in result.reason
+
+
+def test_join_single_value_in_partitions_are_counted():
+    result = check_sql(
+        "SELECT a.app_name FROM dwd_social_call_di a "
+        "JOIN dwd_trade_payment_di b ON a.app_name = b.app_name "
+        "WHERE a.pt IN ('20260925') AND b.pt IN ('20260925')",
+        ALLOWED,
+        partition_range=("20260925", "20260925"),
+    )
+    assert result.ok, result.reason
+
+
+def test_qualified_partition_ranges_pass():
+    result = check_sql(
+        "SELECT a.app_name FROM dwd_social_call_di a "
+        "JOIN dwd_trade_payment_di b ON a.app_name = b.app_name "
+        "WHERE a.pt >= '20260920' AND a.pt <= '20260925' "
+        "AND b.pt >= '20260920' AND b.pt <= '20260925'",
+        ALLOWED,
+        partition_range=("20260920", "20260925"),
+    )
+    assert result.ok, result.reason
 
 
 def test_single_table_is_unaffected():
