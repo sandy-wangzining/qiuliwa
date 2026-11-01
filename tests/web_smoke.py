@@ -49,6 +49,7 @@ STATE_JS = """() => {
   const errs = document.querySelectorAll('.msg.err');
   return {
     go_disabled: g.disabled,
+    input_enabled: !document.getElementById('q').disabled && !document.getElementById('q').readOnly,
     busy: busyVal,
     answers: answers.length,
     errors_on_page: errs.length,
@@ -128,16 +129,16 @@ def main(argv: list[str] | None = None) -> int:
             "表里没有浮点尾巴（如 479.23859999999996）",
             body[:120],
         )
-        smoke.check(not st["go_disabled"] and st["busy"] is False, "按钮可用、busy 已复位", str(st))
+        smoke.check(st["input_enabled"] and st["busy"] is False, "输入框可用、busy 已复位", str(st))
 
         print("2) 连着问第二句")
         st = smoke.ask("近7天各产品的通话收入", expect_answers=2)
         smoke.check(st["answers"] == 2 and st["tables"] == 2, "第二轮正常出结果", str(st))
-        smoke.check(not st["go_disabled"] and st["busy"] is False, "问了第二句之后按钮仍然可用", str(st))
+        smoke.check(st["input_enabled"] and st["busy"] is False, "问了第二句之后输入框仍然可用", str(st))
 
         print("3) 多表指标按月")
         st = smoke.ask("2026年每月的退款率", expect_answers=3)
-        smoke.check(st["answers"] == 3 and not st["go_disabled"], "月度退款率能出数（不再被拦）", str(st))
+        smoke.check(st["answers"] == 3 and st["input_enabled"], "月度退款率能出数（不再被拦）", str(st))
 
         print("4) 你原话那句（总收入 / 按月）")
         before = st["answers"]
@@ -167,13 +168,13 @@ def main(argv: list[str] | None = None) -> int:
         smoke.check("| --- |" not in report and "| --- |" not in page.inner_text("body"),
                     "没有裸的 markdown 分隔行")
         smoke.check(not re.search(r"\d\.\d{6,}", report), "报告里没有浮点尾巴", report[:200])
-        smoke.check(not st["go_disabled"] and st["busy"] is False, "按钮可用、busy 已复位", str(st))
+        smoke.check(st["input_enabled"] and st["busy"] is False, "输入框可用、busy 已复位", str(st))
 
         print("6) 失败路径之后还能继续提问")
         before = st["answers"]
         st = smoke.ask("昨天的测试用不存在指标是多少", expect_answers=before + 1)
         smoke.check(st["errors_on_page"] >= 1, "未录入指标时页面按错误样式显示", str(st))
-        smoke.check(not st["go_disabled"] and st["busy"] is False, "失败之后按钮仍然可用", str(st))
+        smoke.check(st["input_enabled"] and st["busy"] is False, "失败之后输入框仍然可用", str(st))
         before = st["answers"]
         st = smoke.ask("有哪些指标可以用", expect_answers=before + 1)
         smoke.check(st["answers"] == before + 1, "失败之后还能继续提问", str(st))
@@ -185,9 +186,9 @@ def main(argv: list[str] | None = None) -> int:
         page.click("#new", timeout=10_000)
         page.wait_for_timeout(4000)
         st = smoke.state()
-        smoke.check(not st["go_disabled"] and st["busy"] is False, "取消后按钮恢复", str(st))
+        smoke.check(st["input_enabled"] and st["busy"] is False, "取消后输入框恢复", str(st))
         st = smoke.ask("有哪些表", expect_answers=1)
-        smoke.check(st["answers"] >= 1 and not st["go_disabled"], "取消之后还能继续提问", str(st))
+        smoke.check(st["answers"] >= 1 and st["input_enabled"], "取消之后还能继续提问", str(st))
 
         print("8) JS 报错")
         smoke.check(not smoke.js_errors, "全程零 JS 报错", str(smoke.js_errors[:3]))

@@ -5,402 +5,98 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>qiuliwa · 自助取数</title>
 <script src="/static/echarts.min.js"></script>
-<style>
-  /* ------------------------------------------------------------------
-     设计令牌。
-
-     对照了 Open WebUI（15 万星）/ NextChat（8.9 万）/ LobeChat（8.2 万）
-     那一代聊天界面的共同做法：
-
-       中性灰底 + 一个克制的强调色，不堆颜色
-       边框近乎不可见（只做分界），靠留白和浅阴影分层
-       助手内容是**纯内容**，不套卡片边框——套上就像线框图
-       统一圆角阶梯与间距节奏，不随手写数值
-     ------------------------------------------------------------------ */
-  :root {
-    --bg: #ffffff;
-    --bg-sub: #fafafa;
-    --bg-sunken: #f4f4f5;
-    --bg-hover: #f4f4f5;
-    --bd: #ececf0;
-    --bd-2: #e4e4e7;
-    --bd-3: #d4d4d8;
-
-    --fg: #18181b;
-    --fg-2: #52525b;
-    --fg-3: #a1a1aa;
-
-    --accent: #4f46e5;
-    --accent-hover: #4338ca;
-    --accent-soft: #eef2ff;
-    --success: #16a34a;
-    --warn: #d97706;
-    --danger: #dc2626;
-
-    --r-sm: 8px; --r: 12px; --r-lg: 16px; --r-xl: 20px;
-    /* 取值对齐 Tailwind 的 shadow-sm / shadow / shadow-lg，
-       这样和 Open WebUI / NextChat 那一代的观感一致 */
-    --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / .05);
-    --shadow: 0 1px 3px 0 rgb(0 0 0 / .1), 0 1px 2px -1px rgb(0 0 0 / .1);
-    --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / .1), 0 4px 6px -4px rgb(0 0 0 / .1);
-    --sidebar-w: 272px;
-  }
-  * { box-sizing: border-box; }
-  html, body { height: 100%; }
-  body {
-    margin: 0; background: var(--bg); color: var(--fg);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-                 "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    font-size: 15px; line-height: 1.7;
-    -webkit-font-smoothing: antialiased;
-  }
-  button, input { font-family: inherit; }
-  .layout { display: flex; height: 100vh; }
-
-  /* ---------------- 侧栏 ---------------- */
-  .sidebar {
-    width: var(--sidebar-w); flex: 0 0 var(--sidebar-w);
-    background: var(--bg-sub); display: flex; flex-direction: column;
-  }
-  .side-head { padding: 18px 16px 12px; }
-  .brand {
-    display: flex; align-items: center; gap: 9px;
-    font-weight: 600; font-size: 15px; letter-spacing: -.01em; margin-bottom: 14px;
-  }
-  .brand .mark {
-    width: 24px; height: 24px; border-radius: 7px; background: var(--accent);
-    color: #fff; font-size: 13px; font-weight: 700;
-    display: flex; align-items: center; justify-content: center;
-  }
-  .brand small { font-weight: 400; color: var(--fg-3); font-size: 12.5px; }
-  .btn-new {
-    width: 100%; padding: 9px 14px; font-size: 14px; border-radius: var(--r-sm);
-    border: 1px solid var(--bd-3); background: var(--bg); color: var(--fg);
-    cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px;
-    box-shadow: var(--shadow-sm); transition: border-color .12s, color .12s;
-  }
-  .btn-new:hover { border-color: var(--accent); color: var(--accent); }
-  .side-label {
-    padding: 6px 22px 6px; font-size: 11.5px; color: var(--fg-3);
-    font-weight: 600; letter-spacing: .04em;
-  }
-  .side-body { flex: 1; overflow-y: auto; padding: 0 10px 16px; }
-  .group { font-size: 11.5px; color: var(--fg-3); padding: 14px 12px 5px; font-weight: 600; }
-  .conv {
-    padding: 8px 12px; border-radius: var(--r-sm); cursor: pointer; position: relative;
-    font-size: 13.5px; line-height: 1.5; color: var(--fg-2);
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    transition: background .12s, color .12s;
-  }
-  .conv:hover { background: var(--bg-hover); color: var(--fg); }
-  .conv.active { background: var(--bg); color: var(--fg); font-weight: 500; box-shadow: var(--shadow-sm); }
-  .conv .del {
-    position: absolute; right: 6px; top: 6px; display: none; border: 0; background: none;
-    color: var(--fg-3); cursor: pointer; font-size: 15px; line-height: 1; padding: 3px 5px;
-    border-radius: 5px;
-  }
-  .conv:hover .del { display: block; }
-  .conv .del:hover { background: #fee2e2; color: var(--danger); }
-  .conv-empty { color: var(--fg-3); font-size: 13px; padding: 8px 12px; line-height: 1.8; }
-
-  /* ---------------- 主区 ---------------- */
-  .chat { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-  .thread { flex: 1; overflow-y: auto; }
-  .thread-inner { max-width: 760px; margin: 0 auto; padding: 32px 28px 12px; }
-
-  /* ------- 空状态 ------- */
-  .hero {
-    min-height: 100%; display: flex; flex-direction: column;
-    justify-content: center; align-items: center;
-    padding: 48px 28px 40px; text-align: center;
-  }
-  .hero .mark {
-    width: 56px; height: 56px; border-radius: 18px; background: var(--accent);
-    color: #fff; font-size: 28px; font-weight: 700; line-height: 56px;
-    margin-bottom: 20px; box-shadow: var(--shadow-lg);
-  }
-  .hero h1 { font-size: 26px; margin: 0 0 8px; font-weight: 650; letter-spacing: -.02em; }
-  .hero .sub { color: var(--fg-2); font-size: 14.5px; margin: 0 0 36px; }
-  .hero-sec { width: 100%; max-width: 640px; margin-bottom: 26px; }
-  .hero-sec-title {
-    font-size: 12px; color: var(--fg-3); font-weight: 600;
-    letter-spacing: .06em; margin-bottom: 11px;
-  }
-  .chiprow { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
-  .chip {
-    font-size: 13.5px; padding: 8px 16px; border-radius: 12px; cursor: pointer;
-    border: 1px solid var(--bd-2); background: var(--bg); color: var(--fg-2);
-    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    transition: border-color .12s, color .12s, background .12s, box-shadow .12s;
-  }
-  .chip:hover {
-    border-color: var(--accent); color: var(--accent); background: var(--accent-soft);
-    box-shadow: var(--shadow-sm); transform: translateY(-1px);
-  }
-  .chip.dim { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; }
-  .chip.more { border-style: dashed; color: var(--fg-3); }
-  .hero-slot { width: 100%; max-width: 640px; margin-top: 4px; }
-
-  /* ---------------- 输入区 ---------------- */
-  .composer { padding: 8px 28px 20px; background: var(--bg); }
-  .composer.inline { padding: 0; }
-  .composer-inner { max-width: 760px; margin: 0 auto; }
-  .composer.inline .composer-inner { max-width: none; }
-  .inputrow {
-    display: flex; align-items: flex-end; gap: 8px;
-    border: 1px solid var(--bd-2); border-radius: 24px; padding: 8px 8px 8px 18px;
-    background: var(--bg); box-shadow: var(--shadow-lg);
-    transition: border-color .15s, box-shadow .15s;
-  }
-  .inputrow:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-lg); }
-  .inputrow input {
-    flex: 1; border: 0; outline: none; font-size: 15px; line-height: 1.6;
-    padding: 8px 0; background: none; min-width: 0; color: var(--fg);
-  }
-  .inputrow input::placeholder { color: var(--fg-3); }
-  .btn-send {
-    width: 38px; height: 38px; flex: 0 0 38px; border-radius: 50%; border: 0; cursor: pointer;
-    background: var(--accent); color: #fff; font-size: 17px; line-height: 1;
-    display: flex; align-items: center; justify-content: center;
-    transition: background .12s;
-  }
-  .btn-send:hover:not(:disabled) { background: var(--accent-hover); }
-  .btn-send:disabled { background: var(--bd-3); cursor: default; }
-  .hint { font-size: 11.5px; color: var(--fg-3); text-align: center; margin-top: 11px; }
-
-  /* ---------------- 消息 ---------------- */
-  .msg { margin-bottom: 28px; }
-  .msg.user { display: flex; justify-content: flex-end; }
-  .msg.user .bubble {
-    max-width: 78%; padding: 10px 16px; border-radius: 18px 18px 4px 18px;
-    background: var(--accent-soft); color: #312e81; white-space: pre-wrap;
-    font-size: 14.5px; line-height: 1.65;
-  }
-  .msg.bot { display: flex; gap: 12px; }
-  .msg.bot .mark {
-    flex: 0 0 26px; width: 26px; height: 26px; border-radius: 8px;
-    background: var(--accent); color: #fff; font-size: 13px; font-weight: 700;
-    display: flex; align-items: center; justify-content: center; margin-top: 3px;
-  }
-  .msg.bot .content { flex: 1; min-width: 0; }
-  .msg.bot.err .content { color: var(--danger); }
-
-  /* 工具调用：轻量行内折叠，不用边框卡片 */
-  details.tools { margin: 0 0 10px; }
-  details.tools summary {
-    cursor: pointer; font-size: 12.5px; color: var(--fg-3); list-style: none;
-    display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px;
-    border-radius: 7px; background: var(--bg-sub); transition: color .12s;
-  }
-  details.tools summary::-webkit-details-marker { display: none; }
-  details.tools summary::before { content: "▸"; font-size: 9px; transition: transform .15s; }
-  details.tools[open] summary::before { transform: rotate(90deg); }
-  details.tools summary:hover { color: var(--fg-2); }
-  .steplog { margin: 8px 0 6px; padding-left: 4px; }
-  .steplog .s {
-    font-size: 12.5px; color: var(--fg-3); padding: 3px 0 3px 18px; position: relative;
-    line-height: 1.6;
-  }
-  .steplog .s::before {
-    content: ""; position: absolute; left: 3px; top: 11px;
-    width: 5px; height: 5px; border-radius: 50%; background: var(--bd-3);
-  }
-  .steplog .s.done::before { background: var(--success); }
-  .steplog .s.warn::before { background: var(--warn); }
-  .steplog .s.err::before { background: var(--danger); }
-
-  .answer { font-size: 15px; line-height: 1.75; white-space: pre-wrap; margin: 0 0 10px; }
-  .answer:last-child { margin-bottom: 0; }
-  /* 报告正文：模型写的 markdown 渲染出来的那部分。行高和段距比普通回答松一点，
-     因为里面有表格和分节，挤在一起读不出结构。 */
-  .report { margin: 0 0 10px; }
-  .report > :first-child { margin-top: 0; }
-  .report p { font-size: 15px; line-height: 1.75; margin: 0 0 10px; }
-  .report hr { border: 0; border-top: 1px solid var(--bd); margin: 14px 0; }
-  .md-h { font-weight: 650; margin: 18px 0 8px; }
-  .md-h[data-lv="3"] { font-size: 16.5px; }
-  .md-h[data-lv="4"] { font-size: 15px; }
-  .md-h[data-lv="5"] { font-size: 14px; color: var(--fg-2); }
-  .md-list { margin: 6px 0 10px; padding-left: 22px; }
-  .md-list li { font-size: 14.5px; line-height: 1.7; margin: 3px 0; }
-  .md-table { overflow-x: auto; margin: 10px 0 4px; border: 1px solid var(--bd); border-radius: var(--r); }
-  .md-table table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  /* 单元格**必须允许换行**：报告里「工具调用明细」那种表的最后一列是长句子
-     （「haven 本期 1,040.68，为减少最大的产品项」），nowrap 会把它截成一两个字，
-     而横向滚动条在页面上不显眼——用户看到的是"这一列只有 28、29"。
-     数字列不会因此断开，表格宽度本来就按内容分配。 */
-  .md-table th, .md-table td {
-    padding: 8px 13px; text-align: left; border-bottom: 1px solid var(--bd);
-    word-break: break-word;
-  }
-  .md-table th { white-space: nowrap; }
-  .md-table th {
-    background: var(--bg-sub); color: var(--fg-2); font-weight: 600; font-size: 12.5px;
-  }
-  .md-table tr:last-child td { border-bottom: 0; }
-  .md-table tr:hover td { background: var(--bg-sub); }
-  .answer code, .md-table code, .md-list code {
-    font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px;
-    background: var(--bg-sunken); border-radius: 4px; padding: 1px 5px;
-  }
-  pre.plain {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 12.5px; line-height: 1.7; white-space: pre-wrap;
-    background: var(--bg-sub); border-radius: var(--r); padding: 14px 16px;
-    margin: 8px 0 0; overflow-x: auto;
-  }
-  .caliber {
-    margin-top: 14px; padding: 10px 14px; border-left: 2px solid var(--bd-3);
-    font-size: 13px; color: var(--fg-2); line-height: 1.7;
-  }
-  .caliber b { color: var(--fg); font-weight: 600; }
-
-  .chartbox { margin-top: 14px; border: 1px solid var(--bd); border-radius: var(--r); overflow: hidden; }
-  .chart-tabs {
-    display: flex; align-items: center; gap: 2px; padding: 6px 8px;
-    background: var(--bg-sub); border-bottom: 1px solid var(--bd);
-  }
-  .chart-tabs button {
-    border: 0; background: none; font-size: 12.5px; color: var(--fg-3);
-    padding: 4px 11px; border-radius: 6px; cursor: pointer; transition: all .12s;
-  }
-  .chart-tabs button:hover { color: var(--fg-2); }
-  .chart-tabs button.on { background: var(--bg); color: var(--fg); font-weight: 500; box-shadow: var(--shadow-sm); }
-  .chart-tabs .spacer { flex: 1; }
-  .chart-tabs a { font-size: 12.5px; color: var(--fg-3); text-decoration: none; padding: 4px 8px; border-radius: 6px; }
-  .chart-tabs a:hover { color: var(--accent); background: var(--accent-soft); }
-  .chart-pane { height: 340px; }
-  .code-pane { max-height: 340px; overflow: auto; background: var(--bg); }
-  .code-pane pre {
-    margin: 0; padding: 14px 16px; font-size: 12px; line-height: 1.65;
-    font-family: ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap;
-  }
-
-  .table-tools { margin-left: 10px; display: inline-flex; gap: 6px; align-items: center; font-weight: 400; }
-  .table-tools button {
-    font: inherit; font-size: 12px; padding: 2px 8px; cursor: pointer;
-    color: var(--fg-2); background: var(--bg-2, transparent);
-    border: 1px solid var(--line, #ddd); border-radius: 6px;
-  }
-  .table-tools button:hover { color: var(--fg); }
-  .table-tools .table-status { color: var(--fg-2); font-size: 12px; font-style: normal; }
-  .refs { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 6px; }
-  .refs span {
-    font-size: 11.5px; color: var(--fg-3); background: var(--bg-sub);
-    border-radius: 999px; padding: 4px 12px;
-  }
-  details.meta { margin-top: 12px; }
-  details.meta summary { cursor: pointer; font-size: 12.5px; color: var(--fg-3); }
-  details.meta summary:hover { color: var(--fg-2); }
-  details.meta h4 {
-    font-size: 12px; color: var(--fg-3); font-weight: 600; letter-spacing: .04em;
-    margin: 14px 0 5px;
-  }
-  details.meta pre {
-    background: var(--bg-sub); border-radius: var(--r-sm); padding: 12px 14px;
-    overflow-x: auto; font-size: 12.4px; line-height: 1.7; margin: 0;
-    font-family: ui-monospace, Menlo, Consolas, monospace;
-  }
-  details.meta p { margin: 0; font-size: 13px; color: var(--fg-2); line-height: 1.7; }
-  .tablewrap { overflow-x: auto; margin-top: 4px; }
-  /* 数据表直接显示在回答里（不再只藏在「明细」折叠里） */
-  .datatable { margin-top: 14px; }
-  .datatable h4 { font-size: 13px; margin: 0 0 6px; color: var(--fg-2); }
-  .more { color: var(--fg-3); font-size: 12px; margin: 6px 0 0; }
-  /* 归因里某条查询没成功时，明细里要说清原因——不能让那一行看着像查到了空值 */
-  .attr-fail { color: var(--warn, #b7791f); font-size: 12.5px; margin: 0 0 6px; }
-  /* 口径被改窄 / 结果被截断 / 某条查询失败——**露在折叠外面**，
-     因为它是"跑通了但数不对"的唯一信号，埋起来等于没有 */
-  .query-alarm {
-    margin-top: 12px; padding: 9px 12px; border-radius: var(--r);
-    background: var(--warn-bg, #fff8e6); color: var(--warn, #b7791f);
-    font-size: 12.5px; line-height: 1.7;
-  }
-  .queries { margin-top: 12px; }
-  table { border-collapse: collapse; font-size: 12.8px; width: 100%; }
-  th, td { padding: 7px 12px; text-align: left; border-bottom: 1px solid var(--bd); white-space: nowrap; }
-  th { color: var(--fg-3); font-weight: 600; font-size: 12px; background: var(--bg-sub); }
-  tr:last-child td { border-bottom: 0; }
-  .caveat { color: var(--warn); margin: 6px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.7; }
-  .caveat li { margin: 2px 0; }
-  /* 从历史打开时的「数据表没存」说明。故意做得比正文轻——它只是个交代，
-     不是警告（数本身是好的，少的只是那张明细表） */
-  .hist-note {
-    margin: 8px 0 0; padding-left: 18px;
-    color: var(--fg-3); font-size: 13px; line-height: 1.7;
-  }
-  /* 样例数据模式的横幅。存在的理由只有一个：那时候界面上的数字**全是假的**，
-     而它们看起来和真的没有任何区别。所以它要显眼到没法忽略。 */
-  .fixture-bar {
-    position: sticky; top: 0; z-index: 99;
-    padding: 8px 16px; text-align: center;
-    background: var(--warn, #b45309); color: #fff;
-    font-size: 13px; font-weight: 600; letter-spacing: .01em;
-  }
-  /* 令牌输入层。它只在后端配了 QIULIWA_API_TOKEN 且这个浏览器还没存过时出现。 */
-  .token-gate {
-    position: fixed; inset: 0; z-index: 999;
-    display: flex; align-items: center; justify-content: center;
-    background: rgb(0 0 0 / .35);
-  }
-  .token-card {
-    width: min(420px, calc(100vw - 32px));
-    background: var(--bg); border-radius: var(--r-lg);
-    box-shadow: var(--shadow-lg); padding: 24px;
-  }
-  .token-card h3 { margin: 0 0 8px; font-size: 17px; color: var(--fg); }
-  .token-card p { margin: 0 0 14px; font-size: 13px; line-height: 1.7; color: var(--fg-2); }
-  .token-card code {
-    font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px;
-    background: var(--bg-sunken); border-radius: 4px; padding: 1px 5px;
-  }
-  .token-card input {
-    width: 100%; padding: 10px 12px; font-size: 14px;
-    border: 1px solid var(--bd-3); border-radius: var(--r-sm);
-    background: var(--bg); color: var(--fg); margin-bottom: 12px;
-  }
-  .token-card input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
-  .token-card button {
-    width: 100%; padding: 10px 0; font-size: 14px; font-weight: 600;
-    border: 0; border-radius: var(--r-sm); cursor: pointer;
-    background: var(--accent); color: #fff;
-  }
-  .token-card button:hover { background: var(--accent-hover); }
-  .token-hint { margin: 12px 0 0 !important; font-size: 12px; color: var(--fg-3); }
-</style>
+<link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<div class="layout">
-  <aside class="sidebar">
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:none">
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></symbol>
+  <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/>
+    <path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/>
+    <path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1.5 1-1.5 1-1.5 3m0 3h.01"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+  <symbol id="i-account" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3"/>
+    <path d="M5 21v-2a7 7 0 0 1 14 0v2M4 4l2-2m12 0 2 2"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 5h6l2 2 2-2h6v15h-6l-2 2-2-2H4V5Zm8 2v15"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 2 8M3 4v6h6m3-3v5l3 2"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m9 0h7"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-5-5 5 5-5 5"/></symbol>
+  <symbol id="i-up-right" viewBox="0 0 24 24"><path d="m6 18 12-12M6 6h12v12"/></symbol>
+</svg>
+<div class="layout" id="layout">
+  <aside class="sidebar" id="sidebar" aria-label="查询记录">
     <div class="side-head">
-      <div class="brand"><span class="mark">q</span> qiuliwa <small>自助取数</small></div>
-      <button class="btn-new" id="new">＋ 新会话</button>
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span class="brand-name">qiuliwa</span><span class="brand-caption">工作台</span></div>
+      <button class="btn-new" id="new"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>新建查询</button>
     </div>
-    <div class="side-label">近期会话</div>
+    <nav class="side-nav" aria-label="工作台导航">
+      <button class="nav-item active" id="homeNav" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg>数据查询</button>
+      <button class="nav-item" id="catalogNav"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>指标目录</button>
+    </nav>
+    <div class="side-label"><span>最近查询</span><span id="historyCount"></span></div>
     <div class="side-body" id="convList"></div>
+    <div class="side-footer">
+      <div class="source-badge" id="sourceBadge"><svg class="icon" aria-hidden="true"><use href="#i-database"/></svg><div><span id="sourceName">读取数据源</span><small>当前数据源</small></div></div>
+      <button class="account-switch" id="switchAccount" title="切换账号" aria-label="切换账号"><svg class="icon" aria-hidden="true"><use href="#i-account"/></svg></button>
+    </div>
   </aside>
+  <button class="sidebar-backdrop" id="sidebarBackdrop" aria-label="收起查询记录" tabindex="-1"></button>
 
   <main class="chat" id="chat">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="menu-toggle" id="menuToggle" aria-label="展开查询记录" aria-controls="sidebar" aria-expanded="false">
+          <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg>
+        </button>
+        <svg class="icon breadcrumb-icon" aria-hidden="true"><use href="#i-grid"/></svg><span class="breadcrumb">工作台</span><span class="breadcrumb-divider">/</span>
+        <span class="session-title" id="sessionTitle">数据查询</span>
+      </div>
+      <div class="topbar-right">
+        <span class="mobile-source" id="mobileSourceName">读取数据源</span>
+        <details class="help-menu">
+          <summary aria-label="使用指南"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg><span>使用指南</span></summary>
+          <div class="help-panel"><strong>查询说明</strong>
+            <p>说清指标：支付金额、日活、通话收入……</p><p>带上时间：昨天、近 7 天、某个日期区间。</p>
+            <p>需要拆解时，加上「按产品」「按渠道」。</p><p>结果里的口径、统计范围和 SQL 都可以核对。</p>
+          </div>
+        </details>
+      </div>
+    </header>
     <div class="thread" id="thread">
       <div class="thread-inner" id="threadInner"></div>
-      <div class="hero" id="hero">
-        <div class="mark">q</div>
-        <h1>你好，我是 qiuliwa</h1>
-        <p class="sub">说一句话，我给你数字、口径和它的来历</p>
-        <div class="hero-sec">
-          <div class="hero-sec-title">已录入的指标 · 点一下直接问</div>
-          <div class="chiprow" id="metricChips"></div>
+      <section class="query-home" id="hero" aria-labelledby="heroTitle">
+        <div class="page-heading"><div><h1 id="heroTitle">数据查询</h1><p>选择指标，或直接输入你要查的数据。</p></div><span class="page-state">新查询</span></div>
+        <div id="composerSlot"></div>
+        <div class="catalog" id="catalog">
+          <div class="catalog-heading">
+            <h2 class="catalog-title">指标目录<span class="catalog-count" id="metricCount">读取中</span></h2>
+            <label class="metric-search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+              <input id="metricSearch" type="search" aria-label="搜索指标" placeholder="搜索名称或口径">
+            </label>
+          </div>
+          <div class="metric-tabs" id="metricTabs" role="group" aria-label="指标分类"></div>
+          <div class="catalog-table-wrap">
+            <table class="catalog-table" aria-label="指标目录">
+              <thead><tr><th scope="col">指标名称</th><th scope="col">统计口径</th><th scope="col" class="metric-refresh">更新频率</th></tr></thead>
+              <tbody id="metricChips"></tbody>
+            </table>
+          </div>
+          <p class="service-status" id="serviceStatus" role="status"></p>
         </div>
-        <div class="hero-slot" id="composerSlot"></div>
-      </div>
+      </section>
     </div>
     <div class="composer" id="composer">
       <div class="composer-inner">
         <div class="inputrow">
-          <input type="text" id="q" placeholder="随心输入，比如「拆一下 sitin 昨天各产品的通话收入」" autocomplete="off">
-          <button class="btn-send" id="go" title="发送">↑</button>
+          <label for="q" class="composer-label"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>查询条件</label>
+          <textarea id="q" rows="1" placeholder="例如：昨天各产品的通话收入" autocomplete="off"></textarea>
+          <div class="composer-toolbar">
+            <div class="hint"><kbd>Enter</kbd> 运行<span>·</span><kbd>Shift + Enter</kbd> 换行</div>
+            <button class="btn-send" id="go" title="执行查询"><span id="goLabel">运行查询</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+          </div>
         </div>
-        <div class="hint">内容由AI生成，请仔细甄别</div>
       </div>
     </div>
   </main>
@@ -411,6 +107,7 @@ const $ = (id) => document.getElementById(id);
 const thread = $('thread'), inner = $('threadInner'), hero = $('hero'), composer = $('composer');
 let conversationId = null, busy = false;
 let inFlight = null;        // 在飞请求的 AbortController（"新会话"时用它取消）
+let queryReady = true;
 let cancelledByUser = false; // 用户主动取消（区别于连接断了）——两者都不该报"失败"，但话术不同
 // 每次提问自增。回来的事件要跟自己的序号对上才作数——中途点了「新会话」或别的
 // 会话之后，旧流的结果不该再往界面上写（否则会话会被串掉）。
@@ -427,13 +124,32 @@ function esc(s) {
     ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 function scrollDown() { thread.scrollTop = thread.scrollHeight; }
-function chip(text, cls) {
-  const b = document.createElement('button');
-  b.className = 'chip' + (cls ? ' ' + cls : '');
-  b.textContent = text;
-  return b;
-}
 function disposeCharts() { while (charts.length) { try { charts.pop().dispose(); } catch (e) {} } }
+
+function updateComposer() {
+  const field = $('q');
+  field.style.height = 'auto';
+  field.style.height = Math.min(field.scrollHeight, 152) + 'px';
+  $('go').disabled = busy || !queryReady || !field.value.trim();
+  $('goLabel').textContent = busy ? '查询中' : '运行查询';
+}
+
+function fillQuestion(text) {
+  $('q').value = text;
+  updateComposer();
+  $('q').focus();
+}
+
+function setSessionTitle(text) {
+  $('sessionTitle').textContent = text;
+  $('sessionTitle').title = text;
+}
+
+function setSidebarOpen(open) {
+  $('layout').classList.toggle('sidebar-open', open);
+  $('menuToggle').setAttribute('aria-expanded', String(open));
+  $('menuToggle').setAttribute('aria-label', open ? '收起查询记录' : '展开查询记录');
+}
 
 // 一个页面级监听服务所有图：charts 空了它自然什么都不做，不存在"摘不掉的监听"。
 // 以前是每张图各加一个匿名 resize 监听，dispose 时移除不掉——打开几次历史就攒一堆，
@@ -442,17 +158,20 @@ window.addEventListener('resize', () => {
   for (const inst of charts) { try { inst.resize(); } catch (e) { /* 已销毁的实例 */ } }
 });
 
-// 一开始输入框在首页正中；问过之后落到页面底部，像正常的聊天工具
+// 首次提问前置，进入会话后输入框固定在结果下方。
 function setEmpty(empty) {
   if (empty) {
     hero.style.display = '';
     $('composerSlot').appendChild(composer);
     composer.classList.add('inline');
+    setSessionTitle('数据查询');
+    thread.scrollTop = 0;
   } else {
     hero.style.display = 'none';
     $('chat').appendChild(composer);
     composer.classList.remove('inline');
   }
+  updateComposer();
 }
 
 function startNew() {
@@ -464,15 +183,14 @@ function startNew() {
   inner.innerHTML = '';
   setEmpty(true);
   markActive(null);
+  setSidebarOpen(false);
   $('q').placeholder = Q_PLACEHOLDER;  // 顺手恢复那条"上一个还在查"的临时提示
   $('q').focus();
 }
 
 // ---------------- 鉴权 ----------------
 // 所有 /api 请求统一带鉴权头。值从 localStorage 取（没有就是空串）；
-// 后端未配置 QIULIWA_API_TOKEN 时只放行本机来源，空串照常通过。
-// 远程部署（配了令牌）时，先在控制台执行：
-//   localStorage.setItem('qiuliwa_token', '<令牌>')  然后刷新。
+// 后端未配置任何令牌时只放行本机来源；配置后通过登录框输入个人令牌。
 let _tokenSynced = false;
 function authToken() {
   const token = localStorage.getItem('qiuliwa_token') || '';
@@ -524,12 +242,10 @@ function askToken() {
   box.innerHTML =
     '<div class="token-card">' +
       '<h3>需要访问令牌</h3>' +
-      '<p>这个服务配了访问令牌（<code>QIULIWA_API_TOKEN</code>）。把令牌粘进来就能用，' +
-      '它只存在这台浏览器里，不会发到别处。</p>' +
+      '<p>输入管理员分配的个人访问令牌。每个账号只能看到自己的会话历史和图表。</p>' +
       '<input id="tokenInput" type="password" placeholder="粘贴访问令牌" autocomplete="off">' +
       '<button id="tokenSave">保存并进入</button>' +
-      '<p class="token-hint">令牌在哪：部署机上 <code>.env</code> 里 ' +
-      '<code>QIULIWA_API_TOKEN=</code> 后面那一串。</p>' +
+      '<p class="token-hint">令牌仅保存在当前浏览器，请勿与他人共用。</p>' +
     '</div>';
   document.body.appendChild(box);
   const input = box.querySelector('#tokenInput');
@@ -554,11 +270,15 @@ async function loadCatalog() {
       // 以前这里只捕 `fetch`/`json()` 的异常，而 401 时 `.json()` 是**成功**的
       // （回的是 `{detail}`），于是下一行 `data.metrics.forEach` 抛 TypeError，
       // 首页的指标区一片空白、控制台一条 unhandled rejection——用户不知道是没权限。
-      $('metricChips').textContent = denied;
+      $('metricChips').innerHTML = '<tr><td colspan="3" class="catalog-empty">' + esc(denied) + '</td></tr>';
       return;
     }
     data = await resp.json();
   } catch (e) { return; }
+
+  $('sourceName').textContent = data.datasource === 'odps' ? 'MaxCompute' : '样例数据';
+  $('mobileSourceName').textContent = $('sourceName').textContent;
+  $('sourceBadge').classList.toggle('is-fixture', data.datasource === 'fixture');
 
   // 样例数据模式要**显眼**：这时候查出来的数字格式完全正常、内容全是假的。
   // 后端早就把这个字段返回了，前端却从来没人读它——部署时漏改
@@ -567,7 +287,7 @@ async function loadCatalog() {
   if (data.datasource === 'fixture') {
     const bar = document.createElement('div');
     bar.className = 'fixture-bar';
-    bar.textContent = '⚠ 样例数据模式（QIULIWA_DATASOURCE=fixture）：下面查到的数字都是本地假数据，不代表真实业务';
+    bar.textContent = '样例数据模式 · 当前结果仅用于演示，不代表真实业务';
     document.body.insertBefore(bar, document.body.firstChild);
     // 横幅是常规流元素，而 `.layout` 写死 `100vh`——加起来比视口高，底部的输入区
     // 会被顶出视口（fixture 模式下一打开就要滚动才能看到输入框）。把这段高度让出来。
@@ -575,17 +295,75 @@ async function loadCatalog() {
     if (layout) layout.style.height = 'calc(100vh - ' + bar.offsetHeight + 'px)';
   }
 
-  const mc = $('metricChips');
-  mc.innerHTML = '';
-  data.metrics.forEach(m => {
-    const b = chip(m.label);
-    b.title = m.definition + '\n来源 ' + m.source_table;
-    b.onclick = () => ask('昨天的' + m.label);
-    mc.appendChild(b);
+  queryReady = data.query_ready !== false;
+  $('serviceStatus').textContent = queryReady
+    ? '点击指标名称填入查询，悬停可查看可拆维度。'
+    : '自然语言取数尚未启用，请联系管理员。当前可浏览指标目录和历史。';
+  $('metricCount').textContent = data.metrics.length;
+  $('metricCount').setAttribute('aria-label', '共 ' + data.metrics.length + ' 项指标');
+  updateComposer();
+
+  const categories = ['交易营收', '互动行为', '用户表现', '广告投放', '其他指标'];
+  const commonNames = ['payment_amount', 'call_revenue', 'dau', 'ug_spend', 'refund_rate', 'net_revenue'];
+  const common = commonNames.map(name => data.metrics.find(m => m.metric === name)).filter(Boolean);
+  const groups = ['常用', '全部指标', ...categories.filter(group => data.metrics.some(m => metricCategory(m) === group))];
+  let selectedGroup = '常用';
+  const tabs = $('metricTabs');
+  tabs.innerHTML = '';
+  groups.forEach(group => {
+    const button = document.createElement('button');
+    button.className = 'metric-tab';
+    button.textContent = group;
+    button.dataset.group = group;
+    button.onclick = () => { selectedGroup = group; $('metricSearch').value = ''; renderMetrics(); };
+    tabs.appendChild(button);
   });
+
+  const renderMetrics = () => {
+    const mc = $('metricChips'), keyword = $('metricSearch').value.trim().toLowerCase();
+    mc.innerHTML = '';
+    const pool = selectedGroup === '常用' ? (common.length ? common : data.metrics.slice(0, 6))
+      : selectedGroup === '全部指标' ? data.metrics : data.metrics.filter(m => metricCategory(m) === selectedGroup);
+    const matches = pool.filter(m =>
+      [m.label, m.metric, m.definition].join(' ').toLowerCase().includes(keyword));
+    tabs.querySelectorAll('button').forEach(button => {
+      button.setAttribute('aria-pressed', String(button.dataset.group === selectedGroup));
+    });
+    matches.forEach(m => {
+      const row = document.createElement('tr'), exampleDate = m.example_date === undefined ? '昨天' : m.example_date;
+      row.innerHTML = '<td><button class="metric-select"><span>' + esc(m.label)
+        + '</span><svg class="icon" aria-hidden="true"><use href="#i-up-right"/></svg></button>'
+        + '<small class="metric-category">' + esc(metricCategory(m)) + '</small></td>'
+        + '<td class="metric-definition">' + esc(m.definition) + '</td>'
+        + '<td class="metric-refresh">' + esc(m.refresh || '未声明') + '</td>';
+      const b = row.querySelector('button');
+      b.title = m.definition + '\n可拆维度：' + ((m.dimensions || []).join('、') || '无')
+        + '\n产出：' + (m.refresh || '未声明') + (data.datasource === 'fixture' ? '\n样例日期：' + exampleDate : '');
+      b.disabled = !queryReady || !exampleDate;
+      b.onclick = () => fillQuestion(exampleDate + '的' + m.label);
+      mc.appendChild(row);
+    });
+    if (!matches.length) {
+      const empty = document.createElement('tr');
+      empty.innerHTML = '<td colspan="3" class="catalog-empty">没有找到匹配的指标，请换个词搜索。</td>';
+      mc.appendChild(empty);
+    }
+  };
+  $('metricSearch').oninput = () => {
+    if ($('metricSearch').value.trim()) selectedGroup = '全部指标';
+    renderMetrics();
+  };
+  renderMetrics();
 }
 
-function ask(text) { $('q').value = text; send(); }
+function metricCategory(metric) {
+  const name = metric.metric || '';
+  if (/^(payment_|pay_|refund_|net_revenue)/.test(name)) return '交易营收';
+  if (/^(call_|message_|multi_bubble_|green_light_)/.test(name)) return '互动行为';
+  if (/^(dau$|video_|female_)/.test(name)) return '用户表现';
+  if (/^(ug_|xmp_)/.test(name)) return '广告投放';
+  return '其他指标';
+}
 
 // ---------------- 历史 ----------------
 function groupLabel(ts) {
@@ -601,8 +379,9 @@ async function loadHistory() {
   try {
     const items = (await (await apiFetch('/api/conversations')).json()).items || [];
     const box = $('convList');
+    $('historyCount').textContent = items.length || '';
     if (!items.length) {
-      box.innerHTML = '<div class="conv-empty">还没有历史对话<br>问一句就自动存下来</div>';
+      box.innerHTML = '<div class="conv-empty">暂无查询记录</div>';
       return;
     }
     let html = '', lastGroup = '';
@@ -610,11 +389,12 @@ async function loadHistory() {
       const g = groupLabel(it.updated_at);
       if (g !== lastGroup) { html += '<div class="group">' + esc(g) + '</div>'; lastGroup = g; }
       html += '<div class="conv" data-id="' + esc(it.id) + '" title="' + esc(it.title) + '">' +
-              esc(it.title) + '<button class="del" title="删除">×</button></div>';
+              '<button class="conv-open"><svg class="icon" aria-hidden="true"><use href="#i-history"/></svg><span class="conv-title">' + esc(it.title)
+              + '</span></button><button class="del" title="删除会话" aria-label="删除会话">×</button></div>';
     }
     box.innerHTML = html;
     box.querySelectorAll('.conv').forEach(el => {
-      el.onclick = (ev) => { if (!ev.target.classList.contains('del')) openConversation(el.dataset.id); };
+      el.querySelector('.conv-open').onclick = () => openConversation(el.dataset.id);
       el.querySelector('.del').onclick = async (ev) => {
         ev.stopPropagation();
         await apiFetch('/api/conversations/' + encodeURIComponent(el.dataset.id), {method: 'DELETE'});
@@ -655,6 +435,8 @@ async function openConversation(id) {
   disposeCharts();
   inner.innerHTML = '';
   setEmpty(false);
+  setSessionTitle(data.title || '历史会话');
+  setSidebarOpen(false);
   markActive(id);
 
   for (const m of data.messages) {
@@ -671,6 +453,7 @@ async function openConversation(id) {
     // 而不是让它静默地少一块。
     card.render({ok: true, message: m.message, sql: m.sql, option: m.chart,
                  queries: m.queries || [], metric: m.meta || {}, data: {},
+                 export: (m.meta || {}).export,
                  tools_used: [], from_history: true});
   }
   scrollDown();
@@ -680,7 +463,7 @@ async function openConversation(id) {
 function addUser(text) {
   const wrap = document.createElement('div');
   wrap.className = 'msg user';
-  wrap.innerHTML = '<div class="bubble">' + esc(text) + '</div>';
+  wrap.innerHTML = '<div class="query-label">查询条件</div><div class="query-text">' + esc(text) + '</div>';
   inner.appendChild(wrap);
   scrollDown();
 }
@@ -688,11 +471,13 @@ function addUser(text) {
 function addAssistant() {
   const wrap = document.createElement('div');
   wrap.className = 'msg bot';
-  wrap.innerHTML = '<div class="mark">q</div><div class="content"></div>';
+  wrap.innerHTML = '<div class="content">'
+    + '<div class="assistant-meta"><strong>查询结果</strong><span class="response-status" data-state="running" role="status">查询中</span></div></div>';
   inner.appendChild(wrap);
   scrollDown();
 
   const content = wrap.querySelector('.content');
+  const responseStatus = content.querySelector('.response-status');
   let tools = null, steplog = null, stepCount = 0;
 
   return {
@@ -706,7 +491,7 @@ function addAssistant() {
         steplog = tools.querySelector('.steplog');
       }
       stepCount += 1;
-      tools.querySelector('summary').textContent = '工具调用集合 ' + stepCount;
+      tools.querySelector('summary').textContent = '取数过程 · ' + stepCount + ' 步';
       const row = document.createElement('div');
       row.className = 's ' + (cls || 'done');
       row.textContent = text;
@@ -716,6 +501,8 @@ function addAssistant() {
     finishTools() { if (tools) tools.open = false; },
     fail(message) {
       wrap.classList.add('err');
+      responseStatus.textContent = '暂未完成';
+      responseStatus.dataset.state = 'error';
       // **增量插入，不覆盖**：`tools` 是 content 的子节点，整段覆盖会把
       // "解析中 → 命中哪张卡片 → 分区是多少 → 护栏拦了什么"一起抹掉——而那恰恰是
       // 失败时用户最需要看的（这个项目的核心价值就是"把黑盒变成透明盒"，
@@ -726,7 +513,11 @@ function addAssistant() {
       content.insertAdjacentHTML('beforeend', '<p class="answer">' + esc(message) + '</p>');
       scrollDown();
     },
-    render(r) { renderResult(content, r); scrollDown(); },
+    render(r) {
+      responseStatus.textContent = '已完成';
+      responseStatus.dataset.state = 'done';
+      renderResult(content, r); scrollDown();
+    },
   };
 }
 
@@ -739,8 +530,9 @@ function renderResult(body, r) {
   if (r.from_history && m.definition) {
     body.insertAdjacentHTML(
       'beforeend',
-      '<p class="hist-note">数据明细没有随历史保存（一次查询可能有几百行）。'
-        + '想看那张表，把同一个问题再问一次即可。</p>'
+      '<p class="hist-note">' + (r.export
+        ? '这是保存的查询结果，原始明细可通过下方 CSV 下载。'
+        : '这份历史未保存原始明细，需要查看数据表时可重新查询。') + '</p>'
     );
   }
 
@@ -780,7 +572,7 @@ function renderResult(body, r) {
     box.className = 'chartbox';
     box.innerHTML =
       '<div class="chart-tabs"><button class="on" data-pane="chart">图表</button>' +
-      '<button data-pane="code">代码</button><span class="spacer"></span>' +
+      '<button data-pane="code">图表配置</button><span class="spacer"></span>' +
       (r.html_url ? '<a href="' + esc(r.html_url) + '" target="_blank">独立页</a>' : '') +
       '</div><div class="chart-pane" id="' + id + '"></div>' +
       '<div class="code-pane" style="display:none"><pre>' +
@@ -797,8 +589,22 @@ function renderResult(body, r) {
         if (wantChart) { const c = charts.find(x => x.getDom() === pane); if (c) c.resize(); }
       };
     });
-    const inst = echarts.init(pane);
-    inst.setOption(r.option);
+    const inst = echarts.init(pane, {
+      color: ['#5276d6', '#7aa3c5', '#9ca9d4', '#6d9d9e', '#b1a68d', '#91a5b5'],
+      textStyle: {fontFamily: 'Segoe UI, Microsoft YaHei, sans-serif', color: '#6f7c93'},
+    });
+    // 问题和口径已交代图表内容，画布不重复长标题，避免窄屏截断。
+    inst.setOption({
+      ...r.option,
+      title: Array.isArray(r.option.title) ? r.option.title.map(title => ({...title, show: false})) : {show: false},
+      // 顶部轴名向图内对齐，手机上不会从画布左侧被截断。
+      yAxis: r.option.yAxis && [].concat(r.option.yAxis).map(axis =>
+        (axis.nameLocation && axis.nameLocation !== 'end') || axis.nameRotate ? axis
+          : {...axis, nameTextStyle: {...axis.nameTextStyle, align: axis.position === 'right' ? 'right' : 'left'}}),
+      series: Array.isArray(r.option.series) ? r.option.series.map(series => series.type === 'bar'
+        ? {...series, barMaxWidth: 52, label: {...series.label, color: '#596780', fontSize: 11}}
+        : series) : r.option.series,
+    });
     charts.push(inst);
     // resize 用页面级的共享监听（见上面），这里不再逐图注册
   }
@@ -814,8 +620,10 @@ function renderResult(body, r) {
     tableBox.innerHTML =
       '<h4>数据（' + (Number(d.row_count) || 0) + ' 行）' +
       '<span class="table-tools">' +
-      '<button data-act="md">复制 Markdown</button>' +
-      '<button data-act="csv">导出 CSV</button>' +
+      '<button data-act="md">复制' + (d.row_count > allRows.length ? '前 ' + allRows.length + ' 行 ' : '')
+      + 'Markdown</button>' +
+      '<button data-act="csv">导出' + (!r.export && d.row_count > allRows.length
+        ? '前 ' + allRows.length + ' 行' : '查询结果') + ' CSV</button>' +
       '<em class="table-status"></em></span></h4>' + dataTableHtml(d, 200);
     body.appendChild(tableBox);
 
@@ -826,12 +634,32 @@ function renderResult(body, r) {
       const text = (r.message || '') + '\n\n' + markdownTable(columns, allRows);
       copyText(text).then(() => flash('已复制'), () => flash('复制失败，请手动选中'));
     };
-    tableBox.querySelector('[data-act="csv"]').onclick = () => {
-      // 带 BOM；导的是服务端发来的全部行（`web.py` 钳在 500），不是屏幕上截断的前 200 行——
-      // 但也**不是结果全量**（`row_limit` 到 10000，全量出口还没有，见 README「还差什么」）
-      downloadText(base + '.csv', '\ufeff' + csvText(columns, allRows), 'text/csv;charset=utf-8');
-      flash('已导出');
+    tableBox.querySelector('[data-act="csv"]').onclick = async () => {
+      if (r.export) {
+        try {
+          const response = await apiFetch(r.export.url), denied = await apiError(response);
+          if (denied) { flash(denied); return; }
+          const url = URL.createObjectURL(await response.blob()), link = document.createElement('a');
+          link.href = url; link.download = base + '.csv'; link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          flash(r.export.truncated ? '已导出查询结果；查询已达到行数上限' : '已导出全部查询结果');
+        } catch (e) { flash('下载失败，请重试'); }
+      } else {
+        downloadText(base + '.csv', '\ufeff' + csvText(columns, allRows), 'text/csv;charset=utf-8');
+        flash(d.row_count > allRows.length ? '仅导出当前预览行' : '已导出');
+      }
     };
+  }
+  if (r.export && r.from_history) {
+    const box = document.createElement('p'), link = document.createElement('a');
+    link.href = r.export.url; link.download = '';
+    link.textContent = '下载查询结果 CSV（' + Number(r.export.row_count) + ' 行）';
+    box.appendChild(link);
+    if (r.export.truncated) box.appendChild(document.createTextNode(' · 查询已达到行数上限'));
+    body.appendChild(box);
+  }
+  if (r.export_error) {
+    const error = document.createElement('p'); error.textContent = r.export_error; body.appendChild(error);
   }
 
   // 归因：每次查询的类型/内容/影响 + SQL 原文。放在数据表之后、脚注之前。
@@ -908,10 +736,9 @@ function csvCell(value) {
   // 纯文本读——OWASP 的推荐做法。**代价是那一格会变成文本**（有的表格软件还会把那个
   // 单引号一起显示出来），所以只在真像公式时才加，不是无差别包一层。
   //
-  // **`-` 只看后一个字符**：负数（`-1234.5`）是这份数据里正常的值，一律加引号会把金额
-  // 变成"不可计算的文本"，比它要防的风险更实际；而 `-` 只有在后面**不是数字**时（`-cmd`）
-  // 才有注入意义。所以 `-1234.5` 原样出去，`-cmd` 加引号。
-  if (/^[=+@\t\r]/.test(s) || /^-\D/.test(s)) s = "'" + s;
+  // 完整负数字面量可计算，`-1+cmd` 这类公式仍按文本导出。
+  if (/^[\t\r\n]/.test(s) || (/^\s*[=+@-]/.test(s)
+      && !/^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(s))) s = "'" + s;
   return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 
@@ -1137,6 +964,7 @@ function renderQueries(body, queries) {
 
 // ---------------- 提问 ----------------
 async function send() {
+  if (!queryReady) return;
   const question = $('q').value.trim();
   if (!question) return;
   if (busy) {
@@ -1146,9 +974,11 @@ async function send() {
     return;
   }
   busy = true; $('go').disabled = true; $('q').value = '';
+  updateComposer();
   $('q').placeholder = Q_PLACEHOLDER;  // 这一轮发得出去，把上一次留下的提示恢复
   inFlight = new AbortController();
   setEmpty(false);
+  if (!conversationId) setSessionTitle(question);
   addUser(question);
   const card = addAssistant();
   scrollDown();
@@ -1220,7 +1050,7 @@ async function send() {
     // **先复位状态，再做诊断。** 顺序反过来的话，诊断里任何一句抛错都会把
     // 按钮永久卡在禁用状态——上面那个 bug 就是这么来的。
     inFlight = null;
-    busy = false; $('go').disabled = false;
+    busy = false; updateComposer();
     // 流结束了却没有 result：反代掐断、进程被杀、连接掉了都会这样。
     // 以前这里什么都不说，用户看到的是"工具调用集合 N"加一片空白——
     // 既没有答案也没有错误，只能重问一次（再花一次扫描量）。
@@ -1240,9 +1070,39 @@ $('q').addEventListener('keydown', e => {
   // **中文输入法选词也是回车**。不判 `isComposing` 的话，拼音打字时按回车选候选词
   // 就会把半截拼音当问题发出去——一次真金白银的取数（LLM 调用 + MaxCompute 扫描量），
   // 而输入框同时被清空，用户还以为是自己打错了。`keyCode === 229` 是部分输入法的旧写法。
-  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) send();
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    send();
+  }
 });
+$('q').addEventListener('input', updateComposer);
 $('new').onclick = () => startNew();
+$('homeNav').onclick = () => startNew();
+$('catalogNav').onclick = () => {
+  startNew();
+  $('catalog').scrollIntoView({behavior: 'smooth', block: 'start'});
+  $('metricSearch').focus({preventScroll: true});
+};
+$('menuToggle').onclick = () => setSidebarOpen(!$('layout').classList.contains('sidebar-open'));
+$('sidebarBackdrop').onclick = () => setSidebarOpen(false);
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && $('layout').classList.contains('sidebar-open')) {
+    setSidebarOpen(false);
+    $('menuToggle').focus();
+  }
+});
+$('switchAccount').onclick = () => {
+  if (inFlight) inFlight.abort();
+  localStorage.removeItem('qiuliwa_token');
+  document.cookie = 'qiuliwa_token=; path=/; Max-Age=0; SameSite=Lax';
+  location.reload();
+};
+window.addEventListener('storage', (event) => {
+  if (event.key === 'qiuliwa_token') {
+    if (inFlight) inFlight.abort();
+    location.reload();
+  }
+});
 
 setEmpty(true);
 loadCatalog();
