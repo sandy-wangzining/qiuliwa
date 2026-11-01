@@ -998,4 +998,5 @@ def test_飞书也要带会话上下文(monkeypatch):
     assert seen and seen[0] is not None, "飞书通道没传会话上下文，追问接不上"
     # 落库也走同一个 store：重开（新进程）时这条会话要能读回来
     store = lark._history_store()
-    assert store.load(lark._chat_conversation_id("chat-ctx")) is not None, "飞书会话没落库"
+    conversation_id = lark._chat_conversation_id("chat-ctx")
+    assert store.load(conversation_id, owner_id=conversation_id) is not None, "飞书会话没落库"

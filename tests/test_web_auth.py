@@ -38,6 +38,7 @@ def _safe_world(monkeypatch, tmp_path):
     桩让 `/api/ask` 拿到 200 就够——绝不去真调 LLM（否则一次测试就是一次真的花钱调用）。
     """
     monkeypatch.setattr(web, "_conversations", SqliteConversationStore(tmp_path / "history.db"))
+    monkeypatch.setattr(web, "OUTPUT_DIR", tmp_path / "output")
     monkeypatch.setattr(web.agent, "ask", lambda *a, **k: AgentResult(ok=False, message="stub"))
 
 

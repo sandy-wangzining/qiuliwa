@@ -39,6 +39,20 @@ class _StubLLM:
         return self.replies.pop(0)
 
 
+@pytest.mark.parametrize("scope", ["", "personal-folder"])
+def test_artifact_script_resolves_to_static_for_each_directory_depth(tmp_path, monkeypatch, scope):
+    import re
+    from urllib.parse import urljoin
+
+    from src import chart
+
+    monkeypatch.setattr(chart, "OUTPUT_DIR", tmp_path)
+    path = render_html("test", {}, "", "", tmp_path / scope / "chart.html")
+    script = re.search(r'<script src="([^"]+)"', path.read_text(encoding="utf-8")).group(1)
+    url = f"http://localhost/output/{scope + '/' if scope else ''}chart.html"
+    assert urljoin(url, script) == "http://localhost/static/echarts.min.js"
+
+
 def _result(rows: int, columns: list[str] | None = None) -> QueryResult:
     columns = columns or ["channel", "ug_spend"]
     data = [[f"c{i}", float(i)] for i in range(rows)]

@@ -91,14 +91,8 @@ class GapLedger:
         而且下一次写入成功时会把上一次以为失败的那批一起提交——
         "记账失败"的日志和库里的实际内容对不上。
         """
-        with self._lock:
-            try:
-                yield
-            except BaseException:
-                self._conn.rollback()
-                raise
-            else:
-                self._conn.commit()
+        with self._lock, self._conn:
+            yield
 
     def record(self, metric: str, question: str = "") -> int:
         """记一次"没录入"，返回累计被问次数。"""

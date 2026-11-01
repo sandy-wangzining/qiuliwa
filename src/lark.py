@@ -661,7 +661,9 @@ def handle_question(question: str, chat_id: str) -> None:
         # 后写的会把先写的盖掉（和网页那条路是同一个理由，`lock_for` 也是同一个）。
         store = _history_store()
         with store.lock_for(_chat_conversation_id(chat_id)):
-            conversation = store.get_or_create(_chat_conversation_id(chat_id))
+            conversation = store.get_or_create(
+                _chat_conversation_id(chat_id), owner_id=_chat_conversation_id(chat_id)
+            )
             result = pipeline.run(
                 question,
                 kb=kb,

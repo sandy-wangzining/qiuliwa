@@ -778,7 +778,7 @@ where {partition}
 - 活跃的定义是「有末次活跃时间」，口径由 dim_user_info_df 决定——具体什么行为算活跃，要问 owner 确认
 - 这是**末次活跃**，不是当天的行为明细。
   要问「当天做了什么」得用埋点表（dwd_byteplus_event_hi / dwd_appsflyer_event_di）
-- **只能问单天**。跨天区间下 {date} 只取区间起始那天，得到的是起始日活跃数而不是区间内去重活跃——那样问要换成按天分组的写法
+- **只能问单天**。`{date}` 只能锚一天，跨天问会被直接拒绝（不会拿起始日糊弄）；要看一段时间请一天一天地问，不要指望按天分组把区间展开——每一期仍是同一个日期的值
 - 用户量级的表，别按 user_id 拆维度看明细
 - 本表没有 `app_name` / 渠道 / 性别等业务维度，只能看整体；时间粒度由 `pt` 自动算，不要把 `last_visit_date` 当维度
 
@@ -793,6 +793,7 @@ source_table: sitindw.dws_user_active_profile_df
 layer: DWS
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: 'sum(video_ring_click_count) / nullif(sum(video_ring_exposure_count), 0) AS video_ring_ctr'}
+rolling_window: true
 required_filters: []
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
@@ -821,6 +822,7 @@ where {partition}
 #### 坑
 
 - **这是滚动近 7 日的口径，不是当天。** 换分区只能挪动窗口的右端，拿不到单日 CTR——要单日得回到埋点表
+- **不能跨天求和**：每个分区都是近 7 日滚动窗口，跨天 `sum` 会把同一批曝光重复计入；看趋势要按天分组，或一次只问一天
 - **只统计女端**。男端的恋爱铃曝光点击不在这个字段里
 - 分母是曝光**次数**不是曝光人数，所以这个 CTR 是次数口径，和「曝光UV 里多少人点了」不是一回事
 - 底表带一列算好的 video_ring_ctr，那是**行级值**，只能看单个用户，聚合时必须重算
@@ -838,6 +840,7 @@ source_table: sitindw.dws_user_active_profile_df
 layer: DWS
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: 'sum(video_connect_succ_cnt) / nullif(sum(video_connect_recieve_cnt), 0) AS video_connect_rate'}
+rolling_window: true
 required_filters: []
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
@@ -865,6 +868,7 @@ where {partition}
 #### 坑
 
 - **这是滚动近 7 日的口径，不是当天**——换分区只是挪窗口右端
+- **不能跨天求和**：每个分区都是近 7 日滚动窗口，跨天 `sum` 会把同一批通话重复计入；看趋势要按天分组，或一次只问一天
 - **只统计女端**（female_user_id 维度）
 - 接通的定义是「非忙线、非回拨、时长 > 0」，其中时长还要求 < 10000 秒（异常值不计入时长）。这三个条件改一个，比率就变，不要自己加过滤条件
 - 收到来电次数为 0 时返回 NULL，不是 0
@@ -882,6 +886,7 @@ source_table: sitindw.dws_female_profile_df
 layer: DWS
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: 'sum(replied_msg_cnt) / nullif(sum(recieve_msg_cnt), 0) AS female_reply_rate'}
+rolling_window: true
 required_filters: []
 refresh: 每小时重算（覆盖 bizdate 分区）
 owner: 待口径 owner 确认

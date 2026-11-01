@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 from src.conversation import Turn
+from src.gaps import GapLedger
 from src.history import SqliteConversationStore, make_title
 from src.models import Intent
 
@@ -366,6 +369,23 @@ def test_写事务出错要回滚(tmp_path):
 
     assert store.meta("half") is None, "失败的那批不该留在库里"
     assert not store._conn.in_transaction, "事务还开着 = 写锁没放，别的进程要等到超时"
+
+
+@pytest.mark.parametrize("store_type", [SqliteConversationStore, GapLedger])
+def test_commit_failure_rolls_back_transaction(tmp_path, store_type):
+    store = store_type(tmp_path / "store.db")
+    store._conn.execute("PRAGMA foreign_keys=ON")
+    store._conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+    store._conn.execute(
+        "CREATE TABLE child (parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)"
+    )
+    with pytest.raises(sqlite3.IntegrityError), store._write():
+        store._conn.execute("INSERT INTO child VALUES (99)")
+
+    assert not store._conn.in_transaction
+    assert store._conn.execute("SELECT COUNT(*) FROM child").fetchone()[0] == 0
+    with sqlite3.connect(str(store.path), timeout=0.1) as other:
+        other.execute("INSERT INTO parent VALUES (1)")
 
 
 def test_写事务成功要提交(tmp_path):

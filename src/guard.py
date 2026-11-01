@@ -18,10 +18,9 @@ MaxCompute 按扫描量计费，被绕过的代价是真金白银，所以这一
 即**每一个顶层析取分支都必须各自蕴含该义务**（∀ 分支，不是"存在某个分支"——只写 ∃ 会被
 `(status='PAID' AND a=1) OR (b=2)` 绕过）。
 
-严格档只施加于**模型生成的 SQL**（`provenance="model"`）。代码拼装的 SQL
-（`multitable.build_sql` 的多表量、`_build_slice_sql` 的归因切片）走宽松档：
-它们的谓词本来就只有"代码算的分区 + 卡片声明的口径 + 用户指定的实体"三个来源，
-没有绕过的可能，而对它们做 ∀ 会把**每一张多表卡片都误拦**（每个分量只满足自己那条过滤）。
+所有单表查询都走严格档（`provenance="model"`），包括代码生成的汇总与归因切片。
+`multitable.build_sql` 的多表查询走拼装档：它的过滤分散在各分量子查询中，
+对它做 ∀ 会把每张多表卡片误拦（每个分量只满足自己那条过滤）。
 
 ## 检查清单
 
@@ -99,7 +98,9 @@ _ADS_PREFIX = re.compile(r"\b(?:ads_|al_|mid_al_)\w*", re.IGNORECASE)
 # 于是一个业务字段 `ext_id = '20240101'` 也会被当成分区值判成"超出统计区间"，
 # 把正确的 SQL 误拦下来——所以值必须从这些 key 绑定的正则里取。
 _PARTITION_EQ = r"{key}\s*=\s*'\d{{8}}'"
-_PARTITION_RANGE = r"{key}\s*>=\s*'\d{{8}}'\s*(?:and|,)\s*{key}\s*<=\s*'\d{{8}}'"
+_PARTITION_RANGE = (
+    r"{key}\s*>=\s*'\d{{8}}'\s*(?:and|,)\s*(?:[`\w]+\.)?{key}\s*<=\s*'\d{{8}}'"
+)
 _PARTITION_BETWEEN = r"{key}\s+between\s+'?(\d{{8}})'?\s+and\s+'?(\d{{8}})'?"
 _PARTITION_VALUE = r"{key}\s*(?:=|>=|<=|>|<)\s*'?(\d{{8}})'?"
 # 只有一个取值的 IN 和等值完全等价（`pt in ('20260925')` = `pt = '20260925'`），
@@ -1603,7 +1604,7 @@ def _norm_atom(text: str, *, strip_qualifier: bool = False) -> tuple[str, ...]:
 
 
 def _collapse_single_in(tokens: tuple[str, ...]) -> tuple[str, ...]:
-    """`col in ( 'v' )` → `col = 'v'`；多值不动。"""
+    """`col in ( 'v' )` → `col = 'v'`；多值集合按取值排序（顺序不影响语义）。"""
     if (
         len(tokens) == 5
         and tokens[1] == "in"
@@ -1612,6 +1613,22 @@ def _collapse_single_in(tokens: tuple[str, ...]) -> tuple[str, ...]:
         and tokens[4] == ")"
     ):
         return (tokens[0], "=", tokens[3])
+    # 多值 `IN`：模型换个取值顺序（`('B','A')` vs `('A','B')`）语义完全一样。不归一的话
+    # 正确的 SQL 会被判成"缺少口径过滤"，白烧一轮重试——`order_type IN (...)` 这种
+    # 三值白名单最容易撞上。只排字符串字面量；混进别的 token 就不动。
+    if len(tokens) >= 7 and tokens[1] == "in" and tokens[2] == "(" and tokens[-1] == ")":
+        inner = tokens[3:-1]
+        values, separators = inner[0::2], inner[1::2]
+        if (
+            len(values) == len(separators) + 1
+            and all(value.startswith("'") for value in values)
+            and all(separator == "," for separator in separators)
+        ):
+            ordered = sorted(values)
+            rebuilt: list[str] = [ordered[0]]
+            for value in ordered[1:]:
+                rebuilt.extend([",", value])
+            return (tokens[0], "in", "(", *rebuilt, ")")
     return tokens
 
 
@@ -1861,11 +1878,9 @@ def _check_partition_binding(
     那张表会被全分区扫描，按扫描量计费，而这正是这条护栏存在的理由。单表时不需要它
     （一条过滤就够），所以只查多表。
 
-    判据是**计数**而不是真解析：把"绑在该分区列上的过滤"按限定名分组——带别名的
-    （`a.pt = ...`）每组算一个，不带限定名的（`pt = ...`）每出现一次算一个——
-    然后要求条数 ≥ **扫描次数**（`scans`，见 `_count_table_scans`）。足够挡住
-    "一张表被漏掉"，又不会误伤代码拼出来的多表 SQL（它每个分量子查询里各带一条
-    无条件 `pt = ...`）。
+    判据仍是计数启发式：按**查询块 + 限定名**归并过滤，等值、单值 IN 或一对上下界
+    才算覆盖一次扫描。重复写同一列不能凑数；不同分量子查询的裸 `pt`、UNION 两支
+    复用的同一别名分别计数，再要求覆盖数 ≥ 扫描次数。
 
     分母用扫描次数而不是去重表数，是因为**条数能凑**：派生表里的分区条件会被算进来，
     拿它去顶另一张表的名额就漏了（实测：`FROM T a JOIN (SELECT … FROM T WHERE pt='x') c
@@ -1883,18 +1898,30 @@ def _check_partition_binding(
     # 加过这个边界（`_partition_key` 就是为它写的），这条漏了。
     pattern = re.compile(
         rf"(?:(?P<qual>[`\w]+)\.)?{_partition_key(partition_key)}\s*"
-        rf"(?:=|>=|<=|>|<|between\s+'?\d{{8}}'?\s+and|in\s*\(\s*'?\d{{8}}'?\s*\))"
-        rf"\s*'?\d{{8}}'?",
+        rf"(?:(?:=|>=|<=|>|<)\s*'?\d{{8}}'?|"
+        rf"between\s+'?\d{{8}}'?\s+and\s+'?\d{{8}}'?|in\s*\(\s*'?\d{{8}}'?\s*\))",
         re.IGNORECASE,
     )
-    # 数的是**出现次数**，不是"去重后几个限定名"：两个 UNION 分支各扫一遍同一张表、
-    # 各自用同一个别名 `t` 写 `t.pt = …`，去重会算成 1 处（< 2 次扫描）→ 一条完全
-    # 正确的 SQL 被拦（实测过，而报错建议的"写成 a.pt / b.pt"在只有一个别名时
-    # 也无从下手）。放宽方向的代价是"同一别名重复写两遍"能凑数——那条已知，
-    # 见 README 的「已知边界」。
-    covered = 0
-    for _ in pattern.finditer(literal_sql):
-        covered += 1
+    # 同一查询块里，同一分区列重复写、或上下界各写一次，都只能覆盖一次扫描。
+    # 查询块也要入键：两个分量子查询都写 `pt=...`，以及 UNION 两支复用别名，仍各算一次。
+    scopes = [(start, end) for _, _, start, end in _union_pieces(literal_sql)]
+    masked = _mask_literals(literal_sql)
+    bindings: dict[tuple[tuple[int, int], str], list[str]] = {}
+    for match in pattern.finditer(literal_sql):
+        if masked[match.start()].isspace():
+            continue
+        scope = min(
+            (span for span in scopes if span[0] <= match.start() and match.end() <= span[1]),
+            key=lambda span: span[1] - span[0],
+            default=(0, len(literal_sql)),
+        )
+        qualifier = match.group("qual") or ""
+        predicate = match.group(0)[len(qualifier) + 1:] if qualifier else match.group(0)
+        binding = (scope, qualifier.strip("`").lower())
+        bindings.setdefault(binding, []).append(predicate)
+    covered = sum(
+        _has_partition_crop(" AND ".join(predicates), partition_key) for predicates in bindings.values()
+    )
     if covered >= scans:
         return ""
     return (
@@ -1934,9 +1961,9 @@ def check_sql(
       `required_measure`     —— 卡片的度量表达式（`sum(amount) AS payment_amount` 那一截）
 
     `provenance` 决定**严格档**开不开：
-      `"model"`     —— SQL 由模型写（单表取数）。分区与口径两个义务要**在每个顶层析取
+      `"model"`     —— 单表取数，包括代码拼装。分区与口径两个义务要**在每个顶层析取
                        分支里各自成立**，否则一个 `OR` 就能把它们一起架空。
-      `"assembled"` —— SQL 由代码拼（多表、归因切片）。谓词只有"代码算的分区 + 卡片声明的
+      `"assembled"` —— 多表 SQL 由代码拼。谓词只有"代码算的分区 + 卡片声明的
                        口径 + 用户指定的实体"三个来源，没有绕过的可能；而多表 SQL 的过滤在
                        **各分量子查询**里，对它做 ∀ 会把每一张多表卡片都误拦。走宽松档。
     """
@@ -2134,7 +2161,6 @@ def check_sql(
     return GuardResult(ok=True, satisfied=frozenset(satisfied))
 
 
-_LIMIT_PRESENT = re.compile(r"\blimit\b", re.IGNORECASE)
 _LIMIT_VALUE = re.compile(r"\blimit\s+(\d+)", re.IGNORECASE)
 
 
@@ -2153,12 +2179,17 @@ def ensure_limit(sql: str, limit: int, partition_key: str = "pt") -> str:
     """
     # `strip()` 已经去掉了尾部空白，后面那个 `rstrip()` 是空操作（逐行读时发现的多余调用）
     body = sql.strip().rstrip(";")
-    # 有没有 LIMIT 用去噪版本判（注释和字面量里的 `limit` 不算）；
-    # 值的位置从**等长掩码**上取，才能安全地回原串上改写。
-    if not _LIMIT_PRESENT.search(_strip_noise(body)):
-        return f"{body}\nLIMIT {limit}"
-
-    masked = _mask_literals(body)
+    # 子查询的 LIMIT 不限制外层 JOIN / UNION 的结果；引号里的括号和关键字不参与层级计算。
+    masked = re.sub(r'`[^`]*`|"[^"]*"', lambda m: " " * len(m.group(0)), _mask_literals(body))
+    depth = 0
+    has_outer_limit = False
+    for token in re.finditer(r"[()]|\blimit\b", masked, re.IGNORECASE):
+        if token.group(0) == "(":
+            depth += 1
+        elif token.group(0) == ")":
+            depth -= 1
+        elif depth == 0:
+            has_outer_limit = True
     pieces: list[str] = []
     cursor = 0
     changed = False
@@ -2170,7 +2201,7 @@ def ensure_limit(sql: str, limit: int, partition_key: str = "pt") -> str:
         pieces.append(str(limit))
         cursor = match.end(1)
         changed = True
-    if not changed:
-        return body
-    pieces.append(body[cursor:])
-    return "".join(pieces)
+    if changed:
+        pieces.append(body[cursor:])
+        body = "".join(pieces)
+    return body if has_outer_limit else f"{body}\nLIMIT {limit}"

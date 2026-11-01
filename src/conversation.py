@@ -73,6 +73,7 @@ class Turn:
 @dataclass
 class Conversation:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    owner_id: str = "local"
     turns: list[Turn] = field(default_factory=list)
     updated_at: float = field(default_factory=time.time)
     # 下一个待分配的序号。`reset()` 不把它归零：新话题的轮次应该**追加**在

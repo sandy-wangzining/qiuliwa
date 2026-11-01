@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
-from pydantic import field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -41,12 +41,10 @@ class Settings(BaseSettings):
     #   没有任何读取点：首轮路由实际用的是 `model_sql`。和 `Intent.explain` 一样
     #   是"配了不生效"的空转键，已删。）
     model_chart: str = ""
-    # 单次请求的超时与 SDK 层重试。**必须显式传**：SDK 默认超时是 10 分钟，
-    # 网关卡住时一个请求能把工作线程占住十分钟，而 loop 的墙钟预算只在
-    # "两次 think 之间"检查，拦不住正在飞的那一次调用。
-    # 最坏情况 ≈ (1 + 重试) × 超时 = 6 分钟/次调用，嫌慢就把超时调小。
-    llm_timeout_seconds: int = 120
-    llm_max_retries: int = 2
+    # 显式限制单次请求超时与网络重试，避免沿用 SDK 默认的十分钟超时。
+    # 整轮取数会进一步按剩余预算缩短超时，重试也受同一个截止时间约束。
+    llm_timeout_seconds: int = Field(default=120, gt=0)
+    llm_max_retries: int = Field(default=2, ge=0)
 
     # ---- 数据源 ----
     # 取值必须在这里就挡住。以前是裸 str，写错（比如 `QIULIWA_DATASOURCE=odps2`）
@@ -68,7 +66,7 @@ class Settings(BaseSettings):
     # 只能改代码。
     max_agent_steps: int = 8  # 模型的 think 轮数上限
     max_tool_calls_per_tool: int = 4  # 同一个工具在一轮里最多被调几次
-    max_agent_seconds: float = 300.0  # 整轮的墙钟上限（秒）
+    max_agent_seconds: float = Field(default=300.0, gt=0)  # 整轮的墙钟上限（秒）
     max_dialogue_tokens: int = 60_000  # 整轮的上下文估算上限（按字符数估，见 budget.py）
     max_chart_retry: int = 3  # option JSON 解析失败重试
     # 归因那一轮「同一个工具最多调几次」：模型要自己决定查哪些切片，
@@ -124,10 +122,25 @@ class Settings(BaseSettings):
     port: int = 18050
     # 访问令牌。**非空即开启鉴权**：所有需要保护的 /api 接口都要求请求头
     # `X-QIULIWA-Token`（`?token=` 作为手测兜底）与它相等；留空时只放行本机来源
-    # （本机来源判定见 web.py::require_token）。要安全地给全公司用，就设一个
-    # 足够随机的 QIULIWA_API_TOKEN，并把 host 显式改成 0.0.0.0。
+    # （本机来源判定见 web.py::require_token）。多人使用时分配不同的 api_tokens，
+    # 再把 host 显式改成 0.0.0.0。
     api_token: str = ""
-    # output/ 里历史产物的保留上限（最新的 N 个 `*.html`；0 = 不清理）。
+    # 个人账号到令牌的映射；旧 api_token 继续对应原单人账号。
+    api_tokens: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _unique_access_tokens(self) -> Settings:
+        if any(
+            not name.strip() or name != name.strip() or len(name) > 128
+            or not token.strip() or token != token.strip()
+            for name, token in self.api_tokens.items()
+        ):
+            raise ValueError("个人访问账号和令牌不能为空，账号最多 128 个字符")
+        tokens = list(self.api_tokens.values()) + ([self.api_token] if self.api_token else [])
+        if len(tokens) != len(set(tokens)):
+            raise ValueError("每个账号必须使用不同的访问令牌")
+        return self
+    # 每个账号图表目录内历史产物的保留上限（最新的 N 个 `*.html`；0 = 不清理）。
     # 每次取数会写一个 HTML，不设上限会只增不减。清理后老的 html_url 会 404，属预期。
     output_keep: int = 500
     # 本地数据目录（历史对话 history.db、缺口台账 gaps.db）。

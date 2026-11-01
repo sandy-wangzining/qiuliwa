@@ -29,6 +29,7 @@ import json
 import logging
 import re
 import secrets
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -38,12 +39,15 @@ from typing import Any
 
 from src import attribution, generate, interpret, multitable, notify, parse, retrieve
 from src import chart as chart_mod
+from src.budgeted_llm import ModelCallCancelled, ModelDeadlineExceeded, with_budget
 from src.config import OUTPUT_DIR, get_settings
 from src.conversation import Conversation, Turn
-from src.datasource import DataSource, QueryCancelled, build_datasource, to_query_result
+from src.datasource import BudgetedDataSource, DataSource, QueryCancelled, build_datasource, to_query_result
 from src.entity import filter_fragments as entity_filter_fragments
 from src.entity import resolve_entity
-from src.guard import OB_MEASURE, check_sql, ensure_limit, extra_filters, mask_literals, qualify_tables
+from src.guard import (
+    OB_MEASURE, check_sql, ensure_limit, extra_filters, extract_tables, mask_literals, qualify_tables,
+)
 from src.guard import required_filter_fragments as card_filter_fragments
 from src.harness.base import ToolContext, ToolResult
 from src.harness.metrics import (
@@ -482,7 +486,7 @@ class _QuerySpec:
     grain_aliases: list[str]
     allowed: list[str]
     row_limit: int
-    # 归因的切片：SQL 由代码按卡片声明拼好（见 `_build_slice_sql`），**不给模型写**。
+    # 归因切片：SQL 由代码按卡片声明拼好，不需要模型生成。
     # 空串表示"没拼出来"，退回让模型生成——能力不降级，只是多花一次 LLM 调用。
     slice_sql: str = ""
     attempt: int = 1
@@ -550,7 +554,7 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         # 归因切片的形状是完全确定的（卡片声明的口径 × 时间粒度 × 维度），
         # 由代码拼：模型少一次写 SQL 的机会，就少一处"WHERE 多一句、聚合换个写法"
         # 的静默改口径；顺带省掉每个切片约一次 LLM 调用。
-        note("generate", "按卡片声明的口径拼装切片 SQL…")
+        note("generate", "按指标卡片生成 SQL…")
         sql = spec.slice_sql
     else:
         note("generate", f"生成 SQL（第 {spec.attempt} 次）…")
@@ -568,6 +572,19 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     # 补全项目前缀：模型经常只写表名不写 sitindw.，在项目内跑能通，
     # 但用户拿这条 SQL 去 DataWorks 控制台复现就失败，也对不上知识库里的表名
     sql = qualify_tables(sql, project=PROJECT)
+    # 知识库白名单只说明表存在；本次指标的来源还必须与卡片一致，且不能偷换项目。
+    sources = {
+        (table if "." in table else f"{PROJECT}.{table}").replace("`", "").lower()
+        for table in card.tables
+    }
+    unexpected = [table for table in extract_tables(sql) if table.replace("`", "").lower() not in sources]
+    if unexpected:
+        reason = (
+            f"指标「{card.qualified}」只能读取卡片声明的来源表 {'、'.join(card.tables)}，"
+            f"SQL 却引用了 {'、'.join(unexpected)}。请按卡片来源重写，不能替换表或项目"
+        )
+        note("guard", reason)
+        return _Outcome(sql=sql, error_feedback=reason)
     # 模型**自己写的** LIMIT 要在补兜底之前取出来（见 `_Outcome.written_limit` 的说明）
     written_limit = _written_limit(sql, spec.row_limit)
     # LIMIT 兜底放在**校验之前**：护栏必须校验"真正要执行的那一条"。
@@ -575,11 +592,7 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     # ——一个隐形的后置改写通道。目前它只动 LIMIT，风险低，但这条不变量一旦破了，
     # 以后任何后置改写都会绕过护栏而没人发现。
     sql = ensure_limit(sql, spec.row_limit, spec.partition_key)
-    # 严格档只在"SQL 由模型写"时开（每个析取分支都要各自满足分区/口径义务）：
-    # 代码拼的 SQL（多表分量、归因切片）谓词只有"代码算的分区 + 卡片声明的口径 +
-    # 用户指定的实体"三个来源，没有绕过的可能；而它们的过滤散在**各分量子查询**里，
-    # 逐分支核会把每一张多表卡片都误拦。
-    assembled = card.is_multi_table or bool(spec.slice_sql)
+    # 所有单表查询都严格校验；多表分量的过滤各不相同，使用专门的拼装校验。
     verdict = check_sql(
         sql,
         spec.allowed,
@@ -605,7 +618,7 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         required_expressions=spec.time_expressions,
         # 代码算好的区间，用来核对 SQL 没把范围写飞（写 20200101 会扫两年）
         partition_range=(spec.p_start, spec.p_end),
-        provenance="assembled" if assembled else "model",
+        provenance="assembled" if card.is_multi_table else "model",
     )
     if not verdict.ok:
         note("guard", f"护栏拦下：{verdict.reason}")
@@ -656,7 +669,7 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
                 ),
             )
         return _Outcome(sql=sql, df=df, written_limit=written_limit)
-    except QueryCancelled as e:
+    except (QueryCancelled, ModelCallCancelled) as e:
         # 人已经走了。**不能当成执行失败**：那样会带着同一份参数再提交一次查询，
         # 刚停掉的实例白停，扫描量再计一遍——正是"取消"要避免的事。直接终止这一轮。
         return _Outcome(sql=sql, fatal=str(e))
@@ -668,7 +681,7 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         return _Outcome(
             sql=sql,
             fatal=(
-                f"{e}。已经停掉 MC 侧的实例（它按扫描量计费，不能让它在后台接着跑）。"
+                f"{e}。本次查询不再重试，已通知执行层取消。"
                 f"把时间范围缩小一点，或者换一个更窄的拆解维度再试"
             ),
         )
@@ -737,18 +750,35 @@ def _slot_days(slot) -> int:
 _GRAIN_DAYS = {"day": 1, "week": 7, "month": 28, "quarter": 91, "year": 365}
 
 
+def _date_anchored_card(card) -> bool:
+    """卡片的固定过滤里有 `{date}`：口径按**某一天**锚定，跨天没有意义。"""
+    return any("{date" in f for f in card.required_filters)
 
-def _date_anchored(card, slot) -> bool:
-    """卡片是否按某一天锚定（`{date}` 过滤）且本次要跨多天。"""
-    return any("{date" in f for f in card.required_filters) and _slot_days(slot) > 1
 
-
-def _date_anchored_message(card) -> str:
+def _date_anchored_message(card, *, attribution: bool) -> str:
+    tail = (
+        "序列没有意义——这个指标只能一天一天地问，做不了跨期归因。"
+        if attribution
+        else "结果不是区间内的汇总——这个指标只能一天一天地问，请把日期改成单天。"
+    )
     return (
         f"「{card.qualified}」的口径是**按某一天**锚定的（过滤条件里有 `{{date}}`），"
-        f"跨多天分组时每一期都会拿同一个日期去算，序列没有意义——"
-        f"这个指标只能一天一天地问，做不了跨期归因。"
+        f"跨多天时每一期都会拿同一个日期去算，{tail}"
     )
+
+
+def _rolling_window_message(card) -> str:
+    return (
+        f"「{card.qualified}」的底表是**滚动窗口**口径（每个分区存的是截至当天的一段窗口，"
+        f"相邻分区大面积重叠），跨多天求和会把同一批明细重复计入，结果没有含义——"
+        f"请按天分组问（「每天的…」），或一次只问一天。"
+    )
+
+
+#: 只有「按天分组」能安全地看滚动窗口卡片：每行是当天那个分区的值，逐日可比。
+def _daily_series_only(grains: list[str]) -> bool:
+    return bool(grains) and all(grain == "day" for grain in grains)
+
 
 def _attribution_grain(slot, grain_hint: str) -> str:
     """归因按什么粒度看序列。
@@ -812,16 +842,16 @@ def _widen_for_series(slot, grain: str):
     )
 
 
-def _build_slice_sql(
+def _build_query_sql(
     *,
     card: MetricCard,
     dimensions: list[str],
-    time_expr: str,
-    time_alias: str,
+    time_expressions: list[str],
+    grain_aliases: list[str],
     clause: str,
     entity_filters: dict[str, str],
 ) -> str:
-    """按卡片声明拼一条归因切片 SQL；拼不出来返回空串（调用方退回让模型生成）。
+    """按卡片声明拼归因切片 SQL；不支持的形态返回空串。
 
     切片的形状是**完全确定**的：卡片写好的口径表达式，按「时间粒度 × 维度」分组。
     让模型写这一段是白担一份风险——`WHERE` 里多一句、聚合换个写法，口径就悄悄变了
@@ -843,19 +873,35 @@ def _build_slice_sql(
         return ""
     wheres = [clause]
     # 卡片里写的是「SQL 片段（一句人话说明）」，剥掉说明才是能进 WHERE 的表达式
-    wheres.extend(card_filter_fragments(card.required_filters) or [])
+    wheres.extend(card_filter_fragments(multitable.declared_filters(card, clause)) or [])
     wheres.extend(entity_filter_fragments(entity_filters))
-    selects = [f"{time_expr} AS {time_alias}", *dimensions, measure]
-    groups = [time_expr, *dimensions]
+    alias = re.search(r'\s+AS\s+([`"\w]+)\s*$', measure, re.IGNORECASE)
+    measure_name = alias.group(1) if alias else card.metric
+    if not alias:
+        measure = f"{measure} AS {card.metric}"
+    selects = [
+        *(f"{expr} AS {alias}" for expr, alias in zip(time_expressions, grain_aliases, strict=True)),
+        *dimensions, measure,
+    ]
+    groups = [*time_expressions, *dimensions]
     # 按（期，维度）排序：一个 14 天 × 7 维的切片是 98 行，按时序读才看得懂
-    order = ", ".join([time_alias, *dimensions])
-    return (
+    order = (
+        [*grain_aliases, *dimensions] if grain_aliases else ([f"{measure_name} DESC"] if dimensions else [])
+    )
+    wheres = [
+        f"({part})" if re.search(r"\bor\b", mask_literals(part), re.IGNORECASE) else part
+        for part in wheres
+    ]
+    sql = (
         f"SELECT {', '.join(selects)}\n"
         f"FROM {card.source_table}\n"
-        f"WHERE {' AND '.join(wheres)}\n"
-        f"GROUP BY {', '.join(groups)}\n"
-        f"ORDER BY {order}"
+        f"WHERE {' AND '.join(wheres)}"
     )
+    if groups:
+        sql += f"\nGROUP BY {', '.join(groups)}"
+    if order:
+        sql += f"\nORDER BY {', '.join(order)}"
+    return sql
 
 
 def _slice_kind(result: PipelineResult) -> str:
@@ -930,24 +976,6 @@ def _run_attribution(
     grain_label = GRAIN_LABELS.get(grain, grain)
     time_slot, widen_note = _widen_for_series(time_slot, grain)
 
-    # `{date}` 锚定单日的卡片（dau 这类"末次活跃日期 = 当天"的快照）不能做多天归因：
-    # 口径要求 `last_visit_date = '{date}'`，而 `{date}` 只能锚一天——多期分组时每一期
-    # 都拿同一天的值去比，序列是同一个数的 N 份拷贝，模型看到"很平稳"于是答"无明显变化"。
-    #
-    # **判据必须用扩窗之后的窗口**。这个检查原本跑在扩窗之前，于是问「昨天 dau 为什么跌」
-    # 时输入只有一天（`_slot_days == 1`）→ 保护不触发 → 紧接着扩窗成 7 天 →
-    # 第 7 期全用同一个 `last_visit_date`。而「昨天 X 为什么跌」正是最常见的归因问法，
-    # 也正是 `_widen_for_series` 文档里举的那个例子。
-    if _date_anchored(card, time_slot):
-        return PipelineResult(
-            ok=False,
-            question=question,
-            message=_date_anchored_message(card),
-            card=card,
-            intent=intent,
-            steps=steps,
-        )
-
     try:
         p_start, p_end, pnote = resolve_partition_or_raise(
             time_slot,
@@ -1001,13 +1029,13 @@ def _run_attribution(
     result = None
     written_limit: int | None = None
     allowed = kb.allowed_table_names()
-    # 切片的 SQL 先由代码按卡片声明拼（见 `_build_slice_sql`）。拼不出来是空串，
+    # 切片的 SQL 先由代码按卡片声明拼。拼不出来是空串，
     # 那就和以前一样让模型写——能力不降级。
-    slice_sql = _build_slice_sql(
+    slice_sql = _build_query_sql(
         card=card,
         dimensions=dimensions,
-        time_expr=time_expr,
-        time_alias=grain_alias,
+        time_expressions=[time_expr],
+        grain_aliases=[grain_alias],
         clause=clause,
         entity_filters=entity_filters,
     )
@@ -1193,6 +1221,7 @@ def _run_impl(
     settings = get_settings()
     emit = emit or _noop
     cancelled = is_cancelled or (lambda: False)
+    deadline = deadline or (time.monotonic() + settings.max_agent_seconds)
     output_dir = output_dir or OUTPUT_DIR
     kb = kb or KnowledgeBase()
     steps: list[str] = []
@@ -1203,6 +1232,7 @@ def _run_impl(
     # 解析出来的槽位对**失败**的轮次同样有意义——对账区靠它认"这条是维度拆解
     # 还是按期序列"（试了一片维度、被拒了，不该被标成按期序列）。
     intent: Intent | None = None
+    card: MetricCard | None = None
     # **这一轮实际走的是不是归因分支**（不管成没成）。它和 `attribution_mode` 不是
     # 一回事：快路径上 `attribution_mode=False`（那是个轮次标志），但解析层判出
     # `intent.attribution=True` 时工具照样进归因分支、照样回材料。两者不一致时，
@@ -1236,8 +1266,8 @@ def _run_impl(
                 ok=False, question=question, message="已取消（客户端断开连接）。", steps=steps
             )
 
-        llm = llm or build_llm()
-        datasource = datasource or build_datasource()
+        llm = with_budget(llm or build_llm(), deadline, cancelled)
+        datasource = BudgetedDataSource(datasource or build_datasource(), deadline, cancelled)
 
         # ---- [1] 意图解析 ----
         # 有上一轮就做"槽位合并"而不是从零解析——"近7天呢"单独看没有指标，
@@ -1377,11 +1407,15 @@ def _run_impl(
             # 走同一个 helper，别在这里再抄一遍"哪些维度能用"——菜单、
             # "还没查"清单、可拆判定三处必须永远一致
             splittable = _usable_dimensions(card, entity_filters)
-            if _date_anchored(card, time_slot):
+            # `{date}` 锚定的卡片做不了归因：口径把日期钉死在某一天，而归因必须跨期
+            # ——每一期都会拿同一个日期去算，序列是同一个数的 N 份拷贝。
+            # **判据看卡片，不看这次的时间槽**：问「昨天 dau 为什么跌」时 slot 只有
+            # 一天，但 `_run_attribution` 会在内部扩成 7 天，扩窗之后照样是同一份拷贝。
+            if _date_anchored_card(card):
                 return PipelineResult(
                     ok=False,
                     question=question,
-                    message=_date_anchored_message(card),
+                    message=_date_anchored_message(card, attribution=True),
                     card=card,
                     intent=intent,
                     steps=steps,
@@ -1479,6 +1513,36 @@ def _run_impl(
             "partition",
             f"统计分区 {partition_clause}" + (f"｜{partition_note}" if partition_note else ""),
         )
+        # **跨多天的两个硬约束。** 判据用**实际要查的分区**，不用用户的时间槽：
+        # 分区回退（T-1 没产出）可能把区间缩成一天，那时按单天算就是对的。
+        #
+        # ① `{date}` 锚定的卡片：`last_visit_date = '{date}'` 只能锚一天，
+        #    以前跨天会拿起始日算出来、正文却写整个区间（看着完全正常）。
+        if p_start != p_end and _date_anchored_card(card):
+            return _result(
+                ok=False,
+                question=question,
+                message=_date_anchored_message(card, attribution=False),
+                card=card,
+                intent=intent,
+                steps=steps,
+            )
+        # ② 近 7 天滚动窗口的卡片：相邻分区大面积重叠，`sum(分子)/sum(分母)` 会把
+        #    同一批明细算好几次。按天分组是安全的（每行是当天分区的滚动值），
+        #    按周/月或不分组都不行。
+        if (
+            p_start != p_end
+            and card.rolling_window
+            and not _daily_series_only(ctx.time_grains)
+        ):
+            return _result(
+                ok=False,
+                question=question,
+                message=_rolling_window_message(card),
+                card=card,
+                intent=intent,
+                steps=steps,
+            )
         # 时间粒度（按月/按年…）的表达式由代码算好，交给模型照抄、护栏再核对一遍。
         # 单表才算：多表的粒度由关联规则决定（上面已经拦掉了）。
         time_expressions = [
@@ -1498,6 +1562,7 @@ def _run_impl(
         sql = ""
         df = None
         written_limit: int | None = None
+        # 自由文本还可能包含筛选、排序等要求，不能仅凭基础槽位拼 SQL 后丢弃原问题。
         for attempt in range(1, settings.max_sql_retry + 1):
             # 客户端已经走了就别接着花钱：每一次重试都是一次 LLM 调用，
             # 执行还是一次按扫描量计费的查询。
@@ -1605,7 +1670,7 @@ def _run_impl(
             entity_filters=entity_filter_fragments(entity_filters),
         )
         if extra:
-            note("guard", f"SQL 多加了卡片未声明的过滤：{'、'.join(extra)}")
+            note("guard", f"SQL 包含卡片固定口径之外的筛选：{'、'.join(extra)}")
 
         # 结果为空是明确的失败，不是 0
         if result.row_count == 0:
@@ -1669,8 +1734,8 @@ def _run_impl(
             # 口径被悄悄收窄这件事要写在**数字旁边**，不能只进过程日志：
             # 用户拿走的通常只是这段正文（粘进文档、转发到群里）。
             answer += (
-                f"\n\n（注：这条 SQL 多加了卡片没声明的过滤条件 {'、'.join(extra)}——"
-                f"口径比你问的窄，看到的范围比预期小。如果不是你要的，请把条件说清楚）"
+                f"\n\n（附加筛选：{'、'.join(extra)}。这些条件不属于卡片固定口径，"
+                "请核对是否符合本次查询要求。）"
             )
         if attribution_notice:
             answer += attribution_notice
@@ -1701,6 +1766,8 @@ def _run_impl(
             steps=steps,
         )
 
+    except (ModelCallCancelled, ModelDeadlineExceeded) as e:
+        return _result(ok=False, question=question, message=str(e), intent=intent, card=card, steps=steps)
     except MetricNotRecorded as e:
         # 指标没录入：如实说，绝不挑一张表试。顺手推一条给维护者——
         # 知识库里该有哪些指标是用户问出来的，不问不知道

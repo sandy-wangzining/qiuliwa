@@ -84,6 +84,8 @@ class AnthropicClient:
         if max_retries is not None:
             kwargs["max_retries"] = max_retries
         self._client = anthropic.Anthropic(**kwargs)
+        self._timeout_seconds = timeout if timeout is not None else get_settings().llm_timeout_seconds
+        self._max_retries = max_retries if max_retries is not None else 2
 
     def complete(self, system: str, user: str, *, model: str, max_tokens: int = 2000) -> str:
         resp = self._client.messages.create(
@@ -169,6 +171,8 @@ class OpenAICompatibleClient:
         if max_retries is not None:
             kwargs["max_retries"] = max_retries
         self._client = OpenAI(**kwargs)
+        self._timeout_seconds = timeout if timeout is not None else get_settings().llm_timeout_seconds
+        self._max_retries = max_retries if max_retries is not None else 2
 
     def complete(self, system: str, user: str, *, model: str, max_tokens: int = 2000) -> str:
         resp = self._client.chat.completions.create(

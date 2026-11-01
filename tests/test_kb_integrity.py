@@ -461,3 +461,25 @@ def test_字典里没有的名字不能静默解析成别的_app(kb, value: str)
 )
 def test_真实条目和自然语言写法都要命中(kb, value: str, expected: str):
     assert kb.resolve_entity("app", value).value == expected
+
+
+def test_渠道过滤按小写比较_否则换张表就查不到():
+    """UG 表写 `Facebook`，XMP 表写 `facebook`——同一个渠道，两种写法。
+
+    实体过滤如果按原样比较大小写，「Facebook 的 XMP 花费」会查出 0 行，
+    而回答只会说"分区里没有数据"，看不出是大小写。
+    """
+    from src.entity import filter_fragments
+
+    fragment = filter_fragments({"channel": "Facebook"})
+    assert fragment == ["lower(channel) = lower('Facebook')"]
+    # app 字典的取值全是小写 slug，和表里一致，不需要多包一层 lower()
+    assert filter_fragments({"app_name": "haven"}) == ["app_name = 'haven'"]
+
+    verdict = check_sql(
+        "SELECT sum(spend) AS xmp_spend FROM sitindw.dwd_traffic_xmp_ad_di "
+        "WHERE pt = '20260925' AND lower(channel) = lower('Facebook')",
+        {"dwd_traffic_xmp_ad_di"},
+        required_filters=fragment,
+    )
+    assert verdict.ok, verdict.reason

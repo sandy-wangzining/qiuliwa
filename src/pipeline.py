@@ -17,6 +17,7 @@ from datetime import date
 from pathlib import Path
 
 from src.conversation import Conversation
+from src.config import get_settings
 from src.datasource import DataSource
 from src import audit
 from src.harness.base import ToolContext
@@ -55,6 +56,7 @@ def run(
     走的是这条——不记的话，飞书里问过的那些在审计表里就是空缺，而"谁查了什么"
     恰恰在多人用的通道上最要紧。
     """
+    started = time.monotonic()
     ctx = ToolContext(
         kb=kb,
         datasource=datasource,
@@ -64,8 +66,8 @@ def run(
         today=today,
         output_dir=output_dir,
         approve=approve,
+        deadline=started + get_settings().max_agent_seconds,
     )
-    started = time.monotonic()
     result = _TOOL.run({"question": question}, ctx)
     # 旁路记账：`record_turn` 内部吞异常，绝不会把这一轮带崩
     audit.record_turn(

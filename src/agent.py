@@ -34,6 +34,7 @@ from datetime import date
 from pathlib import Path
 
 from src import audit, pipeline
+from src.budgeted_llm import with_budget
 from src.config import OUTPUT_DIR, get_settings
 from src.conversation import Conversation, Turn
 from src.datasource import DataSource
@@ -118,6 +119,13 @@ def ask(
     审计表只回答"谁在什么时候查了什么"，不存 SQL 与结果（那些在 history 里）。
     """
     settings = get_settings()
+    turn_budget = budget or Budget(
+        max_steps=settings.max_agent_steps,
+        max_tool_calls_per_tool=settings.max_tool_calls_per_tool,
+        attribution_tool_calls=settings.attribution_tool_calls,
+        max_seconds=settings.max_agent_seconds,
+        max_dialogue_tokens=settings.max_dialogue_tokens,
+    )
     try:
         client = llm or build_llm()
     except Exception as e:  # noqa: BLE001 — 配置缺失是最常见的第一次失败
@@ -150,13 +158,9 @@ def ask(
         loop_driven=True,
     )
     before = len(conversation.turns) if conversation is not None else 0
-    turn_budget = budget or Budget(
-        max_steps=settings.max_agent_steps,
-        max_tool_calls_per_tool=settings.max_tool_calls_per_tool,
-        attribution_tool_calls=settings.attribution_tool_calls,
-        max_seconds=settings.max_agent_seconds,
-        max_dialogue_tokens=settings.max_dialogue_tokens,
-    )
+    loop._sync_deadline(ctx, turn_budget)
+    client = with_budget(client, ctx.deadline, ctx.cancelled)
+    ctx.llm = client
     result = None
     if settings.fast_path and not _needs_loop(question, conversation):
         # **快路径也要设墙钟截止时刻。** `loop.run` 会自己设（`_sync_deadline`），
