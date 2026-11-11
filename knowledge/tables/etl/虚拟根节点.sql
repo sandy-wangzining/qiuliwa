@@ -1,8 +1,5 @@
 -- 虚拟根节点
--- 由 DataWorks GetNodeCode 拉取（项目 sitindw）
+-- 由 src.sync_schema.py --etl 从 DataWorks 拉取（项目 sitindw），**不要手工编辑**。
+-- 这是口径的权威来源：表结构说字段怎么存，这里说字段怎么算出来的。
 
-本DataWorks实例按照美西也就是硅谷所在时区进行调度
-当硅谷进入次日0点的时候
-北京时间为下午3点
-弗吉尼亚（美冬）时间为凌晨3点
-也就是说 我们的例行任务从美冬凌晨3点钟开始调度
+-- 拉取失败：HTTP Status: 417 Error:Throttling.Resource the number of API calls that you can make has reached the upper limit. You can upgrade the edition of your DataWorks service to obtain a larger quota for the

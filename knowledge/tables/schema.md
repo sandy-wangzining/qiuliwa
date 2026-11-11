@@ -1,8 +1,8 @@
-# sitindw 表结构
+# 表结构
 
-由 `python -m src.sync_schema --source odps` 从 MaxCompute 元数据生成，共 41 张表。**不要手工编辑**——改注释请改数仓，然后重新同步。
+由 `python -m src.sync_schema --source odps` 从 MaxCompute 元数据生成，共 50 张表。**不要手工编辑**——改注释请改数仓，然后重新同步。
 
-## DIM（7 张）
+## DIM（8 张）
 
 ### `dim_byteplus_user_profile_df`
 
@@ -55,8 +55,8 @@ BytePlus 用户画像展开
 | `app_version_minor` | STRING | 应用次版本号（profile.last_app_version_minor，覆盖率 41.6%/13 个应用） |
 | `app_version_profile` | STRING | 画像里的版本（profile.version，20 个应用；与 last_app_version 可能不同源） |
 | `ab_version` | STRING | 命中的 AB 实验 ID 列表（profile.last_ab_version，逗号分隔，非单值，勿当维度直接 group by） |
-| `browser` | STRING | 浏览器（profile.last_browser）注意： 实测恒为 unknown（1 个取值），暂无分析价值 |
-| `browser_version` | STRING | 浏览器版本（profile.last_browser_version）注意： 实测恒为 unknown |
+| `browser` | STRING | 浏览器（profile.last_browser）；实测 2026-11-02 共 13 种取值：unknown 7,704,860 / NULL 1,101,201 / chrome 983,994 / safari 125,327 / weixin 4,889 / microsoft edge 2,657 / firefox 2,236 / lark 1,610（合计 9,927,808 行）⇒ 不是恒为 unknown，端侧分布可用，但要先排除 unknown 与 NULL（合计 88.7%） |
+| `browser_version` | STRING | 浏览器版本（profile.last_browser_version）；实测 2026-11-02 共 1,598 种取值（chrome 主版本号 120/138/147 等为主），不是恒为 unknown；与 browser 一起过滤 unknown / NULL 后再用 |
 | `presence_app_name` | STRING | 产品线名（profile.presence_app_name，如 haven；13 个应用） |
 | `is_registered` | BOOLEAN | 是否已注册（profile.is_registered，20 个应用） |
 | `is_invited` | BOOLEAN | 是否被邀请（profile.is_invited，20 个应用；实测只有 false） |
@@ -153,6 +153,20 @@ BytePlus 用户画像展开
 
 > ⚠️ 有 2 个字段没有注释，模型只能靠猜。字段注释是取数 agent 的能力上限，建议回数仓补齐。
 
+### `dim_user_device_df`
+
+BytePlus 用户-设备维表：一行一个 user_id + device_id + bd_did 组合，用于同设备用户关联
+
+分区：`pt`
+
+| 字段 | 类型 | 注释 |
+|---|---|---|
+| `user_id` | STRING | BytePlus 应用账号（user_unique_id；数字 ID、UUID 或应用账号） |
+| `device_id` | STRING | 设备 ID（user.device_id；可为空，但 device_id 和 bd_did 至少一个非空） |
+| `bd_did` | STRING | BytePlus 设备 ID（header.custom.bd_did；可为空） |
+| `create_time` | STRING | 用户-设备首次出现时间（最早 server_time，美东时间 yyyy-MM-dd HH:mi:ss） |
+| `pt` | STRING | 快照日期 yyyyMMdd（美东） |
+
 ### `dim_user_info_df`
 
 Dora 交友（archat）用户信息全量快照维表：用户基础资料 + 地区 + 最近访问时间， 并把性别、种族、平台、用户类型等数字码值翻译成业务名称。做用户画像分析、 给事实表补性别/国家维度时用这张表。
@@ -236,7 +250,7 @@ Dora 交友（archat）用户信息全量快照维表：用户基础资料 + 地
 | `updated_at` | STRING | 更新时间；格式 yyyy-MM-dd HH:mi:ss |
 | `pt` | STRING | 快照日期，yyyyMMdd |
 
-## DWD（27 张）
+## DWD（29 张）
 
 ### `dwd_appsflyer_event_di`
 
@@ -246,9 +260,9 @@ AffsFlyer回传埋点明细数据
 
 | 字段 | 类型 | 注释 |
 |---|---|---|
-| `id` | BIGINT | ⚠️ 缺注释 |
+| `id` | BIGINT | 源表主键透传（= ODS id = PG records_YYYYMM.id）；单分区内唯一，不等于 AppsFlyer 事件 ID |
 | `source` | STRING | 广告渠道 |
-| `app_id` | STRING | ⚠️ 缺注释 |
+| `app_id` | STRING | 应用 ID（iOS 数字 id 与 Android 包名混存） |
 | `event_name` | STRING | 事件名称 |
 | `push_time` | STRING | 事件推送时间(美东时间) |
 | `revenue` | DECIMAL(38,18) | 付费金额 |
@@ -266,8 +280,6 @@ AffsFlyer回传埋点明细数据
 | `adset_id` | STRING | 广告组ID |
 | `event_time` | STRING | 事件时间（美东时间） |
 | `pt` | STRING | 事件推送日期(美东时间) |
-
-> ⚠️ 有 2 个字段没有注释，模型只能靠猜。字段注释是取数 agent 的能力上限，建议回数仓补齐。
 
 ### `dwd_byteplus_event_hi`
 
@@ -383,7 +395,7 @@ llm_calls 按美东小时分区副本；pt = call_ts 的 America/New_York 小时
 | `model_family` | STRING | 模型族（约 38% 为 NULL） |
 | `is_retry` | BOOLEAN | 是否重试（实测全为 FALSE） |
 | `retry_reason` | STRING | 重试原因（实测全为 NULL） |
-| `routing_reason` | STRING | 路由原因（实测全为 NULL） |
+| `routing_reason` | STRING | 路由原因（取 llm_calls.routing_reason）；实测 2026-11-02 不再全为 NULL（79,939 行里 1,033 行有值，主要是 intent_exclusion:*），其余为 NULL |
 | `latency_ms` | BIGINT | 调用耗时（毫秒） |
 | `actual_latency_ms` | BIGINT | 实际耗时（实测全为 NULL） |
 | `ok` | BOOLEAN | 本次调用是否成功 |
@@ -573,6 +585,23 @@ DWD 社交域消息中心消息明细表，一条消息一行；收发双方性�
 | `create_time` | STRING | 落库时刻，yyyy-MM-dd HH:mi:ss，美东时间 |
 | `pt` | STRING | 业务日期，格式 yyyyMMdd；美东业务日，等于 send_time 的日期 |
 
+### `dwd_social_online_session_di`
+
+DWD 社交域素人设备在线会话明细表，一条已闭合会话一行；平台归一、时间为美东字符串，pt 为会话开始日（美东）
+
+分区：`pt`
+
+| 字段 | 类型 | 注释 |
+|---|---|---|
+| `record_id` | STRING | 源会话 ID（ULID），业务主键，唯一 |
+| `user_id` | BIGINT | 素人用户 ID，对应 userinfo.user_id |
+| `platform` | STRING | 平台名称：IG（源 IG 与 INSTAGRAM 合并）、SNAPCHAT 及后续新增平台原样保留，空值归 unknown |
+| `online_duration` | DECIMAL(19,4) | 会话时长，单位秒，等于 disconnect_time 减 connect_time，由源 duration_ms 除以 1000 |
+| `connect_time` | STRING | 会话开始时间（设备 WS 上线），yyyy-MM-dd HH:mi:ss，美东时间 |
+| `disconnect_time` | STRING | 会话结束时间（WS 断开），yyyy-MM-dd HH:mi:ss，美东时间 |
+| `create_time` | STRING | 会话记录落库时间（断开时写入），yyyy-MM-dd HH:mi:ss，美东时间 |
+| `pt` | STRING | 业务日期，格式 yyyyMMdd；等于 connect_time 的美东日期 |
+
 ### `dwd_social_swipe_di`
 
 DWD 社交域男性划卡行为明细表，一条划卡记录一行
@@ -592,6 +621,30 @@ DWD 社交域男性划卡行为明细表，一条划卡记录一行
 | `card_type` | STRING | 卡片类型名称：online_real（源码值 1）、offline_real（源码值 2）、dh（源码值 3）；未识别为 unknown |
 | `created_at` | STRING | 记录落库时间，yyyy-MM-dd HH:mi:ss，美东时间 |
 | `pt` | STRING | 业务日期，格式 yyyyMMdd |
+
+### `dwd_social_user_swipe_di`
+
+Dora 用户划卡历史明细表，一条划卡记录一行
+
+分区：`pt`
+
+| 字段 | 类型 | 注释 |
+|---|---|---|
+| `record_id` | BIGINT | 源记录 ID（user_swipe_history.id） |
+| `source_event_id` | STRING | 源划卡事件幂等键 |
+| `swipe_user_id` | BIGINT | 划卡男用户 ID |
+| `target_user_id` | BIGINT | 被划目标用户 ID |
+| `target_type` | STRING | 目标类型：pwa（真人女）/ dh（数字人） |
+| `card_type` | STRING | 卡片类型：online_real / offline_real / dh |
+| `swipe_action` | BIGINT | 划卡动作：1 右滑，2 左滑 |
+| `view_duration_ms` | BIGINT | 卡片浏览时长，毫秒 |
+| `swipe_time` | STRING | 划卡时间，yyyy-MM-dd HH:mi:ss，美东 |
+| `target_username` | STRING | 划卡当刻目标用户名快照 |
+| `create_time` | STRING | 记录落库时间，yyyy-MM-dd HH:mi:ss，美东 |
+| `match_status` | BIGINT | 匹配状态：0=NONE，1=INSTANT，2=DELAYED |
+| `matched_time` | STRING | 匹配完成时间，yyyy-MM-dd HH:mi:ss，美东；未匹配为 NULL |
+| `update_time` | STRING | 记录更新时间，yyyy-MM-dd HH:mi:ss，美东 |
+| `pt` | STRING | 划卡日期 yyyyMMdd（美东） |
 
 ### `dwd_trade_ai_cost_di`
 
@@ -695,6 +748,8 @@ Clink 结算明细：逐笔交易（含渠道费、净结算额），按交易�
 | `order_status` | STRING | 订单状态：Success 等（源 Order status，20260929 起有值） |
 | `customer_id` | STRING | Clink 客户号（源 Customer ID，可能为空，20260929 起有值） |
 | `ip_country` | STRING | IP 国家（源 IP country，可能为空，20260929 起有值） |
+| `created_time_utc` | STRING | 交易创建时间（UTC 原文，源 Created time (UTC)，20261109 起新增） |
+| `settlement_time_utc` | STRING | 结算时间（UTC 原文，源 Settlement time (UTC)，20261109 起新增，可能为空） |
 | `pt` | STRING | 交易日期（美东），yyyyMMdd |
 
 ### `dwd_trade_onerway_settlement_di`
@@ -878,11 +933,12 @@ Waffo 结算明细：按结算批次展开的逐笔交易，含手续费、税�
 | `settlement_amount` | DECIMAL(19,10) | 结算净额，结算币（源 Settlement Amount） |
 | `settlement_currency` | STRING | 结算币种（源 Settlement Currency） |
 | `comments` | STRING | 备注（源 Comments） |
-| `tax_type` | STRING | ????? Tax type? |
-| `iof_amount` | DECIMAL(19,10) | IOF ??????? IOF Amount? |
-| `iof_amount_settle` | DECIMAL(19,10) | IOF ???????? IOF Amount (Settlement Currency)? |
-| `iof_currency` | STRING | IOF ???? IOF Currency? |
+| `tax_type` | STRING | 税类型（源 Tax type）；实测 2026-11-02 pt 20260901~20261021 共 13,365 行全为 NULL，列已建但上游未给值，勿当有效数据用 |
+| `iof_amount` | DECIMAL(19,10) | IOF 金额（源 IOF Amount）；实测 2026-11-02 pt 20260901~20261021 共 13,365 行全为 NULL，勿当有效数据用 |
+| `iof_amount_settle` | DECIMAL(19,10) | IOF 金额（结算币种，源 IOF Amount (Settlement Currency)）；实测全为 NULL，勿当有效数据用 |
+| `iof_currency` | STRING | IOF 币种（源 IOF Currency）；实测全为 NULL，勿当有效数据用 |
 | `payment_method_country` | STRING | 支付方式国家（源 Payment Method Country） |
+| `order_description` | STRING | 订单描述（源 Order Description，20261106 起新增，可能为空） |
 | `pt` | STRING | 支付日期（美东），yyyyMMdd |
 
 ### `dwd_trade_withdraw_audit_di`
@@ -930,6 +986,32 @@ DWD 交易域用户提现/打款任务明细表，一笔提现申请一行
 | `create_time` | STRING | 任务创建时间，yyyy-MM-dd HH:mi:ss |
 | `update_time` | STRING | 任务更新时间，yyyy-MM-dd HH:mi:ss |
 | `pt` | STRING | 创建日期，yyyyMMdd |
+
+### `dwd_traffic_af_event_di`
+
+AF/Adjust 回传事件；与 PG records_YYYYMM 的 16 个业务字段一致；pt=事件时间美东日；event_time 为空的行不进入
+
+分区：`pt`
+
+| 字段 | 类型 | 注释 |
+|---|---|---|
+| `source` | STRING | AF media_source / Adjust network；与 media_source 同值 |
+| `app_id` | STRING | 应用 ID：AF 为 bundle_id/app_id，Adjust 为数字 app_id |
+| `event_name` | STRING | 事件名，如 af_purchase、ad_purchase、af_complete_registration |
+| `event_time` | STRING | 事件时间原值：AF 为 UTC 字符串，Adjust 为 unix 秒；pt 分区另按美东事件日 |
+| `revenue` | DECIMAL(19,4) | USD 收入 |
+| `currency` | STRING | 金额币种，当前基本为 USD |
+| `campaign` | STRING | 投放计划名称 |
+| `media_source` | STRING | 媒体源，与 source 同值 |
+| `ad_id` | STRING | 广告 ID：AF af_ad_id；Adjust 为空，ID 在 payload.adgroup |
+| `adset` | STRING | 广告组名称：AF af_adset；Adjust 为空，广告组在 payload.adgroup |
+| `country` | STRING | 国家/地区代码：AF 通常为空，Adjust 有 country |
+| `device_id` | STRING | 广告标识：AF advertising_id/idfa；Adjust advertising_id |
+| `install_time` | STRING | 安装时间原值：AF UTC 字符串，Adjust unix 秒 |
+| `is_retargeting` | BIGINT | 是否再营销：1 是，0 否 |
+| `payload` | STRING | 原始参数 JSON；click 等未展开字段从这里取 |
+| `created_at` | STRING | 回传入队时间，北京时间 yyyy-MM-dd HH:mm:ss |
+| `pt` | STRING | 事件日期（America/New_York）yyyyMMdd；只由 event_time 转换，event_time 为空的行不进入 |
 
 ### `dwd_traffic_xmp_ad_di`
 
@@ -1045,25 +1127,6 @@ XMP 三渠道广告系列粒度投放明细（天×账户×系列×广告组×�
 | `af_margin` | DECIMAL(19,6) | AppsFlyer 利润率原值；不可累加 |
 | `pt` | STRING | 广告日期 yyyyMMdd，账户时区（UTC+8） |
 
-### `dwd_traffic_xmp_cost_di`
-
-XMP 三渠道广告系列粒度成本明细（一行 = 一天 × 账户 × 广告系列 × 产品；facebook / google / tiktok 合表，channel 区分；字段为 XMP 原字段名）
-
-分区：`pt`
-
-| 字段 | 类型 | 注释 |
-|---|---|---|
-| `channel` | STRING | 渠道，facebook / google / tiktok（XMP 原值，三张渠道 ODS 合并后靠它区分） |
-| `account_id` | STRING | 广告账户 ID，XMP account_id 原值 |
-| `campaign_name` | STRING | 广告系列名称，XMP campaign_name 原值；同账户重名系列以同键多行原样保留 |
-| `product_name` | STRING | 产品名称，XMP product_name 原值；未挂产品的行是空串 |
-| `currency` | STRING | 消耗币种，XMP currency 原值（当前均为 USD）；cost 是这个币种，未做汇率换算 |
-| `cost` | DECIMAL(19,4) | 消耗金额，XMP cost 原值；对账、ROI 用这个 |
-| `click` | BIGINT | 点击次数，XMP click 原值 |
-| `impression` | BIGINT | 展示次数，XMP impression 原值 |
-| `mobile_app_install` | BIGINT | App 安装数，XMP mobile_app_install 原值；Google 渠道该指标为 0 |
-| `pt` | STRING | 广告日期 yyyyMMdd，XMP date 原值（账号时区 UTC+8） |
-
 ### `dwd_ug_ad_data_di`
 
 三渠道广告各层明细
@@ -1092,7 +1155,48 @@ XMP 三渠道广告系列粒度成本明细（一行 = 一天 × 账户 × 广�
 | `payload` | STRING | 原始 JSON。渠道私有字段暂不拆列，需要时从这里取 |
 | `pt` | STRING | 分区日期，yyyyMMdd，北京时间（因为投放账号都是挂在北京时区下） |
 
-## DWS（7 张）
+## DWS（13 张）
+
+### `dws_female_feature_df`
+
+女端用户标签
+
+分区：`pt`
+
+| 字段 | 类型 | 注释 |
+|---|---|---|
+| `user_id` | BIGINT | 用户ID（= ES 文档 _id） |
+| `longitude` | DOUBLE | 经度；源表实测大面积 NULL（pt=20261011 女端非空仅 2.29%） |
+| `latitude` | DOUBLE | 纬度；源表实测大面积 NULL（同 longitude） |
+| `video_ring_exposure_count` | BIGINT | 近7日恋爱铃被曝光次数（女端） |
+| `video_ring_click_count` | BIGINT | 近7日恋爱铃被点击次数（女端） |
+| `video_ring_ctr` | DOUBLE | 近7日恋爱铃CTR（女端）（点击次数 / 曝光次数） |
+| `video_connect_recieve_cnt` | BIGINT | 近7日收到视频来电次数（女端） |
+| `video_connect_succ_cnt` | BIGINT | 近7日视频通话（接通）次数（女端） |
+| `video_connect_call_duration` | BIGINT | 近7日视频通话总时长（秒）（女端） |
+| `avg_video_connect_call_duration` | DOUBLE | 近7日平均视频通话总时长（秒）（女端） |
+| `last_visit_time` | STRING | 最近访问时间；yyyy-MM-dd HH:mm:ss，美东；无记录或源值 NULL 时保留 NULL（实测非空仅 13.98%） |
+| `last_visit_date` | STRING | 末次活跃日期；yyyy-MM-dd，美东（实测非空仅 13.98%） |
+| `chat_round_cnt` | BIGINT | 窗口内（当天+过去3天，美东业务日）总对话轮数：该用户所有 chat 的轮数之和；一轮 = 一个女方发言段后紧跟一个男方发言段（男方没回不算） |
+| `chat_uv` | BIGINT | 窗口内对话人数 = distinct chat_id（窗口内聊过天的会话数） |
+| `reply_uv` | BIGINT | 窗口内有回复人数 = 至少被回复过 1 轮的 distinct chat_id 数 |
+| `reply_rate` | DOUBLE | 被回复率 = reply_uv / chat_uv，取值 [0,1]；窗口内一条消息都没发过的女号为 NULL |
+| `reply_10_rounds_uv` | BIGINT | 窗口内回复轮数 ≥10 的 distinct chat_id 数 |
+| `reply_50_rounds_uv` | BIGINT | 窗口内回复轮数 ≥50 的 distinct chat_id 数 |
+| `reply_rate_percentile` | DOUBLE | 被回复率的人群排名分位值 = percent_rank() over (order by reply_rate desc)：0 = 最顶、越大越靠后（并列同值），不是「第几名」，NULL = 窗口内没聊过天 |
+| `recieve_msg_cnt` | BIGINT | 近7日收到消息数 |
+| `replied_msg_cnt` | BIGINT | 近7日回复消息数 |
+| `avg_reply_interval_sec` | DOUBLE | 近7日平均回复间隔（秒） |
+| `card_show_pd` | BIGINT | 近7个美东日划卡曝光人·天 |
+| `card_click_pd` | BIGINT | 近7个美东日划卡点击人·天 |
+| `list_show_pd` | BIGINT | 近7个美东日列表曝光人·天 |
+| `list_click_pd` | BIGINT | 近7个美东日列表点击人·天 |
+| `card_prior` | DOUBLE | 右滑率先验，全体女端共用 |
+| `list_prior` | DOUBLE | 招呼率先验，全体女端共用 |
+| `swipe_index` | DOUBLE | 右滑指数 |
+| `greet_index` | DOUBLE | 招呼指数 |
+| `profile_welcome` | DOUBLE | 0.5*右滑指数+0.5*招呼指数 |
+| `pt` | STRING | 日期，格式 yyyyMMdd |
 
 ### `dws_female_profile_df`
 
@@ -1124,7 +1228,158 @@ XMP 三渠道广告系列粒度成本明细（一行 = 一天 × 账户 × 广�
 | `recieve_msg_cnt` | BIGINT | 近7日收到消息数 |
 | `replied_msg_cnt` | BIGINT | 近7日回复消息数 |
 | `avg_reply_interval_sec` | DOUBLE | 近7日平均回复间隔（秒） |
+| `card_show_pd` | BIGINT | 近7个美东日划卡曝光人·天 |
+| `card_click_pd` | BIGINT | 近7个美东日划卡点击人·天 |
+| `list_show_pd` | BIGINT | 近7个美东日列表曝光人·天 |
+| `list_click_pd` | BIGINT | 近7个美东日列表点击人·天 |
+| `card_prior` | DOUBLE | 右滑率先验，全体女端共用 |
+| `list_prior` | DOUBLE | 招呼率先验，全体女端共用 |
+| `swipe_index` | DOUBLE | 右滑指数 |
+| `greet_index` | DOUBLE | 招呼指数 |
+| `profile_welcome` | DOUBLE | 0.5*右滑指数+0.5*招呼指数 |
 | `pt` | STRING | 日期，格式 yyyyMMdd |
+
+### `dws_female_profile_dq_hi`
+
+女端画像链路·数据质量断言（feature_df -> pd_hf -> hf -> hf_5min）
+
+分区：`pt`
+
+| 字段 | 类型 | 注释 |
+|---|---|---|
+| `check_name` | STRING | 断言名 |
+| `actual` | DOUBLE | 实测值 |
+| `expect` | DOUBLE | 期望值/阈值 |
+| `passed` | BOOLEAN | 是否通过 |
+| `detail` | STRING | 失败时的上下文 |
+| `pt` | STRING | 美东小时 yyyyMMddHH = MAX_PT(hf) |
+
+### `dws_female_profile_hf`
+
+女端用户画像小时快照。在天级最新分区上合入其后新到的小时埋点与消息，一行一个女用户
+
+分区：`pt`
+
+| 字段 | 类型 | 注释 |
+|---|---|---|
+| `user_id` | BIGINT | 用户ID |
+| `longitude` | DOUBLE | 经度 |
+| `latitude` | DOUBLE | 纬度 |
+| `video_ring_exposure_count` | BIGINT | 近7日恋爱铃被曝光次数（女端） |
+| `video_ring_click_count` | BIGINT | 近7日恋爱铃被点击次数（女端） |
+| `video_ring_ctr` | DOUBLE | 近7日恋爱铃CTR（女端） |
+| `video_connect_recieve_cnt` | BIGINT | 近7日收到视频来电次数（女端） |
+| `video_connect_succ_cnt` | BIGINT | 近7日视频通话（接通）次数（女端） |
+| `video_connect_call_duration` | BIGINT | 近7日视频通话总时长（秒）（女端） |
+| `avg_video_connect_call_duration` | DOUBLE | 近7日平均视频通话时长（秒）（女端） |
+| `last_visit_time` | STRING | 最近访问时间，美东 |
+| `last_visit_date` | STRING | 末次活跃日期，美东 |
+| `chat_round_cnt` | BIGINT | 窗口内总对话轮数 |
+| `chat_uv` | BIGINT | 窗口内对话人数 |
+| `reply_uv` | BIGINT | 窗口内有回复人数 |
+| `reply_rate` | DOUBLE | 被回复率 |
+| `reply_10_rounds_uv` | BIGINT | 回复轮数≥10的会话数 |
+| `reply_50_rounds_uv` | BIGINT | 回复轮数≥50的会话数 |
+| `reply_rate_percentile` | DOUBLE | 被回复率分位值 |
+| `recieve_msg_cnt` | BIGINT | 近7日收到消息数 |
+| `replied_msg_cnt` | BIGINT | 近7日已回复条数 |
+| `avg_reply_interval_sec` | DOUBLE | 近7日平均回复间隔（秒） |
+| `card_show_pd` | BIGINT | 划卡曝光人·天 |
+| `card_click_pd` | BIGINT | 划卡点击人·天 |
+| `list_show_pd` | BIGINT | 列表曝光人·天 |
+| `list_click_pd` | BIGINT | 列表点击人·天 |
+| `card_prior` | DOUBLE | 右滑率先验 |
+| `list_prior` | DOUBLE | 招呼率先验 |
+| `swipe_index` | DOUBLE | 右滑指数 |
+| `greet_index` | DOUBLE | 招呼指数 |
+| `profile_welcome` | DOUBLE | 0.5*右滑指数+0.5*招呼指数 |
+| `reply_interval_valid_cnt` | BIGINT | 近7日有效回复数，用于平均回复间隔的分母 |
+| `pt` | STRING | 美东小时 yyyyMMddHH |
+
+### `dws_female_profile_hf_5min`
+
+女端画像 5 分钟快照（hf 最新小时分区 + 最新消息/埋点增量）
+
+分区：`pt`
+
+| 字段 | 类型 | 注释 |
+|---|---|---|
+| `user_id` | BIGINT | 用户ID（= ES 文档 _id） |
+| `longitude` | DOUBLE | 经度 |
+| `latitude` | DOUBLE | 纬度 |
+| `video_ring_exposure_count` | BIGINT | 近7日恋爱铃被曝光次数（女端） |
+| `video_ring_click_count` | BIGINT | 近7日恋爱铃被点击次数（女端） |
+| `video_ring_ctr` | DOUBLE | 近7日恋爱铃CTR（女端） |
+| `video_connect_recieve_cnt` | BIGINT | 近7日收到视频来电次数（女端） |
+| `video_connect_succ_cnt` | BIGINT | 近7日视频通话（接通）次数（女端） |
+| `video_connect_call_duration` | BIGINT | 近7日视频通话总时长（秒）（女端） |
+| `avg_video_connect_call_duration` | DOUBLE | 近7日平均视频通话时长（秒）（女端） |
+| `last_visit_time` | STRING | 最近访问时间；美东 yyyy-MM-dd HH:mm:ss |
+| `last_visit_date` | STRING | 末次活跃日期；美东 yyyy-MM-dd |
+| `chat_round_cnt` | BIGINT | 窗口内总对话轮数 |
+| `chat_uv` | BIGINT | 窗口内对话人数 = distinct chat_id |
+| `reply_uv` | BIGINT | 窗口内有回复人数 |
+| `reply_rate` | DOUBLE | 被回复率 = reply_uv / chat_uv |
+| `reply_10_rounds_uv` | BIGINT | 窗口内回复轮数 >=10 的会话数 |
+| `reply_50_rounds_uv` | BIGINT | 窗口内回复轮数 >=50 的会话数 |
+| `reply_rate_percentile` | DOUBLE | 被回复率人群分位值 |
+| `recieve_msg_cnt` | BIGINT | 近7日收到消息数（含 H0 之后增量） |
+| `replied_msg_cnt` | BIGINT | 近7日回复消息数（含 H0 之后增量） |
+| `avg_reply_interval_sec` | DOUBLE | 近7日平均回复间隔（秒） |
+| `card_show_pd` | BIGINT | 近7日划卡曝光人·天（含 H0 之后增量） |
+| `card_click_pd` | BIGINT | 近7日划卡点击人·天 |
+| `list_show_pd` | BIGINT | 近7日列表曝光人·天 |
+| `list_click_pd` | BIGINT | 近7日列表点击人·天 |
+| `card_prior` | DOUBLE | 右滑率先验 |
+| `list_prior` | DOUBLE | 招呼率先验 |
+| `swipe_index` | DOUBLE | 右滑指数 |
+| `greet_index` | DOUBLE | 招呼指数 |
+| `profile_welcome` | DOUBLE | 0.5*右滑指数+0.5*招呼指数 |
+| `src_hf_pt` | STRING | 本行所基于的 dws_female_profile_hf 分区（美东小时 yyyyMMddHH） |
+| `reply_interval_valid_cnt` | BIGINT | 有效回复数，用于平均回复间隔的分母 |
+| `pt` | STRING | 美东小时分区 yyyyMMddHH |
+
+### `dws_female_profile_pd_hf`
+
+女端画像的人天键。一行是男方 ssid × 美东日 × 女用户，供 5 分钟任务按人去重
+
+分区：`pt`
+
+| 字段 | 类型 | 注释 |
+|---|---|---|
+| `ssid` | STRING | 男方 ssid |
+| `day` | STRING | 美东日 yyyyMMdd |
+| `female_id` | STRING | 女用户 params.target_id |
+| `card_show` | BIGINT | 这一人天划卡曝光是否已计 |
+| `card_click` | BIGINT | 这一人天划卡点击是否已计 |
+| `list_show` | BIGINT | 这一人天是否已计列表曝光 |
+| `list_click` | BIGINT | 这一人天是否已计列表点击 |
+| `card_show_raw` | BIGINT | 门限前·用户级 card_show 计数 |
+| `card_click_raw` | BIGINT | 门限前·用户级 card_click 计数 |
+| `list_show_raw` | BIGINT | 门限前·用户级 list_show 计数 |
+| `list_click_raw` | BIGINT | 门限前·用户级 list_click 计数 |
+| `app_card_show_n` | BIGINT | 门限判据·app 当日 card_show 总数 |
+| `app_card_click_n` | BIGINT | 门限判据·app 当日 card_click 总数 |
+| `app_list_show_n` | BIGINT | 门限判据·app 当日 list_show 总数 |
+| `app_list_click_n` | BIGINT | 门限判据·app 当日 list_click 总数 |
+| `app_name` | STRING | 应用名；门限按 app 级判定，必须落库才能重算 |
+| `pt` | STRING | 美东小时 yyyyMMddHH，与 dws_female_profile_hf 同一分区 |
+
+### `dws_male_profile_df`
+
+男端用户画像宽表：全部男用户（userinfo gender=1 且未删除），一行一个 user_id；含关联用户和划卡曝光
+
+分区：`pt`
+
+| 字段 | 类型 | 注释 |
+|---|---|---|
+| `user_id` | STRING | 男端 Dora 用户 ID（userinfo.user_id，字符串） |
+| `app_id` | STRING | 男用户 App 码值（userinfo.app_name，未命中为 unknown） |
+| `app_name` | STRING | 男用户 App 名称（dim_pub_app_df 映射，未命中为 unknown） |
+| `relate_user_id_list` | STRING | 同 device_id 或 bd_did 的其他 user_id 数组：方括号包裹、英文逗号分隔、字符串升序、不含自己；如 [1,2,3]，无关联为 [] |
+| `swipe_match_info` | STRING | 当前账号及关联账号的划卡曝光 JSON：{"账号":[{"target_user_id":"...","target_type":"dh/pwa","show_at":"yyyy-MM-dd HH:mi:ss"}]} |
+| `update_time` | STRING | 本次计算时间，美东时间 yyyy-MM-dd HH:mi:ss |
+| `pt` | STRING | 快照日期 yyyyMMdd（美东） |
 
 ### `dws_sitin_message_di`
 

@@ -44,6 +44,12 @@ entries:
   - key: calai_usa
     value: calai_usa
     platform: ios
+  - key: cloudpost
+    value: cloudpost
+    platform: ios
+  - key: coterie
+    value: coterie
+    platform: ios
   - key: doni_android
     value: doni_android
     platform: android
@@ -71,6 +77,9 @@ entries:
   - key: ellie
     value: ellie
     platform: ios
+  - key: elsewhere
+    value: elsewhere
+    platform: ios
   - key: ember_android
     value: ember_android
     platform: android
@@ -82,7 +91,7 @@ entries:
     platform: ios
   - key: flicker_android
     value: flicker_android
-    platform: ios
+    platform: android
   - key: flux_android
     value: flux_android
     platform: android
@@ -137,9 +146,18 @@ entries:
   - key: koda_android
     value: koda_android
     platform: android
+  - key: kora
+    value: kora
+    platform: ios
   - key: kuma
     value: kuma
     platform: ios
+  - key: leno
+    value: leno
+    platform: ios
+  - key: leno_android
+    value: leno_android
+    platform: android
   - key: lira
     value: lira
     platform: ios
@@ -173,6 +191,9 @@ entries:
   - key: lynx
     value: lynx
     platform: ios
+  - key: meepl
+    value: meepl
+    platform: ios
   - key: memories
     value: memories
     platform: ios
@@ -184,6 +205,9 @@ entries:
     platform: android
   - key: minutes
     value: minutes
+    platform: ios
+  - key: miro
+    value: miro
     platform: ios
   - key: mora
     value: mora
@@ -251,6 +275,9 @@ entries:
   - key: popmate
     value: popmate
     platform: ios
+  - key: prism
+    value: prism
+    platform: ios
   - key: pulse_android
     value: pulse_android
     platform: android
@@ -293,6 +320,9 @@ entries:
   - key: sitin_android
     value: sitin_android
     platform: android
+  - key: smartreply_android
+    value: smartreply_android
+    platform: android
   - key: sofia
     value: sofia
     platform: ios
@@ -317,6 +347,12 @@ entries:
   - key: titalk
     value: titalk
     platform: ios
+  - key: umi_android
+    value: umi_android
+    platform: android
+  - key: vela
+    value: vela
+    platform: ios
   - key: vera
     value: vera
     platform: ios
@@ -334,6 +370,9 @@ entries:
     platform: android
   - key: wave
     value: wave
+    platform: ios
+  - key: weekframe
+    value: weekframe
     platform: ios
   - key: yoki
     value: yoki

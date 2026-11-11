@@ -309,7 +309,7 @@ WITH female_profile as (
         ,GET_JSON_OBJECT(biz_ext, '$.fromMessageId') AS reply_to_msg_id
     FROM sitindw.dwd_sitin_message_hi
     WHERE pt >= TO_CHAR(date_sub(to_date('${bizdate}', 'yyyyMMdd'), 6), 'yyyyMMdd00')
-      AND pt <= CONCAT('${bizdate}', '23')
+      -- AND pt <= CONCAT('${bizdate}', '23')
       AND recalled = false
       AND (
             ( sender_role = 'real_male'
@@ -479,6 +479,16 @@ SELECT
     ,female_reply_msg_feature.recieve_msg_cnt recieve_msg_cnt -- 近7日收到消息数（黄/红/探针/社交）
     ,female_reply_msg_feature.replied_msg_cnt replied_msg_cnt -- 近7日已回复条数（有回复且探针未超时）
     ,female_reply_msg_feature.avg_reply_interval_sec avg_reply_interval_sec -- 近7日平均回复间隔（秒，仅黄红探针，已排除探针超时）
+
+    ,null card_show_pd -- 合入最新小时：加上新小时的划卡曝光人·天
+    ,null card_click_pd -- 合入最新小时：加上新小时的划卡点击人·天
+    ,null list_show_pd -- 合入最新小时：加上新小时的列表曝光人·天
+    ,null list_click_pd -- 合入最新小时：加上新小时的列表点击人·天
+    ,null card_prior
+    ,null list_prior
+    ,null swipe_index -- 合入最新小时：用合入后的划卡人天重算，先验仍是天级值
+    ,null greet_index -- 合入最新小时：用合入后的列表人天重算，先验仍是天级值
+    ,null profile_welcome -- 合入最新小时：0.5*右滑指数+0.5*招呼指数，随上面两个人天变化
 
     -- ───────────────────────────────────────────────────────────────
     -- 以下 5 列**目标表暂无此列**，默认注释掉；批准 DDL 后取消注释即可

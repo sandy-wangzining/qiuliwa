@@ -1,5 +1,6 @@
 -- ods_appsflyer_event_di
--- 由 DataWorks GetNodeCode 拉取（项目 sitindw）
+-- 由 src.sync_schema.py --etl 从 DataWorks 拉取（项目 sitindw），**不要手工编辑**。
+-- 这是口径的权威来源：表结构说字段怎么存，这里说字段怎么算出来的。
 
 {
 	"extend":{
@@ -36,7 +37,7 @@
 					"created_at"
 				],
 				"splitPk":"id",
-				"table":"public.records_202609"
+				"table":"public.records_202611"
 			},
 			"name":"Reader",
 			"category":"reader"
@@ -44,7 +45,7 @@
 		{
 			"stepType":"odps",
 			"parameter":{
-				"partition":"event_month=202609",
+				"partition":"event_month=202611",
 				"isCompress":true,
 				"truncate":true,
 				"datasource":"sitindw",

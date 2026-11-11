@@ -1,5 +1,6 @@
 -- dwd_trade_aliyun_bill_di
--- 由 DataWorks GetNodeCode 拉取（项目 sitindw）
+-- 由 src.sync_schema.py --etl 从 DataWorks 拉取（项目 sitindw），**不要手工编辑**。
+-- 这是口径的权威来源：表结构说字段怎么存，这里说字段怎么算出来的。
 
 -- 阿里云实例账单明细：每日更新（发布生产后自动指向 sitindw，开发环境可测试）
 -- 回滚刷新最近 15 天（与 ODS 的 15 天窗口一致：当月账单每天在变、近半月会被退款/调账回溯），动态分区写入。

@@ -221,12 +221,12 @@
       {
         "name": "browser",
         "type": "STRING",
-        "comment": "浏览器（profile.last_browser）注意： 实测恒为 unknown（1 个取值），暂无分析价值"
+        "comment": "浏览器（profile.last_browser）；实测 2026-11-02 共 13 种取值：unknown 7,704,860 / NULL 1,101,201 / chrome 983,994 / safari 125,327 / weixin 4,889 / microsoft edge 2,657 / firefox 2,236 / lark 1,610（合计 9,927,808 行）⇒ 不是恒为 unknown，端侧分布可用，但要先排除 unknown 与 NULL（合计 88.7%）"
       },
       {
         "name": "browser_version",
         "type": "STRING",
-        "comment": "浏览器版本（profile.last_browser_version）注意： 实测恒为 unknown"
+        "comment": "浏览器版本（profile.last_browser_version）；实测 2026-11-02 共 1,598 种取值（chrome 主版本号 120/138/147 等为主），不是恒为 unknown；与 browser 一起过滤 unknown / NULL 后再用"
       },
       {
         "name": "presence_app_name",
@@ -564,6 +564,44 @@
         "name": "pt",
         "type": "STRING",
         "comment": ""
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dim_user_device_df": {
+    "name": "dim_user_device_df",
+    "comment": "BytePlus 用户-设备维表：一行一个 user_id + device_id + bd_did 组合，用于同设备用户关联",
+    "columns": [
+      {
+        "name": "user_id",
+        "type": "STRING",
+        "comment": "BytePlus 应用账号（user_unique_id；数字 ID、UUID 或应用账号）"
+      },
+      {
+        "name": "device_id",
+        "type": "STRING",
+        "comment": "设备 ID（user.device_id；可为空，但 device_id 和 bd_did 至少一个非空）"
+      },
+      {
+        "name": "bd_did",
+        "type": "STRING",
+        "comment": "BytePlus 设备 ID（header.custom.bd_did；可为空）"
+      },
+      {
+        "name": "create_time",
+        "type": "STRING",
+        "comment": "用户-设备首次出现时间（最早 server_time，美东时间 yyyy-MM-dd HH:mi:ss）"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "快照日期 yyyyMMdd（美东）"
       }
     ],
     "partitions": [
@@ -932,7 +970,7 @@
       {
         "name": "id",
         "type": "BIGINT",
-        "comment": ""
+        "comment": "源表主键透传（= ODS id = PG records_YYYYMM.id）；单分区内唯一，不等于 AppsFlyer 事件 ID"
       },
       {
         "name": "source",
@@ -942,7 +980,7 @@
       {
         "name": "app_id",
         "type": "STRING",
-        "comment": ""
+        "comment": "应用 ID（iOS 数字 id 与 Android 包名混存）"
       },
       {
         "name": "event_name",
@@ -1511,7 +1549,7 @@
       {
         "name": "routing_reason",
         "type": "STRING",
-        "comment": "路由原因（实测全为 NULL）"
+        "comment": "路由原因（取 llm_calls.routing_reason）；实测 2026-11-02 不再全为 NULL（79,939 行里 1,033 行有值，主要是 intent_exclusion:*），其余为 NULL"
       },
       {
         "name": "latency_ms",
@@ -2260,6 +2298,59 @@
       }
     ]
   },
+  "dwd_social_online_session_di": {
+    "name": "dwd_social_online_session_di",
+    "comment": "DWD 社交域素人设备在线会话明细表，一条已闭合会话一行；平台归一、时间为美东字符串，pt 为会话开始日（美东）",
+    "columns": [
+      {
+        "name": "record_id",
+        "type": "STRING",
+        "comment": "源会话 ID（ULID），业务主键，唯一"
+      },
+      {
+        "name": "user_id",
+        "type": "BIGINT",
+        "comment": "素人用户 ID，对应 userinfo.user_id"
+      },
+      {
+        "name": "platform",
+        "type": "STRING",
+        "comment": "平台名称：IG（源 IG 与 INSTAGRAM 合并）、SNAPCHAT 及后续新增平台原样保留，空值归 unknown"
+      },
+      {
+        "name": "online_duration",
+        "type": "DECIMAL(19,4)",
+        "comment": "会话时长，单位秒，等于 disconnect_time 减 connect_time，由源 duration_ms 除以 1000"
+      },
+      {
+        "name": "connect_time",
+        "type": "STRING",
+        "comment": "会话开始时间（设备 WS 上线），yyyy-MM-dd HH:mi:ss，美东时间"
+      },
+      {
+        "name": "disconnect_time",
+        "type": "STRING",
+        "comment": "会话结束时间（WS 断开），yyyy-MM-dd HH:mi:ss，美东时间"
+      },
+      {
+        "name": "create_time",
+        "type": "STRING",
+        "comment": "会话记录落库时间（断开时写入），yyyy-MM-dd HH:mi:ss，美东时间"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "业务日期，格式 yyyyMMdd；等于 connect_time 的美东日期"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
   "dwd_social_swipe_di": {
     "name": "dwd_social_swipe_di",
     "comment": "DWD 社交域男性划卡行为明细表，一条划卡记录一行",
@@ -2318,6 +2409,94 @@
         "name": "pt",
         "type": "STRING",
         "comment": "业务日期，格式 yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_social_user_swipe_di": {
+    "name": "dwd_social_user_swipe_di",
+    "comment": "Dora 用户划卡历史明细表，一条划卡记录一行",
+    "columns": [
+      {
+        "name": "record_id",
+        "type": "BIGINT",
+        "comment": "源记录 ID（user_swipe_history.id）"
+      },
+      {
+        "name": "source_event_id",
+        "type": "STRING",
+        "comment": "源划卡事件幂等键"
+      },
+      {
+        "name": "swipe_user_id",
+        "type": "BIGINT",
+        "comment": "划卡男用户 ID"
+      },
+      {
+        "name": "target_user_id",
+        "type": "BIGINT",
+        "comment": "被划目标用户 ID"
+      },
+      {
+        "name": "target_type",
+        "type": "STRING",
+        "comment": "目标类型：pwa（真人女）/ dh（数字人）"
+      },
+      {
+        "name": "card_type",
+        "type": "STRING",
+        "comment": "卡片类型：online_real / offline_real / dh"
+      },
+      {
+        "name": "swipe_action",
+        "type": "BIGINT",
+        "comment": "划卡动作：1 右滑，2 左滑"
+      },
+      {
+        "name": "view_duration_ms",
+        "type": "BIGINT",
+        "comment": "卡片浏览时长，毫秒"
+      },
+      {
+        "name": "swipe_time",
+        "type": "STRING",
+        "comment": "划卡时间，yyyy-MM-dd HH:mi:ss，美东"
+      },
+      {
+        "name": "target_username",
+        "type": "STRING",
+        "comment": "划卡当刻目标用户名快照"
+      },
+      {
+        "name": "create_time",
+        "type": "STRING",
+        "comment": "记录落库时间，yyyy-MM-dd HH:mi:ss，美东"
+      },
+      {
+        "name": "match_status",
+        "type": "BIGINT",
+        "comment": "匹配状态：0=NONE，1=INSTANT，2=DELAYED"
+      },
+      {
+        "name": "matched_time",
+        "type": "STRING",
+        "comment": "匹配完成时间，yyyy-MM-dd HH:mi:ss，美东；未匹配为 NULL"
+      },
+      {
+        "name": "update_time",
+        "type": "STRING",
+        "comment": "记录更新时间，yyyy-MM-dd HH:mi:ss，美东"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "划卡日期 yyyyMMdd（美东）"
       }
     ],
     "partitions": [
@@ -2737,6 +2916,16 @@
         "name": "ip_country",
         "type": "STRING",
         "comment": "IP 国家（源 IP country，可能为空，20260929 起有值）"
+      },
+      {
+        "name": "created_time_utc",
+        "type": "STRING",
+        "comment": "交易创建时间（UTC 原文，源 Created time (UTC)，20261109 起新增）"
+      },
+      {
+        "name": "settlement_time_utc",
+        "type": "STRING",
+        "comment": "结算时间（UTC 原文，源 Settlement time (UTC)，20261109 起新增，可能为空）"
       },
       {
         "name": "pt",
@@ -3464,27 +3653,32 @@
       {
         "name": "tax_type",
         "type": "STRING",
-        "comment": "????? Tax type?"
+        "comment": "税类型（源 Tax type）；实测 2026-11-02 pt 20260901~20261021 共 13,365 行全为 NULL，列已建但上游未给值，勿当有效数据用"
       },
       {
         "name": "iof_amount",
         "type": "DECIMAL(19,10)",
-        "comment": "IOF ??????? IOF Amount?"
+        "comment": "IOF 金额（源 IOF Amount）；实测 2026-11-02 pt 20260901~20261021 共 13,365 行全为 NULL，勿当有效数据用"
       },
       {
         "name": "iof_amount_settle",
         "type": "DECIMAL(19,10)",
-        "comment": "IOF ???????? IOF Amount (Settlement Currency)?"
+        "comment": "IOF 金额（结算币种，源 IOF Amount (Settlement Currency)）；实测全为 NULL，勿当有效数据用"
       },
       {
         "name": "iof_currency",
         "type": "STRING",
-        "comment": "IOF ???? IOF Currency?"
+        "comment": "IOF 币种（源 IOF Currency）；实测全为 NULL，勿当有效数据用"
       },
       {
         "name": "payment_method_country",
         "type": "STRING",
         "comment": "支付方式国家（源 Payment Method Country）"
+      },
+      {
+        "name": "order_description",
+        "type": "STRING",
+        "comment": "订单描述（源 Order Description，20261106 起新增，可能为空）"
       },
       {
         "name": "pt",
@@ -3656,6 +3850,104 @@
         "name": "pt",
         "type": "STRING",
         "comment": "创建日期，yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dwd_traffic_af_event_di": {
+    "name": "dwd_traffic_af_event_di",
+    "comment": "AF/Adjust 回传事件；与 PG records_YYYYMM 的 16 个业务字段一致；pt=事件时间美东日；event_time 为空的行不进入",
+    "columns": [
+      {
+        "name": "source",
+        "type": "STRING",
+        "comment": "AF media_source / Adjust network；与 media_source 同值"
+      },
+      {
+        "name": "app_id",
+        "type": "STRING",
+        "comment": "应用 ID：AF 为 bundle_id/app_id，Adjust 为数字 app_id"
+      },
+      {
+        "name": "event_name",
+        "type": "STRING",
+        "comment": "事件名，如 af_purchase、ad_purchase、af_complete_registration"
+      },
+      {
+        "name": "event_time",
+        "type": "STRING",
+        "comment": "事件时间原值：AF 为 UTC 字符串，Adjust 为 unix 秒；pt 分区另按美东事件日"
+      },
+      {
+        "name": "revenue",
+        "type": "DECIMAL(19,4)",
+        "comment": "USD 收入"
+      },
+      {
+        "name": "currency",
+        "type": "STRING",
+        "comment": "金额币种，当前基本为 USD"
+      },
+      {
+        "name": "campaign",
+        "type": "STRING",
+        "comment": "投放计划名称"
+      },
+      {
+        "name": "media_source",
+        "type": "STRING",
+        "comment": "媒体源，与 source 同值"
+      },
+      {
+        "name": "ad_id",
+        "type": "STRING",
+        "comment": "广告 ID：AF af_ad_id；Adjust 为空，ID 在 payload.adgroup"
+      },
+      {
+        "name": "adset",
+        "type": "STRING",
+        "comment": "广告组名称：AF af_adset；Adjust 为空，广告组在 payload.adgroup"
+      },
+      {
+        "name": "country",
+        "type": "STRING",
+        "comment": "国家/地区代码：AF 通常为空，Adjust 有 country"
+      },
+      {
+        "name": "device_id",
+        "type": "STRING",
+        "comment": "广告标识：AF advertising_id/idfa；Adjust advertising_id"
+      },
+      {
+        "name": "install_time",
+        "type": "STRING",
+        "comment": "安装时间原值：AF UTC 字符串，Adjust unix 秒"
+      },
+      {
+        "name": "is_retargeting",
+        "type": "BIGINT",
+        "comment": "是否再营销：1 是，0 否"
+      },
+      {
+        "name": "payload",
+        "type": "STRING",
+        "comment": "原始参数 JSON；click 等未展开字段从这里取"
+      },
+      {
+        "name": "created_at",
+        "type": "STRING",
+        "comment": "回传入队时间，北京时间 yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "事件日期（America/New_York）yyyyMMdd；只由 event_time 转换，event_time 为空的行不进入"
       }
     ],
     "partitions": [
@@ -4140,69 +4432,6 @@
       }
     ]
   },
-  "dwd_traffic_xmp_cost_di": {
-    "name": "dwd_traffic_xmp_cost_di",
-    "comment": "XMP 三渠道广告系列粒度成本明细（一行 = 一天 × 账户 × 广告系列 × 产品；facebook / google / tiktok 合表，channel 区分；字段为 XMP 原字段名）",
-    "columns": [
-      {
-        "name": "channel",
-        "type": "STRING",
-        "comment": "渠道，facebook / google / tiktok（XMP 原值，三张渠道 ODS 合并后靠它区分）"
-      },
-      {
-        "name": "account_id",
-        "type": "STRING",
-        "comment": "广告账户 ID，XMP account_id 原值"
-      },
-      {
-        "name": "campaign_name",
-        "type": "STRING",
-        "comment": "广告系列名称，XMP campaign_name 原值；同账户重名系列以同键多行原样保留"
-      },
-      {
-        "name": "product_name",
-        "type": "STRING",
-        "comment": "产品名称，XMP product_name 原值；未挂产品的行是空串"
-      },
-      {
-        "name": "currency",
-        "type": "STRING",
-        "comment": "消耗币种，XMP currency 原值（当前均为 USD）；cost 是这个币种，未做汇率换算"
-      },
-      {
-        "name": "cost",
-        "type": "DECIMAL(19,4)",
-        "comment": "消耗金额，XMP cost 原值；对账、ROI 用这个"
-      },
-      {
-        "name": "click",
-        "type": "BIGINT",
-        "comment": "点击次数，XMP click 原值"
-      },
-      {
-        "name": "impression",
-        "type": "BIGINT",
-        "comment": "展示次数，XMP impression 原值"
-      },
-      {
-        "name": "mobile_app_install",
-        "type": "BIGINT",
-        "comment": "App 安装数，XMP mobile_app_install 原值；Google 渠道该指标为 0"
-      },
-      {
-        "name": "pt",
-        "type": "STRING",
-        "comment": "广告日期 yyyyMMdd，XMP date 原值（账号时区 UTC+8）"
-      }
-    ],
-    "partitions": [
-      {
-        "name": "pt",
-        "type": "STRING",
-        "comment": ""
-      }
-    ]
-  },
   "dwd_ug_ad_data_di": {
     "name": "dwd_ug_ad_data_di",
     "comment": "三渠道广告各层明细",
@@ -4301,6 +4530,179 @@
         "name": "pt",
         "type": "STRING",
         "comment": "分区日期，yyyyMMdd，北京时间（因为投放账号都是挂在北京时区下）"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dws_female_feature_df": {
+    "name": "dws_female_feature_df",
+    "comment": "女端用户标签",
+    "columns": [
+      {
+        "name": "user_id",
+        "type": "BIGINT",
+        "comment": "用户ID（= ES 文档 _id）"
+      },
+      {
+        "name": "longitude",
+        "type": "DOUBLE",
+        "comment": "经度；源表实测大面积 NULL（pt=20261011 女端非空仅 2.29%）"
+      },
+      {
+        "name": "latitude",
+        "type": "DOUBLE",
+        "comment": "纬度；源表实测大面积 NULL（同 longitude）"
+      },
+      {
+        "name": "video_ring_exposure_count",
+        "type": "BIGINT",
+        "comment": "近7日恋爱铃被曝光次数（女端）"
+      },
+      {
+        "name": "video_ring_click_count",
+        "type": "BIGINT",
+        "comment": "近7日恋爱铃被点击次数（女端）"
+      },
+      {
+        "name": "video_ring_ctr",
+        "type": "DOUBLE",
+        "comment": "近7日恋爱铃CTR（女端）（点击次数 / 曝光次数）"
+      },
+      {
+        "name": "video_connect_recieve_cnt",
+        "type": "BIGINT",
+        "comment": "近7日收到视频来电次数（女端）"
+      },
+      {
+        "name": "video_connect_succ_cnt",
+        "type": "BIGINT",
+        "comment": "近7日视频通话（接通）次数（女端）"
+      },
+      {
+        "name": "video_connect_call_duration",
+        "type": "BIGINT",
+        "comment": "近7日视频通话总时长（秒）（女端）"
+      },
+      {
+        "name": "avg_video_connect_call_duration",
+        "type": "DOUBLE",
+        "comment": "近7日平均视频通话总时长（秒）（女端）"
+      },
+      {
+        "name": "last_visit_time",
+        "type": "STRING",
+        "comment": "最近访问时间；yyyy-MM-dd HH:mm:ss，美东；无记录或源值 NULL 时保留 NULL（实测非空仅 13.98%）"
+      },
+      {
+        "name": "last_visit_date",
+        "type": "STRING",
+        "comment": "末次活跃日期；yyyy-MM-dd，美东（实测非空仅 13.98%）"
+      },
+      {
+        "name": "chat_round_cnt",
+        "type": "BIGINT",
+        "comment": "窗口内（当天+过去3天，美东业务日）总对话轮数：该用户所有 chat 的轮数之和；一轮 = 一个女方发言段后紧跟一个男方发言段（男方没回不算）"
+      },
+      {
+        "name": "chat_uv",
+        "type": "BIGINT",
+        "comment": "窗口内对话人数 = distinct chat_id（窗口内聊过天的会话数）"
+      },
+      {
+        "name": "reply_uv",
+        "type": "BIGINT",
+        "comment": "窗口内有回复人数 = 至少被回复过 1 轮的 distinct chat_id 数"
+      },
+      {
+        "name": "reply_rate",
+        "type": "DOUBLE",
+        "comment": "被回复率 = reply_uv / chat_uv，取值 [0,1]；窗口内一条消息都没发过的女号为 NULL"
+      },
+      {
+        "name": "reply_10_rounds_uv",
+        "type": "BIGINT",
+        "comment": "窗口内回复轮数 ≥10 的 distinct chat_id 数"
+      },
+      {
+        "name": "reply_50_rounds_uv",
+        "type": "BIGINT",
+        "comment": "窗口内回复轮数 ≥50 的 distinct chat_id 数"
+      },
+      {
+        "name": "reply_rate_percentile",
+        "type": "DOUBLE",
+        "comment": "被回复率的人群排名分位值 = percent_rank() over (order by reply_rate desc)：0 = 最顶、越大越靠后（并列同值），不是「第几名」，NULL = 窗口内没聊过天"
+      },
+      {
+        "name": "recieve_msg_cnt",
+        "type": "BIGINT",
+        "comment": "近7日收到消息数"
+      },
+      {
+        "name": "replied_msg_cnt",
+        "type": "BIGINT",
+        "comment": "近7日回复消息数"
+      },
+      {
+        "name": "avg_reply_interval_sec",
+        "type": "DOUBLE",
+        "comment": "近7日平均回复间隔（秒）"
+      },
+      {
+        "name": "card_show_pd",
+        "type": "BIGINT",
+        "comment": "近7个美东日划卡曝光人·天"
+      },
+      {
+        "name": "card_click_pd",
+        "type": "BIGINT",
+        "comment": "近7个美东日划卡点击人·天"
+      },
+      {
+        "name": "list_show_pd",
+        "type": "BIGINT",
+        "comment": "近7个美东日列表曝光人·天"
+      },
+      {
+        "name": "list_click_pd",
+        "type": "BIGINT",
+        "comment": "近7个美东日列表点击人·天"
+      },
+      {
+        "name": "card_prior",
+        "type": "DOUBLE",
+        "comment": "右滑率先验，全体女端共用"
+      },
+      {
+        "name": "list_prior",
+        "type": "DOUBLE",
+        "comment": "招呼率先验，全体女端共用"
+      },
+      {
+        "name": "swipe_index",
+        "type": "DOUBLE",
+        "comment": "右滑指数"
+      },
+      {
+        "name": "greet_index",
+        "type": "DOUBLE",
+        "comment": "招呼指数"
+      },
+      {
+        "name": "profile_welcome",
+        "type": "DOUBLE",
+        "comment": "0.5*右滑指数+0.5*招呼指数"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "日期，格式 yyyyMMdd"
       }
     ],
     "partitions": [
@@ -4426,9 +4828,604 @@
         "comment": "近7日平均回复间隔（秒）"
       },
       {
+        "name": "card_show_pd",
+        "type": "BIGINT",
+        "comment": "近7个美东日划卡曝光人·天"
+      },
+      {
+        "name": "card_click_pd",
+        "type": "BIGINT",
+        "comment": "近7个美东日划卡点击人·天"
+      },
+      {
+        "name": "list_show_pd",
+        "type": "BIGINT",
+        "comment": "近7个美东日列表曝光人·天"
+      },
+      {
+        "name": "list_click_pd",
+        "type": "BIGINT",
+        "comment": "近7个美东日列表点击人·天"
+      },
+      {
+        "name": "card_prior",
+        "type": "DOUBLE",
+        "comment": "右滑率先验，全体女端共用"
+      },
+      {
+        "name": "list_prior",
+        "type": "DOUBLE",
+        "comment": "招呼率先验，全体女端共用"
+      },
+      {
+        "name": "swipe_index",
+        "type": "DOUBLE",
+        "comment": "右滑指数"
+      },
+      {
+        "name": "greet_index",
+        "type": "DOUBLE",
+        "comment": "招呼指数"
+      },
+      {
+        "name": "profile_welcome",
+        "type": "DOUBLE",
+        "comment": "0.5*右滑指数+0.5*招呼指数"
+      },
+      {
         "name": "pt",
         "type": "STRING",
         "comment": "日期，格式 yyyyMMdd"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dws_female_profile_dq_hi": {
+    "name": "dws_female_profile_dq_hi",
+    "comment": "女端画像链路·数据质量断言（feature_df -> pd_hf -> hf -> hf_5min）",
+    "columns": [
+      {
+        "name": "check_name",
+        "type": "STRING",
+        "comment": "断言名"
+      },
+      {
+        "name": "actual",
+        "type": "DOUBLE",
+        "comment": "实测值"
+      },
+      {
+        "name": "expect",
+        "type": "DOUBLE",
+        "comment": "期望值/阈值"
+      },
+      {
+        "name": "passed",
+        "type": "BOOLEAN",
+        "comment": "是否通过"
+      },
+      {
+        "name": "detail",
+        "type": "STRING",
+        "comment": "失败时的上下文"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "美东小时 yyyyMMddHH = MAX_PT(hf)"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dws_female_profile_hf": {
+    "name": "dws_female_profile_hf",
+    "comment": "女端用户画像小时快照。在天级最新分区上合入其后新到的小时埋点与消息，一行一个女用户",
+    "columns": [
+      {
+        "name": "user_id",
+        "type": "BIGINT",
+        "comment": "用户ID"
+      },
+      {
+        "name": "longitude",
+        "type": "DOUBLE",
+        "comment": "经度"
+      },
+      {
+        "name": "latitude",
+        "type": "DOUBLE",
+        "comment": "纬度"
+      },
+      {
+        "name": "video_ring_exposure_count",
+        "type": "BIGINT",
+        "comment": "近7日恋爱铃被曝光次数（女端）"
+      },
+      {
+        "name": "video_ring_click_count",
+        "type": "BIGINT",
+        "comment": "近7日恋爱铃被点击次数（女端）"
+      },
+      {
+        "name": "video_ring_ctr",
+        "type": "DOUBLE",
+        "comment": "近7日恋爱铃CTR（女端）"
+      },
+      {
+        "name": "video_connect_recieve_cnt",
+        "type": "BIGINT",
+        "comment": "近7日收到视频来电次数（女端）"
+      },
+      {
+        "name": "video_connect_succ_cnt",
+        "type": "BIGINT",
+        "comment": "近7日视频通话（接通）次数（女端）"
+      },
+      {
+        "name": "video_connect_call_duration",
+        "type": "BIGINT",
+        "comment": "近7日视频通话总时长（秒）（女端）"
+      },
+      {
+        "name": "avg_video_connect_call_duration",
+        "type": "DOUBLE",
+        "comment": "近7日平均视频通话时长（秒）（女端）"
+      },
+      {
+        "name": "last_visit_time",
+        "type": "STRING",
+        "comment": "最近访问时间，美东"
+      },
+      {
+        "name": "last_visit_date",
+        "type": "STRING",
+        "comment": "末次活跃日期，美东"
+      },
+      {
+        "name": "chat_round_cnt",
+        "type": "BIGINT",
+        "comment": "窗口内总对话轮数"
+      },
+      {
+        "name": "chat_uv",
+        "type": "BIGINT",
+        "comment": "窗口内对话人数"
+      },
+      {
+        "name": "reply_uv",
+        "type": "BIGINT",
+        "comment": "窗口内有回复人数"
+      },
+      {
+        "name": "reply_rate",
+        "type": "DOUBLE",
+        "comment": "被回复率"
+      },
+      {
+        "name": "reply_10_rounds_uv",
+        "type": "BIGINT",
+        "comment": "回复轮数≥10的会话数"
+      },
+      {
+        "name": "reply_50_rounds_uv",
+        "type": "BIGINT",
+        "comment": "回复轮数≥50的会话数"
+      },
+      {
+        "name": "reply_rate_percentile",
+        "type": "DOUBLE",
+        "comment": "被回复率分位值"
+      },
+      {
+        "name": "recieve_msg_cnt",
+        "type": "BIGINT",
+        "comment": "近7日收到消息数"
+      },
+      {
+        "name": "replied_msg_cnt",
+        "type": "BIGINT",
+        "comment": "近7日已回复条数"
+      },
+      {
+        "name": "avg_reply_interval_sec",
+        "type": "DOUBLE",
+        "comment": "近7日平均回复间隔（秒）"
+      },
+      {
+        "name": "card_show_pd",
+        "type": "BIGINT",
+        "comment": "划卡曝光人·天"
+      },
+      {
+        "name": "card_click_pd",
+        "type": "BIGINT",
+        "comment": "划卡点击人·天"
+      },
+      {
+        "name": "list_show_pd",
+        "type": "BIGINT",
+        "comment": "列表曝光人·天"
+      },
+      {
+        "name": "list_click_pd",
+        "type": "BIGINT",
+        "comment": "列表点击人·天"
+      },
+      {
+        "name": "card_prior",
+        "type": "DOUBLE",
+        "comment": "右滑率先验"
+      },
+      {
+        "name": "list_prior",
+        "type": "DOUBLE",
+        "comment": "招呼率先验"
+      },
+      {
+        "name": "swipe_index",
+        "type": "DOUBLE",
+        "comment": "右滑指数"
+      },
+      {
+        "name": "greet_index",
+        "type": "DOUBLE",
+        "comment": "招呼指数"
+      },
+      {
+        "name": "profile_welcome",
+        "type": "DOUBLE",
+        "comment": "0.5*右滑指数+0.5*招呼指数"
+      },
+      {
+        "name": "reply_interval_valid_cnt",
+        "type": "BIGINT",
+        "comment": "近7日有效回复数，用于平均回复间隔的分母"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "美东小时 yyyyMMddHH"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dws_female_profile_hf_5min": {
+    "name": "dws_female_profile_hf_5min",
+    "comment": "女端画像 5 分钟快照（hf 最新小时分区 + 最新消息/埋点增量）",
+    "columns": [
+      {
+        "name": "user_id",
+        "type": "BIGINT",
+        "comment": "用户ID（= ES 文档 _id）"
+      },
+      {
+        "name": "longitude",
+        "type": "DOUBLE",
+        "comment": "经度"
+      },
+      {
+        "name": "latitude",
+        "type": "DOUBLE",
+        "comment": "纬度"
+      },
+      {
+        "name": "video_ring_exposure_count",
+        "type": "BIGINT",
+        "comment": "近7日恋爱铃被曝光次数（女端）"
+      },
+      {
+        "name": "video_ring_click_count",
+        "type": "BIGINT",
+        "comment": "近7日恋爱铃被点击次数（女端）"
+      },
+      {
+        "name": "video_ring_ctr",
+        "type": "DOUBLE",
+        "comment": "近7日恋爱铃CTR（女端）"
+      },
+      {
+        "name": "video_connect_recieve_cnt",
+        "type": "BIGINT",
+        "comment": "近7日收到视频来电次数（女端）"
+      },
+      {
+        "name": "video_connect_succ_cnt",
+        "type": "BIGINT",
+        "comment": "近7日视频通话（接通）次数（女端）"
+      },
+      {
+        "name": "video_connect_call_duration",
+        "type": "BIGINT",
+        "comment": "近7日视频通话总时长（秒）（女端）"
+      },
+      {
+        "name": "avg_video_connect_call_duration",
+        "type": "DOUBLE",
+        "comment": "近7日平均视频通话时长（秒）（女端）"
+      },
+      {
+        "name": "last_visit_time",
+        "type": "STRING",
+        "comment": "最近访问时间；美东 yyyy-MM-dd HH:mm:ss"
+      },
+      {
+        "name": "last_visit_date",
+        "type": "STRING",
+        "comment": "末次活跃日期；美东 yyyy-MM-dd"
+      },
+      {
+        "name": "chat_round_cnt",
+        "type": "BIGINT",
+        "comment": "窗口内总对话轮数"
+      },
+      {
+        "name": "chat_uv",
+        "type": "BIGINT",
+        "comment": "窗口内对话人数 = distinct chat_id"
+      },
+      {
+        "name": "reply_uv",
+        "type": "BIGINT",
+        "comment": "窗口内有回复人数"
+      },
+      {
+        "name": "reply_rate",
+        "type": "DOUBLE",
+        "comment": "被回复率 = reply_uv / chat_uv"
+      },
+      {
+        "name": "reply_10_rounds_uv",
+        "type": "BIGINT",
+        "comment": "窗口内回复轮数 >=10 的会话数"
+      },
+      {
+        "name": "reply_50_rounds_uv",
+        "type": "BIGINT",
+        "comment": "窗口内回复轮数 >=50 的会话数"
+      },
+      {
+        "name": "reply_rate_percentile",
+        "type": "DOUBLE",
+        "comment": "被回复率人群分位值"
+      },
+      {
+        "name": "recieve_msg_cnt",
+        "type": "BIGINT",
+        "comment": "近7日收到消息数（含 H0 之后增量）"
+      },
+      {
+        "name": "replied_msg_cnt",
+        "type": "BIGINT",
+        "comment": "近7日回复消息数（含 H0 之后增量）"
+      },
+      {
+        "name": "avg_reply_interval_sec",
+        "type": "DOUBLE",
+        "comment": "近7日平均回复间隔（秒）"
+      },
+      {
+        "name": "card_show_pd",
+        "type": "BIGINT",
+        "comment": "近7日划卡曝光人·天（含 H0 之后增量）"
+      },
+      {
+        "name": "card_click_pd",
+        "type": "BIGINT",
+        "comment": "近7日划卡点击人·天"
+      },
+      {
+        "name": "list_show_pd",
+        "type": "BIGINT",
+        "comment": "近7日列表曝光人·天"
+      },
+      {
+        "name": "list_click_pd",
+        "type": "BIGINT",
+        "comment": "近7日列表点击人·天"
+      },
+      {
+        "name": "card_prior",
+        "type": "DOUBLE",
+        "comment": "右滑率先验"
+      },
+      {
+        "name": "list_prior",
+        "type": "DOUBLE",
+        "comment": "招呼率先验"
+      },
+      {
+        "name": "swipe_index",
+        "type": "DOUBLE",
+        "comment": "右滑指数"
+      },
+      {
+        "name": "greet_index",
+        "type": "DOUBLE",
+        "comment": "招呼指数"
+      },
+      {
+        "name": "profile_welcome",
+        "type": "DOUBLE",
+        "comment": "0.5*右滑指数+0.5*招呼指数"
+      },
+      {
+        "name": "src_hf_pt",
+        "type": "STRING",
+        "comment": "本行所基于的 dws_female_profile_hf 分区（美东小时 yyyyMMddHH）"
+      },
+      {
+        "name": "reply_interval_valid_cnt",
+        "type": "BIGINT",
+        "comment": "有效回复数，用于平均回复间隔的分母"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "美东小时分区 yyyyMMddHH"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dws_female_profile_pd_hf": {
+    "name": "dws_female_profile_pd_hf",
+    "comment": "女端画像的人天键。一行是男方 ssid × 美东日 × 女用户，供 5 分钟任务按人去重",
+    "columns": [
+      {
+        "name": "ssid",
+        "type": "STRING",
+        "comment": "男方 ssid"
+      },
+      {
+        "name": "day",
+        "type": "STRING",
+        "comment": "美东日 yyyyMMdd"
+      },
+      {
+        "name": "female_id",
+        "type": "STRING",
+        "comment": "女用户 params.target_id"
+      },
+      {
+        "name": "card_show",
+        "type": "BIGINT",
+        "comment": "这一人天划卡曝光是否已计"
+      },
+      {
+        "name": "card_click",
+        "type": "BIGINT",
+        "comment": "这一人天划卡点击是否已计"
+      },
+      {
+        "name": "list_show",
+        "type": "BIGINT",
+        "comment": "这一人天是否已计列表曝光"
+      },
+      {
+        "name": "list_click",
+        "type": "BIGINT",
+        "comment": "这一人天是否已计列表点击"
+      },
+      {
+        "name": "card_show_raw",
+        "type": "BIGINT",
+        "comment": "门限前·用户级 card_show 计数"
+      },
+      {
+        "name": "card_click_raw",
+        "type": "BIGINT",
+        "comment": "门限前·用户级 card_click 计数"
+      },
+      {
+        "name": "list_show_raw",
+        "type": "BIGINT",
+        "comment": "门限前·用户级 list_show 计数"
+      },
+      {
+        "name": "list_click_raw",
+        "type": "BIGINT",
+        "comment": "门限前·用户级 list_click 计数"
+      },
+      {
+        "name": "app_card_show_n",
+        "type": "BIGINT",
+        "comment": "门限判据·app 当日 card_show 总数"
+      },
+      {
+        "name": "app_card_click_n",
+        "type": "BIGINT",
+        "comment": "门限判据·app 当日 card_click 总数"
+      },
+      {
+        "name": "app_list_show_n",
+        "type": "BIGINT",
+        "comment": "门限判据·app 当日 list_show 总数"
+      },
+      {
+        "name": "app_list_click_n",
+        "type": "BIGINT",
+        "comment": "门限判据·app 当日 list_click 总数"
+      },
+      {
+        "name": "app_name",
+        "type": "STRING",
+        "comment": "应用名；门限按 app 级判定，必须落库才能重算"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "美东小时 yyyyMMddHH，与 dws_female_profile_hf 同一分区"
+      }
+    ],
+    "partitions": [
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": ""
+      }
+    ]
+  },
+  "dws_male_profile_df": {
+    "name": "dws_male_profile_df",
+    "comment": "男端用户画像宽表：全部男用户（userinfo gender=1 且未删除），一行一个 user_id；含关联用户和划卡曝光",
+    "columns": [
+      {
+        "name": "user_id",
+        "type": "STRING",
+        "comment": "男端 Dora 用户 ID（userinfo.user_id，字符串）"
+      },
+      {
+        "name": "app_id",
+        "type": "STRING",
+        "comment": "男用户 App 码值（userinfo.app_name，未命中为 unknown）"
+      },
+      {
+        "name": "app_name",
+        "type": "STRING",
+        "comment": "男用户 App 名称（dim_pub_app_df 映射，未命中为 unknown）"
+      },
+      {
+        "name": "relate_user_id_list",
+        "type": "STRING",
+        "comment": "同 device_id 或 bd_did 的其他 user_id 数组：方括号包裹、英文逗号分隔、字符串升序、不含自己；如 [1,2,3]，无关联为 []"
+      },
+      {
+        "name": "swipe_match_info",
+        "type": "STRING",
+        "comment": "当前账号及关联账号的划卡曝光 JSON：{\"账号\":[{\"target_user_id\":\"...\",\"target_type\":\"dh/pwa\",\"show_at\":\"yyyy-MM-dd HH:mi:ss\"}]}"
+      },
+      {
+        "name": "update_time",
+        "type": "STRING",
+        "comment": "本次计算时间，美东时间 yyyy-MM-dd HH:mi:ss"
+      },
+      {
+        "name": "pt",
+        "type": "STRING",
+        "comment": "快照日期 yyyyMMdd（美东）"
       }
     ],
     "partitions": [
@@ -5618,7 +6615,7 @@
     ]
   },
   "_meta": {
-    "synced_at": "2026-10-28T10:31:25+00:00",
-    "tables": 41
+    "synced_at": "2026-11-11T17:06:19+00:00",
+    "tables": 50
   }
 }

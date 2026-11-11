@@ -1,14 +1,16 @@
 -- dwd_trade_waffo_settlement_di
--- 由 DataWorks GetNodeCode 拉取（项目 sitindw）
+-- 由 src.sync_schema.py --etl 从 DataWorks 拉取（项目 sitindw），**不要手工编辑**。
+-- 这是口径的权威来源：表结构说字段怎么存，这里说字段怎么算出来的。
 
 -- ============================================================================
 -- Waffo 结算明细（DWD 层）
--- 上游：sitindw.ods_waffo_settlement_details_di（31 列平铺，pt=结算文件日期）
+-- 上游：sitindw.ods_waffo_settlement_details_di（37 列平铺，pt=结算文件日期）
 -- 口径：
--- 1. 主键 order_id（Waffo 订单号：支付 A 开头、拒付 D 开头、拒付预警 CBA- 开头，实测单批内唯一）；
---    当前每单只结算一次，暂不额外去重；若后续出现跨批次重发，再按 ODS 分区降序取最新补去重。
--- 2. pt = 支付请求时间（Payment Request Datetime，源为 UTC+8）换算美东日期；
---    美东换算值同时保留在 payment_request_datetime_et，东八原值原样保留在 payment_request_datetime。
+-- 1. 粒度：一条结算事件（支付/退款/拒付/预警/失败授权尝试）；order_id 不能单独作主键：
+--    同一订单的多次失败授权会重复出现（AUTHENTICATION_FAILURE / AUTHORIZATION_FAILURE），每次各计失败授权费。
+--    当前保留所有事件行，不按 order_id 去重；若后续出现跨批次整行重发，再按 ODS 分区降序去重。
+-- 2. pt = 支付日期（payment_date + payment_time，源为 UTC+8）换算美东日期；
+--    美东时间同时保留在 payment_datetime_et（yyyy-MM-dd HH:mm:ss），支付请求时间原值仍保留在 payment_request_datetime。
 -- 3. 读 ODS 全量批次（pt <= max_pt，到最新分区为止）：调整类行（拒付/预警）的事件时间可能远早
 --    于其所属批次（实测 9/24 批次含 7 月的拒付），且渠道可能补推历史批次；若只读单批或最近几天
 --    的窗口，动态分区重写会用「部分来源」覆盖该日期分区、造成丢数。数据量小（单批约 200 行），
@@ -34,9 +36,9 @@ create table if not exists dwd_trade_waffo_settlement_di (
     payment_method              string          comment '支付方式（源 Payment Method）：DC_VISA、CC_MASTERCARD 等',
     payment_option              string          comment '支付子方式（源 Payment Option），如 CROSSBORDER',
     payment_request_datetime    string          comment '支付请求时间（UTC+8，源值原样保留），yyyy-MM-dd HH:mm:ss',
-    payment_request_datetime_et string          comment '支付请求时间（美东），由 UTC+8 换算，yyyy-MM-dd HH:mm:ss',
     payment_date                string          comment '支付日期（UTC+8，源值原样保留），yyyy-MM-dd',
     payment_time                string          comment '支付时间（UTC+8，源值原样保留），HH:mm:ss',
+    payment_datetime_et         string          comment '支付时间（美东），由 payment_date + payment_time 按 UTC+8 换算，yyyy-MM-dd HH:mm:ss',
     product_name                string          comment '产品名（源 Product Name）：SUBSCRIPTION / ONE_TIME_PAYMENT',
     forex_currency_pair         string          comment '结算汇兑币对（源 Forex Currency Pair），无换汇为空',
     forex_rate                  decimal(19,10)  comment '汇率（源 Forex Rate）',
@@ -48,10 +50,16 @@ create table if not exists dwd_trade_waffo_settlement_di (
     tax_currency                string          comment '税费币种（源 Tax Currency）',
     settlement_amount           decimal(19,10)  comment '结算净额，结算币（源 Settlement Amount）',
     settlement_currency         string          comment '结算币种（源 Settlement Currency）',
-    comments                    string          comment '备注（源 Comments）'
+    comments                    string          comment '备注（源 Comments）',
+    tax_type                    string          comment '税类型（源 Tax type）',
+    iof_amount                  decimal(19,10)  comment 'IOF 金额，原币（源 IOF Amount）',
+    iof_amount_settle           decimal(19,10)  comment 'IOF 金额，结算币（源 IOF Amount (Settlement Currency)）',
+    iof_currency                string          comment 'IOF 币种（源 IOF Currency）',
+    payment_method_country      string          comment '支付方式国家（源 Payment Method Country）',
+    order_description           string          comment '订单描述（源 Order Description，20261106 起新增，可能为空）'
 )
 comment 'Waffo 结算明细：按结算批次展开的逐笔交易，含手续费、税费与结算净额'
-partitioned by (pt string comment '交易日期（美东），yyyyMMdd')
+partitioned by (pt string comment '支付日期（美东），yyyyMMdd')
 stored as aliorc
 lifecycle 36500
 ;
@@ -75,10 +83,10 @@ select
     payment_method,
     payment_option,
     payment_request_datetime,
-    -- 东八 → UTC → 美东：to_utc_timestamp 按 Asia/Shanghai 解释原值转 UTC，再转美东，夏令时自动处理。
-    to_char(from_utc_timestamp(to_utc_timestamp(cast(payment_request_datetime as datetime), 'Asia/Shanghai'), 'America/New_York'), 'yyyy-MM-dd HH:mi:ss') as payment_request_datetime_et,
     payment_date,
     payment_time,
+    -- 支付日期+时间按东八解释，转 UTC 再转美东；payment_datetime_et 保留美东时间，pt 取其 yyyyMMdd。
+    to_char(from_utc_timestamp(to_utc_timestamp(cast(concat(payment_date, ' ', payment_time) as datetime), 'Asia/Shanghai'), 'America/New_York'), 'yyyy-MM-dd HH:mi:ss') as payment_datetime_et,
     product_name,
     forex_currency_pair,
     forex_rate,
@@ -91,7 +99,13 @@ select
     settlement_amount,
     settlement_currency,
     comments,
-    to_char(from_utc_timestamp(to_utc_timestamp(cast(payment_request_datetime as datetime), 'Asia/Shanghai'), 'America/New_York'), 'yyyymmdd') as pt
+    tax_type,
+    iof_amount,
+    iof_amount_settle,
+    iof_currency,
+    payment_method_country,
+    order_description,
+    to_char(from_utc_timestamp(to_utc_timestamp(cast(concat(payment_date, ' ', payment_time) as datetime), 'Asia/Shanghai'), 'America/New_York'), 'yyyymmdd') as pt
 from sitindw.ods_waffo_settlement_details_di
 where pt <= max_pt('sitindw.ods_waffo_settlement_details_di')
 ;

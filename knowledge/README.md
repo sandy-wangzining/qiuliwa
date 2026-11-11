@@ -106,7 +106,7 @@ python -m src.card_draft knowledge/metrics/sitin.md --write
 ## tables/ —— 表结构与 ETL
 
 - `ddl/*.sql` —— 每张表一个文件，真实的建表语句（`SHOW CREATE TABLE` 拉取后拆行便于阅读），含 `STORED AS ORC`、`TBLPROPERTIES`、`LIFECYCLE`。排查问题时看这个。
-- `etl/*.sql` —— **从 DataWorks 拉的线上 ETL 脚本**（62 个节点）。这是口径的权威来源：表结构说字段怎么存，ETL 说字段怎么算出来的。很多节点的头部注释就写着口径和坑。
+- `etl/*.sql` —— **从 DataWorks 拉的线上 ETL 脚本**（102 个节点）。这是口径的权威来源：表结构说字段怎么存，ETL 说字段怎么算出来的。很多节点的头部注释就写着口径和坑。
 - `ddl_comments_pending.sql` —— 补齐 5 个缺失字段注释的 DDL，**待人工审查后执行**。
 - `schema.md` —— 按层分组的人可读表结构文档，字段带中文注释。**找字段名看这个更快。**
 - `schema_cache.json` —— 机器读的元数据，agent 生成 SQL 时的字段清单来源。不要手工改。
@@ -135,7 +135,7 @@ is_recharge int -- 是否充值                       ← 模棱两可
 is_recharge int -- 是否充值：1=充值成功, 0=未充值  ← 精确
 ```
 
-同步脚本会在有字段缺注释时告警，把缺的列出来。目前 583 个字段里有 5 个缺。
+同步脚本会在有字段缺注释时告警，把缺的列出来。目前 1193 个字段里有 19 个缺。
 
 ## 更新之后
 
