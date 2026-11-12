@@ -583,15 +583,16 @@ entity_columns:
 - {name: app_name, desc: 产品名称（由 dim_pub_app_df 映射，未命中为 unknown）}
 - {name: decision, desc: 决策结果：APPROVE 自动批、REJECT 自动拒（shadow-ban）、HUMAN 转人工}
 - {name: ab_group, desc: AB 实验分组：userId 个位数 0-9，仅实验组参与}
-required_filters: []
+required_filters: ["dry_run = FALSE（true 是 2026-09-10～09-21 模拟期的判定，只记「本会怎么判」、没真翻状态；该列是 BOOLEAN，写 dry_run = 'false' 会被 MaxCompute 报 ODPS-0130071：BOOLEAN 与 STRING 不能比较）"]
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
 ```
 
 #### 口径
 
-分子分母都来自同一张审计表：`decision = 'APPROVE'` 的条数 / 全部条数。
-要排除模拟期的判定，加 `dry_run = 'false'`（模拟期自 2026-09-10 起，真实执行自 2026-09-22 12:06 起）。
+分子分母都来自同一张审计表：`decision = 'APPROVE'` 的条数 / 全部条数，**且只算真实执行**。
+ETL 不过滤 `dry_run`，模拟期（2026-09-10～09-21，2026-09-22 当天两批并存）的记录照样落表，所以这个条件必须写在查询里，参考 SQL 已经带上。
+`dry_run` 是 **BOOLEAN**：写 `dry_run = FALSE`；写成 `dry_run = 'false'` 会直接报 `ODPS-0130071`（BOOLEAN 与 STRING 不能比较），白跑一轮。
 兄弟表达：自动批准笔数 = sum(if(decision = 'APPROVE', 1, 0))、转人工笔数 = sum(if(decision = 'HUMAN', 1, 0))、审批金额 = sum(amount)。
 
 #### 上游
@@ -605,12 +606,13 @@ PG `withdraw_auto_approve_audit` 实时同步，每个提现单**至多一条**�
 select sum(if(decision = 'APPROVE', 1, 0)) / count(1) AS withdraw_auto_approve_rate
 from sitindw.dwd_trade_withdraw_audit_di
 where {partition}
+  and dry_run = FALSE
 ```
 
 #### 坑
 
 - **分母是审计条数，不是提现申请数**：钩子没开或没覆盖的单不进审计，拿它和 `dwd_trade_withdraw_di` 的笔数相除得到的比率没有分母含义
-- 含 `dry_run = 'true'` 的模拟记录时，比率反映的是「本会怎么判」，不是真实放行率；对比历史区间必须先过滤 dry_run
+- **必须带 `dry_run = FALSE`**：模拟期（2026-09-10～09-21）整段分区都是 `dry_run = TRUE`，2026-09-22 当天 true/false 并存（实测 82 条 true + 237 条 false，两批口径差 0.5pp）。不加这个条件，20260915 这类日期会返回 40.97%——那是「本会怎么判」，不是真实放行率；加了之后这些日期按定义**无数据**（NULL），不是 0
 - `REJECT` 是 shadow-ban 自动拒，和人工 `REJECTED` 不是一回事，别混
 
 ### pwa_female_income 女端余额入账金额
@@ -661,7 +663,7 @@ where {partition}
 
 ```yaml
 metric: pwa_message_revenue
-aliases: [消息金收益, AI消息收益, AI托管消息收益, Persona消息收益, PWA消息收益]
+aliases: [消息金收益, AI消息收益, AI托管消息收益, Persona消息收益, PWA消息收益, 消息金收入, AI消息金收入, 消息金]
 domain: sitin
 definition: 当日 PWA 女端 AI Persona 托管消息产生的收益金额（美元，含负数冲正）
 source_table: sitindw.dwd_trade_pwa_message_revenue_di
@@ -1553,7 +1555,7 @@ where {partition}
 
 ```yaml
 metric: user_total
-aliases: [累计注册用户数, 注册用户总数, 用户总数, 注册总数, 平台用户数]
+aliases: [累计注册用户数, 注册用户总数, 用户总数, 注册总数, 平台用户数, 累计用户数]
 domain: sitin
 definition: 截至分区日的累计注册用户数（快照口径，一行一个用户，含已删除与资料待完善用户）
 source_table: sitindw.dws_user_profile_df
@@ -2109,7 +2111,7 @@ where {partition}
 
 ```yaml
 metric: appsflyer_install
-aliases: [AppsFlyer安装数, AF安装数, 安装量, 归因安装数, 安装事件数]
+aliases: [AppsFlyer安装数, AF安装数, 安装量, 归因安装数, 安装事件数, 安装数]
 domain: sitin
 definition: 当日 AppsFlyer 回传的安装事件条数（按回传事件计数，含再营销）
 source_table: sitindw.dwd_appsflyer_event_di
