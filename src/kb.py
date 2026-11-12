@@ -28,6 +28,21 @@ logger = logging.getLogger(__name__)
 METRICS_DIR = KB_DIR / "metrics"
 ENTITIES_DIR = KB_DIR / "entities"
 
+_WHITESPACE_RE = re.compile(r"\s+", re.UNICODE)
+
+
+def normalize_name(text: str) -> str:
+    """指标名/别名比对用的归一化：小写 + 去掉全部空白（含全角空格）。
+
+    为什么要去空白：中文问法里的空格是随手加的——「PWA 视频收入」「AI 成本」
+    「XMP 花费」都很常见，而卡片别名里没有空格。不归一化的话，具体的长别名匹配
+    不上，用户要么被判「还没录入」，要么落到更短更宽泛的别名上：实测
+    「PWA 视频收入」会命中 payment_amount 的别名「收入」——一个看着正常的错数。
+
+    只做空白归一，**不做模糊/包含放宽**，理由见 `match_metric` 的 docstring。
+    """
+    return _WHITESPACE_RE.sub("", (text or "").lower())
+
 # 业务字典很小（几十到几百条），但每次实体解析都要重读一遍 YAML。
 # 按 (文件, mtime) 缓存。**改文件立即生效**——改完业务字典还得重启服务，
 # 那"知识库随时可改"这句话就是假的。
@@ -315,13 +330,13 @@ class KnowledgeBase:
         """
         if not name or not name.strip():
             raise KnowledgeBaseError("没听出你要查哪个指标，请说明指标名（如 DAU、充值金额）")
-        needle = name.strip().lower()
+        needle = normalize_name(name)
 
         for card in self.cards:
-            if card.metric.lower() == needle:
+            if normalize_name(card.metric) == needle:
                 return card
         for card in self.cards:
-            if any(alias.lower() == needle for alias in card.aliases):
+            if any(normalize_name(alias) == needle for alias in card.aliases):
                 return card
 
         raise MetricNotRecorded(name.strip(), sorted({c.metric for c in self.cards}))
@@ -345,20 +360,25 @@ class KnowledgeBase:
     # 用户分不出后者答错了。
 
     def matches_any_alias(self, card: MetricCard, text: str) -> bool:
-        """这张卡片的指标名或任一别名，有没有出现在这段话里。"""
-        haystack = (text or "").lower()
+        """这张卡片的指标名或任一别名，有没有出现在这段话里（忽略空白差异）。"""
+        haystack = normalize_name(text)
         return any(
-            alias and alias.lower() in haystack for alias in [card.metric, *card.aliases]
+            alias and normalize_name(alias) in haystack for alias in [card.metric, *card.aliases]
         )
 
     def match_by_alias_in_text(self, text: str) -> MetricCard | None:
-        """在这段话里找**最长**的别名命中（长别名更具体：「总收入」优先于「收入」）。"""
-        haystack = (text or "").lower()
+        """在这段话里找**最长**的别名命中（长别名更具体：「总收入」优先于「收入」）。
+
+        比长度比的是**归一化之后**的别名：带空格的写法（「PWA 视频收入」）也应该
+        按「PWA视频收入」的长度参与竞争，否则它会输给更短的裸别名。
+        """
+        haystack = normalize_name(text)
         best: tuple[int, MetricCard] | None = None
         for card in self.cards:
             for alias in [card.metric, *card.aliases]:
-                if alias and alias.lower() in haystack and (best is None or len(alias) > best[0]):
-                    best = (len(alias), card)
+                needle = normalize_name(alias)
+                if needle and needle in haystack and (best is None or len(needle) > best[0]):
+                    best = (len(needle), card)
         return best[1] if best else None
 
     def table(self, name: str) -> TableSchema:

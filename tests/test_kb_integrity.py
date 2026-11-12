@@ -18,7 +18,13 @@ import pytest
 
 from src import multitable
 from src.guard import check_sql, required_filter_fragments
-from src.kb import KnowledgeBase, KnowledgeBaseError, load_entities, load_metric_cards
+from src.kb import (
+    KnowledgeBase,
+    KnowledgeBaseError,
+    MetricNotRecorded,
+    load_entities,
+    load_metric_cards,
+)
 
 
 @pytest.fixture(scope="module")
@@ -194,6 +200,43 @@ def test_指标名能被别名唯一命中(kb):
         ("ROAS", "ug_roas"),
     ]:
         assert kb.match_metric(word).metric == expected
+
+
+def test_问法里带空格也要命中同一张卡片(kb):
+    """空格是随手加的，不该改变命中结果。
+
+    踩过的坑：用户写「PWA 视频收入」「XMP 花费」这种带空格的说法时，长别名匹配不上
+    （别名里没空格），于是落到更短、更宽泛的别名上——payment_amount 的「收入」。
+    错的答案是看着正常的，用户分不出来。
+    """
+    for word, expected in [
+        ("投放 花费", "ug_spend"),
+        ("投放　花费", "ug_spend"),  # 全角空格
+        ("通话 收入", "call_revenue"),
+        ("视频 接通率", "video_connect_rate"),
+        ("恋爱铃 CTR", "video_ring_ctr"),
+        ("付费 用户数", "pay_uv"),
+        ("  退款  ", "refund_amount"),
+    ]:
+        assert kb.match_metric(word).metric == expected
+
+
+def test_去掉空白不等于放宽匹配(kb):
+    """归一化只吸收空白，**不做包含/模糊**——「付费率」仍然不能命中「付费金额」。
+
+    这条是上一条的边界：把「忽略空白」写成「忽略字符」就会退化成包含匹配，
+    而那正是 `match_metric` 刻意拒绝的东西（派生指标的分母完全不同）。
+    """
+    with pytest.raises(MetricNotRecorded):
+        kb.match_metric("付费 率")
+    with pytest.raises(MetricNotRecorded):
+        kb.match_metric("付 费 率")
+
+
+def test_长别名带空格时仍然优先于短别名(kb):
+    """「通话 收入」要落到 call_revenue，不能因为空格输给 payment_amount 的「收入」。"""
+    card = kb.match_by_alias_in_text("昨天通话 收入多少")
+    assert card is not None and card.metric == "call_revenue"
 
 
 # ---------------------------------------------------------------------------
