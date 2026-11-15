@@ -199,3 +199,66 @@ def test_空工具集时不要把_tools_发出去():
     )
     assert seen[1]["tools"][0]["function"]["name"] == "query_metric"
     assert seen[1]["tool_choice"] == "required"
+
+
+def test_端点拒绝_required_时降级为_auto_重试一次():
+    """思考模式端点（DeepSeek v4）对 `tool_choice="required"` 直接 400。
+
+    实测原文：`400 - Thinking mode does not support this tool_choice`。
+    不兜住的话整轮在第一句就死——用户看到的是 provider 报错，而 loop 里那条
+    "强制了却不调工具"的兜底（`TR_TOOL_NOT_CALLED`，会如实说"这一轮没有数字"）
+    根本没机会跑。降级只做一次、只认这一类 400：别的 400（上下文超长、
+    参数校验）必须原样抛，靠"重试一次就好了"掩盖真实错误是最难查的故障。
+    """
+    from types import SimpleNamespace
+
+    client = llm_mod.OpenAICompatibleClient.__new__(llm_mod.OpenAICompatibleClient)
+    client._no_required_tool_choice = False
+    seen: list[str | None] = []
+
+    class Rejecting:
+        def create(self, **kwargs):
+            seen.append(kwargs.get("tool_choice"))
+            if kwargs.get("tool_choice") == "required":
+                err = Exception(
+                    "Error code: 400 - Thinking mode does not support this tool_choice"
+                )
+                err.status_code = 400
+                raise err
+            call = SimpleNamespace(
+                id="c1",
+                function=SimpleNamespace(name="query_metric", arguments='{"x": 1}'),
+            )
+            message = SimpleNamespace(content="", tool_calls=[call])
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=Rejecting()))
+    tools = [{"name": "query_metric", "parameters": {"type": "object"}}]
+
+    reply = client.complete_with_tools(
+        "sys", [{"role": "user", "content": "问题"}], tools, model="m", tool_choice="required"
+    )
+    assert seen == ["required", "auto"], "必须先撞一次 400 再降级重试"
+    assert reply.tool_calls and reply.tool_calls[0].name == "query_metric"
+    assert reply.tool_calls[0].arguments == {"x": 1}
+    assert client._no_required_tool_choice is True
+
+    # 缓存住了：同一个客户端第二次不再白撞一次 400
+    seen.clear()
+    client.complete_with_tools(
+        "sys", [{"role": "user", "content": "问题"}], tools, model="m", tool_choice="required"
+    )
+    assert seen == ["auto"]
+
+    # 非 tool_choice 的 400 不许降级：原样抛出去
+    class Other400:
+        def create(self, **kwargs):
+            err = Exception("Error code: 400 - maximum context length is 65536 tokens")
+            err.status_code = 400
+            raise err
+
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=Other400()))
+    with pytest.raises(Exception, match="maximum context length"):
+        client.complete_with_tools(
+            "sys", [{"role": "user", "content": "问题"}], tools, model="m", tool_choice="required"
+        )

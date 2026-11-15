@@ -173,6 +173,9 @@ class OpenAICompatibleClient:
         self._client = OpenAI(**kwargs)
         self._timeout_seconds = timeout if timeout is not None else get_settings().llm_timeout_seconds
         self._max_retries = max_retries if max_retries is not None else 2
+        # 这个端点是否拒绝 `tool_choice="required"`（见 `_rejects_required`）。
+        # 缓存是为了只付一次 400 的往返代价，不是永久能力探测。
+        self._no_required_tool_choice = False
 
     def complete(self, system: str, user: str, *, model: str, max_tokens: int = 2000) -> str:
         resp = self._client.chat.completions.create(
@@ -218,8 +221,30 @@ class OpenAICompatibleClient:
                 }
                 for t in tools
             ]
-            request["tool_choice"] = tool_choice
-        resp = self._client.chat.completions.create(**request)
+            # **`required` 不是人人都认**：DeepSeek v4 这类「思考模式」端点会直接
+            # 400（`Thinking mode does not support this tool_choice`）。不兜住的话
+            # 整轮在第一句就死，而 loop 里那条"强制了却不调工具"的兜底
+            # （TR_TOOL_NOT_CALLED）根本没机会运行——用户看到的是一句 provider
+            # 报错，不是"没数字可给"。
+            # 读属性用 getattr：测试里有直接用 `__new__` 造客户端、跳过 `__init__` 的写法。
+            rejects_required = getattr(self, "_no_required_tool_choice", False)
+            request["tool_choice"] = (
+                "auto" if (tool_choice == "required" and rejects_required) else tool_choice
+            )
+        try:
+            resp = self._client.chat.completions.create(**request)
+        except Exception as e:
+            # 只在这个端点明确拒绝 `required` 时降级重试一次：`auto` 下模型大概率
+            # 照样调工具；真不调，loop 会给"这一轮没能调用取数工具"，那是如实的话。
+            if request.get("tool_choice") == "required" and _rejects_required_tool_choice(e):
+                logger.warning(
+                    "端点不支持 tool_choice=required，降级为 auto 重试：%s", str(e)[:200]
+                )
+                self._no_required_tool_choice = True
+                request["tool_choice"] = "auto"
+                resp = self._client.chat.completions.create(**request)
+            else:
+                raise
         message = resp.choices[0].message
         calls: list[ToolCall] = []
         for call in message.tool_calls or []:
@@ -232,6 +257,20 @@ class OpenAICompatibleClient:
                 arguments = {"__raw__": raw}
             calls.append(ToolCall(id=call.id, name=call.function.name, arguments=arguments))
         return LLMReply(text=message.content or "", tool_calls=calls)
+
+
+def _rejects_required_tool_choice(err: BaseException) -> bool:
+    """这次 400 是不是「不认 tool_choice=required」。
+
+    只认这一类：文案里必须出现 `tool_choice`，并且是 400（或拿不到状态码）。
+    别的 400（上下文超长、参数校验、内容过滤）原样抛出去——**降级重试会掩盖真实错误**，
+    而"重试一次就好了"是最难查的一类故障。
+    """
+    text = str(err).lower()
+    if "tool_choice" not in text:
+        return False
+    status = getattr(err, "status_code", None)
+    return status in (None, 400)
 
 
 def _guard_encoding(text: str, where: str) -> str:
