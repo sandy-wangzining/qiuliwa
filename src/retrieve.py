@@ -123,14 +123,16 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     # pay_source（而 pay_source / channel / pay_method 三条描述都含"支付"）。
     # 现在合并成"只在唯一命中时才认"。
     # 模型是个会说话的 LLM，它写出来的维度名常带三层"人话壳子"（实测）：
-    #   「各平台」/「按平台拆」  —— 前缀「各/按/分/依/每」+ 后缀「拆/拆分」
+    #   「各平台」/「按平台拆」/「按平台分」—— 前缀「各/按/分/依/每」+ 后缀「拆/拆分/分」
     #                              （思语那边也专门写了一张「"按平台" → ["os"]」
     #                               的识别表来对付这个）
     #   「新老用户（is_new_user）」—— 括号里其实就写着字段名
     # 剥掉这几层再匹配一轮；再匹配不上才交给白名单去拒（"模型不能自己发明维度"那条
     # 白名单仍然守着，这里只是把"说得不一样"和"真没这个维度"分开）。
     stripped = re.sub(r"^[各按分依每]+", "", needle)
-    stripped = re.sub(r"(拆|拆分)$", "", stripped.strip()).strip()
+    # 后缀的 `分` 单独一项：日常说法就是「按 app 分」「按渠道分」，原来的
+    # `拆|拆分` 漏了它，于是「按app分」剥完剩「app分」，一路匹配不上。
+    stripped = re.sub(r"(拆分|拆|分)$", "", stripped.strip()).strip()
     # **剥完只剩空串就别再往下匹配了**：`stripped in desc` 在空串时恒真——「拆」「按」
     # 「拆分」这类空壳于是会静默落到**第一张能命中的列**上（只有一列的卡片，比如 dau，
     # 必中）。白名单拦不住它（命中的是卡片真声明过的列），拆错维度界面上看不出来。
@@ -153,6 +155,22 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
         # 多个列名同时被命中：说不出是哪个。**宁可让白名单去拒**（那句报错会带上
         # "这张卡片能按什么拆"的清单），也不静默挑第一个——挑错了维度，界面看不出来。
         return dim
+
+    # 列名**分段**匹配：用户说「按 app 分」，卡片上的列叫 `app_name`。
+    # 上面两关都认不出来——`name_boundary_re` 把 `_` 当名字字符（不是边界），
+    # 所以单独一个 `app` 匹配不到 `app_name`；而直接走到描述匹配的话，`app` 又会
+    # 同时命中 `app_name` 的描述（`dim_pub_app_df`）和 `channel` 的描述（`apple pay`），
+    # 唯一性判定失败 → 原样返回 → 白名单拒绝「不支持按 app 拆分」→ 快路径交接给
+    # 循环重来（实测多花两次模型往返 + 一次失败的工具调用，同一句问题从 2 次
+    # 工具调用涨到 3 次，41 秒）。
+    # 只认**唯一命中**：`pay` 会同时命中 pay_source / pay_method，照旧交给白名单去拒。
+    segmented = [
+        column
+        for column in card.entity_columns
+        if needle in column.name.lower().split("_") or stripped in column.name.lower().split("_")
+    ]
+    if len(segmented) == 1:
+        return segmented[0].name
 
     # 描述匹配：**只在唯一命中时才认**。
     # 以前这里是 `desc in stripped or stripped in desc` + 命中就返回第一个，于是
