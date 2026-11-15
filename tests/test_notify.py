@@ -48,6 +48,11 @@ class _Receiver:
 
     def stop(self) -> None:
         self._server.shutdown()
+        # 只 shutdown 不 close：监听 socket 还开着，内核会把新连接收进 backlog
+        # 而没人 accept，于是一条没发完的 POST 会**卡满 notify 的 8 秒超时**。
+        # 这段时间里该指标一直挂在 `_in_flight` 上，同一个指标的下一个用例
+        # 就被静默跳过了——偶发的一条红，原因却在八秒之前。
+        self._server.server_close()
 
     # `count` 是**等几条**消息，不是秒数（`wait(1)` = 等 1 条，超时仍是默认值）。
     # 超时给 5 秒：本机往返正常是毫秒级，但全量测试/CI 跑在忙的机器上时，
@@ -62,6 +67,24 @@ class _Receiver:
         return " ".join(
             element["text"]["content"] for element in card["elements"] if element.get("tag") == "div"
         )
+
+
+@pytest.fixture(autouse=True)
+def _reset_in_flight():
+    """`notify._in_flight` 是**进程级**集合，不按用例隔离。
+
+    它记的是"这个指标的推送还在路上"。上一个用例的发送线程如果还没收尾
+    （接收端已关、POST 在超时里挂着），同一个指标名在下一个用例里就会被
+    当成"还在推"直接 return —— 断言收到 0 条，看起来像推送坏了，实际是
+    上一条没发完。生产环境不需要清（进程里只有一份真实状态），测试需要。
+    """
+    from src import notify
+
+    with notify._in_flight_lock:
+        notify._in_flight.clear()
+    yield
+    with notify._in_flight_lock:
+        notify._in_flight.clear()
 
 
 @pytest.fixture
