@@ -70,6 +70,13 @@ _STRUCTURE_QUESTION = re.compile(
     re.IGNORECASE,
 )
 
+#: 省略式追问：单独看没有指标/时间词，但接上一轮才有意义。
+#: 只认**明确的追问开头**和句尾的「呢」，避免把「按什么拆」这类元问题
+#: 也判成追问——那种问题该交给循环，模型才会去查知识库。
+_ELLIPTICAL_FOLLOWUP = re.compile(
+    r"^(?:那|这|再|接着|然后|继续|只看|只查|换|改成)|呢\s*[？?]?$"
+)
+
 
 def _needs_loop(question: str, conversation: Conversation | None) -> bool:
     """这一轮要不要走 agent 循环（而不是直连取数工具）。
@@ -82,6 +89,9 @@ def _needs_loop(question: str, conversation: Conversation | None) -> bool:
     3. **上一轮是归因**——追问会继承归因意图（「那9月12到9月20呢」一个归因词都没有），
        直连的话工具会回一份"给模型看的材料"，而这条路上没有人读它。
 
+    **省略式追问是例外**（「那只看 haven 呢」）：它必须接上一轮槽位才有意义，
+    而槽位合并只在取数工具里做，所以有上一轮时一律直连。
+
     拿不准就走循环：多两次调用是小事，把结构问题塞进取数工具才是大事。
     """
     text = (question or "").strip()
@@ -90,6 +100,11 @@ def _needs_loop(question: str, conversation: Conversation | None) -> bool:
     previous = conversation.last_intent() if conversation is not None else None
     if previous is not None and previous.attribution:
         return True
+    # 省略式追问必须接上一轮槽位才有意义（「那只看waffle_android呢」）。
+    # 直连取数工具时 `parse_followup` 会做槽位合并；交给循环的话，
+    # 循环的 messages 里没有上一轮上下文，模型只能反问用户。
+    if previous is not None and _ELLIPTICAL_FOLLOWUP.search(text):
+        return False
     # 既不像要数据、也不像问结构（"你好"这种）→ 交给循环，模型有权自由回复
     return not loop._looks_like_data_question(text)
 

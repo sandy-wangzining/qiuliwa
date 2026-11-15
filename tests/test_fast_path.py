@@ -149,6 +149,51 @@ def test_上一轮是归因时追问也走循环():
     assert agent._needs_loop("那9月12到9月20呢", conversation) is True
 
 
+def test_有上一轮时省略式追问走快路径():
+    """「那只看waffle_android呢」单独看没有指标/时间，是接上一轮的省略式追问。
+
+    交给循环的话，循环的 messages 里没有上一轮上下文，模型只能反问用户
+    （实测同一类问法两次结果不同：一次调了工具、一次回了「请先确认上下文」）。
+    有上一轮时直连取数工具，槽位合并交给 `parse_followup`。
+    """
+    conversation = Conversation()
+    conversation.add(
+        Turn(
+            question="昨天各产品的通话收入",
+            intent=Intent(
+                metric="call_revenue", time={"expr": "昨天"}, dimensions=["产品"]
+            ),
+            metric="call_revenue",
+            ok=True,
+        )
+    )
+    assert agent._needs_loop("那只看waffle_android呢", conversation) is False
+    assert agent._needs_loop("换成支付金额呢", conversation) is False
+
+
+def test_没有上一轮时省略式追问仍走循环():
+    """没有可继承的槽位，直连只会得到「没听出你要查哪个指标」——
+    交给循环，模型有机会反问或闲聊。"""
+    assert agent._needs_loop("那只看waffle_android呢", None) is True
+
+
+def test_按什么拆这类元问题仍走循环():
+    """「按什么拆」问的是维度清单，不是要数字——循环才能挑 query_knowledge。
+
+    省略式追问的判据不能宽到把这类问题也带进快路径。
+    """
+    conversation = Conversation()
+    conversation.add(
+        Turn(
+            question="昨天各产品的通话收入",
+            intent=Intent(metric="call_revenue", time={"expr": "昨天"}),
+            metric="call_revenue",
+            ok=True,
+        )
+    )
+    assert agent._needs_loop("按什么拆", conversation) is True
+
+
 # ── 行为：真的少问了模型 ──────────────────────────────────────────────
 
 

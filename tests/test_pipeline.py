@@ -529,6 +529,24 @@ def test_多表指标分子分母都进结果(kb, ds, out):
     assert {"refund", "payment", "refund_rate"} <= set(result.result.columns)
 
 
+def test_多表指标不接受业务维度(kb, ds, out):
+    """多表卡片没有声明业务维度；要求按渠道拆时必须明确拒绝。
+
+    以前是静默忽略：用户问「各渠道的退款率」会拿到一个看着正常的总量，
+    解读还会把它说成"只有一个渠道"——这和返回错数是同一类失败。
+    """
+    intent = {**REFUND_RATE_INTENT, "dimensions": ["渠道"]}
+    result = pipeline.run(
+        "昨天各渠道的退款率", llm=StubLLM(intent=intent), kb=kb, datasource=ds,
+        today=TODAY, output_dir=out,
+    )
+
+    assert not result.ok
+    assert result.card is not None and result.card.metric == "refund_rate"
+    assert "不支持按「渠道」拆解" in result.message
+    assert result.sql == "", "被拒的一轮不该生成 SQL"
+
+
 def test_分量表分区没产出时报错而不是给数(kb, ds, out, monkeypatch):
     """一边有数一边没数时算出来的比率看着正常，实际毫无意义。
 

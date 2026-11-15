@@ -1342,6 +1342,29 @@ def _run_impl(
                 )
             dimensions = multitable.output_dimensions(card)
             source_note = " + ".join(card.tables)
+            # 业务维度（渠道、产品…）拆不了：多表 SQL 按卡片声明的关联键对齐，
+            # 少一个维度两边就对不上。**必须明确拒绝**——静默忽略的话，
+            # 「各渠道的退款率」会拿到一个看着正常的总量，解读还会把它说成
+            # "只有一个渠道/产品"（实测），用户分不出这不是他问的拆解。
+            business_dimensions = [
+                dimension
+                for dimension in intent.dimensions
+                if not retrieve.normalize_time_grain(dimension)
+            ]
+            if business_dimensions:
+                return _result(
+                    ok=False,
+                    question=question,
+                    message=(
+                        f"「{card.qualified}」是多表指标，SQL 按卡片声明的关联键拼装，"
+                        f"不支持按「{'、'.join(business_dimensions)}」拆解。"
+                        "可以按天 / 周 / 月等时间粒度看，"
+                        "或换一张支持该维度的单表指标。"
+                    ),
+                    card=card,
+                    intent=intent,
+                    steps=steps,
+                )
             # 用户要按月/按年时：求和类卡片可以在代码拼出来的 SQL 外面再汇总一层
             # （月度比率 = sum(分子)/sum(分母)，这才是对的）；去重计数类不行——
             # 把"每天的去重人数"加总毫无意义，那种情况明确说不支持。
