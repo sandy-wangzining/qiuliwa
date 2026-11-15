@@ -242,6 +242,12 @@ def test_failed_turn_is_not_inherited(kb, ds, tmp_path):
         ("新老用户（is_new_user）", ["is_new_user"]),
         ("平台", ["platform"]),
         ("支付渠道", ["channel"]),
+        # 列名只有**一段**时，用户往往只说了那一段：卡片上是 `app_name`，
+        # 人问「按 app 分」。这一条以前落到"不支持按 app 拆分"，
+        # 快路径交接给循环重来（多两次模型往返 + 一次失败的工具调用）。
+        ("app", ["app_name"]),
+        ("各app", ["app_name"]),
+        ("按app分", ["app_name"]),
     ],
 )
 def test_维度名的人话壳子要能对上字段(kb, spoken, expected):
