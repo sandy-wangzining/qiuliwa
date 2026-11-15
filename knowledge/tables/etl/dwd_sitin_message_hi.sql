@@ -2,7 +2,6 @@
 -- 由 src.sync_schema.py --etl 从 DataWorks 拉取（项目 sitindw），**不要手工编辑**。
 -- 这是口径的权威来源：表结构说字段怎么存，这里说字段怎么算出来的。
 
-
 WITH
 -- ① 源窗口：changelog 最新的 ${lookback} 个 pt 分区（美西小时）
 --    谓词是「`pt >= 常量`」（常量 = MAX_PT 往前平移）⇒ 命中分区裁剪，

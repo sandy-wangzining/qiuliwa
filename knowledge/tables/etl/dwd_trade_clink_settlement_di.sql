@@ -1,5 +1,6 @@
 -- dwd_trade_clink_settlement_di
--- 由 DataWorks GetNodeCode 拉取（项目 sitindw）
+-- 由 src.sync_schema.py --etl 从 DataWorks 拉取（项目 sitindw），**不要手工编辑**。
+-- 这是口径的权威来源：表结构说字段怎么存，这里说字段怎么算出来的。
 
 create table if not exists dwd_trade_clink_settlement_di (
     tenant_name           string         comment '租户名（源 Tenant name）',
@@ -28,7 +29,12 @@ create table if not exists dwd_trade_clink_settlement_di (
     tax_currency          string         comment '税币种（源 Tax currency）',
     tax_exchange_rate     string         comment '税汇率（源 Tax exchange rate，原样保留）',
     payout_batch_number   string         comment '打款批次号（源 Payout batch number）',
-    description           string         comment '备注（源 Description）'
+    description           string         comment '备注（源 Description）',
+    order_status          string         comment '订单状态：Success 等（源 Order status，20260929 起有值）',
+    customer_id           string         comment 'Clink 客户号（源 Customer ID，可能为空，20260929 起有值）',
+    ip_country            string         comment 'IP 国家（源 IP country，可能为空，20260929 起有值）',
+    created_time_utc      string         comment '交易创建时间（UTC 原文，源 Created time (UTC)，20261109 起新增）',
+    settlement_time_utc   string         comment '结算时间（UTC 原文，源 Settlement time (UTC)，20261109 起新增，可能为空）'
 )
 comment 'Clink 结算明细：逐笔交易（含渠道费、净结算额），按交易日期（美东）分区'
 partitioned by (pt string comment '交易日期（美东），yyyyMMdd')
@@ -37,7 +43,7 @@ lifecycle 36500
 ;
 
 insert overwrite table dwd_trade_clink_settlement_di partition (pt)
-select distinct
+select
     tenant_name,
     merchant_name,
     merchant_id,
@@ -65,6 +71,11 @@ select distinct
     tax_exchange_rate,
     payout_batch_number,
     description,
+    order_status,
+    customer_id,
+    ip_country,
+    created_time_utc,
+    settlement_time_utc,
     to_char(from_utc_timestamp(cast(created_time as datetime), 'America/New_York'), 'yyyymmdd') as pt
 from sitindw.ods_clink_settlement_details_di
 -- ① 源读 bizdate-1 与 bizdate 两个文件分区（where 里的 pt 是源分区）

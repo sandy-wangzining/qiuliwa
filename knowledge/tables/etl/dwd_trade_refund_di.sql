@@ -1,38 +1,41 @@
 -- dwd_trade_refund_di
--- 由 DataWorks GetNodeCode 拉取（项目 sitindw）
+-- 由 src.sync_schema.py --etl 从 DataWorks 拉取（项目 sitindw），**不要手工编辑**。
+-- 这是口径的权威来源：表结构说字段怎么存，这里说字段怎么算出来的。
 
--- 重要口径：
--- 1. ios 退款按 ios_transaction_id 去重，按 created_at desc 保留最新一条记录。
--- 2. android 退款按通知 JSON 中的 orderId 去重，按 received_at desc 保留最新一条通知。
--- 3. unified 退款按 provider_tx_id 去重，按 created_at desc 保留最新一条流水。
--- 4. 三个来源使用 union all 合并，不做跨来源的订单、用户、商品或金额去重。
--- 5. App 归属优先取用户表 userinfo.app_name（与支付、unified 口径一致，2026-09-15 调整）；
+-- 口径说明：
+-- 1. 数据来源为 archat PG 退款表（经 ODS 实时同步）：user_ios_transaction_history（iOS 退款）、
+--    user_android_transaction_history（Android 通知退款）、unified_payment_transactions 关联 unified_payment_orders（网关/信用卡退款）；
+-- 2. ios 退款按 ios_transaction_id 去重，按 created_at desc 保留最新一条记录。
+-- 3. android 退款按通知 JSON 中的 orderId 去重，按 received_at desc 保留最新一条通知。
+-- 4. unified 退款按 provider_tx_id 去重，按 created_at desc 保留最新一条流水。
+-- 5. 三个来源使用 union all 合并，不做跨来源的订单、用户、商品或金额去重。
+-- 6. App 归属优先取用户表 userinfo.app_name（与支付、unified 口径一致，2026-09-15 调整）；
 --    仅当用户表关联缺失时才回退到 ios / android 退款源记录中的 app id（unified 无源 app id）。
--- 6. android raw_notification 实测为外层 JSON 字符串包内层 JSON，必须先取 '$' 解包再读取业务字段。
--- 7. 单日时间过滤：只处理 bizdate 当天的退款（created_at / received_at 的 yyyyMMdd = bizdate）。
--- 8. 退款金额为正数：unified 优先使用退款流水 amount；ios / android 按当天商品价格维表估算。
--- 9. 新老用户统一使用 is_new_user，与 dwd_trade_payment_di 保持一致。
---    userinfo.created_at 日期等于退款 pt 时为 1，否则为 0。
+-- 7. android raw_notification 实测为外层 JSON 字符串包内层 JSON，必须先取 '$' 解包再读取业务字段。
+-- 8. 单日时间过滤：只处理 bizdate 当天的退款（created_at / received_at 的 yyyyMMdd = bizdate）。
+-- 9. 退款金额为正数：unified 优先使用退款流水 amount；ios / android 按当天商品价格维表估算。
+-- 10. 新老用户统一使用 is_new_user，与 dwd_trade_payment_di 保持一致；
+--     userinfo.created_at 日期等于退款 pt 时为 1，否则为 0。
 
--- 22 个允许进入退款明细的 app id。
--- 该列表曾与 sitin-next 的 app_list / known_app_ids 保持一致（白名单过滤已停用，保留备查）。
+-- 22 个允许进入退款明细的 App ID。
+-- 该列表曾与 sitin-next 的 APP_LIST / KNOWN_APP_IDS 保持一致（白名单过滤已停用，保留备查）。
 -- 当前值：2,3,4,5,7,8,9,11,12,13,14,15,18,21,23,25,27,28,30,31,32,34
 
 create table if not exists dwd_trade_refund_di (
-    record_id        string        comment '源记录 ID，用于溯源：iOS/Android 为源表 id，Unified 为退款流水表 id',
-    order_id         string        comment '退款订单号：iOS 为 ios_transaction_id，Android 为通知 orderId，Unified 为 provider_tx_id',
-    user_id          bigint        comment '退款用户 ID，Android 通知源无用户时为空',
-    app_name         string        comment '产品名称，由 dim_pub_app_df 映射；无匹配为 unknown',
-    platform         string        comment '用户所属平台：ios、android，由 dim_pub_app_df 映射；无匹配为 unknown',
-    product_id       string        comment '商品 ID',
-    product_type     string        comment '商品类型：subscription 订阅，coin 金币；无匹配为 unknown',
-    pay_source       string        comment '支付来源：ios、android 为应用内购，unified 为三方网关/信用卡支付',
-    channel          string        comment '退款渠道：内购为 apple pay/google pay，unified 为网关名：waffo、onerway、payer_max、clink',
-    pay_method       string        comment '支付方式，仅 Unified 有值：APPLE_PAY、GOOGLE_PAY、CREDIT_CARD 等',
-    currency         string        comment '交易币种，仅 Unified 有值，如 USD',
-    amount           decimal(19,4) comment '退款金额，美元，正数；Unified 为真实金额，IAP 取自商品价目表，未命中为 0',
-    is_new_user      int           comment '是否新用户：1 是，0 否（退款日与 userinfo.created_at 同天）',
-    refund_time      string        comment '退款时间，yyyy-MM-dd HH:mi:ss'
+    record_id    string         comment '源记录 ID，用于溯源：iOS/Android 为源表 id，Unified 为退款流水表 id',
+    order_id     string         comment '退款订单号：iOS 为 ios_transaction_id，Android 为通知 orderId，Unified 为 provider_tx_id',
+    user_id      bigint         comment '退款用户 ID，Android 通知源无用户时为空',
+    app_name     string         comment '产品名称，由 dim_pub_app_df 映射；无匹配为 unknown',
+    platform     string         comment '用户所属平台：ios、android，由 dim_pub_app_df 映射；无匹配为 unknown',
+    product_id   string         comment '商品 ID',
+    product_type string         comment '商品类型：subscription 订阅，coin 金币；无匹配为 unknown',
+    pay_source   string         comment '支付来源：ios、android 为应用内购，unified 为三方网关/信用卡支付',
+    channel      string         comment '退款渠道：内购为 apple pay/google pay，unified 为网关名：waffo、onerway、payer_max、clink',
+    pay_method   string         comment '支付方式，仅 Unified 有值：APPLE_PAY、GOOGLE_PAY、CREDIT_CARD 等',
+    currency     string         comment '交易币种，仅 Unified 有值，如 USD',
+    amount       decimal(19,4)  comment '退款金额，美元，正数；Unified 为真实金额，IAP 取自商品价目表，未命中为 0',
+    is_new_user  int            comment '是否新用户：1 是，0 否（退款日与 userinfo.created_at 同天）',
+    refund_time  string         comment '退款时间，yyyy-MM-dd HH:mi:ss'
 ) comment '退款交易明细'
 partitioned by (pt string comment '退款日期，yyyyMMdd')
 stored as aliorc
@@ -52,12 +55,7 @@ select
     t1.channel,
     t1.pay_method,
     t1.currency,
-    cast(
-        case
-            when t1.pay_source = 'unified' and t1.source_amount > 0 then t1.source_amount
-            else coalesce(t3.price_usd, 0)
-        end as decimal(19,4)
-    ) as amount,
+    cast(case when t1.pay_source = 'unified' and t1.source_amount > 0 then t1.source_amount else coalesce(t3.price, 0) end as decimal(19,4)) as amount,
     case when date_format(t2.created_at, 'yyyyMMdd') = t1.pt then 1 else 0 end as is_new_user,
     t1.refund_time
 from (
@@ -204,8 +202,7 @@ from (
             date_format(t1.created_at, 'yyyyMMdd') as pt,
             row_number() over(partition by t1.provider_tx_id order by t1.created_at desc) as rn
         from sitindw.ods_prod_pg_dora_archat_unified_payment_transactions_rt t1
-        inner join sitindw.ods_prod_pg_dora_archat_unified_payment_orders_rt t2
-          on cast(t1.payment_order_id as string) = cast(t2.id as string)
+        inner join sitindw.ods_prod_pg_dora_archat_unified_payment_orders_rt t2 on cast(t1.payment_order_id as string) = cast(t2.id as string)
         where t1.status = 'SUCCESS'
           and t1.transaction_type = 'REFUND'
           and lower(t1.provider) in ('waffo', 'onerway', 'payer_max', 'clink')
@@ -222,20 +219,20 @@ from (
 -- ios / android 的 source_app_id 仅作兜底：用户表关联缺失（如通知源无 user_id 且查不到用户）时使用。
 -- Android 通知源无 user_id 时也要保留退款记录，因此这里使用 left join。
 -- ================================================================
-left join sitindw.ods_prod_pg_dora_archat_userinfo_rt t2
-  on t1.user_id = t2.user_id
+left join sitindw.ods_prod_pg_dora_archat_userinfo_rt t2 on t1.user_id = t2.user_id
 
--- 退款金额和商品类型按 product_id 关联 bizdate 当天价格。
--- unified source_amount > 0 时取真实退款流水金额；其它情况取 price_usd，价格缺失时按 0 处理。
+-- 退款金额和商品类型按 app_id + product_id 关联 bizdate 当天价格；
+-- app 取最终归属（与下方 t4 一致）：优先 userinfo.app_name，缺失时回退源 app id。
+-- unified source_amount > 0 时取真实退款流水金额；其它情况取 price，价格缺失时按 0 处理。
 left join (
     select
+        app_id,
         product_id,
-        price_usd,
+        price,
         product_type
     from sitindw.dim_trade_product_price_df
-    where pt = '${bizdate}'
-) t3
-  on t1.product_id = t3.product_id
+    where pt = max_pt('sitindw.dim_trade_product_price_df')
+) t3 on t1.product_id = t3.product_id and coalesce(cast(t2.app_name as bigint), t1.source_app_id) = t3.app_id
 
 -- 将最终 app id 映射为产品名称和平台：优先 userinfo.app_name，缺失时回退源 app id；
 -- 维表取 bizdate 分区，未命中时输出 unknown。
@@ -245,9 +242,8 @@ left join (
         app_name,
         platform
     from sitindw.dim_pub_app_df
-    where pt = '${bizdate}'
-) t4
-  on t4.app_id = coalesce(cast(t2.app_name as bigint), t1.source_app_id)
+    where pt = max_pt('sitindw.dim_pub_app_df')
+) t4 on t4.app_id = coalesce(cast(t2.app_name as bigint), t1.source_app_id)
 
 -- 最终 app 白名单过滤（已停用，保留注释备查）：
 -- 过滤对象为最终归属 app id：优先 userinfo.app_name，缺失时回退 source_app_id。

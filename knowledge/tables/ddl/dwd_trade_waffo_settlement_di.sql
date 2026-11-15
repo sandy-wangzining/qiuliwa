@@ -36,11 +36,12 @@ CREATE TABLE IF NOT EXISTS sitindw.dwd_trade_waffo_settlement_di(
     settlement_amount DECIMAL(19,10) COMMENT '结算净额，结算币（源 Settlement Amount）',
     settlement_currency STRING COMMENT '结算币种（源 Settlement Currency）',
     comments STRING COMMENT '备注（源 Comments）',
-    tax_type STRING COMMENT '????? Tax type?',
-    iof_amount DECIMAL(19,10) COMMENT 'IOF ??????? IOF Amount?',
-    iof_amount_settle DECIMAL(19,10) COMMENT 'IOF ???????? IOF Amount (Settlement Currency)?',
-    iof_currency STRING COMMENT 'IOF ???? IOF Currency?',
-    payment_method_country STRING COMMENT '支付方式国家（源 Payment Method Country）'
+    tax_type STRING COMMENT '税类型（源 Tax type）；实测 2026-11-02 pt 20260901~20261021 共 13,365 行全为 NULL，列已建但上游未给值，勿当有效数据用',
+    iof_amount DECIMAL(19,10) COMMENT 'IOF 金额（源 IOF Amount）；实测 2026-11-02 pt 20260901~20261021 共 13,365 行全为 NULL，勿当有效数据用',
+    iof_amount_settle DECIMAL(19,10) COMMENT 'IOF 金额（结算币种，源 IOF Amount (Settlement Currency)）；实测全为 NULL，勿当有效数据用',
+    iof_currency STRING COMMENT 'IOF 币种（源 IOF Currency）；实测全为 NULL，勿当有效数据用',
+    payment_method_country STRING COMMENT '支付方式国家（源 Payment Method Country）',
+    order_description STRING COMMENT '订单描述（源 Order Description，20261106 起新增，可能为空）'
 )
 PARTITIONED BY (
     pt STRING COMMENT '支付日期（美东），yyyyMMdd'

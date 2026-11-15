@@ -2,7 +2,7 @@
 -- 由 src.sync_schema.py --etl 从 DataWorks 拉取（项目 sitindw），**不要手工编辑**。
 -- 这是口径的权威来源：表结构说字段怎么存，这里说字段怎么算出来的。
 
--- 口径说明：
+﻿-- 口径说明：
 -- 1. 数据来源：sitindw.ods_traffic_xmp_facebook_campaign_json_di、sitindw.ods_traffic_xmp_google_campaign_json_di、sitindw.ods_traffic_xmp_tiktok_campaign_json_di，
 --    读 pt = '${bizdate}'（api2ods 每次写入最近 15 天窗口，窗口内按广告日期动态分区覆盖）。
 -- 2. 粒度：广告日期 × 渠道 × 账户 × 广告系列 × App（app_name / platform / store_package_id）× 产品；去掉广告组、广告维度。

@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS sitindw.dwd_llm_calls_hi(
     model_family STRING COMMENT '模型族（约 38% 为 NULL）',
     is_retry BOOLEAN COMMENT '是否重试（实测全为 FALSE）',
     retry_reason STRING COMMENT '重试原因（实测全为 NULL）',
-    routing_reason STRING COMMENT '路由原因（实测全为 NULL）',
+    routing_reason STRING COMMENT '路由原因（取 llm_calls.routing_reason）；实测 2026-11-02 不再全为 NULL（79,939 行里 1,033 行有值，主要是 intent_exclusion:*），其余为 NULL',
     latency_ms BIGINT COMMENT '调用耗时（毫秒）',
     actual_latency_ms BIGINT COMMENT '实际耗时（实测全为 NULL）',
     ok BOOLEAN COMMENT '本次调用是否成功',

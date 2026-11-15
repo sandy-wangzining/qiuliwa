@@ -1,5 +1,6 @@
 -- dwd_byteplus_event_hi
--- 由 DataWorks GetNodeCode 拉取（项目 sitindw）
+-- 由 src.sync_schema.py --etl 从 DataWorks 拉取（项目 sitindw），**不要手工编辑**。
+-- 这是口径的权威来源：表结构说字段怎么存，这里说字段怎么算出来的。
 
 --MaxCompute SQL
 --********************************************************************--
@@ -87,7 +88,7 @@
 INSERT OVERWRITE TABLE dwd_byteplus_event_hi PARTITION (pt)
 SELECT
     -- ===== 溯源：定位回 Kafka 原始消息 =====
-      kafka_partition                 -- Kafka 分区号（源 ODS._partition_）
+    kafka_partition                 -- Kafka 分区号（源 ODS._partition_）
     ,kafka_offset                    -- 分区内偏移量（源 ODS._offset_）；(kafka_partition,kafka_offset) 唯一，去重/回溯用
     ,ingest_ms                       -- 入库时间戳，毫秒（源 ODS._timestamp_，北京时钟）
     ,trace_id                        -- 链路追踪 ID（header.trace_id）
@@ -190,12 +191,12 @@ FROM
             --    （FROM_UTC_TIMESTAMP 收**毫秒**；单独 CAST 成 STRING 的写法是错的；'HH'=24 小时制）
             ,CAST(TO_CHAR(FROM_UTC_TIMESTAMP(
                   CAST(GET_JSON_OBJECT(_value_, '$.local_time_ms') AS BIGINT), 'UTC'
-              ), 'yyyy-MM-dd HH:mm:ss', 'America/New_York') AS TIMESTAMP_NTZ) AS event_time     -- 事件发生时间（美东墙上时间）
+              ), 'yyyy-MM-dd HH:mi:ss', 'America/New_York') AS TIMESTAMP_NTZ) AS event_time     -- 事件发生时间（美东墙上时间）
             ,CAST(GET_JSON_OBJECT(_value_, '$.local_time_ms') AS BIGINT)    AS event_time_ms   -- 事件发生时间毫秒戳 ⭐ 分区由它算出
             ,CAST(GET_JSON_OBJECT(_value_, '$.server_time') AS BIGINT)      AS server_time     -- 服务端接收时间（UTC 秒）
             ,CAST(TO_CHAR(FROM_UTC_TIMESTAMP(
                   CAST(GET_JSON_OBJECT(_value_, '$.server_time') AS BIGINT) * 1000, 'UTC'
-              ), 'yyyy-MM-dd HH:mm:ss', 'America/New_York') AS TIMESTAMP_NTZ) AS server_time_ts  -- 服务端接收时间（美东）
+              ), 'yyyy-MM-dd HH:mi:ss', 'America/New_York') AS TIMESTAMP_NTZ) AS server_time_ts  -- 服务端接收时间（美东）
             -- ⭐ 分区依据：美东事件小时
             ,TO_CHAR(FROM_UTC_TIMESTAMP(
                   CAST(GET_JSON_OBJECT(_value_, '$.local_time_ms') AS BIGINT), 'UTC'
@@ -265,18 +266,11 @@ FROM
             ,_value_                                                        AS raw_value        -- 整条消息体原文
 
             ,pt                                                             AS src_pt           -- ODS 入库分区（北京小时），非本表分区
-            -- 去重：按 Kafka 位点。⚠️ 本轮窗口内可去掉重放；
-            --    但重放若发生在**另一个入库小时**（→ 另一个 src_pt），同一 (partition, offset)
-            --    会在两轮里各写一次，最终落在**同一个事件小时分区**或**不同分区**，
-            --    跨轮无法在这里去重 → 对精确去重有要求的场景，请按 (kafka_partition, kafka_offset) 再聚合
-            ,ROW_NUMBER() OVER (
-                PARTITION BY _partition_, _offset_
-                ORDER BY _timestamp_
-            )                                                               AS rn               -- 位点内序号，取 1 = 去重
         FROM   sitindw.ods_byteplus_event_rt
         -- 入库窗口（**北京**小时）：见文件头「两种跑法」
         WHERE  pt >= '${start_pt}' -- AND '${end_pt}'
     ) t
-WHERE  rn = 1
+WHERE  ny_event_hour IS NOT NULL
+AND    event_time_ms IS NOT NULL
 AND bj_event_hour >= '${start_pt}' -- 每次对过去N个小时的窗口进行回补，是针对延迟上报埋点数据的补偿机制
 ;

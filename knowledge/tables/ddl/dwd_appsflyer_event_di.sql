@@ -4,9 +4,9 @@
 -- 下面只是把单行 DDL 拆成一行一个字段便于阅读，内容与 SHOW CREATE TABLE 一致。
 
 CREATE TABLE IF NOT EXISTS sitindw.dwd_appsflyer_event_di(
-    id BIGINT,
+    id BIGINT COMMENT '源表主键透传（= ODS id = PG records_YYYYMM.id）；单分区内唯一，不等于 AppsFlyer 事件 ID',
     `source` STRING COMMENT '广告渠道',
-    app_id STRING,
+    app_id STRING COMMENT '应用 ID（iOS 数字 id 与 Android 包名混存）',
     event_name STRING COMMENT '事件名称',
     push_time STRING COMMENT '事件推送时间(美东时间)',
     revenue DECIMAL(38,18) COMMENT '付费金额',

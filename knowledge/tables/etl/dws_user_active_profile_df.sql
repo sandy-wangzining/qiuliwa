@@ -1,5 +1,6 @@
 -- dws_user_active_profile_df
--- 由 DataWorks GetNodeCode 拉取（项目 sitindw）
+-- 由 src.sync_schema.py --etl 从 DataWorks 拉取（项目 sitindw），**不要手工编辑**。
+-- 这是口径的权威来源：表结构说字段怎么存，这里说字段怎么算出来的。
 
 --@exclude_input=sitindw.ods_prod_pg_dora_archat_user_call_order_rt
 --@exclude_input=sitindw.ods_prod_pg_alert_db_monitor_pwa_daily_data_rt
@@ -27,8 +28,8 @@ with base_user_info as (
         ,sum(video_ring_exposure_count) video_ring_exposure_count -- 近7日恋爱铃被曝光次数
         ,sum(video_ring_click_count) video_ring_click_count -- 近7日恋爱铃被点击次数
     from sitindw.ods_prod_pg_alert_db_monitor_pwa_daily_data_rt
-    WHERE TO_CHAR(vesting_date, 'yyyyMMdd', 'America/New_York') <= '${bizdate}'
-    and TO_CHAR(vesting_date, 'yyyyMMdd', 'America/New_York') > '${bizdate_6d}'
+    WHERE TO_CHAR(CAST(vesting_date AS TIMESTAMP), 'yyyyMMdd', 'America/New_York') <= '${bizdate}'
+    and TO_CHAR(CAST(vesting_date AS TIMESTAMP), 'yyyyMMdd', 'America/New_York') > '${bizdate_6d}'
     GROUP BY
         user_id
 )

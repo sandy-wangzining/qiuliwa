@@ -25,7 +25,16 @@ CREATE TABLE IF NOT EXISTS sitindw.dws_female_profile_df(
     reply_rate_percentile DOUBLE COMMENT '被回复率的人群排名分位值 = percent_rank() over (order by reply_rate desc)：0 = 最顶、越大越靠后（并列同值），不是「第几名」，NULL = 窗口内没聊过天',
     recieve_msg_cnt BIGINT COMMENT '近7日收到消息数',
     replied_msg_cnt BIGINT COMMENT '近7日回复消息数',
-    avg_reply_interval_sec DOUBLE COMMENT '近7日平均回复间隔（秒）'
+    avg_reply_interval_sec DOUBLE COMMENT '近7日平均回复间隔（秒）',
+    card_show_pd BIGINT COMMENT '近7个美东日划卡曝光人·天',
+    card_click_pd BIGINT COMMENT '近7个美东日划卡点击人·天',
+    list_show_pd BIGINT COMMENT '近7个美东日列表曝光人·天',
+    list_click_pd BIGINT COMMENT '近7个美东日列表点击人·天',
+    card_prior DOUBLE COMMENT '右滑率先验，全体女端共用',
+    list_prior DOUBLE COMMENT '招呼率先验，全体女端共用',
+    swipe_index DOUBLE COMMENT '右滑指数',
+    greet_index DOUBLE COMMENT '招呼指数',
+    profile_welcome DOUBLE COMMENT '0.5*右滑指数+0.5*招呼指数'
 )
 PARTITIONED BY (
     pt STRING COMMENT '日期，格式 yyyyMMdd'
