@@ -133,6 +133,30 @@ def browse_url(host: str, port: int) -> str:
     return f"http://{host}:{port}/"
 
 
+def port_available(host: str, port: int) -> bool:
+    """`host:port` 现在能不能绑上（= 服务能不能起来）。
+
+    **必须探 uvicorn 真正要绑的那个地址。** Windows 上 `0.0.0.0:18050` 和
+    `127.0.0.1:18050` 是两个不同的绑定：服务已经在 127.0.0.1 上跑着时，
+    探 `("", port)`（= 0.0.0.0）照样绑得上——于是启动前的那段"友好提示"
+    形同虚设，用户看到的仍是 uvicorn 的
+    `[Errno 10048] error while attempting to bind on address ('127.0.0.1', 18050)`
+    （2026-11-16 实测：起第二个实例时探测说没事，随后 bind 失败）。
+
+    不设 `SO_REUSEADDR`：Windows 上它允许绑定已被占用的端口，探测就失效了。
+    """
+    wildcard = host in ("0.0.0.0", "::", "")
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    probe = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        probe.bind(("" if wildcard else host, port))
+    except OSError:
+        return False
+    finally:
+        probe.close()
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     settings = load_settings()
     parser = argparse.ArgumentParser(description="启动 qiuliwa 网页服务")
@@ -150,16 +174,10 @@ def main(argv: list[str] | None = None) -> int:
     # 端口先探一次：uvicorn 绑不上时会**先把日志和"浏览器打开这个地址"打出去**，
     # 再报一句 bind 失败退出（码 3）。于是排障表让人搜的 `service_started` 在启动失败时
     # 照样出现，"用这个地址"也已经打给用户了——一次典型的"看起来启动成功"。
-    try:
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            # 不设 SO_REUSEADDR：Windows 上它允许绑定已被占用的端口，探测就失效了
-            probe.bind(("", args.port))
-        finally:
-            probe.close()
-    except OSError as e:
+    if not port_available(args.host, args.port):
         print(
-            f"端口 {args.port} 用不了（{e}）。换一个：--port {args.port + 1}，"
+            f"端口 {args.port} 用不了（{args.host}:{args.port} 已被占用）。"
+            f"换一个：--port {args.port + 1}，"
             f"或先停掉占着它的进程（Windows: netstat -ano | findstr :{args.port}）",
             file=sys.stderr,
         )
