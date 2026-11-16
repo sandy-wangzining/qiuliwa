@@ -287,6 +287,13 @@ def run(
         )
 
     messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
+    previous = ctx.conversation.last_intent() if ctx.conversation is not None else None
+    if previous is not None:
+        messages[0]["content"] = (
+            "【上一轮查询条件，仅供理解追问】\n"
+            + json.dumps(previous.model_dump(), ensure_ascii=False)
+            + f"\n\n【本轮用户原话】\n{question}"
+        )
     steps: list[str] = []
     final_message = ""  # 终局工具（is_final）的产物——优先用它
     final_raw: Any = None

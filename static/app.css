@@ -273,6 +273,18 @@ details.meta p { margin: 0; color: var(--fg-2); font-size: 12px; line-height: 1.
 .queries { margin-top: 15px; }
 .attr-fail { color: var(--warn); font-size: 12px; }
 
+.composer-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-bottom: 10px; }
+.composer-heading .composer-label { margin: 0; }
+.query-modes { display: inline-flex; gap: 2px; padding: 3px; margin-left: auto; border: 1px solid var(--bd);
+  border-radius: 7px; background: var(--bg); }
+.query-modes button { border: 0; border-radius: 4px; padding: 5px 12px; background: transparent;
+  color: var(--fg-2); font: inherit; font-size: 12px; cursor: pointer; }
+.query-modes button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+.query-modes button:disabled { opacity: .6; cursor: wait; }
+.query-modes button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.result-mode { margin-bottom: 12px; font-size: 11px; color: var(--fg-3); }
+
 /* 访问提示 */
 .fixture-bar { position: relative; z-index: 30; padding: 7px 15px; background: #956c31;
   color: #fff; text-align: center; font-size: 12px; }

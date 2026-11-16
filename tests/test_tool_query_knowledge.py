@@ -77,6 +77,26 @@ def test_partial_table_name_is_accepted(tool, ctx):
     assert result.data["table"] == "dwd_trade_payment_di"
 
 
+@pytest.mark.parametrize(
+    "target, table",
+    [
+        ("支付明细表", "dwd_trade_payment_di"),
+        ("退款明细", "dwd_trade_refund_di"),
+        ("通话订单明细表", "dwd_social_call_di"),
+    ],
+)
+def test_table_lookup_accepts_unique_chinese_comments(tool, ctx, target, table):
+    result = tool.run({"kind": KIND_TABLE_FIELDS, "target": target}, ctx)
+    assert result.ok, result.message
+    assert result.data["table"] == table
+
+
+@pytest.mark.parametrize("target", ["_di", "交易", "表"])
+def test_ambiguous_table_lookup_does_not_pick_the_first_table(tool, ctx, target):
+    result = tool.run({"kind": KIND_TABLE_FIELDS, "target": target}, ctx)
+    assert not result.ok, "多个候选不能随意选第一张表的字段交给用户"
+
+
 def test_unknown_table_suggests_close_names(tool, ctx):
     result = tool.run({"kind": KIND_TABLE_FIELDS, "target": "user_login"}, ctx)
     assert not result.ok

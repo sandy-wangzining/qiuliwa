@@ -19,6 +19,7 @@ import time
 import urllib.parse
 from contextlib import asynccontextmanager
 from queue import Empty, Queue
+from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
@@ -31,8 +32,9 @@ from src.conversation import Conversation
 from src.datasource import FixtureDataSource, build_datasource
 from src.export import write_csv
 from src.history import SqliteConversationStore
-from src.kb import KnowledgeBase
+from src.kb import KnowledgeBase, KnowledgeBaseError
 from src.llm import public_error_text
+from src.ossie import get_ossie_kb
 
 logger = logging.getLogger(__name__)
 
@@ -258,6 +260,16 @@ class AskRequest(BaseModel):
     # 长度上限：它进 SQLite 主键、进会话锁表、原样回灌进 SSE 和前端 DOM——
     # 与 `question` 是同一类约束，之前只给了 question。
     conversation_id: str | None = Field(default=None, max_length=64)
+    query_mode: Literal["knowledge", "ossie"] = "knowledge"
+
+
+def _query_kb(query_mode: str) -> KnowledgeBase:
+    return get_ossie_kb() if query_mode == "ossie" else _kb
+
+
+def _history_query_mode(messages: list[dict]) -> str:
+    mode = (messages[-1].get("meta") or {}).get("query_mode") if messages else None
+    return mode if mode in ("knowledge", "ossie") else "knowledge"
 
 
 def _result_payload(
@@ -345,6 +357,13 @@ async def ask(req: AskRequest, request: Request, owner_id: str = Depends(require
         meta = await asyncio.to_thread(_conversations.meta, req.conversation_id, owner_id=owner_id)
         if meta is None:
             raise HTTPException(status_code=404, detail="会话不存在或无访问权限")
+        latest = await asyncio.to_thread(
+            _conversations.messages, req.conversation_id, 1, owner_id=owner_id,
+        )
+        # 还没有任何一轮的会话不锁定模式：首轮失败（如模型配置缺失）也会落一条空会话，
+        # 若按默认 knowledge 判，Ossie 模式下重试会被自己的 409 挡住。
+        if latest and _history_query_mode(latest) != req.query_mode:
+            raise HTTPException(status_code=409, detail="查询模式与历史会话不同，请新建查询后切换模式。")
     # 并发闸放在**开流之前**：超限时给一个干脆的 429，而不是先 200 开流、
     # 再让用户对着一个永远不动的页面等下去。
     if not _ask_slots.acquire(blocking=False):
@@ -394,7 +413,7 @@ def _start_ask(
                 before = len(conversation.turns)
                 result = agent.ask(
                     req.question,
-                    kb=_kb,
+                    kb=_query_kb(req.query_mode),
                     datasource=_datasource,
                     emit=emit,
                     conversation=conversation,
@@ -406,6 +425,11 @@ def _start_ask(
                 payload = _result_payload(
                     result, conversation_id=conversation_id, output_scope=_output_scope(owner_id)
                 )
+                payload["query_mode"] = req.query_mode
+                if len(conversation.turns) > before:
+                    conversation.turns[-1].meta = {
+                        **conversation.turns[-1].meta, "query_mode": req.query_mode,
+                    }
                 metric = result.raw if isinstance(result.raw, pipeline.PipelineResult) else None
                 if metric is not None and metric.result is not None and not metric.attribution:
                     try:
@@ -438,7 +462,8 @@ def _start_ask(
             # 给用户的那句只留净化后的摘要。
             loop.call_soon_threadsafe(
                 queue.put_nowait,
-                {"type": "result", "ok": False, "message": f"系统出错：{public_error_text(e)}"},
+                {"type": "result", "ok": False, "query_mode": req.query_mode,
+                 "message": f"系统出错：{public_error_text(e)}"},
             )
         finally:
             # 槽位在这里还（不是 ask 里）：提问真正结束才释放，否则"线程池里排着队"
@@ -489,7 +514,7 @@ def _start_ask(
 
 
 @app.get("/api/catalog", dependencies=[Depends(require_token)])
-async def catalog() -> dict:
+async def catalog(query_mode: Literal["knowledge", "ossie"] = "knowledge") -> dict:
     """首页要用的东西：有什么指标、有哪些表。
 
     空状态首页最忌讳一片白——把"这里能干什么"直接摆出来，用户点一下就问了。
@@ -502,9 +527,13 @@ async def catalog() -> dict:
     却和"这家公司在算哪些经营指标"一样属于不该无条件外泄的基建信息。前端
     `loadCatalog()` 只读 `metrics`，删掉它不影响页面。
     """
-    await asyncio.to_thread(_kb.refresh_if_changed)
+    try:
+        knowledge = await asyncio.to_thread(_query_kb, query_mode)
+        await asyncio.to_thread(knowledge.refresh_if_changed)
+    except (KnowledgeBaseError, OSError) as error:
+        raise HTTPException(status_code=503, detail=public_error_text(error)) from error
     metrics = []
-    for card in _kb.cards:
+    for card in knowledge.cards:
         label = card.aliases[0] if card.aliases else card.metric
         metrics.append(
             {
@@ -523,10 +552,11 @@ async def catalog() -> dict:
         )
     tables = [
         {"name": schema.bare_name, "comment": schema.comment, "columns": len(schema.columns)}
-        for schema in sorted(_kb.schema.values(), key=lambda s: s.bare_name)
+        for schema in sorted(knowledge.schema.values(), key=lambda s: s.bare_name)
     ]
     settings = get_settings()
     return {
+        "query_mode": query_mode,
         "datasource": settings.datasource,
         "metrics": metrics,
         "tables": tables,
@@ -581,11 +611,13 @@ def get_conversation(conversation_id: str, owner_id: str = Depends(require_token
     meta = _conversations.meta(conversation_id, owner_id=owner_id)
     if meta is None:
         return {"found": False, "id": conversation_id, "title": "", "messages": []}
+    messages = _conversations.messages(conversation_id, owner_id=owner_id)
     return {
         "found": True,
         "id": conversation_id,
         "title": meta.title,
-        "messages": _conversations.messages(conversation_id, owner_id=owner_id),
+        "query_mode": _history_query_mode(messages),
+        "messages": messages,
     }
 
 

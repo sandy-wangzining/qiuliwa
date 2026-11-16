@@ -196,9 +196,9 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^(今天|今日|当天|本日)$"), "today"),
     (re.compile(r"^(昨天|昨日)$"), "yesterday"),
     (re.compile(r"^前天$"), "day_before_yesterday"),
-    (re.compile(r"^(近|最近|过去|前)\s*(\d+)\s*(天|日)$"), "last_n_days"),
-    (re.compile(r"^本周$"), "this_week"),
-    (re.compile(r"^上周$"), "last_week"),
+    (re.compile(r"^(近|最近|过去|前)\s*(\d+)\s*(天|日|周|星期|礼拜)$"), "last_n_days"),
+    (re.compile(r"^(本周|这周|本星期|这个星期|这星期|这礼拜)$"), "this_week"),
+    (re.compile(r"^(上周|上星期|上个星期|上礼拜|上个礼拜)$"), "last_week"),
     (re.compile(r"^(本月|这个月|当月)$"), "this_month"),
     (re.compile(r"^(上月|上个月)$"), "last_month"),
     (re.compile(r"^(本季度|本季|这个季度)$"), "this_quarter"),
@@ -638,6 +638,8 @@ def _match_relative(raw: str, today: date) -> TimeSlot | None:
             return TimeSlot(expr=raw, resolved=_iso(today - timedelta(days=2)))
         if kind == "last_n_days":
             n = max(1, int(match.group(2)))
+            if match.group(3) in ("周", "星期", "礼拜"):
+                n *= 7
             return TimeSlot(
                 expr=raw,
                 resolved=_iso(today - timedelta(days=1)),
@@ -708,6 +710,21 @@ def _match_relative(raw: str, today: date) -> TimeSlot | None:
     return None
 
 
+def _arabic_date_numbers(text: str) -> str:
+    digits = dict(zip("零〇一二两三四五六七八九", "001223456789", strict=True))
+
+    def convert(match: re.Match[str]) -> str:
+        number = match.group(1)
+        if "十" in number:
+            tens, _, units = number.partition("十")
+            if len(tens) > 1 or len(units) > 1 or "十" in units:
+                raise ValueError(f"没看懂中文日期数字「{number}」，请用阿拉伯数字填写日期")
+            return str(int(digits[tens] if tens else "1") * 10 + int(digits[units] if units else "0"))
+        return "".join(digits[char] for char in number)
+
+    return re.sub(r"(?<![上下])([零〇一二两三四五六七八九十]+)(?=年|月|日|号|天|周|星期|礼拜)", convert, text)
+
+
 def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot:
     """把自然语言时间表达解析成具体日期。
 
@@ -717,7 +734,7 @@ def resolve_time(expr: str, today: date | None = None, tz: str = "") -> TimeSlot
     数仓里的表按哪个时区切分区是逐表定的，所以时区是卡片属性而不是全局配置。
     """
     today = today or today_in(tz)
-    raw = (expr or "").strip()
+    raw = _arabic_date_numbers((expr or "").strip())
     if not raw:
         # 没给时间：按数据产出的常识默认到昨天，并在输出里说明
         return TimeSlot(expr="（未指定，默认昨天）", resolved=_iso(today - timedelta(days=1)))

@@ -340,7 +340,7 @@ class TimeSlot(BaseModel):
 
 class EntitySlot(BaseModel):
     type: str = ""  # app / channel / country ...
-    value: str = ""
+    value: str | list[str] = ""
 
 
 class Intent(BaseModel):
@@ -350,13 +350,15 @@ class Intent(BaseModel):
     entity: EntitySlot | None = None
     time: TimeSlot = Field(default_factory=TimeSlot)
     dimensions: list[str] = Field(default_factory=list)
+    # 用户的额外筛选原话，随追问保存；不把这些文本直接拼成 SQL。
+    filters: list[str] = Field(default_factory=list)
     # "为什么跌/涨""什么原因" 这类要归因的信号。
     # （曾经还有一个 `explain`——"问口径"的信号。它只有写入方、没有任何消费方，
     #   prompt 里那条"explain 填 true 当用户问口径"于是纯属空转，已删。）
     attribution: bool = False
     missing: list[str] = Field(default_factory=list)
 
-    @field_validator("dimensions", mode="before")
+    @field_validator("dimensions", "filters", mode="before")
     @classmethod
     def _coerce_dimensions(cls, v: object) -> list[str]:
         if v is None:

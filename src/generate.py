@@ -100,7 +100,7 @@ def build_prompt(
     ctx: RetrievalContext,
     intent: Intent,
     partition_clause: str,
-    entity_filters: dict[str, str],
+    entity_filters: dict[str, str | list[str]],
     row_limit: int,
     error_feedback: str = "",
 ) -> str:
@@ -135,7 +135,9 @@ def build_prompt(
         caveat_hint += "\n"
 
     prompt = PROMPT.format(
-        question=question,
+        question=question + (
+            "\n【本轮额外筛选，必须完整落实】" + "；".join(intent.filters) if intent.filters else ""
+        ),
         definition=card.definition,
         metric=card.metric,
         table=ctx.table,
@@ -173,7 +175,7 @@ def generate_sql(
     ctx: RetrievalContext,
     intent: Intent,
     partition_clause: str,
-    entity_filters: dict[str, str],
+    entity_filters: dict[str, str | list[str]],
     row_limit: int,
     llm: LLMClient,
     model: str,

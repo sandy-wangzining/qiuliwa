@@ -38,7 +38,7 @@ VALID_KINDS = (KIND_CATALOG, KIND_TABLES, KIND_TABLE_FIELDS, KIND_METRIC_LIST, K
 
 
 def _match_table(kb: KnowledgeBase, target: str):
-    """按 全名 → 裸名 → 后缀 → 包含 逐级放宽。"""
+    """按 全名 → 裸名 → 后缀 → 包含 → 表注释 逐级放宽，候选必须唯一。"""
     needle = (target or "").strip().lower()
     if not needle:
         return None
@@ -48,14 +48,24 @@ def _match_table(kb: KnowledgeBase, target: str):
     for _name, schema in kb.schema.items():
         if schema.bare_name.lower() == needle:
             return schema
-    for _name, schema in kb.schema.items():
-        if schema.bare_name.lower().endswith(needle) or needle.endswith(schema.bare_name.lower()):
-            return schema
+    hits = [
+        schema for schema in kb.schema.values()
+        if schema.bare_name.lower().endswith(needle) or needle.endswith(schema.bare_name.lower())
+    ]
+    if hits:
+        return hits[0] if len(hits) == 1 else None
     # 最后一级是"随手写的半个表名"（`social_call` 这种）。**多个候选就不猜**：
     # 返回第一个等于随机挑一张表，而用户看到的是另一张表的字段清单——这种错
     # 没有任何信号。`kb.resolve_entity` 对实体也是这条纪律（字典里的 `af` 是
     # `afterpay` 的子串，裸子串会把 afterpay 静默解析成 af）。
     hits = [schema for name, schema in kb.schema.items() if needle in name.lower()]
+    if not hits:
+        # 用户常说「支付明细表」，对应的中文名称在表注释里。
+        comment_needle = needle.removesuffix("表").strip()
+        hits = [
+            schema for schema in kb.schema.values()
+            if comment_needle and comment_needle in schema.comment.lower()
+        ]
     return hits[0] if len(hits) == 1 else None
 
 

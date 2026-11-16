@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 
 from src import multitable
-from src.kb import KnowledgeBase, name_boundary_re
+from src.kb import KnowledgeBase, KnowledgeBaseError, name_boundary_re
 from src.models import MetricCard
 from src.partition import normalize_time_grain
 
@@ -139,6 +139,13 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     if not stripped:
         return dim
 
+    aliases = {
+        "系统": "platform", "手机系统": "platform", "操作系统": "platform",
+        "新老客": "is_new_user", "新老用户": "is_new_user", "新老客户": "is_new_user",
+    }
+    if any(column.name == aliases.get(stripped) for column in card.entity_columns):
+        return aliases[stripped]
+
     # 列名按**词边界**匹配：`os` / `ct` / `id` 这种两字母列名不能被 `cost`、`posts`
     # 命中——命中了就静默映射到错误的拆解维度，数字看着正常、维度不是你问的那个。
     # 边界用 `kb.name_boundary_re`（与实体解析**共用同一份**，别在这里另写一个：
@@ -185,6 +192,9 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     ]
     if len(described) == 1:
         return described[0].name
+    if len(described) > 1:
+        choices = "、".join(f"{column.name}（{column.desc.split('：')[0]}）" for column in described)
+        raise KnowledgeBaseError(f"维度「{dim}」有多个含义：{choices}。请明确要按哪一个拆分。")
     return dim
 
 

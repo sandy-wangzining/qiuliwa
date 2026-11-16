@@ -130,6 +130,8 @@ def browse_url(host: str, port: int) -> str:
     """
     if host in ("0.0.0.0", "::", ""):
         return f"http://127.0.0.1:{port}/"
+    if ":" in host:
+        host = f"[{host}]"
     return f"http://{host}:{port}/"
 
 

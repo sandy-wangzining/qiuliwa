@@ -1,0 +1,313 @@
+"""Ossie 模式必须独立读取语义定义、编译受限查询，并保留历史中的模式。"""
+
+import json
+import os
+import threading
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+from src import pipeline, web
+from src.conversation import Conversation, Turn
+from src.datasource import FixtureDataSource
+from src.harness.loop import AgentResult
+from src.history import SqliteConversationStore
+from src.kb import KnowledgeBaseError
+from src.models import Intent
+from src.ossie import MODEL_PATH, OssieKnowledgeBase
+from tests.test_pipeline import StubLLM, TODAY
+
+
+class SemanticStub(StubLLM):
+    def __init__(self, intent, plan=None):
+        super().__init__(intent=intent)
+        self.plan = plan or {}
+        self.plan_calls = 0
+
+    def complete(self, system, user, **kwargs):
+        if "语义查询参数" in system:
+            self.plan_calls += 1
+            return json.dumps(self.plan)
+        return super().complete(system, user, **kwargs)
+
+
+@pytest.fixture(scope="module")
+def semantic_kb():
+    return OssieKnowledgeBase()
+
+
+@pytest.mark.parametrize(
+    "question,intent,plan,reference",
+    [
+        ("昨天新用户支付多少", {"metric": "payment_amount", "filters": ["新用户"]}, {
+            "filters": [{"column": "is_new_user", "op": "=", "value": 1}],
+        }, "SELECT sum(amount) FROM dwd_trade_payment_di WHERE pt='20260925' AND is_new_user=1"),
+        ("昨天充值最多的3个产品", {"metric": "payment_amount", "dimensions": ["产品"]}, {
+            "limit": 3,
+        }, "SELECT app_name, sum(amount) AS v FROM dwd_trade_payment_di "
+           "WHERE pt='20260925' GROUP BY app_name ORDER BY v DESC LIMIT 3"),
+        ("昨天产品支付超过200的", {
+            "metric": "payment_amount", "dimensions": ["产品"], "filters": ["支付金额超过200"],
+        }, {
+            "having": [{"op": ">", "value": 200}],
+        }, "SELECT app_name, sum(amount) AS v FROM dwd_trade_payment_di "
+           "WHERE pt='20260925' GROUP BY app_name HAVING sum(amount)>200 ORDER BY v DESC"),
+        ("昨天ios和安卓分别支付多少", {
+            "metric": "payment_amount", "dimensions": ["平台"], "filters": ["平台为ios或安卓"],
+        }, {
+            "filters": [{"column": "platform", "op": "in", "value": ["ios", "android"]}],
+        }, "SELECT platform, sum(amount) AS v FROM dwd_trade_payment_di "
+           "WHERE pt='20260925' AND platform IN ('ios','android') GROUP BY platform ORDER BY v DESC"),
+    ],
+)
+def test_semantic_queries_compile_and_match_fixture(semantic_kb, tmp_path, question, intent, plan, reference):
+    llm = SemanticStub({"time": {"expr": "昨天"}, **intent}, plan)
+    datasource = FixtureDataSource()
+    result = pipeline.run(
+        question, llm=llm, kb=semantic_kb, datasource=datasource, today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    expected = datasource.execute(reference)
+    assert len(result.result.rows) == len(expected)
+    for actual, row in zip(result.result.rows, expected.itertuples(index=False, name=None), strict=True):
+        assert list(actual[:-1]) == list(row[:-1])
+        assert float(actual[-1]) == pytest.approx(float(row[-1]))
+    assert llm.plan_calls == 1 and llm.calls == 0, "Ossie 模型只能填参数，不能直接写 SQL"
+
+
+@pytest.mark.parametrize("metric", ["refund_rate", "net_revenue"])
+def test_multitable_metrics_keep_preaggregation_and_partition_guards(semantic_kb, tmp_path, metric):
+    result = pipeline.run(
+        "昨天" + metric, llm=SemanticStub({"metric": metric, "time": {"expr": "昨天"}}),
+        kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert "FULL OUTER JOIN" in result.sql and result.sql.count("GROUP BY pt") == 2
+    assert result.sql.count("20260925") == 2
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        {"sql": "SELECT 1"},
+        {"table": "another_table"},
+        {"filters": [{"column": "pt", "op": "=", "value": "20200101"}]},
+        {"filters": [{"column": "invented_field", "op": "=", "value": "x"}]},
+        {"filters": [{"column": "platform", "op": "in", "value": []}]},
+        {"limit": 1000000},
+        {"unsupported": "无法明确这几天是哪几天"},
+        {"having": [{"op": ">", "value": 0}]},
+    ],
+)
+def test_unsafe_or_unsupported_parameters_do_not_execute(semantic_kb, tmp_path, plan):
+    datasource = FixtureDataSource()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("非法语义参数不能执行查询")
+
+    datasource.execute = forbidden
+    result = pipeline.run(
+        "昨天的支付金额", llm=SemanticStub({"metric": "payment_amount", "time": {"expr": "昨天"}}, plan),
+        kb=semantic_kb, datasource=datasource, today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok and result.card.metric == "payment_amount"
+
+
+@pytest.mark.parametrize(
+    "plan, direction",
+    [({"order_by": "time"}, "ASC"), ({"order_by": "time", "descending": True}, "DESC")],
+)
+def test_time_trend_defaults_to_ascending(semantic_kb, tmp_path, plan, direction):
+    """模型省略 descending 时，时间趋势必须是升序；显式要求才倒序。"""
+    result = pipeline.run(
+        "近7天支付金额按天看",
+        llm=SemanticStub(
+            {"metric": "payment_amount", "time": {"expr": "近7天"}, "dimensions": ["按天"]},
+            plan,
+        ),
+        kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert f"ORDER BY stat_date {direction}" in result.sql
+
+
+def test_multitable_expression_allows_numeric_constants(tmp_path):
+    """`0.5` 是常量，不是未替换的 `别名.列名`；不能因此拒绝整个模型。"""
+    document = yaml.safe_load(MODEL_PATH.read_text(encoding="utf-8"))
+    metric = next(item for item in document["metrics"] if item["name"] == "refund_rate")
+    metric["expression"]["dialects"][0]["expression"] = (
+        "coalesce(sum(dwd_trade_refund_di.amount), 0) / "
+        "sum(dwd_trade_payment_di.amount) * 0.5"
+    )
+    path = tmp_path / "semantic.yaml"
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    model = OssieKnowledgeBase(path)
+    assert model.match_metric("refund_rate").compute.expression == (
+        "coalesce(refund, 0) / payment * 0.5"
+    )
+
+
+def test_invalid_metric_name_is_rejected(tmp_path):
+    document = yaml.safe_load(MODEL_PATH.read_text(encoding="utf-8"))
+    document["metrics"][0]["name"] = "not a name"
+    path = tmp_path / "semantic.yaml"
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(KnowledgeBaseError, match="合法 name"):
+        OssieKnowledgeBase(path)
+
+
+def test_ossie_expression_is_authoritative_and_hot_reloads(tmp_path, monkeypatch):
+    document = yaml.safe_load(MODEL_PATH.read_text(encoding="utf-8"))
+    path = tmp_path / "semantic.yaml"
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+
+    def no_markdown(*args, **kwargs):
+        raise AssertionError("Ossie 运行时不能回读 Markdown 卡片")
+
+    monkeypatch.setattr("src.kb.load_metric_cards", no_markdown)
+    model = OssieKnowledgeBase(path)
+    metric = next(metric for metric in document["metrics"] if metric["name"] == "payment_amount")
+    metric["expression"]["dialects"][0]["expression"] += " * 2"
+    stamp = path.stat().st_mtime_ns
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    os.utime(path, ns=(stamp + 1_000_000_000, stamp + 1_000_000_000))
+    assert model.refresh_if_changed()
+    assert model.match_metric("支付金额").compute.expression == "sum(amount) * 2"
+
+
+def test_missing_model_file_reports_clean_error(tmp_path):
+    path = tmp_path / "semantic.yaml"
+    path.write_text(MODEL_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    model = OssieKnowledgeBase(path)
+    path.unlink()
+    with pytest.raises(KnowledgeBaseError, match="无法读取"):
+        model.refresh_if_changed()
+
+
+def test_measure_column_comparison_must_use_having(semantic_kb, tmp_path):
+    """「支付金额超过200」错放成行级 amount > 200 会悄悄缩小 SUM 范围。"""
+    result = pipeline.run(
+        "昨天产品支付超过200的", llm=SemanticStub({
+            "metric": "payment_amount", "time": {"expr": "昨天"},
+            "dimensions": ["产品"], "filters": ["支付金额超过200"],
+        }, {"filters": [{"column": "amount", "op": ">", "value": 200}]}),
+        kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok and "having" in result.message
+
+
+def test_explicit_row_level_measure_filter_is_allowed(semantic_kb, tmp_path):
+    result = pipeline.run(
+        "昨天单笔支付超过0的金额", llm=SemanticStub({
+            "metric": "payment_amount", "time": {"expr": "昨天"},
+            "filters": ["单笔金额超过0"],
+        }, {"filters": [{"column": "amount", "op": ">", "value": 0}]}),
+        kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert "amount > 0" in result.sql
+
+
+def test_invented_filter_without_upstream_declaration_is_rejected(semantic_kb, tmp_path):
+    result = pipeline.run(
+        "昨天的支付金额", llm=SemanticStub(
+            {"metric": "payment_amount", "time": {"expr": "昨天"}},
+            {"filters": [{"column": "platform", "op": "in", "value": ["ios"]}]},
+        ),
+        kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok and "额外筛选" in result.message
+
+
+def test_omitted_extra_filter_does_not_produce_an_unfiltered_result(semantic_kb, tmp_path):
+    result = pipeline.run(
+        "昨天新用户的支付金额", llm=SemanticStub({
+            "metric": "payment_amount", "time": {"expr": "昨天"}, "filters": ["新用户"],
+        }), kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok and result.result is None and "额外筛选" in result.message
+
+
+@pytest.fixture
+def service(tmp_path, monkeypatch):
+    store = SqliteConversationStore(tmp_path / "history.db")
+    monkeypatch.setattr(web, "_conversations", store)
+    monkeypatch.setattr(web, "OUTPUT_DIR", tmp_path / "output")
+    monkeypatch.setattr(web, "_owner_slots", {})
+    monkeypatch.setattr(web, "_ask_slots", threading.Semaphore(8))
+    monkeypatch.setattr(web, "get_settings", lambda: SimpleNamespace(
+        api_token="", api_tokens={"alice": "alice"}, datasource="fixture", llm_api_key="", model_sql="",
+    ))
+    calls = []
+
+    def answer(question, *, kb, conversation, **kwargs):
+        calls.append(kb)
+        conversation.add(Turn(
+            question=question, metric="payment_amount", intent=Intent(metric="payment_amount"),
+        ))
+        return AgentResult(ok=True, message="查询完成")
+
+    monkeypatch.setattr(web.agent, "ask", answer)
+    client = TestClient(web.app, headers={"X-QIULIWA-Token": "alice"})
+    return client, store, calls
+
+
+def _ask(client, **values):
+    response = client.post("/api/ask", json={"question": "昨天支付金额", **values})
+    assert response.status_code == 200, response.text
+    return next(
+        json.loads(line[6:]) for line in response.text.splitlines()
+        if line.startswith("data: ") and json.loads(line[6:]).get("type") == "result"
+    )
+
+
+def test_switch_routes_and_history_keep_the_selected_mode(service):
+    client, store, calls = service
+    knowledge = _ask(client)
+    semantic = _ask(client, query_mode="ossie")
+    assert calls[0] is web._kb and isinstance(calls[1], OssieKnowledgeBase)
+    assert knowledge["query_mode"] == "knowledge" and semantic["query_mode"] == "ossie"
+    conversation_id = semantic["conversation_id"]
+    restored = client.get(f"/api/conversations/{conversation_id}").json()
+    assert restored["query_mode"] == "ossie"
+    assert store.load(conversation_id, owner_id="user:alice").last_turn().meta["query_mode"] == "ossie"
+    assert client.post("/api/ask", json={
+        "question": "近7天呢", "conversation_id": conversation_id, "query_mode": "knowledge",
+    }).status_code == 409
+    assert len(calls) == 2
+    assert _ask(client, conversation_id=conversation_id, query_mode="ossie")["ok"]
+
+
+def test_zero_turn_conversation_does_not_lock_mode(service):
+    """首轮就失败、还没产生 turn 的会话不该把 Ossie 重试挡在 409 外面。"""
+    client, store, calls = service
+    store.save(Conversation(id="empty", owner_id="user:alice"))
+    response = client.post("/api/ask", json={
+        "question": "昨天支付金额", "conversation_id": "empty", "query_mode": "ossie",
+    })
+    assert response.status_code == 200, response.text
+    assert calls and isinstance(calls[-1], OssieKnowledgeBase)
+
+
+def test_unavailable_ossie_does_not_fall_back_to_knowledge(service, monkeypatch):
+    client, _, calls = service
+
+    def missing():
+        raise KnowledgeBaseError("Ossie 模型不存在")
+
+    monkeypatch.setattr(web, "get_ossie_kb", missing)
+    assert client.get("/api/catalog?query_mode=ossie").status_code == 503
+    assert client.get("/api/catalog").status_code == 200
+    failed = _ask(client, query_mode="ossie")
+    assert not failed["ok"] and "Ossie" in failed["message"] and calls == []
+
+
+def test_invalid_mode_and_ossie_catalog(service):
+    client, _, calls = service
+    assert client.post("/api/ask", json={"question": "支付金额", "query_mode": "other"}).status_code == 422
+    catalog = client.get("/api/catalog?query_mode=ossie").json()
+    assert catalog["query_mode"] == "ossie"
+    assert any(item["metric"] == "payment_amount" for item in catalog["metrics"])
+    assert calls == []

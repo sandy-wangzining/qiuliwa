@@ -8,18 +8,33 @@ from __future__ import annotations
 
 import logging
 
-from src.kb import KnowledgeBase
+from src.kb import KnowledgeBase, KnowledgeBaseError
 from src.models import EntitySlot
 
 logger = logging.getLogger(__name__)
 
 
-def resolve_entity(slot: EntitySlot | None, kb: KnowledgeBase) -> dict[str, str]:
+def resolve_entity(slot: EntitySlot | None, kb: KnowledgeBase) -> dict[str, str | list[str]]:
     """返回要注入 SQL 的过滤条件，如 {"pkg_name": "com.companion.omigo.android"}。
 
     返回空字典表示这次查询没有实体过滤（用户问的是全量）。
     """
-    if slot is None or not slot.value.strip():
+    if slot is None or not slot.value:
+        return {}
+
+    if isinstance(slot.value, list):
+        resolved = [
+            resolve_entity(EntitySlot(type=slot.type, value=value), kb)
+            for value in slot.value if value.strip()
+        ]
+        if not resolved:
+            return {}
+        columns = {column for filters in resolved for column in filters}
+        if len(columns) != 1:
+            raise KnowledgeBaseError("多个实体必须映射到同一筛选字段，请分别查询")
+        column = next(iter(columns))
+        return {column: list(dict.fromkeys(filters[column] for filters in resolved))}
+    if not slot.value.strip():
         return {}
 
     kind = (slot.type or "app").strip() or "app"
@@ -36,7 +51,7 @@ def resolve_entity(slot: EntitySlot | None, kb: KnowledgeBase) -> dict[str, str]
 _CASE_INSENSITIVE_COLUMNS = frozenset({"channel"})
 
 
-def filter_fragments(filters: dict[str, str]) -> list[str]:
+def filter_fragments(filters: dict[str, str | list[str]]) -> list[str]:
     """每个条件单独成一个 SQL 片段。
 
     片段同时给两个地方用：prompt（要模型带上）和护栏（核对真的带上了）。
@@ -45,6 +60,12 @@ def filter_fragments(filters: dict[str, str]) -> list[str]:
     """
     fragments: list[str] = []
     for column, value in (filters or {}).items():
+        if isinstance(value, list):
+            insensitive = column.strip().lower() in _CASE_INSENSITIVE_COLUMNS
+            values = [_sql_literal(item.lower() if insensitive else item) for item in value]
+            field = f"lower({column})" if insensitive else column
+            fragments.append(f"{field} IN ({', '.join(values)})")
+            continue
         literal = _sql_literal(value)
         if column.strip().lower() in _CASE_INSENSITIVE_COLUMNS:
             fragments.append(f"lower({column}) = lower({literal})")
