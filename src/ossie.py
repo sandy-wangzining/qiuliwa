@@ -19,11 +19,13 @@ from src.entity import filter_fragments
 from src.kb import KnowledgeBase, KnowledgeBaseError
 from src.llm import complete_json
 from src.models import ColumnSchema, MetricCard, PartitionSchema, TableSchema
-from src.multitable import _qualify
+from src.multitable import _EXPRESSION_KEYWORDS, _qualify, validate_card
 from src.partition import render_card_filters, time_grain_sql
-from src.guard import required_filter_fragments
+from src.guard import mask_literals, required_filter_fragments
 
 MODEL_PATH = ROOT / "knowledge" / "ossie" / "sitin.yaml"
+# 手写的语义层增量：与导出的主模型同目录。重新导出主模型不会覆盖它。
+OVERRIDES_NAME = "extra.yaml"
 _IDENTIFIER = re.compile(r"^[a-zA-Z_]\w*$")
 _SOURCE = re.compile(r"^[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*){0,2}$")
 _OPS = Literal["=", "!=", ">", ">=", "<", "<=", "in", "not in", "like", "is null", "is not null"]
@@ -31,6 +33,26 @@ _OPS = Literal["=", "!=", ">", ">=", "<", "<=", "in", "not in", "like", "is null
 # SUM 的范围。原话明确说「单笔 / 每笔 / 明细」时才当成真正的明细筛选。
 _ROW_LEVEL_HINT = re.compile(r"单笔|每笔|逐笔|明细|每一条|每条")
 _MEASURE_COMPARISON_OPS = frozenset({">", ">=", "<", "<=", "!="})
+# 数据集维度的初始语义。导出时写进数据集扩展，之后可直接改 YAML 维护。
+_DIMENSION_SYNONYMS = {
+    "app_name": ["产品", "应用", "app", "产品名称"],
+    "platform": ["系统", "操作系统", "手机系统", "平台"],
+    "product_type": ["商品类型", "产品类型", "付费类型"],
+    "pay_source": ["支付来源", "来源"],
+    "channel": ["支付渠道", "渠道"],
+    "pay_method": ["支付方式", "付款方式"],
+    "is_new_user": ["新老用户", "新老客", "新老客户", "用户类型"],
+}
+_DIMENSION_VALUES = {
+    "platform": ["ios", "android", "unknown"],
+    "product_type": ["subscription", "coin"],
+    "pay_source": ["ios", "android", "unified"],
+    "is_new_user": [0, 1],
+}
+# 表达式校验用：函数名后面带 `(`，不算字段；这些是 SQL 关键字 / 类型名 / 字面量。
+_EXPRESSION_WORDS = {word.lower() for word in _EXPRESSION_KEYWORDS} | {
+    "true", "false", "null", "year", "quarter", "month", "week", "day", "hour", "minute", "second",
+}
 
 
 class _Predicate(BaseModel):
@@ -74,7 +96,11 @@ def _expression(node: dict) -> str:
 def _extension(node: dict) -> dict:
     for extension in node.get("custom_extensions", []):
         if extension.get("vendor_name") == "QIULIWA":
-            value = json.loads(extension["data"])
+            value = extension["data"]
+            # 导出的模型用 JSON 字符串（Ossie 标准写法）；手写的增量文件允许直接写
+            # YAML 对象，省掉一层转义。
+            if isinstance(value, str):
+                value = json.loads(value)
             if not isinstance(value, dict):
                 raise ValueError("QIULIWA 扩展必须是 JSON 对象")
             return value
@@ -89,11 +115,103 @@ def _bare_measure(expression: str) -> str:
     return re.sub(r"\s+AS\s+[a-zA-Z_]\w*\s*$", "", expression, flags=re.IGNORECASE)
 
 
+def _merge_documents(base: dict, overlay: dict) -> dict:
+    """把手写增量合并进导出快照：数据集维度追加/覆盖，指标新增/覆盖。
+
+    主模型由 Markdown 卡片导出；知识库没有、但语义层能表达的维度和指标写在
+    增量文件里，重新导出主模型不会丢。
+    """
+    if not isinstance(overlay, dict):
+        raise ValueError("增量文件必须是对象")
+    if overlay.get("version") != base.get("version"):
+        raise ValueError("增量文件的 version 必须与主模型一致")
+    if overlay.get("name") and overlay["name"] != base.get("name"):
+        raise ValueError("增量文件的 name 必须与主模型一致")
+    if overlay.get("relationships"):
+        raise ValueError("增量文件不支持 relationships；跨表指标请用 components + join 声明")
+    datasets = {item["name"]: item for item in base.get("datasets", [])}
+    for patch in overlay.get("datasets", []):
+        name = patch.get("name") if isinstance(patch, dict) else None
+        if not name or name not in datasets:
+            raise ValueError(f"增量文件引用了主模型里没有的数据集：{name}")
+        target = datasets[name]
+        target_metadata = _extension(target)
+        patch_metadata = _extension(patch)
+        dimensions = target_metadata.get("dimensions", [])
+        overrides = {
+            (item.get("name") or item.get("column")): item
+            for item in patch_metadata.get("dimensions", [])
+        }
+        dimensions = [
+            item for item in dimensions
+            if (item.get("name") or item.get("column")) not in overrides
+        ]
+        dimensions.extend(overrides.values())
+        target_metadata["dimensions"] = dimensions
+        for key, value in patch_metadata.items():
+            if key != "dimensions":
+                target_metadata[key] = value
+        for extension in target.get("custom_extensions", []):
+            if extension.get("vendor_name") == "QIULIWA":
+                extension["data"] = json.dumps(target_metadata, ensure_ascii=False)
+                break
+        else:
+            target.setdefault("custom_extensions", []).append(_extend(target_metadata)[0])
+    metrics = {item["name"]: item for item in base.get("metrics", [])}
+    for metric in overlay.get("metrics", []):
+        name = metric.get("name") if isinstance(metric, dict) else None
+        if not name:
+            raise ValueError("增量指标必须带 name")
+        metrics[name] = metric
+    document = dict(base)
+    document["datasets"] = list(datasets.values())
+    document["metrics"] = list(metrics.values())
+    return document
+
+
+def _dimension_seeds(kb: KnowledgeBase) -> dict[str, dict[str, dict]]:
+    """每张表上被任一指标声明为可拆维度的列，带上别名与枚举取值。
+
+    语义层按**数据集**描述维度，指标只声明自己允许用哪些列。同一列在多个
+    卡片里出现时合并别名/取值，描述统一取表结构里的字段注释。
+    """
+    dimensions: dict[str, dict[str, dict]] = {}
+    for card in kb.cards:
+        for table_name in card.tables:
+            bucket = dimensions.setdefault(table_name.split(".")[-1], {})
+            for column in card.entity_columns:
+                item = bucket.setdefault(column.name, {
+                    "column": column.name,
+                    "description": column.desc,
+                    "synonyms": list(_DIMENSION_SYNONYMS.get(column.name, [])),
+                    "values": list(_DIMENSION_VALUES.get(column.name, [])),
+                })
+                item["synonyms"] = list(dict.fromkeys([*item["synonyms"], *column.synonyms]))
+                item["values"] = list(dict.fromkeys([*item["values"], *column.values]))
+    return dimensions
+
+
 def export_model(kb: KnowledgeBase, path: Path) -> None:
     """显式导出一次快照；运行 Ossie 查询时不读取 Markdown 指标卡片。"""
     datasets = []
     sources = {table.split(".")[-1]: table for card in kb.cards for table in card.tables}
+    dimension_seeds = _dimension_seeds(kb)
     for _name, table in sorted(kb.schema.items()):
+        columns_by_name = {column.name: column for column in table.columns}
+        dimensions = []
+        for name, dimension in sorted(dimension_seeds.get(table.bare_name, {}).items()):
+            column = columns_by_name.get(name)
+            if column is None:
+                raise KnowledgeBaseError(
+                    f"指标卡片把「{name}」声明成了 {table.bare_name} 的维度，但表结构里没有这一列"
+                )
+            dimensions.append({**dimension, "description": column.comment or dimension["description"]})
+        extension = {
+            "partitions": [part.model_dump() for part in table.partitions],
+            "column_types": {column.name: column.type for column in table.columns},
+        }
+        if dimensions:
+            extension["dimensions"] = dimensions
         datasets.append({
             "name": table.bare_name, "source": sources.get(table.bare_name, table.name),
             "description": table.comment,
@@ -102,10 +220,7 @@ def export_model(kb: KnowledgeBase, path: Path) -> None:
                  "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": column.name}]}}
                 for column in table.columns
             ],
-            "custom_extensions": _extend({
-                "partitions": [part.model_dump() for part in table.partitions],
-                "column_types": {column.name: column.type for column in table.columns},
-            }),
+            "custom_extensions": _extend(extension),
         })
     metrics = []
     for card in kb.cards:
@@ -143,28 +258,171 @@ def export_model(kb: KnowledgeBase, path: Path) -> None:
     )
 
 
+def _read_dimensions(name: str, metadata: dict, columns: list[ColumnSchema]) -> dict[str, dict]:
+    raw = metadata.get("dimensions", [])
+    if not isinstance(raw, list):
+        raise ValueError(f"数据集 {name} 的 dimensions 必须是数组")
+    column_names = {column.name for column in columns}
+    dimensions: dict[str, dict] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError(f"数据集 {name} 的维度必须是对象")
+        dimension_name = item.get("name") or item.get("column")
+        if not _IDENTIFIER.fullmatch(dimension_name or ""):
+            raise ValueError(f"数据集 {name} 的维度必须带合法 name 或 column")
+        expression = str(item.get("expression") or "").strip()
+        if expression:
+            unknown = _expression_columns(expression) - {name.lower() for name in column_names}
+            unknown -= _EXPRESSION_WORDS
+            if unknown:
+                raise ValueError(
+                    f"数据集 {name} 的计算维度 {dimension_name} 引用了未知字段："
+                    f"{'、'.join(sorted(unknown))}"
+                )
+        elif dimension_name not in column_names:
+            raise ValueError(f"数据集 {name} 的维度 {dimension_name} 不在字段里")
+        synonyms = item.get("synonyms", [])
+        values = item.get("values", [])
+        if not isinstance(synonyms, list) or not all(isinstance(value, str) for value in synonyms):
+            raise ValueError(f"维度 {dimension_name} 的 synonyms 必须是字符串数组")
+        if not isinstance(values, list) or any(isinstance(value, (list, dict)) for value in values):
+            raise ValueError(f"维度 {dimension_name} 的 values 必须是标量数组")
+        if dimension_name in dimensions:
+            raise ValueError(f"数据集 {name} 的维度 {dimension_name} 重复")
+        dimensions[dimension_name] = {
+            **item, "name": dimension_name, "expression": expression,
+        }
+    return dimensions
+
+
+def _merge_dimensions(
+    metadata: dict, tables: list[TableSchema], dimensions_by_table: dict[str, dict[str, dict]],
+    *, inherit: bool,
+) -> None:
+    """把数据集级维度语义合并到指标声明的可拆维度上。
+
+    单表指标的 `inherit=True`：数据集声明的维度都可以拆，没在卡片里列出的
+    （例如增量文件里的计算维度）会补进来。多表指标的产出维度由 join 决定，
+    不能这样加。
+    """
+    available: dict[str, dict] = {}
+    for table in tables:
+        for name, dimension in dimensions_by_table.get(table.bare_name, {}).items():
+            available.setdefault(name, dimension)
+    columns = metadata.setdefault("entity_columns", [])
+    if inherit:
+        existing = {column.get("name") for column in columns}
+        for name, dimension in available.items():
+            if name in existing:
+                continue
+            columns.append({
+                "name": name,
+                "desc": dimension.get("description", ""),
+                "synonyms": list(dimension.get("synonyms", [])),
+                "values": list(dimension.get("values", [])),
+                "expression": dimension.get("expression", ""),
+            })
+    for column in columns:
+        dimension = available.get(column.get("name", ""))
+        if dimension is None:
+            continue
+        if not column.get("desc"):
+            column["desc"] = dimension.get("description", "")
+        if dimension.get("expression"):
+            column["expression"] = dimension["expression"]
+        column["synonyms"] = list(dict.fromkeys([
+            *column.get("synonyms", []), *dimension.get("synonyms", []),
+        ]))
+        column["values"] = list(dict.fromkeys([
+            *column.get("values", []), *dimension.get("values", []),
+        ]))
+
+
+def _expression_columns(expression: str) -> set[str]:
+    text = mask_literals(_bare_measure(expression))
+    return {match.group(1).lower() for match in re.finditer(r"\b([A-Za-z_]\w*)\b(?!\s*\()", text)}
+
+
+def _validate_filter_column(fragment: str, columns: set[str], label: str) -> None:
+    match = re.match(
+        r"\s*(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)\s*"
+        r"(?:=|!=|>=|<=|>|<|\bin\b|\bnot\b|\blike\b|\bis\b)",
+        str(fragment), re.IGNORECASE,
+    )
+    if match and match.group(1).lower() not in columns:
+        raise ValueError(f"{label}的口径过滤引用了未知字段 {match.group(1)}")
+
+
+def _validate_metric(
+    name: str, metadata: dict, expression: str, tables: list[TableSchema], is_multi: bool,
+) -> None:
+    columns_by_table = {table.bare_name: {c.name.lower() for c in table.columns} for table in tables}
+    all_columns = set().union(*columns_by_table.values())
+    partition_key = (metadata.get("partition") or {}).get("key", "pt").lower()
+    for bare, columns in columns_by_table.items():
+        if partition_key not in columns:
+            raise ValueError(f"指标 {name} 的分区字段 {partition_key} 不在 {bare} 里")
+    for column in metadata.get("entity_columns", []):
+        column_expression = column.get("expression", "")
+        if column_expression:
+            unknown = _expression_columns(column_expression) - all_columns - _EXPRESSION_WORDS
+            if unknown:
+                raise ValueError(
+                    f"指标 {name} 的计算维度 {column.get('name')} 引用了未知字段："
+                    f"{'、'.join(sorted(unknown))}"
+                )
+        elif column.get("name", "").lower() not in all_columns:
+            raise ValueError(f"指标 {name} 的维度 {column.get('name')} 不在来源表里")
+    if is_multi:
+        for component in metadata.get("components", []):
+            table_columns = columns_by_table[component["table"].split(".")[-1]]
+            for fragment in component.get("filters", []):
+                _validate_filter_column(fragment, table_columns, f"指标 {name} 的分量")
+        return
+    unknown = _expression_columns(expression) - all_columns - _EXPRESSION_WORDS
+    if unknown:
+        raise ValueError(f"指标 {name} 的表达式引用了未知字段：{'、'.join(sorted(unknown))}")
+    for fragment in metadata.get("required_filters", []):
+        _validate_filter_column(fragment, all_columns, f"指标 {name}")
+
+
 class OssieKnowledgeBase(KnowledgeBase):
     """把 Ossie 声明适配到共用的解析、护栏和呈现契约，SQL 编译走独立实现。"""
 
     def __init__(self, path: Path = MODEL_PATH):
         self.path = Path(path)
-        try:
-            self._model_stamp = self.path.stat().st_mtime_ns
-        except OSError as error:
-            raise KnowledgeBaseError(f"Ossie 模型 {self.path.name} 无法读取") from error
+        self.overrides_path = self.path.with_name(OVERRIDES_NAME)
+        self._model_stamp = self._model_files_stamp()
         cards, schema = self._read_model()
         super().__init__(cards=cards, schema=schema)
+
+    def _model_files_stamp(self) -> tuple[int, int]:
+        try:
+            base = self.path.stat().st_mtime_ns
+        except OSError as error:
+            raise KnowledgeBaseError(f"Ossie 模型 {self.path.name} 无法读取") from error
+        try:
+            overlay = self.overrides_path.stat().st_mtime_ns
+        except OSError:
+            overlay = 0
+        return base, overlay
 
     def _read_model(self) -> tuple[list[MetricCard], dict[str, TableSchema]]:
         try:
             document = load_yaml(self.path.read_text(encoding="utf-8"))
             if not isinstance(document, dict) or document.get("version") != "0.2.0.dev0":
                 raise ValueError("需要 version: 0.2.0.dev0 的单个 Ossie 模型文档")
+            if self.overrides_path.exists():
+                try:
+                    overlay = load_yaml(self.overrides_path.read_text(encoding="utf-8"))
+                except (OSError, yaml.YAMLError) as error:
+                    raise ValueError(f"{self.overrides_path.name} 无法读取：{error}") from error
+                document = _merge_documents(document, overlay)
             if not _IDENTIFIER.fullmatch(document.get("name", "")):
                 raise ValueError("模型 name 必须是合法标识符")
             if document.get("relationships"):
                 raise ValueError("当前接入仅支持独立数据集与声明了预聚合规则的多表指标")
-            schema, datasets = {}, {}
+            schema, datasets, dimensions_by_table = {}, {}, {}
             for dataset in document["datasets"]:
                 name, source = dataset["name"], dataset["source"]
                 if not _IDENTIFIER.fullmatch(name) or not _SOURCE.fullmatch(source):
@@ -187,6 +445,7 @@ class OssieKnowledgeBase(KnowledgeBase):
                     ))
                 if len({c.name for c in columns}) != len(columns):
                     raise ValueError(f"数据集 {name} 有重复字段")
+                dimensions_by_table[bare] = _read_dimensions(name, metadata, columns)
                 schema[bare] = TableSchema(
                     name=source, comment=dataset.get("description", ""), columns=columns,
                     partitions=[PartitionSchema.model_validate(p) for p in metadata.get("partitions", [])],
@@ -222,11 +481,19 @@ class OssieKnowledgeBase(KnowledgeBase):
                     if re.search(r"\b[A-Za-z_]\w*\.[A-Za-z_]\w*", expression):
                         raise ValueError(f"多表指标 {metric['name']} 的表达式与预聚合分量不一致")
                     source = ""
+                    card_tables = [
+                        schema[component["table"].split(".")[-1]] for component in components
+                    ]
                 else:
                     dataset = metadata.pop("dataset")
                     table = datasets[dataset]
                     source = table.name
                     expression = re.sub(rf"\b{re.escape(dataset)}\.", "", expression)
+                    card_tables = [table]
+                _merge_dimensions(
+                    metadata, card_tables, dimensions_by_table, inherit=not components,
+                )
+                _validate_metric(metric["name"], metadata, expression, card_tables, bool(components))
                 note, ratio = metadata.pop("compute_note", ""), metadata.pop("is_ratio", None)
                 context = metric.get("ai_context", {})
                 aliases = context.get("synonyms", []) if isinstance(context, dict) else []
@@ -237,6 +504,18 @@ class OssieKnowledgeBase(KnowledgeBase):
                 ))
             if len({card.metric for card in cards}) != len(cards):
                 raise ValueError("模型中的指标名必须唯一")
+            validation_kb = KnowledgeBase(cards=cards, schema=schema)
+            for card in cards:
+                if not card.is_multi_table:
+                    continue
+                try:
+                    problems = validate_card(card, validation_kb)
+                except KnowledgeBaseError as error:
+                    raise ValueError(str(error)) from error
+                if problems:
+                    raise ValueError(
+                        f"多表指标 {card.metric} 的声明不完整：{'；'.join(problems)}"
+                    )
             return cards, schema
         except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as error:
             # AttributeError：手工改过的模型把 expression / custom_extensions 写成了字符串
@@ -244,10 +523,7 @@ class OssieKnowledgeBase(KnowledgeBase):
             raise KnowledgeBaseError(f"Ossie 模型 {self.path.name} 无法加载：{error}") from error
 
     def refresh_if_changed(self) -> bool:
-        try:
-            stamp = self.path.stat().st_mtime_ns
-        except OSError as error:
-            raise KnowledgeBaseError(f"Ossie 模型 {self.path.name} 无法读取") from error
+        stamp = self._model_files_stamp()
         if stamp == self._model_stamp:
             return False
         self._pair = self._read_model()
@@ -271,12 +547,49 @@ def _literal(value) -> str:
     raise ValueError("筛选值必须是有限数值、布尔值或字符串")
 
 
+def _value_keys(value) -> set[str]:
+    """取值归一用的候选集合：大小写、布尔/0-1、数字补零都能对上。"""
+    keys = {str(value).lower()}
+    if isinstance(value, bool):
+        keys.add(str(int(value)))
+        return keys
+    try:
+        number = float(str(value))
+    except (TypeError, ValueError):
+        return keys
+    if number.is_integer():
+        keys.add(str(int(number)))
+        keys.add(f"{int(number):02d}")
+    return keys
+
+
+def _match_domain_value(column: str, value, domain: list) -> object:
+    """把模型写的取值归一成维度声明里的写法；不在枚举里就拒绝。"""
+    candidates = _value_keys(value)
+    for item in domain:
+        if candidates & _value_keys(item):
+            return item
+    allowed = "、".join(str(item) for item in domain)
+    raise ValueError(f"字段「{column}」只允许 {allowed}，收到 {value!r}")
+
+
 def compile_sql(
     question, ctx, intent, partition_clause, entity_filters, row_limit, llm, model, error_feedback="",
     *, columns: set[str],
 ):
     """模型返回受限参数；表、字段、聚合、分区和 SQL 结构均取自已验证的语义声明。"""
-    allowed = columns - {ctx.card.partition.key} - set(entity_filters)
+    dimension_expressions = {
+        column.name: column.expression
+        for column in ctx.card.entity_columns if column.expression
+    }
+    allowed = (
+        set(columns) | set(dimension_expressions)
+    ) - {ctx.card.partition.key} - set(entity_filters)
+    domains = {
+        column.name: column.values
+        for column in ctx.card.entity_columns
+        if column.values and column.name in allowed
+    }
     schema = QueryPlan.model_json_schema()
     schema["$defs"]["_Predicate"]["properties"]["column"]["enum"] = sorted(allowed)
     prompt = (
@@ -290,6 +603,8 @@ def compile_sql(
         "固定实体值为数组时表示任一值符合即可（IN），由代码处理，不得为数组元素再逐个添加等值筛选。\n"
         f"可筛选字段（只能选这些）：\n{ctx.columns_text}\n"
         f"允许额外筛选的字段：{sorted(allowed)}\n"
+        "枚举字段取值（只能用这些；大小写按声明归一）："
+        + json.dumps(domains, ensure_ascii=False) + "\n"
         "只输出 JSON 查询参数，没有额外要求时使用空筛选默认值：{\"filters\": [],"
         "\"having\":[],\"order_by\":\"metric\",\"descending\":null,"
         "\"limit\":null,\"unsupported\":\"\"}。\n"
@@ -350,17 +665,35 @@ def compile_sql(
         if predicate.column not in allowed:
             raise ValueError(f"Ossie 不允许筛选字段「{predicate.column}」或覆盖已固定的分区、实体")
         field, op, value = predicate.column, predicate.op, predicate.value
+        expression = dimension_expressions.get(predicate.column)
+        if expression:
+            field = f"({expression})"
+        domain = domains.get(predicate.column)
         if op in ("is null", "is not null"):
             conditions.append(f"{field} {op.upper()}")
-        elif op in ("in", "not in"):
+            continue
+        if op in ("in", "not in"):
             if not isinstance(value, list) or not value:
                 raise ValueError("IN 筛选需要非空的值列表")
+            if domain:
+                value = [_match_domain_value(field, item, domain) for item in value]
             conditions.append(f"{field} {op.upper()} ({', '.join(_literal(item) for item in value)})")
-        else:
-            conditions.append(f"{field} {op.upper()} {_literal(value)}")
+            continue
+        if domain and value is not None:
+            value = _match_domain_value(field, value, domain)
+        conditions.append(f"{field} {op.upper()} {_literal(value)}")
     grains = [time_grain_sql(grain, ctx.card.partition.key) for grain in ctx.time_grains]
-    groups = [*ctx.dimensions, *(expression for expression, _ in grains)]
-    projections = [*ctx.dimensions, *(f"{expression} AS {alias}" for expression, alias in grains)]
+    select_dimensions, group_dimensions = [], []
+    for dimension in ctx.dimensions:
+        expression = dimension_expressions.get(dimension)
+        if expression:
+            select_dimensions.append(f"{expression} AS {dimension}")
+            group_dimensions.append(expression)
+        else:
+            select_dimensions.append(dimension)
+            group_dimensions.append(dimension)
+    groups = [*group_dimensions, *(expression for expression, _ in grains)]
+    projections = [*select_dimensions, *(f"{expression} AS {alias}" for expression, alias in grains)]
     projections.append(f"{measure} AS {ctx.card.metric}")
     sql = f"SELECT {', '.join(projections)}\nFROM {ctx.table}\nWHERE " + " AND ".join(
         f"({condition})" for condition in conditions

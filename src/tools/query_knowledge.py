@@ -254,8 +254,17 @@ class QueryKnowledgeTool:
         if card.compute.note:
             lines.append(f"说明：{card.compute.note.strip()}")
         if card.entity_columns:
-            cols = "、".join(f"{c.name}（{c.desc}）" for c in card.entity_columns)
-            lines.append(f"可拆维度：{cols}")
+            def describe(column) -> str:
+                details = [column.desc] if column.desc else []
+                if column.synonyms:
+                    details.append("也叫 " + "/".join(column.synonyms))
+                if column.values:
+                    details.append("取值 " + "/".join(str(value) for value in column.values))
+                if column.expression:
+                    details.append("计算 " + column.expression)
+                return f"{column.name}（{'；'.join(details)}）" if details else column.name
+
+            lines.append("可拆维度：" + "、".join(describe(column) for column in card.entity_columns))
         if card.required_filters:
             lines.append(f"固定过滤：{'；'.join(card.required_filters)}")
         if card.refresh:

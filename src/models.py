@@ -129,6 +129,13 @@ class EntityColumn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str
     desc: str = ""
+    # 语义层：用户可能怎么称呼这一维（"系统" → platform），以及该维允许的取值。
+    # Markdown 卡片可选；Ossie 模型会从数据集 dimensions 合并进来。
+    synonyms: list[str] = Field(default_factory=list)
+    values: list[str | int | float | bool] = Field(default_factory=list)
+    # 计算维度：为空时这一维就是 name 对应的物理列；非空时用它作为 SQL 表达式
+    # （例如金额档位 `case when amount >= 50 then 'high' ... end`）。
+    expression: str = ""
 
 
 class MetricComponent(BaseModel):

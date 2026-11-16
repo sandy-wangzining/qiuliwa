@@ -892,11 +892,21 @@ def _build_query_sql(
     measure_name = alias.group(1) if alias else card.metric
     if not alias:
         measure = f"{measure} AS {card.metric}"
+    dimension_expressions = {
+        column.name: column.expression for column in card.entity_columns if column.expression
+    }
+    # 计算维度要按表达式分组，但仍用维度名做结果列别名——对账区和图表按名字认。
+    select_dimensions = [
+        f"{dimension_expressions[dimension]} AS {dimension}"
+        if dimension in dimension_expressions else dimension
+        for dimension in dimensions
+    ]
+    group_dimensions = [dimension_expressions.get(dimension, dimension) for dimension in dimensions]
     selects = [
         *(f"{expr} AS {alias}" for expr, alias in zip(time_expressions, grain_aliases, strict=True)),
-        *dimensions, measure,
+        *select_dimensions, measure,
     ]
-    groups = [*time_expressions, *dimensions]
+    groups = [*time_expressions, *group_dimensions]
     # 按（期，维度）排序：一个 14 天 × 7 维的切片是 98 行，按时序读才看得懂
     order = (
         [*grain_aliases, *dimensions] if grain_aliases else ([f"{measure_name} DESC"] if dimensions else [])
@@ -915,6 +925,23 @@ def _build_query_sql(
     if order:
         sql += f"\nORDER BY {', '.join(order)}"
     return sql
+
+
+def _missing_group_columns(
+    columns: list[str], dimensions: list[str], grain_aliases: list[str],
+    partition_key: str, has_time_grain: bool,
+) -> list[str]:
+    """结果里必须出现的分组列。
+
+    时间粒度会把分区列聚合掉（`pt` → `stat_month`），所以有粒度时不再要求裸
+    分区列；否则多表指标的 join key（也是 pt）会被误判成缺列。
+    """
+    required = [*grain_aliases]
+    required.extend(
+        name for name in dimensions
+        if not (has_time_grain and name.lower() == partition_key.lower())
+    )
+    return [name for name in required if name and name.lower() not in columns]
 
 
 def _slice_kind(result: PipelineResult) -> str:
@@ -1119,9 +1146,9 @@ def _run_attribution(
         candidate = to_query_result(outcome.df, sql, ctx.table, clause)
         # 分组列按列名认（不靠"非数值列"那条启发式——is_new_user 这类维度的值是 0/1）
         columns = [str(c).lower() for c in candidate.columns]
-        missing = [
-            name for name in [grain_alias, *dimensions] if name.lower() not in columns
-        ]
+        missing = _missing_group_columns(
+            columns, dimensions, [grain_alias], partition_key, bool(grain_alias),
+        )
         if missing:
             error_feedback = (
                 "结果里少了分组列：" + "、".join(missing) + "。请按【分组要求】重写。"
@@ -1662,6 +1689,19 @@ def _run_impl(
                     steps=steps,
                 )
             if outcome.df is not None:
+                # 分组维度是**义务**，不是建议：模型把 platform 换成 pay_source
+                # 也会跑通、图也画得出来，只是数字回答的是另一个问题。
+                # 归因切片一直有这道检查，普通取数这条路此前漏着。
+                columns = [str(column).lower() for column in outcome.df.columns]
+                missing = _missing_group_columns(
+                    columns, dimensions, grain_aliases, partition_key, bool(ctx.time_grains),
+                )
+                if missing:
+                    error_feedback = (
+                        "结果里少了分组列：" + "、".join(missing) + "。请按【分组要求】重写。"
+                    )
+                    note("guard", "分组列缺失，要求重写")
+                    continue
                 df = outcome.df
                 written_limit = outcome.written_limit
                 break

@@ -878,6 +878,29 @@ def test_按月分组漏写会被拦(kb, ds, out):
     assert "时间粒度" in result.message
 
 
+def test_业务维度漏写会被拦(kb, ds, out):
+    """模型把 platform 换成 pay_source 也会跑通，但回答的是另一个问题。"""
+    wrong = (
+        "SELECT pay_source, sum(amount) AS payment_amount "
+        "FROM sitindw.dwd_trade_payment_di WHERE pt = '20260925' GROUP BY pay_source"
+    )
+    right = (
+        "SELECT platform, sum(amount) AS payment_amount "
+        "FROM sitindw.dwd_trade_payment_di WHERE pt = '20260925' GROUP BY platform"
+    )
+    llm = StubLLM(sql=[wrong, right], intent={
+        "metric": "payment_amount", "time": {"expr": "昨天"}, "dimensions": ["平台"],
+    })
+
+    result = pipeline.run(
+        "昨天各平台的支付金额", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out,
+    )
+
+    assert result.ok, result.message
+    assert "GROUP BY platform" in result.sql
+    assert any("分组列" in prompt for prompt in llm.prompts), "必须把缺失的维度反馈给模型"
+
+
 def test_显式区间能取数(kb, ds, out):
     """「X 到 Y」这种写法也要能用（fixture 覆盖 20260912~20260925）。"""
     # 用户没要求分组 → SQL 就是一个汇总值（护栏的 prompt 也是这么要求的）

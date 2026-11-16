@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import threading
 from types import SimpleNamespace
 
@@ -14,9 +15,10 @@ from src.conversation import Conversation, Turn
 from src.datasource import FixtureDataSource
 from src.harness.loop import AgentResult
 from src.history import SqliteConversationStore
-from src.kb import KnowledgeBaseError
+from src.kb import KnowledgeBase, KnowledgeBaseError
 from src.models import Intent
 from src.ossie import MODEL_PATH, OssieKnowledgeBase
+from src.retrieve import resolve_dimensions
 from tests.test_pipeline import StubLLM, TODAY
 
 
@@ -184,6 +186,161 @@ def test_missing_model_file_reports_clean_error(tmp_path):
     path.unlink()
     with pytest.raises(KnowledgeBaseError, match="无法读取"):
         model.refresh_if_changed()
+
+
+OVERLAY_METRICS = [
+    "avg_order_value", "arppu", "orders_per_payer", "new_user_payment_share",
+    "refund_uv", "avg_refund_amount", "refund_user_rate", "call_avg_revenue",
+    "call_success_rate", "call_avg_duration",
+]
+
+
+def test_overlay_adds_metrics_and_computed_dimensions(semantic_kb):
+    for name in OVERLAY_METRICS:
+        assert semantic_kb.match_metric(name).metric == name
+    card = semantic_kb.match_metric("payment_amount")
+    band = next(column for column in card.entity_columns if column.name == "amount_band")
+    assert "金额档位" in band.synonyms
+    assert band.expression.startswith("case when amount")
+    assert resolve_dimensions(card, ["金额档位"], semantic_kb).columns == ["amount_band"]
+
+
+def test_overlay_metrics_are_not_in_the_markdown_knowledge_base():
+    """这些是语义层补充的能力；知识库模式应当明确说不认识，而不是猜一个。"""
+    kb = KnowledgeBase()
+    with pytest.raises(KnowledgeBaseError):
+        kb.match_metric("arppu")
+    card = kb.match_metric("payment_amount")
+    with pytest.raises(KnowledgeBaseError):
+        resolve_dimensions(card, ["金额档位"], kb)
+
+
+@pytest.mark.parametrize("metric", OVERLAY_METRICS)
+def test_overlay_metrics_execute(semantic_kb, tmp_path, metric):
+    result = pipeline.run(
+        f"昨天{metric}", llm=SemanticStub({"metric": metric, "time": {"expr": "昨天"}}),
+        kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert f"AS {metric}" in result.sql
+
+
+def test_computed_dimension_groups_and_filters(semantic_kb, tmp_path):
+    grouped = pipeline.run(
+        "昨天各金额档位的支付金额", llm=SemanticStub({
+            "metric": "payment_amount", "time": {"expr": "昨天"}, "dimensions": ["金额档位"],
+        }),
+        kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert grouped.ok, grouped.message
+    assert grouped.result.row_count == 3
+    assert "AS amount_band" in grouped.sql and "GROUP BY case when amount" in grouped.sql
+
+    filtered = pipeline.run(
+        "昨天金额档位为high的支付金额", llm=SemanticStub({
+            "metric": "payment_amount", "time": {"expr": "昨天"}, "filters": ["金额档位为high"],
+        }, {"filters": [{"column": "amount_band", "op": "=", "value": "HIGH"}]}),
+        kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert filtered.ok, filtered.message
+    assert "= 'high'" in filtered.sql
+
+
+def test_computed_dimension_numeric_values_are_zero_padded(semantic_kb, tmp_path):
+    result = pipeline.run(
+        "昨天8点的支付金额", llm=SemanticStub({
+            "metric": "payment_amount", "time": {"expr": "昨天"}, "filters": ["支付小时为8点"],
+        }, {"filters": [{"column": "pay_hour", "op": "=", "value": "8"}]}),
+        kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert "= '08'" in result.sql
+
+
+def test_overlay_file_is_hot_reloaded(tmp_path):
+    shutil.copy(MODEL_PATH, tmp_path / "sitin.yaml")
+    shutil.copy(MODEL_PATH.with_name("extra.yaml"), tmp_path / "extra.yaml")
+    model = OssieKnowledgeBase(tmp_path / "sitin.yaml")
+    assert model.match_metric("arppu")
+    stamp = (tmp_path / "extra.yaml").stat().st_mtime_ns
+    os.utime(tmp_path / "extra.yaml", ns=(stamp + 1_000_000_000,) * 2)
+    assert model.refresh_if_changed()
+
+
+def test_dataset_dimensions_carry_synonyms_and_values(semantic_kb):
+    card = semantic_kb.match_metric("payment_amount")
+    platform = next(column for column in card.entity_columns if column.name == "platform")
+    assert {"平台", "系统", "操作系统"} <= set(platform.synonyms)
+    assert {"ios", "android", "unknown"} <= set(platform.values)
+
+
+@pytest.mark.parametrize(
+    "dimension, column",
+    [("付费类型", "product_type"), ("应用", "app_name"), ("平台", "platform")],
+)
+def test_semantic_layer_synonyms_resolve_dimensions(semantic_kb, dimension, column):
+    """别名维护在模型的 dataset dimensions 里，不靠代码里再加一张表。"""
+    card = semantic_kb.match_metric("payment_amount")
+    assert resolve_dimensions(card, [dimension], semantic_kb).columns == [column]
+
+
+def test_enum_filter_value_is_normalized(semantic_kb, tmp_path):
+    result = pipeline.run(
+        "昨天iOS的支付金额",
+        llm=SemanticStub(
+            {"metric": "payment_amount", "time": {"expr": "昨天"}, "filters": ["平台为iOS"]},
+            {"filters": [{"column": "platform", "op": "=", "value": "iOS"}]},
+        ),
+        kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert "platform = 'ios'" in result.sql
+
+
+def test_unknown_enum_filter_value_is_rejected(semantic_kb, tmp_path):
+    result = pipeline.run(
+        "昨天web平台的支付金额",
+        llm=SemanticStub(
+            {"metric": "payment_amount", "time": {"expr": "昨天"}, "filters": ["平台为web"]},
+            {"filters": [{"column": "platform", "op": "=", "value": "web"}]},
+        ),
+        kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok and "只允许" in result.message
+
+
+def test_model_rejects_dimension_not_in_fields(tmp_path):
+    document = yaml.safe_load(MODEL_PATH.read_text(encoding="utf-8"))
+    dataset = next(item for item in document["datasets"] if item["name"] == "dwd_trade_payment_di")
+    metadata = yaml.safe_load(dataset["custom_extensions"][0]["data"])
+    metadata["dimensions"].append({"column": "not_a_column", "synonyms": [], "values": []})
+    dataset["custom_extensions"][0]["data"] = json.dumps(metadata, ensure_ascii=False)
+    path = tmp_path / "semantic.yaml"
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(KnowledgeBaseError, match="不在字段里"):
+        OssieKnowledgeBase(path)
+
+
+def test_model_rejects_unknown_expression_column(tmp_path):
+    document = yaml.safe_load(MODEL_PATH.read_text(encoding="utf-8"))
+    metric = next(item for item in document["metrics"] if item["name"] == "payment_amount")
+    metric["expression"]["dialects"][0]["expression"] = "sum(not_a_column)"
+    path = tmp_path / "semantic.yaml"
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(KnowledgeBaseError, match="未知字段"):
+        OssieKnowledgeBase(path)
+
+
+def test_model_rejects_unknown_partition_column(tmp_path):
+    document = yaml.safe_load(MODEL_PATH.read_text(encoding="utf-8"))
+    metric = next(item for item in document["metrics"] if item["name"] == "payment_amount")
+    metadata = yaml.safe_load(metric["custom_extensions"][0]["data"])
+    metadata["partition"]["key"] = "dt"
+    metric["custom_extensions"][0]["data"] = json.dumps(metadata, ensure_ascii=False)
+    path = tmp_path / "semantic.yaml"
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(KnowledgeBaseError, match="分区字段"):
+        OssieKnowledgeBase(path)
 
 
 def test_measure_column_comparison_must_use_having(semantic_kb, tmp_path):
