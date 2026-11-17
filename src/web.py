@@ -34,6 +34,8 @@ from src.export import write_csv
 from src.history import SqliteConversationStore
 from src.kb import KnowledgeBase, KnowledgeBaseError
 from src.llm import public_error_text
+from src.cube import get_cube_kb
+from src.dbt import get_dbt_kb
 from src.ossie import get_ossie_kb
 
 logger = logging.getLogger(__name__)
@@ -252,6 +254,12 @@ def _output_scope(owner_id: str) -> str:
     return "" if owner_id == "local" else hashlib.sha256(owner_id.encode("utf-8")).hexdigest()[:32]
 
 
+#: 四种查询模式。前两个是"我们自己的"语义层（Markdown 卡片 / Ossie 格式），
+#: 后两个读的是 Cube schema 与 dbt semantic models 的原生写法；四者共用同一套
+#: 解析、护栏和 SQL 编译，差别只在定义文件来自哪里。
+QUERY_MODES = Literal["knowledge", "ossie", "cube", "dbt"]
+
+
 class AskRequest(BaseModel):
     # 长度上限：问题会进 LLM 上下文、进会话库、进侧边栏标题、进飞书通知卡片。
     # 不设上限时，200 万字符的问题会被原样受理（实测），一次就能把通知卡片撑爆。
@@ -260,16 +268,22 @@ class AskRequest(BaseModel):
     # 长度上限：它进 SQLite 主键、进会话锁表、原样回灌进 SSE 和前端 DOM——
     # 与 `question` 是同一类约束，之前只给了 question。
     conversation_id: str | None = Field(default=None, max_length=64)
-    query_mode: Literal["knowledge", "ossie"] = "knowledge"
+    query_mode: QUERY_MODES = "knowledge"
 
 
 def _query_kb(query_mode: str) -> KnowledgeBase:
-    return get_ossie_kb() if query_mode == "ossie" else _kb
+    if query_mode == "ossie":
+        return get_ossie_kb()
+    if query_mode == "cube":
+        return get_cube_kb()
+    if query_mode == "dbt":
+        return get_dbt_kb()
+    return _kb
 
 
 def _history_query_mode(messages: list[dict]) -> str:
     mode = (messages[-1].get("meta") or {}).get("query_mode") if messages else None
-    return mode if mode in ("knowledge", "ossie") else "knowledge"
+    return mode if mode in QUERY_MODES.__args__ else "knowledge"
 
 
 def _result_payload(
@@ -514,7 +528,7 @@ def _start_ask(
 
 
 @app.get("/api/catalog", dependencies=[Depends(require_token)])
-async def catalog(query_mode: Literal["knowledge", "ossie"] = "knowledge") -> dict:
+async def catalog(query_mode: QUERY_MODES = "knowledge") -> dict:
     """首页要用的东西：有什么指标、有哪些表。
 
     空状态首页最忌讳一片白——把"这里能干什么"直接摆出来，用户点一下就问了。

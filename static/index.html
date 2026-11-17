@@ -93,8 +93,10 @@
           <div class="composer-heading">
             <label for="q" class="composer-label"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>查询条件</label>
             <div class="query-modes" role="group" aria-label="查询模式">
-              <button type="button" id="modeKnowledge" aria-pressed="true" title="使用指标知识库">知识库</button>
+              <button type="button" id="modeKnowledge" aria-pressed="true" title="使用指标知识库（Markdown 卡片）">知识库</button>
               <button type="button" id="modeOssie" aria-pressed="false" title="使用 Ossie 语义模型">Ossie</button>
+              <button type="button" id="modeCube" aria-pressed="false" title="使用 Cube schema 语义层（单表指标）">Cube</button>
+              <button type="button" id="modeDbt" aria-pressed="false" title="使用 dbt semantic models（单表指标）">dbt</button>
             </div>
           </div>
           <textarea id="q" rows="1" placeholder="例如：昨天各产品的通话收入" autocomplete="off"></textarea>
@@ -112,7 +114,9 @@
 const $ = (id) => document.getElementById(id);
 const thread = $('thread'), inner = $('threadInner'), hero = $('hero'), composer = $('composer');
 let conversationId = null, busy = false;
-let queryMode = localStorage.getItem('qiuliwa_query_mode') === 'ossie' ? 'ossie' : 'knowledge';
+const QUERY_MODES = ['knowledge', 'ossie', 'cube', 'dbt'];
+let queryMode = QUERY_MODES.includes(localStorage.getItem('qiuliwa_query_mode'))
+  ? localStorage.getItem('qiuliwa_query_mode') : 'knowledge';
 let inFlight = null;        // 在飞请求的 AbortController（"新会话"时用它取消）
 let queryReady = true;
 let catalogReady = true;    // 服务端最近一次确认的可查状态；目录加载失败时恢复到它，避免永久禁用输入框
@@ -140,15 +144,16 @@ function updateComposer() {
   field.style.height = Math.min(field.scrollHeight, 152) + 'px';
   $('go').disabled = busy || !queryReady || !field.value.trim();
   $('goLabel').textContent = busy ? '查询中' : '运行查询';
-  $('modeKnowledge').disabled = busy;
-  $('modeOssie').disabled = busy;
+  QUERY_MODES.forEach(mode => { $('mode' + mode[0].toUpperCase() + mode.slice(1)).disabled = busy; });
 }
 
 function setQueryMode(mode) {
-  queryMode = mode === 'ossie' ? 'ossie' : 'knowledge';
+  queryMode = QUERY_MODES.includes(mode) ? mode : 'knowledge';
   localStorage.setItem('qiuliwa_query_mode', queryMode);
-  $('modeKnowledge').setAttribute('aria-pressed', String(queryMode === 'knowledge'));
-  $('modeOssie').setAttribute('aria-pressed', String(queryMode === 'ossie'));
+  QUERY_MODES.forEach(item => {
+    const button = $('mode' + item[0].toUpperCase() + item.slice(1));
+    button.setAttribute('aria-pressed', String(queryMode === item));
+  });
 }
 
 function changeQueryMode(mode) {
@@ -1150,8 +1155,9 @@ window.addEventListener('storage', (event) => {
   }
 });
 
-$('modeKnowledge').onclick = () => changeQueryMode('knowledge');
-$('modeOssie').onclick = () => changeQueryMode('ossie');
+QUERY_MODES.forEach(mode => {
+  $('mode' + mode[0].toUpperCase() + mode.slice(1)).onclick = () => changeQueryMode(mode);
+});
 setQueryMode(queryMode);
 setEmpty(true);
 loadCatalog();

@@ -24,6 +24,8 @@ from src.partition import render_card_filters, time_grain_sql
 from src.guard import mask_literals, required_filter_fragments
 
 MODEL_PATH = ROOT / "knowledge" / "ossie" / "sitin.yaml"
+# 内部文档的版本号。三种语义层格式（Ossie / Cube / dbt）转换后都用它。
+_VERSION = "0.2.0.dev0"
 # 手写的语义层增量：与导出的主模型同目录。重新导出主模型不会覆盖它。
 OVERRIDES_NAME = "extra.yaml"
 _IDENTIFIER = re.compile(r"^[a-zA-Z_]\w*$")
@@ -249,7 +251,7 @@ def export_model(kb: KnowledgeBase, path: Path) -> None:
             "custom_extensions": _extend(metadata),
         })
     document = {
-        "version": "0.2.0.dev0", "name": "sitin", "description": "Sitin 自助取数语义模型",
+        "version": _VERSION, "name": "sitin", "description": "Sitin 自助取数语义模型",
         "datasets": datasets, "relationships": [], "metrics": metrics,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -386,8 +388,14 @@ def _validate_metric(
         _validate_filter_column(fragment, all_columns, f"指标 {name}")
 
 
-class OssieKnowledgeBase(KnowledgeBase):
-    """把 Ossie 声明适配到共用的解析、护栏和呈现契约，SQL 编译走独立实现。"""
+class SemanticKnowledgeBase(KnowledgeBase):
+    """语义层基类：声明式模型 → 卡片/表结构 + 受限查询编译。
+
+    目前三个模式共用它：Ossie（`sitin.yaml`）、Cube（`cubes.yml`）、dbt
+    （`semantic_models.yml`）。差别只在**文件格式**——各自实现 `_load_document()`
+    把原生格式转成这里统一的内部文档，之后的校验、维度归一、SQL 编译全是同一套，
+    所以三个模式的口径与护栏强度天然一致。
+    """
 
     def __init__(self, path: Path = MODEL_PATH):
         self.path = Path(path)
@@ -400,24 +408,29 @@ class OssieKnowledgeBase(KnowledgeBase):
         try:
             base = self.path.stat().st_mtime_ns
         except OSError as error:
-            raise KnowledgeBaseError(f"Ossie 模型 {self.path.name} 无法读取") from error
+            raise KnowledgeBaseError(f"语义模型 {self.path.name} 无法读取") from error
         try:
             overlay = self.overrides_path.stat().st_mtime_ns
         except OSError:
             overlay = 0
         return base, overlay
 
+    def _load_document(self) -> dict:
+        """读一份内部文档（version/name/datasets/metrics）。子类按各自格式实现。"""
+        document = load_yaml(self.path.read_text(encoding="utf-8"))
+        if not isinstance(document, dict) or document.get("version") != _VERSION:
+            raise ValueError(f"需要 version: {_VERSION} 的单个语义模型文档")
+        if self.overrides_path.exists():
+            try:
+                overlay = load_yaml(self.overrides_path.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError) as error:
+                raise ValueError(f"{self.overrides_path.name} 无法读取：{error}") from error
+            document = _merge_documents(document, overlay)
+        return document
+
     def _read_model(self) -> tuple[list[MetricCard], dict[str, TableSchema]]:
         try:
-            document = load_yaml(self.path.read_text(encoding="utf-8"))
-            if not isinstance(document, dict) or document.get("version") != "0.2.0.dev0":
-                raise ValueError("需要 version: 0.2.0.dev0 的单个 Ossie 模型文档")
-            if self.overrides_path.exists():
-                try:
-                    overlay = load_yaml(self.overrides_path.read_text(encoding="utf-8"))
-                except (OSError, yaml.YAMLError) as error:
-                    raise ValueError(f"{self.overrides_path.name} 无法读取：{error}") from error
-                document = _merge_documents(document, overlay)
+            document = self._load_document()
             if not _IDENTIFIER.fullmatch(document.get("name", "")):
                 raise ValueError("模型 name 必须是合法标识符")
             if document.get("relationships"):
@@ -520,7 +533,7 @@ class OssieKnowledgeBase(KnowledgeBase):
         except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as error:
             # AttributeError：手工改过的模型把 expression / custom_extensions 写成了字符串
             # 之类的形状错误，也要报成"模型无法加载"，不能漏成 500。
-            raise KnowledgeBaseError(f"Ossie 模型 {self.path.name} 无法加载：{error}") from error
+            raise KnowledgeBaseError(f"语义模型 {self.path.name} 无法加载：{error}") from error
 
     def refresh_if_changed(self) -> bool:
         stamp = self._model_files_stamp()
@@ -530,6 +543,14 @@ class OssieKnowledgeBase(KnowledgeBase):
         self._model_stamp = stamp
         self.reloads += 1
         return True
+
+
+class OssieKnowledgeBase(SemanticKnowledgeBase):
+    """Ossie 格式（`knowledge/ossie/sitin.yaml` + `extra.yaml`）。
+
+    格式转换由基类的 `_load_document()` 完成——Ossie 的原生结构几乎就是内部文档，
+    只多一层 `custom_extensions` 的 QIULIWA 扩展。
+    """
 
 
 @lru_cache

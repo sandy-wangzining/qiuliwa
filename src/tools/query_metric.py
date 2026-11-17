@@ -58,7 +58,7 @@ from src.harness.metrics import (
     M_ATTRIBUTION_SLICES,
 )
 from src.kb import KnowledgeBase, KnowledgeBaseError, MetricNotRecorded
-from src.ossie import OssieKnowledgeBase, compile_sql as compile_ossie_sql
+from src.ossie import SemanticKnowledgeBase, compile_sql as compile_semantic_sql
 from src.llm import LLMClient, build_llm, public_error_text
 from src.models import EntityColumn, Intent, MetricCard, QueryRecord, QueryResult, TimeSlot
 from src.partition import (
@@ -557,10 +557,10 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         # 的静默改口径；顺带省掉每个切片约一次 LLM 调用。
         note("generate", "按指标卡片生成 SQL…")
         sql = spec.slice_sql
-    elif isinstance(spec.kb, OssieKnowledgeBase):
+    elif isinstance(spec.kb, SemanticKnowledgeBase):
         note("generate", "读取 Ossie 语义定义，将查询参数编译为 SQL…")
         try:
-            sql = compile_ossie_sql(
+            sql = compile_semantic_sql(
                 spec.question, spec.ctx, spec.intent, spec.partition_clause, spec.entity_filters,
                 spec.row_limit, spec.llm, get_settings().model_sql, error_feedback=spec.error_feedback,
                 columns={column.name for column in spec.kb.table(spec.ctx.table).columns},
