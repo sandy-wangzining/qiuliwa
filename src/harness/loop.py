@@ -105,7 +105,10 @@ _MAX_REPEAT_STREAK = 3
 #: 实测：拆了 7 个切片的一轮，报告写到「四、洞察发现」就被切了，末尾停在
 #: "且降幅由 09-19"——用户拿到一份没有结论的残稿。
 #: 中间那些只吐一个工具调用的轮次用不到这么多，但输出上限本来就是"最多给多少"。
-_ATTRIBUTION_MAX_TOKENS = 4000
+# 归因报告是这一轮最长的输出，而且**思考模型的 reasoning 也算在 max_tokens 里**：
+# 实测 deepseek-v4-pro 用 4000 预算时 reasoning 吃掉 4000、正文为空（finish_reason=length），
+# 上层只看到"模型没写出结论"。8000 起步，客户端在截断时还会再翻倍重试一次。
+_ATTRIBUTION_MAX_TOKENS = 8000
 
 _ATTRIBUTION_RULES = """你是 qiuliwa 取数助手。这一轮用户在问**某个指标为什么变**，
 分析报告**由你写**——工具只给你数据。
@@ -233,8 +236,9 @@ def select_final_answer(state: _FinalState) -> tuple[str, bool, Any, str]:
     # 如实说没成，而不是把材料糊上去（用户会把它当成一份报告来读）。
     fallback = state.final_message or ("" if state.attribution_turn else state.last_tool_message)
     message = fallback or state.reply_text or (
-        "这一轮没能生成分析报告（模型没有写出结论）。数据是查到了的，"
-        "重新问一次或换个问法试试。"
+        "这一轮没能生成分析报告：模型没有输出正文（数据已经查到了）。"
+        "最常见的原因是思考模型把输出预算全花在推理上（finish_reason=length）——"
+        "重试一次；还不行就换一个非思考模型跑归因，或调大归因的 token 预算。"
     )
     # ok 的含义是「用户要的东西拿到了吗」，不是「有没有话可说」：工具失败时仍有可读的
     # 消息（工具原话），但那是失败——命令行该返回非零退出码，网页该按错误样式渲染。

@@ -534,6 +534,112 @@ def _written_limit(sql: str, row_limit: int) -> int | None:
     return None
 
 
+#: 判"筛选有没有落实"时要忽略的词：SQL 结构词 + 聚合函数名 + 类型名。
+#: 不忽略它们的话，`select ... from ... where` 这些本身就会被当成"新增的列"，
+#: 检查永远不会触发（第一版就是这么写的，测出来恒过）。
+_SQL_NOISE = frozenset({
+    "select", "from", "where", "group", "by", "order", "having", "limit", "offset",
+    "and", "or", "not", "as", "on", "join", "left", "right", "inner", "outer", "full",
+    "case", "when", "then", "else", "end", "is", "in", "like", "between", "distinct",
+    "asc", "desc", "nullif", "coalesce", "ifnull", "nvl", "if", "cast", "try_cast",
+    "sum", "count", "avg", "min", "max", "round", "floor", "ceil", "abs", "substr",
+    "substring", "concat", "lower", "upper", "length", "date", "datetime", "timestamp",
+    "int", "bigint", "double", "float", "decimal", "string", "boolean", "true", "false",
+})
+
+
+#: 谓词子句的结束标记。`where` / `having` 之后、这些词之前的都算条件。
+_CLAUSE_END = (" group by ", " order by ", " limit ", " qualify ", " window ", " where ", " having ")
+
+#: 比较类运算符。**"列名出现"和"列被拿来比"是两件事**：`app_name` 作为投影或
+#: `group by` 出现很常见，只有出现在比较里才说明"这个列上加了条件"。
+_COMPARISON = r"(?:=|<>|!=|<=|>=|<|>|\bin\b|\bnot\s+in\b|\bbetween\b|\blike\b|\bis\b)"
+
+
+def _predicate_columns(masked: str) -> set[str]:
+    """WHERE / HAVING 段里出现的列名（子查询里的每一处都算）。"""
+    columns: set[str] = set()
+    for match in re.finditer(r"\b(?:where|having)\b", masked):
+        tail = masked[match.end():]
+        for stop in _CLAUSE_END:
+            index = tail.find(stop)
+            if index >= 0:
+                tail = tail[:index]
+        columns.update(re.findall(r"[a-z_][a-z0-9_]*", tail))
+    return columns
+
+
+def _compared_columns(masked: str, candidates: set[str]) -> set[str]:
+    """候选列里，**真正被拿来比较**的那些。
+
+    用来认出"把筛选写进度量"的写法：`sum(if(is_new_user = 1, amount, 0))`。
+    只按列名是否出现判断是不行的——`app_name` 作为 `group by` 的投影也会出现，
+    那样"按维度拆 + 漏筛"就永远拦不住。
+    """
+    found: set[str] = set()
+    for name in candidates:
+        if re.search(rf"\b{re.escape(name)}\b\s*{_COMPARISON}", masked):
+            found.add(name)
+    return found
+
+
+def _unapplied_extra_filters(sql: str, spec: _QuerySpec) -> list[str]:
+    """原话里有额外筛选，但生成的 SQL 一条都没落实——这是**静默换口径**。
+
+    知识库模式不给模型结构化筛选，只把「本轮额外筛选」拼进提示词。模型漏写时
+    SQL 语法正确、数字看着正常，只是少了个条件：用户问"新用户的支付金额"，
+    拿到的是全量。护栏（`check_sql`）只核对分区、卡片口径过滤和实体过滤，
+    覆盖不到这类自由文本筛选。
+
+    判据是**"有没有某一个列被加上条件"**，分两条路：
+
+    1. **谓词**（WHERE / HAVING）里出现基线之外的列 → 已落实；
+    2. **条件聚合**里被比较的列（`sum(if(is_new_user = 1, …))`）→ 已落实。
+
+    基线只算"每条 SQL 必然出现"的：分区键 + 卡片口径过滤的列 + 实体过滤的列。
+    刻意**不**把度量表达式里的列算进基线——用户完全可能按度量列过滤
+    （"支付金额里大于 50 的部分"），算进基线就会被误判成没加。
+
+    两条路都走不通才拦下。宁可放过"加了但加错"，也不误拦"确实加了"——
+    误拦会让正常查询反复重试三轮，最后给用户一句失败。
+    """
+    phrases = [
+        str(item) for item in (getattr(spec.intent, "filters", None) or []) if str(item).strip()
+    ]
+    if not phrases:
+        return []
+    masked = mask_literals(sql).lower()
+
+    baseline = {str(spec.partition_key).lower()}
+    for fragment in spec.card.required_filters:
+        baseline.update(re.findall(r"[a-z_][a-z0-9_]*", mask_literals(str(fragment)).lower()))
+    baseline.update(str(column).lower() for column in spec.entity_filters)
+
+    if _predicate_columns(masked) - baseline - _SQL_NOISE:
+        return []
+
+    # 度量表达式自己的列不参与"条件聚合"的判断：`withdraw_auto_approve_rate` 的
+    # `if(decision = 'APPROVE', …)` 就是口径本身，不是模型加的筛选。
+    measure_columns = set(
+        re.findall(r"[a-z_][a-z0-9_]*", mask_literals(spec.card.compute.expression).lower())
+    )
+    tables = {
+        part
+        for table in spec.card.tables
+        for part in str(table).replace("`", "").lower().split(".")
+    }
+    candidates = (
+        set(re.findall(r"[a-z_][a-z0-9_]*", masked))
+        - baseline
+        - measure_columns
+        - tables
+        - _SQL_NOISE
+    )
+    if _compared_columns(masked, candidates):
+        return []
+    return phrases
+
+
 def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     """跑一遍 [5][6][7]。**不重试**——重试循环留在调用方（`_run_impl` / 归因各自决定）。"""
     card = spec.card
@@ -647,6 +753,23 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
             )
         return _Outcome(sql=sql, error_feedback=f"SQL 校验未通过：{verdict.reason}")
 
+    # 只看知识库模式的单表指标：
+    # - Ossie 的筛选是**代码编译**出来的，本来就不会漏，而且它的计算维度会把条件
+    #   编成表达式（`case when amount >= 50 ...`），按列名判会误拦；
+    # - 多表指标的 SQL 由 `multitable.build_sql` 按关联规则拼，模型不参与，且卡片
+    #   没有 `compute.expression` 可参照。
+    if isinstance(spec.kb, OssieKnowledgeBase) or card.is_multi_table:
+        miss: list[str] = []
+    else:
+        miss = _unapplied_extra_filters(sql, spec)
+    if miss:
+        reason = (
+            f"原话里的额外筛选（{'、'.join(miss)}）没有出现在 SQL 条件里——"
+            f"这样算出来的是没筛过的口径。请把这些条件写进 WHERE；"
+            f"如果确实无法表达，就如实说明做不到，不要丢掉条件"
+        )
+        note("guard", "拦下：额外筛选没有落实到 SQL")
+        return _Outcome(sql=sql, error_feedback=reason)
     note("guard", "护栏校验通过")
     if spec.approve is not None and not spec.approve(sql):
         return _Outcome(sql=sql, fatal="已取消执行。")

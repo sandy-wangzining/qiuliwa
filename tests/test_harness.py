@@ -792,7 +792,9 @@ def _state(**kw):
         (
             _state(attribution_turn=True, reply_text="", final_tool="",
                    final_message="", final_raw=None, last_tool_message="【统计范围】…材料…"),
-            "这一轮没能生成分析报告（模型没有写出结论）。数据是查到了的，重新问一次或换个问法试试。",
+            "这一轮没能生成分析报告：模型没有输出正文（数据已经查到了）。"
+            "最常见的原因是思考模型把输出预算全花在推理上（finish_reason=length）——"
+            "重试一次；还不行就换一个非思考模型跑归因，或调大归因的 token 预算。",
             False,
             "tool_answer",
         ),

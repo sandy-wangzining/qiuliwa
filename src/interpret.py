@@ -221,7 +221,13 @@ def build_headline(
                 f"{c} = {format_number(v)}" for c, v in zip(result.columns, result.rows[0], strict=False)
             )
             return f"{definition}：{pairs}"
-        return f"{definition}：{format_number(result.rows[0][measure])}"
+        value = result.rows[0][measure]
+        if value is None:
+            # 聚合 + 无命中数据时会返回**一行 NULL**（不是零行），以前这一格走
+            # `format_number(None)` → 「（空）」，和真正的"零行"说法不一致，用户也
+            # 分不清是"没数据"还是"算出来是空"。这里说清楚，且明确不是 0。
+            return f"{definition}：该条件下没有数据（聚合值为空，不是 0）"
+        return f"{definition}：{format_number(value)}"
 
     if measure is None:
         return f"{definition}：共 {result.row_count} 行"
