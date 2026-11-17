@@ -36,12 +36,21 @@ class ToolCall:
     arguments: dict[str, Any]
 
 
+#: 单次回复的 token 上限（截断重试时的封顶）。思考模型的 reasoning 也算在里面，
+#: 4000 只够写个开头；16000 能覆盖我们最长的那份归因报告。
+_TOKEN_CEILING = 16000
+
+
 @dataclass
 class LLMReply:
     """一次带工具的回复。可能只有文本、只有工具调用，或者两者都有。"""
 
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
+    #: `stop` / `length` / `tool_calls` …。思考模型把预算全花在 reasoning 上时，
+    #: 正文是空的而 finish_reason=length——这个字段是唯一能区分"模型没话说"和
+    #: "预算被思考吃光"的依据（实测 deepseek-v4-pro：4000 预算 → reasoning 4000 / 正文 0）。
+    finish_reason: str = ""
 
     @property
     def wants_tools(self) -> bool:
@@ -245,7 +254,25 @@ class OpenAICompatibleClient:
                 resp = self._client.chat.completions.create(**request)
             else:
                 raise
-        message = resp.choices[0].message
+        choice = resp.choices[0]
+        message = choice.message
+        finish_reason = str(getattr(choice, "finish_reason", "") or "")
+        # **思考模型会把 token 预算全吃在 reasoning 上**：正文空、finish_reason=length。
+        # 实测 deepseek-v4-pro（预算 4000）返回 reasoning_tokens=4000、content 为空，
+        # 上层看到的就是"模型没写出结论"——归因报告因此整轮报废。
+        # 这里只对这一种形状重试一次（放大到 2 倍，封顶 `_TOKEN_CEILING`），
+        # 别的情况原样返回：把"输出被截断"当成"再要一次就好"会掩盖真的超长。
+        if not (message.content or "").strip() and not message.tool_calls and finish_reason == "length":
+            bigger = min(max_tokens * 2, _TOKEN_CEILING)
+            if bigger > max_tokens:
+                logger.warning(
+                    "正文为空且 finish_reason=length（思考占满预算），放大到 %d 重试一次", bigger
+                )
+                request["max_tokens"] = bigger
+                resp = self._client.chat.completions.create(**request)
+                choice = resp.choices[0]
+                message = choice.message
+                finish_reason = str(getattr(choice, "finish_reason", "") or "")
         calls: list[ToolCall] = []
         for call in message.tool_calls or []:
             raw = call.function.arguments or "{}"
@@ -256,7 +283,7 @@ class OpenAICompatibleClient:
                 # 别在这里崩掉整轮
                 arguments = {"__raw__": raw}
             calls.append(ToolCall(id=call.id, name=call.function.name, arguments=arguments))
-        return LLMReply(text=message.content or "", tool_calls=calls)
+        return LLMReply(text=message.content or "", tool_calls=calls, finish_reason=finish_reason)
 
 
 def _rejects_required_tool_choice(err: BaseException) -> bool:

@@ -647,7 +647,8 @@ def test_模型没写报告时不拿材料当回答(kb, ds, out):
 
     assert "【统计范围】" not in result.message
     assert not result.ok, "没拿到报告就是没拿到，别记成成功"
-    assert "没有写出结论" in result.message
+    assert "没能生成分析报告" in result.message
+    assert "token" in result.message  # 说清最可能的原因，而不是含糊一句"没结论"
 
 
 def test_工具失败时错误信息仍然给用户(kb, ds, out):

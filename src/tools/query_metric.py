@@ -534,6 +534,63 @@ def _written_limit(sql: str, row_limit: int) -> int | None:
     return None
 
 
+#: 判"筛选有没有落实"时要忽略的词：SQL 结构词 + 聚合函数名 + 类型名。
+#: 不忽略它们的话，`select ... from ... where` 这些本身就会被当成"新增的列"，
+#: 检查永远不会触发（第一版就是这么写的，测出来恒过）。
+_SQL_NOISE = frozenset({
+    "select", "from", "where", "group", "by", "order", "having", "limit", "offset",
+    "and", "or", "not", "as", "on", "join", "left", "right", "inner", "outer", "full",
+    "case", "when", "then", "else", "end", "is", "in", "like", "between", "distinct",
+    "asc", "desc", "nullif", "coalesce", "ifnull", "nvl", "if", "cast", "try_cast",
+    "sum", "count", "avg", "min", "max", "round", "floor", "ceil", "abs", "substr",
+    "substring", "concat", "lower", "upper", "length", "date", "datetime", "timestamp",
+    "int", "bigint", "double", "float", "decimal", "string", "boolean", "true", "false",
+})
+
+
+def _unapplied_extra_filters(sql: str, spec: _QuerySpec) -> list[str]:
+    """原话里有额外筛选，但生成的 SQL 一条都没落实——这是**静默换口径**。
+
+    知识库模式不给模型结构化筛选，只把「本轮额外筛选」拼进提示词。模型漏写时
+    SQL 语法正确、数字看着正常，只是少了个条件：用户问"新用户的支付金额"，
+    拿到的是全量。护栏（`check_sql`）只核对分区、卡片口径过滤和实体过滤，
+    覆盖不到这类自由文本筛选。
+
+    判据刻意保守：只看**条件里用到的列**。
+    - 基线列 = 分区键 + 卡片口径过滤里出现的列 + 实体过滤的列；
+    - 若 SQL 的 WHERE 里出现的列**全都属于基线**，说明模型没加任何新条件 → 拦下重试；
+    - 只要出现了别的列（比如 `is_new_user`、`platform`），就认为已落实。
+    宁可放过"加了但加错"，也不误拦"确实加了"——误拦会让正常查询反复重试。
+    """
+    phrases = [item for item in spec.intent.filters if str(item).strip()]
+    if not phrases:
+        return []
+    # 看**整条 SQL**而不是只看 WHERE：模型完全可能把"新用户"实现成
+    # `sum(if(is_new_user = 1, amount, 0))`（写进度量），那种落实同样算数，
+    # 只盯 WHERE 会把它误判成漏写、白白重试三次。
+    masked = mask_literals(sql).lower()
+    used = set(re.findall(r"[a-z_][a-z0-9_]*", masked))
+
+    baseline = {str(spec.partition_key).lower()}
+    for fragment in spec.card.required_filters:
+        baseline.update(
+            name.lower() for name in re.findall(r"[a-z_][a-z0-9_]*", mask_literals(str(fragment)))
+        )
+    baseline.update(str(column).lower() for column in spec.entity_filters)
+    # 度量表达式自己的列永远会出现，不能当成"筛选落实了"
+    baseline.update(
+        name.lower()
+        for name in re.findall(r"[a-z_][a-z0-9_]*", mask_literals(spec.card.compute.expression))
+    )
+    # 表名/项目名也是"每条 SQL 都有"的标识符，不能算筛选
+    for table in spec.card.tables:
+        baseline.update(part.lower() for part in str(table).replace("`", "").split("."))
+    baseline.add(str(getattr(get_settings(), "mc_project", "sitindw")).lower())
+    if (used - baseline - _SQL_NOISE):
+        return []
+    return phrases
+
+
 def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     """跑一遍 [5][6][7]。**不重试**——重试循环留在调用方（`_run_impl` / 归因各自决定）。"""
     card = spec.card
@@ -647,6 +704,17 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
             )
         return _Outcome(sql=sql, error_feedback=f"SQL 校验未通过：{verdict.reason}")
 
+    # 只看知识库模式：语义层（Ossie）的筛选是**代码编译**出来的，本来就不会漏；
+    # 而它的计算维度会把条件编成表达式（`case when amount >= 50 ...`），按列名判会误拦。
+    miss = [] if isinstance(spec.kb, OssieKnowledgeBase) else _unapplied_extra_filters(sql, spec)
+    if miss:
+        reason = (
+            f"原话里的额外筛选（{'、'.join(miss)}）没有出现在 SQL 条件里——"
+            f"这样算出来的是没筛过的口径。请把这些条件写进 WHERE；"
+            f"如果确实无法表达，就如实说明做不到，不要丢掉条件"
+        )
+        note("guard", "拦下：额外筛选没有落实到 SQL")
+        return _Outcome(sql=sql, error_feedback=reason)
     note("guard", "护栏校验通过")
     if spec.approve is not None and not spec.approve(sql):
         return _Outcome(sql=sql, fatal="已取消执行。")
