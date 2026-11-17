@@ -53,6 +53,17 @@ class Settings(BaseSettings):
     datasource: Literal["fixture", "odps"] = "fixture"
     fixture_dir: str = str(ROOT / "tests" / "fixtures")
 
+    # ---- 远程语义层 ----
+    # Cube / dbt 这两个模式**不自己拼 SQL**，而是把语义查询发给对方服务算。
+    # 留空 = 该模式未配置：页面上能选，但发问会明确回「未配置」，不会退回本地编译
+    # （悄悄换一条执行路径比报错更危险：数字来源变了，用户看不出来）。
+    cube_api_url: str = ""  # 例如 https://cube.example.com
+    cube_api_token: str = ""  # Cube 的 API token（走 Authorization 头）
+    dbt_sl_url: str = "https://semantic-layer.cloud.getdbt.com/api/graphql"
+    dbt_sl_token: str = ""  # dbt service token / PAT，走 Authorization: Bearer
+    dbt_environment_id: str = ""  # dbt Cloud environmentId（GraphQL 必填）
+    semantic_http_timeout_seconds: int = Field(default=60, gt=0)
+
     # ---- 链路参数 ----
     max_sql_retry: int = 3  # 取数内部 generate→guard→execute 的硬上限
     # **快路径**：像"要一个数"的问题直连取数工具，跳过循环的路由轮与收尾轮。

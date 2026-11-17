@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>qiuliwa · 自助取数</title>
 <script src="/static/echarts.min.js"></script>
-<link rel="stylesheet" href="/static/app.css?v=ossie-1">
+<link rel="stylesheet" href="/static/app.css?v=modes-2">
 </head>
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:none">
@@ -102,6 +102,7 @@
           <textarea id="q" rows="1" placeholder="例如：昨天各产品的通话收入" autocomplete="off"></textarea>
           <div class="composer-toolbar">
             <div class="hint"><kbd>Enter</kbd> 运行<span>·</span><kbd>Shift + Enter</kbd> 换行</div>
+            <div class="hint mode-hint" id="modeHint" hidden></div>
             <button class="btn-send" id="go" title="执行查询"><span id="goLabel">运行查询</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
           </div>
         </div>
@@ -318,6 +319,13 @@ async function loadCatalog() {
   }
 
   if (requestedMode !== queryMode) return;
+  // 远程语义层模式（Cube / dbt）没配服务地址与令牌时，问也只会得到一句"未配置"。
+  // 与其让用户白等一轮，不如当场把状态写在查询按钮那一行。
+  const remoteMissing = data.remote_ready === false;
+  $('modeHint').textContent = remoteMissing
+    ? '当前模式还没配置语义层服务（' + (queryMode === 'cube' ? 'Cube' : 'dbt') + '），请检查 .env'
+    : '';
+  $('modeHint').hidden = !remoteMissing;
   $('sourceName').textContent = data.datasource === 'odps' ? 'MaxCompute' : '样例数据';
   $('mobileSourceName').textContent = $('sourceName').textContent;
   $('sourceBadge').classList.toggle('is-fixture', data.datasource === 'fixture');

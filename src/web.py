@@ -35,6 +35,7 @@ from src.history import SqliteConversationStore
 from src.kb import KnowledgeBase, KnowledgeBaseError
 from src.llm import public_error_text
 from src.cube import get_cube_kb
+from src.remote import cube_configured, dbt_configured
 from src.dbt import get_dbt_kb
 from src.ossie import get_ossie_kb
 
@@ -571,6 +572,13 @@ async def catalog(query_mode: QUERY_MODES = "knowledge") -> dict:
     settings = get_settings()
     return {
         "query_mode": query_mode,
+        # 远程模式的"能不能问"取决于服务地址与令牌是否配好；前端据此提示，
+        # 后端在提问时也会再挡一次（不能只靠 UI）。
+        "remote_ready": (
+            cube_configured() if query_mode == "cube"
+            else dbt_configured() if query_mode == "dbt"
+            else True
+        ),
         "datasource": settings.datasource,
         "metrics": metrics,
         "tables": tables,

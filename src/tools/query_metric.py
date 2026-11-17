@@ -58,7 +58,10 @@ from src.harness.metrics import (
     M_ATTRIBUTION_SLICES,
 )
 from src.kb import KnowledgeBase, KnowledgeBaseError, MetricNotRecorded
+from src.cube import CubeKnowledgeBase
+from src.dbt import DbtKnowledgeBase
 from src.ossie import SemanticKnowledgeBase, compile_sql as compile_semantic_sql
+from src.remote import RemoteSemanticError, cube_query, dbt_query, get_cube_client, get_dbt_client
 from src.llm import LLMClient, build_llm, public_error_text
 from src.models import EntityColumn, Intent, MetricCard, QueryRecord, QueryResult, TimeSlot
 from src.partition import (
@@ -534,7 +537,63 @@ def _written_limit(sql: str, row_limit: int) -> int | None:
     return None
 
 
+def _remote_semantic_execute(spec: _QuerySpec) -> _Outcome:
+    """Cube / dbt 模式：把语义查询发给对方服务，本地不编译 SQL。
+
+    这两个模式的价值在于**跟治理层对齐**——口径与执行都在对方那侧。所以这里只有
+    "构造语义查询 → 调用 → 收表"三步，没有本地 SQL 兜底：未配置就直接说清楚，
+    静默退回本地编译等于换了口径却不告诉用户。
+    """
+    is_cube = isinstance(spec.kb, CubeKnowledgeBase)
+    mode = "Cube" if is_cube else "dbt"
+    client = get_cube_client() if is_cube else get_dbt_client()
+    if client is None:
+        missing = (
+            "QIULIWA_CUBE_API_URL / QIULIWA_CUBE_API_TOKEN"
+            if is_cube
+            else "QIULIWA_DBT_SL_URL / QIULIWA_DBT_SL_TOKEN / QIULIWA_DBT_ENVIRONMENT_ID"
+        )
+        return _Outcome(fatal=(
+            f"{mode} 模式还没配置（缺 {missing}）。"
+            f"这个模式是把语义查询发给 {mode} 服务算，本地不会退回自己拼 SQL——"
+            f"要么在 .env 里补上配置，要么切回知识库 / Ossie 模式。"
+        ))
+    card = spec.ctx.card
+    grain = spec.ctx.time_grains[0] if spec.ctx.time_grains else ""
+    build = cube_query if is_cube else dbt_query
+    request = build(
+        card,
+        dimensions=spec.dimensions,
+        partition_key=card.partition.key,
+        p_start=spec.p_start,
+        p_end=spec.p_end,
+        entity_filters=spec.entity_filters,
+        limit=spec.row_limit,
+        time_grain=grain,
+    )
+    spec.note("generate", f"构造 {mode} 语义查询并调用语义层…")
+    try:
+        result = client.load(request) if is_cube else client.query(request)
+    except RemoteSemanticError as error:
+        return _Outcome(fatal=f"{mode} 语义层调用失败：{error}")
+    frame = result.rows
+    if frame is None or frame.empty:
+        return _Outcome(sql=result.payload, fatal=(
+            f"{mode} 返回了空结果（语义层没算出行）。"
+            f"这不是本地 SQL 的问题——检查一下该指标在 {mode} 侧的模型与时间维度定义。"
+        ))
+    ordered = [name for name in [*spec.dimensions, card.metric] if name in frame.columns]
+    if ordered:
+        frame = frame[[*ordered, *(column for column in frame.columns if column not in ordered)]]
+    spec.note("execute", f"{mode} 已返回 {len(frame)} 行")
+    return _Outcome(sql=result.payload, df=frame)
+
+
 def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
+    """生成 → 护栏 → 执行。返回 SQL、数据或"再试一次"的反馈。"""
+    if isinstance(spec.kb, (CubeKnowledgeBase, DbtKnowledgeBase)):
+        # 远程语义层：本地不拼 SQL，也就没有本地护栏可过——口径由对方服务保证。
+        return _remote_semantic_execute(spec)
     """跑一遍 [5][6][7]。**不重试**——重试循环留在调用方（`_run_impl` / 归因各自决定）。"""
     card = spec.card
     note = spec.note

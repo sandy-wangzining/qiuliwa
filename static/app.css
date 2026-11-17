@@ -361,3 +361,6 @@ details.meta p { margin: 0; color: var(--fg-2); font-size: 12px; line-height: 1.
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+/* 模式未配置（Cube / dbt 缺服务地址与令牌）时的提示：不抢眼，但不能看不见 */
+.mode-hint { color: #a4462d; }
