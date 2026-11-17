@@ -1,0 +1,209 @@
+"""口语取数实测复现的问题：追问保留筛选、多对象查字典、模糊维度不乱猜。"""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+
+import pytest
+
+from src import agent, generate, pipeline
+from src.conversation import Conversation, Turn
+from src.datasource import FixtureDataSource
+from src.entity import filter_fragments, resolve_entity
+from src.guard import check_sql
+from src.history import SqliteConversationStore
+from src.kb import KnowledgeBase, KnowledgeBaseError
+from src.models import EntitySlot, Intent, TimeSlot
+from src.parse import parse_followup, parse_intent
+from src.partition import resolve_time, to_partition_literals
+from src.retrieve import build_context, resolve_dimensions
+
+TODAY = date(2026, 9, 26)
+
+
+class ParseReply:
+    def __init__(self, payload):
+        self.payload = payload
+        self.prompts = []
+
+    def complete(self, system, user, **kwargs):
+        self.prompts.append(user)
+        return json.dumps(self.payload, ensure_ascii=False)
+
+
+@pytest.fixture(scope="module")
+def kb():
+    return KnowledgeBase()
+
+
+def test_followup_keeps_extra_filters_and_dimensions_when_unchanged(kb):
+    previous = Intent(
+        metric="payment_amount", entity=EntitySlot(type="app", value="haven"),
+        time=TimeSlot(expr="昨天"), dimensions=["产品"], filters=["新用户"],
+    )
+    llm = ParseReply({"is_followup": True, "time": {"expr": "近7天"}, "filters": None})
+    intent, followup = parse_followup("近7天呢", previous, llm, "stub", kb.cards, today=TODAY)
+    assert followup and intent.filters == ["新用户"]
+    assert intent.dimensions == ["产品"]
+    assert intent.time.expr == "近7天"
+    assert intent.entity.value == "haven"
+    assert '"filters": ["新用户"]' in llm.prompts[0]
+
+    card = kb.match_metric("payment_amount")
+    prompt = generate.build_prompt(
+        "近7天呢", build_context(card, ["app_name"], kb), intent,
+        "pt >= '20260919' AND pt <= '20260925'", {"app_name": "haven"}, 10000,
+    )
+    assert "本轮额外筛选，必须完整落实】新用户" in prompt
+
+
+@pytest.mark.parametrize("question", ["把新老用户都算上", "所有用户一起看", "不分系统了"])
+def test_removing_user_or_platform_filter_preserves_product(kb, question):
+    previous = Intent(
+        metric="payment_amount", entity=EntitySlot(type="app", value="haven"),
+        time=TimeSlot(expr="近7天"), filters=["新用户"],
+    )
+    llm = ParseReply({"is_followup": True, "entity": None, "filters": []})
+    intent, _ = parse_followup(question, previous, llm, "stub", kb.cards)
+    assert intent.filters == []
+    assert intent.entity.value == "haven"
+    assert intent.time.expr == "近7天"
+
+
+def test_total_amount_followup_keeps_previous_entity(kb):
+    """「总额」是金额口径，不是「全平台」；不能因此丢掉上一轮的产品实体。"""
+    previous = Intent(
+        metric="payment_amount", entity=EntitySlot(type="app", value="haven"),
+        time=TimeSlot(expr="昨天"),
+    )
+    llm = ParseReply({"is_followup": True, "entity": None, "time": {"expr": "昨天"}})
+    intent, _ = parse_followup("那总额呢", previous, llm, "stub", kb.cards)
+    assert intent.entity.value == "haven"
+
+
+def test_new_topic_does_not_inherit_filters_or_entity(kb):
+    previous = Intent(
+        metric="ug_spend", entity=EntitySlot(type="channel", value="Facebook"),
+        time=TimeSlot(expr="近7天"), filters=["某个账户"],
+    )
+    llm = ParseReply({"is_followup": False, "metric": "payment_amount", "time": {"expr": "昨天"}})
+    intent, followup = parse_followup("换成昨天的充值总额", previous, llm, "stub", kb.cards)
+    assert not followup and intent.filters == [] and intent.entity is None
+
+
+def test_parser_receives_actual_date_and_preserves_all_named_entities(kb):
+    llm = ParseReply({
+        "metric": "payment_amount", "entity": {"type": "app", "value": ["HAVEN", "sitin"]},
+        "time": {"expr": "九月二十五号"},
+    })
+    intent = parse_intent("九月二十五号haven和sitin的流水", llm, "stub", kb.cards, today=TODAY)
+    assert "2026-09-26" in llm.prompts[0]
+    assert intent.time.expr == "九月二十五号"
+    assert resolve_entity(intent.entity, kb) == {"app_name": ["haven", "sitin"]}
+
+
+def test_every_named_entity_must_exist_in_dictionary(kb):
+    with pytest.raises(KnowledgeBaseError):
+        resolve_entity(EntitySlot(type="app", value=["haven", "fake_app_123"]), kb)
+
+
+def test_multiple_entities_remain_a_required_sql_filter(kb):
+    fragments = filter_fragments({"app_name": ["haven", "sitin"]})
+    sql = (
+        "SELECT app_name, sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+        "WHERE pt='20260925' AND app_name IN ('haven','sitin') GROUP BY app_name"
+    )
+    kwargs = {
+        "required_filters": fragments, "partition_range": ("20260925", "20260925"),
+        "required_measure": "sum(amount) AS payment_amount",
+    }
+    assert check_sql(sql, kb.allowed_table_names(), **kwargs).ok
+    assert not check_sql(
+        sql.replace("app_name IN ('haven','sitin')", "app_name = 'haven'"),
+        kb.allowed_table_names(), **kwargs,
+    ).ok
+    assert filter_fragments({"channel": ["Facebook", "Google"]}) == [
+        "lower(channel) IN ('facebook', 'google')"
+    ]
+    assert filter_fragments({"app_name": ["a'b", "sitin"]}) == ["app_name IN ('a''b', 'sitin')"]
+
+
+@pytest.mark.parametrize(
+    "dimension, column", [("系统", "platform"), ("手机系统", "platform"), ("新老客", "is_new_user")],
+)
+def test_colloquial_dimensions_only_resolve_to_declared_columns(kb, dimension, column):
+    card = kb.match_metric("payment_amount")
+    assert resolve_dimensions(card, [dimension], kb).columns == [column]
+    with pytest.raises(KnowledgeBaseError):
+        resolve_dimensions(kb.match_metric("call_revenue"), [dimension], kb)
+
+
+def test_ambiguous_dimension_asks_user_to_choose(kb):
+    with pytest.raises(KnowledgeBaseError, match="多个含义") as error:
+        resolve_dimensions(kb.match_metric("payment_amount"), ["支付"], kb)
+    assert "pay_method" in str(error.value) and "channel" in str(error.value)
+
+
+@pytest.mark.parametrize("question", ["按天给我看看", "把新老用户都算上", "不分系统了", "合起来呢"])
+def test_elliptical_data_followups_keep_the_existing_context(question):
+    conversation = Conversation()
+    conversation.add(Turn(
+        question="昨天的支付金额", metric="payment_amount", intent=Intent(metric="payment_amount"),
+    ))
+    assert not agent._needs_loop(question, conversation)
+    assert agent._needs_loop("能按什么拆", conversation)
+
+
+@pytest.mark.parametrize(
+    "text, start, end",
+    [
+        ("九月二十五号", "20260925", "20260925"),
+        ("二〇二六年九月二十五号", "20260925", "20260925"),
+        ("九月二十号到二十五号", "20260920", "20260925"),
+        ("近一周", "20260919", "20260925"),
+        ("过去两星期", "20260912", "20260925"),
+        ("上个礼拜", "20260914", "20260920"),
+    ],
+)
+def test_colloquial_dates_are_resolved_by_code(text, start, end):
+    assert to_partition_literals(resolve_time(text, today=TODAY)) == (start, end)
+
+
+def test_unsupported_dimension_keeps_metric_for_next_followup(kb, tmp_path):
+    conversation = Conversation()
+    result = pipeline.run(
+        "昨天支付金额按月球分", llm=ParseReply({
+            "metric": "payment_amount", "time": {"expr": "昨天"}, "dimensions": ["月球"],
+        }), kb=kb, datasource=FixtureDataSource(), conversation=conversation,
+        today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok
+    assert result.card.metric == "payment_amount"
+    assert conversation.last_intent().metric == "payment_amount"
+
+
+def test_multitable_filter_is_rejected_instead_of_silently_ignored(kb, tmp_path):
+    llm = ParseReply({
+        "metric": "refund_rate", "time": {"expr": "昨天"}, "filters": ["新用户"],
+    })
+    result = pipeline.run(
+        "昨天新用户退款率", llm=llm, kb=kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok and not result.sql
+    assert "额外筛选" in result.message and len(llm.prompts) == 1
+
+
+def test_saved_conversation_keeps_filters_and_multiple_entities(tmp_path):
+    store = SqliteConversationStore(tmp_path / "history.db")
+    conversation = Conversation()
+    conversation.add(Turn(
+        question="昨天haven和sitin新用户的支付金额", metric="payment_amount",
+        intent=Intent(
+            metric="payment_amount", entity=EntitySlot(type="app", value=["haven", "sitin"]),
+            time=TimeSlot(expr="昨天"), filters=["新用户"],
+        ),
+    ))
+    store.save(conversation)
+    restored = store.load(conversation.id).last_intent()
+    assert restored.filters == ["新用户"] and restored.entity.value == ["haven", "sitin"]

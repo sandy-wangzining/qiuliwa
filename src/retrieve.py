@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 
 from src import multitable
-from src.kb import KnowledgeBase, name_boundary_re
+from src.kb import KnowledgeBase, KnowledgeBaseError, name_boundary_re
 from src.models import MetricCard
 from src.partition import normalize_time_grain
 
@@ -139,6 +139,25 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     if not stripped:
         return dim
 
+    aliases = {
+        "系统": "platform", "手机系统": "platform", "操作系统": "platform",
+        "新老客": "is_new_user", "新老用户": "is_new_user", "新老客户": "is_new_user",
+    }
+    if any(column.name == aliases.get(stripped) for column in card.entity_columns):
+        return aliases[stripped]
+
+    # 语义层声明的维度别名（Ossie 模型里的 dataset dimensions）。与上面的硬编码
+    # 兜底并存：旧卡片没有 synonyms 时行为不变，新模型可以把别名维护在 YAML 里。
+    synonym_hits = [
+        column for column in card.entity_columns
+        if any(synonym and stripped == synonym.strip().lower() for synonym in column.synonyms)
+    ]
+    if len(synonym_hits) == 1:
+        return synonym_hits[0].name
+    if len(synonym_hits) > 1:
+        choices = "、".join(column.name for column in synonym_hits)
+        raise KnowledgeBaseError(f"维度「{dim}」有多个含义：{choices}。请明确要按哪一个拆分。")
+
     # 列名按**词边界**匹配：`os` / `ct` / `id` 这种两字母列名不能被 `cost`、`posts`
     # 命中——命中了就静默映射到错误的拆解维度，数字看着正常、维度不是你问的那个。
     # 边界用 `kb.name_boundary_re`（与实体解析**共用同一份**，别在这里另写一个：
@@ -185,6 +204,9 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     ]
     if len(described) == 1:
         return described[0].name
+    if len(described) > 1:
+        choices = "、".join(f"{column.name}（{column.desc.split('：')[0]}）" for column in described)
+        raise KnowledgeBaseError(f"维度「{dim}」有多个含义：{choices}。请明确要按哪一个拆分。")
     return dim
 
 
@@ -226,18 +248,31 @@ def build_context(
     维度字段额外确认一次存在性，因为它们会直接进 GROUP BY。
     """
     table = kb.table(card.source_table)
+    declared = {column.name.lower(): column for column in card.entity_columns}
 
     for dim in dimensions:
+        column = declared.get(dim.lower())
+        if column is not None and column.expression:
+            continue
         if not any(c.name.lower() == dim.lower() for c in table.columns):
             raise ValueError(
                 f"卡片声明的维度 {dim} 在表 {table.name} 里不存在。"
                 f"卡片和表结构对不上了——先核对 knowledge/metrics 下这张卡片的 entity_columns"
             )
 
+    columns_text = table.render_columns()
+    computed = [column for column in card.entity_columns if column.expression]
+    if computed:
+        lines = ["", "计算维度（按表达式分组，并用维度名作为列别名）："]
+        for column in computed:
+            note = f"  -- {column.desc}" if column.desc else ""
+            lines.append(f"  {column.name} = {column.expression}{note}")
+        columns_text += "\n".join(lines)
+
     return RetrievalContext(
         card=card,
         table=table.name,
-        columns_text=table.render_columns(),
+        columns_text=columns_text,
         dimensions=dimensions,
         extra_tables=[],
         time_grains=list(time_grains or []),

@@ -187,6 +187,9 @@ ToolEntry(name=QueryDataWorksTool.name, tool=QueryDataWorksTool())
 
 ## 快速开始
 
+网页查询框旁支持「知识库 / Ossie」两种查询模式。Ossie 使用独立语义模型并由代码编译 SQL，
+模型文件、支持范围和维护方式见 [Ossie 模式](knowledge/ossie/README.md)。历史会记住所用模式。
+
 ```bash
 uv venv --python 3.12 && uv pip install -e ".[dev]"
 

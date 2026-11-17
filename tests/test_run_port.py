@@ -15,8 +15,18 @@
 from __future__ import annotations
 
 import socket
+from urllib.parse import urlsplit
 
-from run import port_available
+import pytest
+
+from run import browse_url, port_available
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1", "2001:db8::1"])
+def test_浏览地址能正确解析主机和端口(host):
+    parsed = urlsplit(browse_url(host, 18050))
+    assert parsed.hostname == host
+    assert parsed.port == 18050
 
 
 def _listening_socket(host: str = "127.0.0.1") -> tuple[socket.socket, int]:

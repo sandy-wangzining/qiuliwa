@@ -1,0 +1,297 @@
+# Ossie 语义层增量：这里放知识库没有、但语义模型能表达的指标和维度。
+#
+# sitin.yaml 由 `python -m src.ossie --export` 从 Markdown 指标卡片重导出；
+# 本文件不会被覆盖。加载时先读主模型，再把这里的 dataset dimensions 合并进去、
+# 把 metrics 追加或按 name 覆盖。
+#
+# 维度写法：
+#   - 物理列：  {column: platform, ...}
+#   - 计算维度：{name: amount_band, expression: "case when ... end", ...}
+# 指标的 entity_columns 可以省略：单表指标会自动继承该数据集的全部维度。
+
+version: 0.2.0.dev0
+name: sitin
+description: Sitin 语义层增量——知识库没有、由 Ossie 语义模型补充的指标与维度
+
+datasets:
+  - name: dwd_trade_payment_di
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          dimensions:
+            - name: amount_band
+              description: 单笔支付金额档位：high ≥ 50，mid ≥ 10，low < 10（美元）
+              expression: >-
+                case when amount >= 50 then 'high'
+                when amount >= 10 then 'mid' else 'low' end
+              synonyms: [金额档位, 金额区间, 价格带, 客单价档位]
+              values: [high, mid, low]
+            - name: pay_hour
+              description: 支付发生的小时（00–23，按 pay_time 截取）
+              expression: substr(pay_time, 12, 2)
+              synonyms: [支付小时, 下单小时, 付款小时]
+              values: ["00", "01", "02", "03", "04", "05", "06", "07",
+                       "08", "09", "10", "11", "12", "13", "14", "15",
+                       "16", "17", "18", "19", "20", "21", "22", "23"]
+
+  - name: dwd_trade_refund_di
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          dimensions:
+            - name: amount_band
+              description: 单笔退款金额档位：high ≥ 50，mid ≥ 10，low < 10（美元）
+              expression: >-
+                case when amount >= 50 then 'high'
+                when amount >= 10 then 'mid' else 'low' end
+              synonyms: [金额档位, 金额区间, 价格带]
+              values: [high, mid, low]
+            - name: refund_hour
+              description: 退款发生的小时（00–23，按 refund_time 截取）
+              expression: substr(refund_time, 12, 2)
+              synonyms: [退款小时, 退款时间]
+              values: ["00", "01", "02", "03", "04", "05", "06", "07",
+                       "08", "09", "10", "11", "12", "13", "14", "15",
+                       "16", "17", "18", "19", "20", "21", "22", "23"]
+
+  - name: dwd_social_call_di
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          dimensions:
+            - name: duration_band
+              description: 通话时长档位：long ≥ 600 秒，medium ≥ 60 秒，short < 60 秒
+              expression: >-
+                case when call_duration >= 600 then 'long'
+                when call_duration >= 60 then 'medium' else 'short' end
+              synonyms: [时长档位, 通话时长区间, 时长区间]
+              values: [long, medium, short]
+            - name: amount_band
+              description: 单笔通话金额档位：high ≥ 50，mid ≥ 10，low < 10（美元）
+              expression: >-
+                case when amount >= 50 then 'high'
+                when amount >= 10 then 'mid' else 'low' end
+              synonyms: [金额档位, 金额区间]
+              values: [high, mid, low]
+
+metrics:
+  # ---- 支付表派生指标：知识库只有分子/分母，没有这些比值 ----
+  - name: avg_order_value
+    description: 平均每笔支付金额（美元）= 支付金额 / 支付笔数（同表口径）
+    ai_context: {synonyms: [客单价, 平均订单金额, 每单金额, AOV]}
+    expression:
+      dialects:
+        - dialect: DATABRICKS
+          expression: sum(amount) / count(1)
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          dataset: dwd_trade_payment_di
+          domain: sitin
+          layer: DWD
+          partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+          compute_note: 同表金额 / 笔数；分母为 0 时返回 NULL，不要当成 0。
+          is_ratio: true
+          owner: 语义层
+          refresh: 每日产出 T-1
+          caveats: [口径是"每笔支付"，不是"每个用户"；ARPPU 用 arppu。]
+
+  - name: arppu
+    description: 每付费用户平均收入（美元）= 支付金额 / 付费用户数（同表口径）
+    ai_context: {synonyms: [ARPPU, 每付费用户收入, 付费用户客单价, 人均付费金额]}
+    expression:
+      dialects:
+        - dialect: DATABRICKS
+          expression: sum(amount) / count(distinct user_id)
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          dataset: dwd_trade_payment_di
+          domain: sitin
+          layer: DWD
+          partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+          compute_note: 分子是支付金额，分母是去重付费用户；跨天不要直接相加。
+          is_ratio: true
+          owner: 语义层
+          refresh: 每日产出 T-1
+          caveats: [与 avg_order_value 的区别：分母是付费用人数，不是笔数。]
+
+  - name: orders_per_payer
+    description: 每付费用户平均支付笔数 = 支付笔数 / 付费用户数（同表口径）
+    ai_context: {synonyms: [人均订单数, 每付费用户订单数, 每付费用户平均订单数, 每付费用户平均支付笔数, 人均支付笔数, 付费频次]}
+    expression:
+      dialects:
+        - dialect: DATABRICKS
+          expression: count(1) * 1.0 / count(distinct user_id)
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          dataset: dwd_trade_payment_di
+          domain: sitin
+          layer: DWD
+          partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+          compute_note: 同表笔数 / 去重付费用户；跨天不要直接相加。
+          is_ratio: true
+          owner: 语义层
+          refresh: 每日产出 T-1
+          caveats: [反映付费频次，不是复购率（复购率要跨期看同一批用户）。]
+
+  - name: new_user_payment_share
+    description: 新用户支付金额占比 = 新用户支付金额 / 总支付金额（同表口径）
+    ai_context: {synonyms: [新用户流水占比, 新客支付占比, 新用户贡献占比]}
+    expression:
+      dialects:
+        - dialect: DATABRICKS
+          expression: sum(if(is_new_user = 1, amount, 0)) / sum(amount)
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          dataset: dwd_trade_payment_di
+          domain: sitin
+          layer: DWD
+          partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+          compute_note: 分子新用户、分母全部用户；新用户定义沿用支付表的 is_new_user。
+          is_ratio: true
+          owner: 语义层
+          refresh: 每日产出 T-1
+          caveats: [is_new_user 是"支付日 = 注册日"，不是"历史首付"。]
+
+  # ---- 退款表派生指标 ----
+  - name: refund_uv
+    description: 退款用户数 = 当日发生退款的去重用户数
+    ai_context: {synonyms: [退款人数, 退款用户, 发生退款的用户数]}
+    expression:
+      dialects:
+        - dialect: DATABRICKS
+          expression: count(distinct user_id)
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          dataset: dwd_trade_refund_di
+          domain: sitin
+          layer: DWD
+          partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+          compute_note: 同一用户当天多笔退款只算一次。
+          owner: 语义层
+          refresh: 每日产出 T-1
+          caveats: [退款用户数和支付用户数的交集就是"付费后又被退款"的用户。]
+
+  - name: avg_refund_amount
+    description: 平均每笔退款金额（美元）= 退款金额 / 退款笔数
+    ai_context: {synonyms: [平均退款金额, 每笔退款金额, 单笔退款金额]}
+    expression:
+      dialects:
+        - dialect: DATABRICKS
+          expression: sum(amount) / count(1)
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          dataset: dwd_trade_refund_di
+          domain: sitin
+          layer: DWD
+          partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+          compute_note: 同表退款金额 / 退款笔数；分母为 0 时返回 NULL。
+          is_ratio: true
+          owner: 语义层
+          refresh: 每日产出 T-1
+          caveats: []
+
+  # ---- 跨表派生指标：两边的用户数先各自聚合再关联 ----
+  - name: refund_user_rate
+    description: 退款用户率 = 当日退款用户数 / 当日付费用户数（同日口径）
+    ai_context: {synonyms: [退款用户率, 退款用户占比, 退款人数占比, 退款用户比例]}
+    expression:
+      dialects:
+        - dialect: DATABRICKS
+          expression: coalesce(refund_uv, 0) / pay_uv
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          components:
+            - key: refund_uv
+              table: sitindw.dwd_trade_refund_di
+              value: count(distinct user_id)
+              filters: []
+            - key: pay_uv
+              table: sitindw.dwd_trade_payment_di
+              value: count(distinct user_id)
+              filters: []
+          join: {type: full, pre_aggregate: true, keys: [pt]}
+          domain: sitin
+          layer: DWD
+          partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+          compute_note: 分子是退款用户数，分母是付费用户数；某天无退款时分子按 0 处理。
+          is_ratio: true
+          owner: 语义层
+          refresh: 每日产出 T-1
+          caveats: [是同日口径；不是"这批支付用户后来被退款的概率"。]
+
+  # ---- 通话表派生指标 ----
+  - name: call_avg_revenue
+    description: 每付费用户通话收入（美元）= 通话收入 / 付费通话用户数
+    ai_context: {synonyms: [通话ARPPU, 每付费用户通话收入, 通话人均收入]}
+    expression:
+      dialects:
+        - dialect: DATABRICKS
+          expression: >-
+            sum(amount) / count(distinct if(status = 'PAID', male_user_id, null))
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          dataset: dwd_social_call_di
+          domain: sitin
+          layer: DWD
+          partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+          required_filters:
+            - "status = 'PAID'（只有已结算（PAID）的通话产生收入；INIT 未接通、MISS_CALL 漏接的 amount 都是 0）"
+            - "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')（排除 REFERRAL_BONUS / UNRECOGNIZED 等非通话值）"
+          compute_note: 分子通话收入，分母为付费通话里的男性用户数；跨天不要直接相加。
+          is_ratio: true
+          owner: 语义层
+          refresh: 每日产出 T-1
+          caveats: [分母沿用 call_payers 的口径，只算 PAID 通话里的 male_user_id。]
+
+  - name: call_success_rate
+    description: 通话结算成功率 = 已结算（PAID）通话笔数 / 全部通话笔数（排除非通话订单类型）
+    ai_context: {synonyms: [通话成功率, 结算成功率, 接通结算率]}
+    expression:
+      dialects:
+        - dialect: DATABRICKS
+          expression: sum(if(status = 'PAID', 1, 0)) / count(1)
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          dataset: dwd_social_call_di
+          domain: sitin
+          layer: DWD
+          partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+          required_filters:
+            - "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')（排除 REFERRAL_BONUS / UNRECOGNIZED 等非通话值）"
+          compute_note: 分子是 PAID 笔数，分母是全部通话笔数；分母为 0 时返回 NULL。
+          is_ratio: true
+          owner: 语义层
+          refresh: 每日产出 T-1
+          caveats: [成功率按笔数算，不是按用户数；要按用户看需另定义口径。]
+
+  - name: call_avg_duration
+    description: 已结算通话的平均时长（秒）= 通话总时长 / 通话笔数
+    ai_context: {synonyms: [平均通话时长, 通话均长, 平均通话秒数]}
+    expression:
+      dialects:
+        - dialect: DATABRICKS
+          expression: avg(call_duration)
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          dataset: dwd_social_call_di
+          domain: sitin
+          layer: DWD
+          partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+          required_filters:
+            - "status = 'PAID'（只有已结算（PAID）的通话才计入时长）"
+            - "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')（排除 REFERRAL_BONUS / UNRECOGNIZED 等非通话值）"
+          compute_note: 平均时长不能跨天相加；要看趋势就按天/按周分组。
+          is_ratio: true
+          owner: 语义层
+          refresh: 每日产出 T-1
+          caveats: [包含 0 秒空单；如果要去掉，需要先把口径 owner 确认后再改。]

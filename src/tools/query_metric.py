@@ -58,6 +58,7 @@ from src.harness.metrics import (
     M_ATTRIBUTION_SLICES,
 )
 from src.kb import KnowledgeBase, KnowledgeBaseError, MetricNotRecorded
+from src.ossie import OssieKnowledgeBase, compile_sql as compile_ossie_sql
 from src.llm import LLMClient, build_llm, public_error_text
 from src.models import EntityColumn, Intent, MetricCard, QueryRecord, QueryResult, TimeSlot
 from src.partition import (
@@ -480,7 +481,7 @@ class _QuerySpec:
     partition_key: str
     p_start: str
     p_end: str
-    entity_filters: dict[str, str]
+    entity_filters: dict[str, str | list[str]]
     dimensions: list[str]
     time_expressions: list[str]
     grain_aliases: list[str]
@@ -556,6 +557,18 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         # 的静默改口径；顺带省掉每个切片约一次 LLM 调用。
         note("generate", "按指标卡片生成 SQL…")
         sql = spec.slice_sql
+    elif isinstance(spec.kb, OssieKnowledgeBase):
+        note("generate", "读取 Ossie 语义定义，将查询参数编译为 SQL…")
+        try:
+            sql = compile_ossie_sql(
+                spec.question, spec.ctx, spec.intent, spec.partition_clause, spec.entity_filters,
+                spec.row_limit, spec.llm, get_settings().model_sql, error_feedback=spec.error_feedback,
+                columns={column.name for column in spec.kb.table(spec.ctx.table).columns},
+            )
+        except ValueError as error:
+            # 参数是模型填的，把具体原因带回去重试；重试仍失败再如实报给用户。
+            # 直接抛出去会让一次可修正的参数错误变成整轮失败。
+            return _Outcome(error_feedback=str(error))
     else:
         note("generate", f"生成 SQL（第 {spec.attempt} 次）…")
         sql = generate.generate_sql(
@@ -849,7 +862,7 @@ def _build_query_sql(
     time_expressions: list[str],
     grain_aliases: list[str],
     clause: str,
-    entity_filters: dict[str, str],
+    entity_filters: dict[str, str | list[str]],
 ) -> str:
     """按卡片声明拼归因切片 SQL；不支持的形态返回空串。
 
@@ -879,11 +892,21 @@ def _build_query_sql(
     measure_name = alias.group(1) if alias else card.metric
     if not alias:
         measure = f"{measure} AS {card.metric}"
+    dimension_expressions = {
+        column.name: column.expression for column in card.entity_columns if column.expression
+    }
+    # 计算维度要按表达式分组，但仍用维度名做结果列别名——对账区和图表按名字认。
+    select_dimensions = [
+        f"{dimension_expressions[dimension]} AS {dimension}"
+        if dimension in dimension_expressions else dimension
+        for dimension in dimensions
+    ]
+    group_dimensions = [dimension_expressions.get(dimension, dimension) for dimension in dimensions]
     selects = [
         *(f"{expr} AS {alias}" for expr, alias in zip(time_expressions, grain_aliases, strict=True)),
-        *dimensions, measure,
+        *select_dimensions, measure,
     ]
-    groups = [*time_expressions, *dimensions]
+    groups = [*time_expressions, *group_dimensions]
     # 按（期，维度）排序：一个 14 天 × 7 维的切片是 98 行，按时序读才看得懂
     order = (
         [*grain_aliases, *dimensions] if grain_aliases else ([f"{measure_name} DESC"] if dimensions else [])
@@ -904,6 +927,23 @@ def _build_query_sql(
     return sql
 
 
+def _missing_group_columns(
+    columns: list[str], dimensions: list[str], grain_aliases: list[str],
+    partition_key: str, has_time_grain: bool,
+) -> list[str]:
+    """结果里必须出现的分组列。
+
+    时间粒度会把分区列聚合掉（`pt` → `stat_month`），所以有粒度时不再要求裸
+    分区列；否则多表指标的 join key（也是 pt）会被误判成缺列。
+    """
+    required = [*grain_aliases]
+    required.extend(
+        name for name in dimensions
+        if not (has_time_grain and name.lower() == partition_key.lower())
+    )
+    return [name for name in required if name and name.lower() not in columns]
+
+
 def _slice_kind(result: PipelineResult) -> str:
     """这条产物是「按期序列」还是「维度拆解」——对账区第一列，用户要靠它认。
 
@@ -920,16 +960,20 @@ def _slice_kind(result: PipelineResult) -> str:
     return "按期序列"
 
 
-def _usable_dimensions(card: MetricCard, entity_filters: dict[str, str]) -> list[EntityColumn]:
+def _usable_dimensions(card: MetricCard, entity_filters: dict[str, str | list[str]]) -> list[EntityColumn]:
     """这张卡片还能按哪些维度拆。
 
     被实体钉住的那一维要排掉：用户已经限定了 app_name=haven，再按它拆只有一行。
     菜单文案和「还有哪几个没查过」都从这里出，免得两处口径漂移。
     """
-    return [c for c in card.entity_columns if c.name not in entity_filters]
+    return [
+        c for c in card.entity_columns
+        if c.name not in entity_filters
+        or (isinstance(entity_filters[c.name], list) and len(entity_filters[c.name]) > 1)
+    ]
 
 
-def _dimension_menu(card: MetricCard, entity_filters: dict[str, str]) -> str:
+def _dimension_menu(card: MetricCard, entity_filters: dict[str, str | list[str]]) -> str:
     """这张卡片还能按什么拆（照思语先给看板列表、再让模型挑着取数）。"""
     usable = _usable_dimensions(card, entity_filters)
     if not usable:
@@ -945,7 +989,7 @@ def _run_attribution(
     kb: KnowledgeBase,
     llm: LLMClient,
     datasource: DataSource,
-    entity_filters: dict[str, str],
+    entity_filters: dict[str, str | list[str]],
     time_slot,
     grain_hint: str,
     settings,
@@ -1102,9 +1146,9 @@ def _run_attribution(
         candidate = to_query_result(outcome.df, sql, ctx.table, clause)
         # 分组列按列名认（不靠"非数值列"那条启发式——is_new_user 这类维度的值是 0/1）
         columns = [str(c).lower() for c in candidate.columns]
-        missing = [
-            name for name in [grain_alias, *dimensions] if name.lower() not in columns
-        ]
+        missing = _missing_group_columns(
+            columns, dimensions, [grain_alias], partition_key, bool(grain_alias),
+        )
         if missing:
             error_feedback = (
                 "结果里少了分组列：" + "、".join(missing) + "。请按【分组要求】重写。"
@@ -1276,7 +1320,7 @@ def _run_impl(
         previous = conversation.last_intent() if conversation else None
         if previous is not None:
             intent, is_followup = parse.parse_followup(
-                question, previous, llm, settings.model_parse or settings.model_sql, kb.cards
+                question, previous, llm, settings.model_parse or settings.model_sql, kb.cards, today=today
             )
             if is_followup:
                 note(
@@ -1287,7 +1331,7 @@ def _run_impl(
                 note("parse", "看起来是新话题，不继承上一轮")
         else:
             intent = parse.parse_intent(
-                question, llm, settings.model_parse or settings.model_sql, kb.cards
+                question, llm, settings.model_parse or settings.model_sql, kb.cards, today=today
             )
 
         if "metric" in intent.missing:
@@ -1324,6 +1368,12 @@ def _run_impl(
         # 用户看到的是一句"这次没做归因"。
         if card.metric and card.metric != intent.metric:
             intent.metric = card.metric
+        if intent.filters and (card.is_multi_table or intent.attribution or attribution_mode):
+            return _result(
+                ok=False, question=question, card=card, intent=intent, steps=steps,
+                message="本次包含额外筛选：" + "、".join(intent.filters)
+                + "。多表指标和归因暂不支持这些筛选，请去掉筛选或查询对应的单表指标。",
+            )
         if card.is_multi_table:
             # 多表指标的产出维度由关联规则决定，不接用户指定的维度——
             # 关联必须按 keys 对齐，凭空少一个维度就跟另一边对不上了。
@@ -1639,6 +1689,19 @@ def _run_impl(
                     steps=steps,
                 )
             if outcome.df is not None:
+                # 分组维度是**义务**，不是建议：模型把 platform 换成 pay_source
+                # 也会跑通、图也画得出来，只是数字回答的是另一个问题。
+                # 归因切片一直有这道检查，普通取数这条路此前漏着。
+                columns = [str(column).lower() for column in outcome.df.columns]
+                missing = _missing_group_columns(
+                    columns, dimensions, grain_aliases, partition_key, bool(ctx.time_grains),
+                )
+                if missing:
+                    error_feedback = (
+                        "结果里少了分组列：" + "、".join(missing) + "。请按【分组要求】重写。"
+                    )
+                    note("guard", "分组列缺失，要求重写")
+                    continue
                 df = outcome.df
                 written_limit = outcome.written_limit
                 break
@@ -1810,12 +1873,12 @@ def _run_impl(
         # 其他知识库问题（表查不到、**维度没声明**等）：同样如实说。
         # 带上 `intent`：维度白名单那道校验跑在 [2]，比归因分支还早，
         # 这条失败产物要能说清自己是一次"维度拆解"的尝试。
-        return _result(ok=False, question=question, message=str(e), intent=intent, steps=steps)
+        return _result(ok=False, question=question, message=str(e), intent=intent, card=card, steps=steps)
     except ValueError as e:
-        return _result(ok=False, question=question, message=str(e), intent=intent, steps=steps)
+        return _result(ok=False, question=question, message=str(e), intent=intent, card=card, steps=steps)
 
 
-def _entity_filter_error(filters: dict[str, str], card: MetricCard, kb: KnowledgeBase) -> str:
+def _entity_filter_error(filters: dict[str, str | list[str]], card: MetricCard, kb: KnowledgeBase) -> str:
     """实体过滤落不到这张卡片上时，给一句人话；能落上返回空字符串。
 
     判"落不下"而不是"猜一个列名去试"，是因为这条链路上静默错数的代价比拒答高：

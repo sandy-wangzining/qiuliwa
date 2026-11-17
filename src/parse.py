@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import logging
+import re
+from datetime import date
 
 from src.llm import LLMClient, complete_json
 from src.models import EntitySlot, Intent, TimeSlot
@@ -23,6 +25,7 @@ SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆�
   "entity": {"type": "app|channel|country|none", "value": "用户提到的实体名，没有就空字符串"},
   "time": {"expr": "时间表达原样抄下来，如 昨天 / 近7天 / 上周 / 2026-09-20"},
   "dimensions": ["要拆解的维度，按用户原话填，如 产品 / 国家 / 操作系统"],
+  "filters": ["新用户、仅ios、平台为ios或安卓、支付小时为8点等额外筛选原话；没有则空数组"],
   "attribution": false
 }
 
@@ -41,6 +44,16 @@ SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆�
    判断方法：能不能换成"=某个值"？能 → entity；是"每个都列出来" → dimension。
 6. 用户问的是派生指标（付费率、留存率、转化率），metric 就照填——代码会判断知识库里有没有。
 7. 不确定的字段留空，不要编。
+   时间必须保留原话，包括中文数字日期，不能自行补年份或换算成具体日期。
+   「8点」「下午3点」这类小时不是日期，不要写进 time；它是筛选（如「支付小时为8点」），放 filters。
+   例如「昨天下午3点的支付金额」→ time={"expr":"昨天"}、filters=["支付小时为15点"]。
+   例如「按支付拆」只填 dimensions=["支付"]，不能替用户选择支付方式、支付渠道或支付来源。
+   平台（苹果端、安卓）、新老用户等是 filters，不是具名 app 实体。
+   明确列举某维度的值时，必须限定在这些值。例如「ios和安卓分别充值多少」应同时填
+   dimensions=["平台"]、filters=["平台为ios或安卓"]，不能把 unknown 等其他平台也查出来。
+   指定多个产品或渠道时，entity.value 用数组完整保留，不能只取其中一个；
+   「haven和sitin分别充值多少」应填 entity={"type":"app","value":["haven","sitin"]}，
+   dimensions=["产品"]。单个对象仍用字符串。
 8. attribution 填 true 当用户问的是**某个指标为什么变**："为什么跌/涨""是什么原因"
    "怎么回事""是谁导致的""分析一下为什么"。只是要一个数（"9月收入多少"）不填。
    注意：问"有哪些表""某个字段是什么意思"是**查结构**，不是归因，不填。
@@ -59,6 +72,7 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
   "entity": {"type": "app|channel|country|none", "value": "..."},
   "time": {"expr": "..."},
   "dimensions": [...],
+  "filters": null 或 ["合并后的额外筛选原话"],
   "attribution": false
 }
 
@@ -74,10 +88,9 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
 4. **时间必须用这一句的原话**，不要继承上一轮的时间表达式——用户两天后再问"昨天"，
    指的是另一天。上一轮是"昨天"、这一句没说时间，才原样继承 "昨天"。
 5. metric 必须填【已录入的指标】里的英文指标名，不要填别名。
-6. **dimensions 按用户原话填，只在用户明确要求"拆""按…分""各…"时才填。**
-   "换成投放花费"只换了指标，没要求拆解，dimensions 就该是空数组——
-  不要因为换了指标就顺手补上几个看起来合理的维度，那会让用户拿到
-  一个他没要的分组结果。不确定就留空。
+6. **dimensions 按用户原话填，不要增加没要求的分组。** 同一指标未改变分组时填 null；
+   "换成投放花费"只换指标、没要求拆解，dimensions 填空数组，
+   不要因为换了指标就顺手补上几个看起来合理的维度。
    **时间粒度（按月/按天/按周/按季/按年）也算拆解**，按原话填进 dimensions。
 7. **"各渠道""各产品"这类泛指是 dimensions，不是 entity。**
    entity 是"具体的某一个"（haven、Facebook）；"每个都列出来"是 dimension。
@@ -92,6 +105,20 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
 10. **attribution 接着上一轮**：上一轮在归因、这一句只是换了时间或实体
     （「那8月呢」「只看 haven」），attribution 继续填 true；
     这一句换了指标或换了话题，填 false。
+11. **filters 是额外筛选，与 entity 和 dimensions 独立。** 没改筛选时填 null，代码继承；
+    修改筛选时输出完整列表，明确去掉筛选才填 []。例如上一轮 filters=["新用户"]，
+    「近7天呢」「按天看看」都填 null；「那老用户呢」改为 ["老用户"]；
+    「把新老用户都算上」改为 []，但仍保留 haven 等产品实体、时间和分组。
+    不要把 entity、时间或分组重复写进 filters；多个值的或条件放在一条里，如「平台为ios或安卓」。
+12. 同一指标只换时间、实体或筛选时，未改变的 dimensions 填 null，代码继承；
+    「合起来」「不拆分」才清为 []；「不分系统，按产品汇总」填 ["产品"]。
+13. 一句已经包含新指标和明确时间时，即使以「换成」开头也视为新话题，
+    不继承旧筛选或实体。例如从 Facebook 的投放回报换成「昨天的充值总额」，
+    应查全平台昨天的支付金额，不能继承 Facebook 广告渠道。
+14. 时间保留原话，不要补年份；「8点」「下午3点」这类小时是筛选，不是日期，不要放进 time。
+    「昨天下午3点」→ time 只留「昨天」，小时放 filters（如「支付小时为15点」）。
+    系统、手机系统等维度保留原话；「按支付拆」不能猜成支付方式。
+    多个产品或渠道用 entity.value 数组，逐个保留。
 """
 
 
@@ -101,6 +128,7 @@ def parse_followup(
     llm: LLMClient,
     model: str,
     cards,
+    today: date | None = None,
 ) -> tuple[Intent, bool]:
     """把这一句和上一轮的槽位合并。返回 (合并后的意图, 是否是追问)。"""
     prev_summary = {
@@ -108,6 +136,7 @@ def parse_followup(
         "entity": previous.entity.model_dump() if previous.entity else None,
         "time": {"expr": previous.time.expr},
         "dimensions": previous.dimensions,
+        "filters": previous.filters,
         # 上一轮是不是在问原因。`FOLLOWUP_SYSTEM` 要求"接着上一轮的归因"，
         # 但上一轮的 attribution **从来没喂给它**——模型只能猜。不带上它的话，
         # 「那9月12到9月20呢」这种既没有归因词、又看不出上一轮在问什么的追问，
@@ -117,7 +146,8 @@ def parse_followup(
     import json as _json
 
     user = (
-        f"【上一轮的槽位】\n{_json.dumps(prev_summary, ensure_ascii=False)}\n\n"
+        _date_hint(today)
+        + f"【上一轮的槽位】\n{_json.dumps(prev_summary, ensure_ascii=False)}\n\n"
         f"【用户这一句】\n{question}"
         + _metric_hint(cards)
         + "\n\n只输出 JSON，不要解释文字，不要 markdown 代码块。"
@@ -142,6 +172,11 @@ def parse_followup(
     intent.attribution = _truthy(
         data.get("attribution", previous.attribution if is_followup else False)
     )
+    if is_followup and intent.metric == previous.metric:
+        if data.get("filters") is None:
+            intent.filters = list(previous.filters)
+        if data.get("dimensions") is None:
+            intent.dimensions = list(previous.dimensions)
     return intent, is_followup
 
 
@@ -157,7 +192,7 @@ def parse_followup(
 #: 漏掉的话用户要全平台、拿到的还是上一轮那个 app 的数。
 _NO_ENTITY_MARKERS = (
     "总的", "整体", "全部", "所有", "不分", "不拆", "都算", "总共", "一共",
-    "全平台", "全渠道", "全量", "全网", "全地区",
+    "全平台", "全渠道", "全量", "全网", "全地区", "合起来",
 )
 
 
@@ -165,7 +200,11 @@ def _entity_to_inherit(question: str, previous: Intent) -> EntitySlot | None:
     """追问时可以从上一轮继承的实体；没有可继承的、或用户明确不要实体时返回 None。"""
     if previous.entity is None:
         return None
-    if any(marker in question for marker in _NO_ENTITY_MARKERS):
+    scope = re.sub(
+        r"(?:新老用户|新老客)(?:都算上|一起看)?|(?:所有|全部)(?:用户|客户)|不分(?:系统|平台)",
+        "", question,
+    )
+    if any(marker in scope for marker in _NO_ENTITY_MARKERS):
         return None
     return previous.entity
 
@@ -178,6 +217,12 @@ def _metric_hint(cards) -> str:
         else:
             lines.append(f"- {card.metric}")
     return "\n\n【已录入的指标】\n" + "\n".join(lines)
+
+
+def _date_hint(today: date | None) -> str:
+    from src.partition import today_in
+
+    return f"【本次基准日期】{today or today_in('')}。未指定年份的日期由代码按此基准解析。\n\n"
 
 
 def _clean_slot(value: object) -> str:
@@ -229,7 +274,11 @@ def _to_intent(
     entity_raw = data.get("entity") or {}
     entity = None
     if isinstance(entity_raw, dict):
-        value = _clean_slot(entity_raw.get("value"))
+        raw_value = entity_raw.get("value")
+        value = (
+            [_clean_slot(item) for item in raw_value if _clean_slot(item)]
+            if isinstance(raw_value, list) else _clean_slot(raw_value)
+        )
         if value:
             entity = EntitySlot(
                 type=_clean_slot(entity_raw.get("type")) or "app", value=value
@@ -256,6 +305,7 @@ def _to_intent(
         entity=entity,
         time=time_slot,
         dimensions=data.get("dimensions") or [],
+        filters=data.get("filters") or [],
         attribution=_truthy(data.get("attribution")),
     )
     if not intent.metric:
@@ -263,7 +313,7 @@ def _to_intent(
     return intent
 
 
-def parse_intent(question: str, llm: LLMClient, model: str, cards) -> Intent:
+def parse_intent(question: str, llm: LLMClient, model: str, cards, today: date | None = None) -> Intent:
     """cards 是知识库里的指标卡片列表。
 
     把**别名**一起喂给模型，是这一步准确率的关键：只给指标名时，模型看到
@@ -277,6 +327,8 @@ def parse_intent(question: str, llm: LLMClient, model: str, cards) -> Intent:
         "\n例如用户说「ROI 怎么样」应填 ug_roas；说「妹子们挣了多少」应填 call_revenue。"
         "\n如果用户问的确实不在上面，metric 照实填它的名字，不要往上靠。"
     )
-    data = complete_json(llm, system=SYSTEM, user=question + hint, model=model, max_tokens=800)
+    data = complete_json(
+        llm, system=SYSTEM, user=_date_hint(today) + question + hint, model=model, max_tokens=800
+    )
     # 槽位缺失由代码判定（在 _to_intent 里），不交给模型自述——模型倾向说"齐了"
     return _to_intent(data)

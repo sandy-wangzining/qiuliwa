@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>qiuliwa · 自助取数</title>
 <script src="/static/echarts.min.js"></script>
-<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/app.css?v=ossie-1">
 </head>
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:none">
@@ -90,7 +90,13 @@
     <div class="composer" id="composer">
       <div class="composer-inner">
         <div class="inputrow">
-          <label for="q" class="composer-label"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>查询条件</label>
+          <div class="composer-heading">
+            <label for="q" class="composer-label"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>查询条件</label>
+            <div class="query-modes" role="group" aria-label="查询模式">
+              <button type="button" id="modeKnowledge" aria-pressed="true" title="使用指标知识库">知识库</button>
+              <button type="button" id="modeOssie" aria-pressed="false" title="使用 Ossie 语义模型">Ossie</button>
+            </div>
+          </div>
           <textarea id="q" rows="1" placeholder="例如：昨天各产品的通话收入" autocomplete="off"></textarea>
           <div class="composer-toolbar">
             <div class="hint"><kbd>Enter</kbd> 运行<span>·</span><kbd>Shift + Enter</kbd> 换行</div>
@@ -106,8 +112,10 @@
 const $ = (id) => document.getElementById(id);
 const thread = $('thread'), inner = $('threadInner'), hero = $('hero'), composer = $('composer');
 let conversationId = null, busy = false;
+let queryMode = localStorage.getItem('qiuliwa_query_mode') === 'ossie' ? 'ossie' : 'knowledge';
 let inFlight = null;        // 在飞请求的 AbortController（"新会话"时用它取消）
 let queryReady = true;
+let catalogReady = true;    // 服务端最近一次确认的可查状态；目录加载失败时恢复到它，避免永久禁用输入框
 let cancelledByUser = false; // 用户主动取消（区别于连接断了）——两者都不该报"失败"，但话术不同
 // 每次提问自增。回来的事件要跟自己的序号对上才作数——中途点了「新会话」或别的
 // 会话之后，旧流的结果不该再往界面上写（否则会话会被串掉）。
@@ -132,6 +140,24 @@ function updateComposer() {
   field.style.height = Math.min(field.scrollHeight, 152) + 'px';
   $('go').disabled = busy || !queryReady || !field.value.trim();
   $('goLabel').textContent = busy ? '查询中' : '运行查询';
+  $('modeKnowledge').disabled = busy;
+  $('modeOssie').disabled = busy;
+}
+
+function setQueryMode(mode) {
+  queryMode = mode === 'ossie' ? 'ossie' : 'knowledge';
+  localStorage.setItem('qiuliwa_query_mode', queryMode);
+  $('modeKnowledge').setAttribute('aria-pressed', String(queryMode === 'knowledge'));
+  $('modeOssie').setAttribute('aria-pressed', String(queryMode === 'ossie'));
+}
+
+function changeQueryMode(mode) {
+  if (busy || queryMode === mode) return;
+  const draft = $('q').value;
+  startNew();
+  setQueryMode(mode);
+  fillQuestion(draft);
+  loadCatalog();
 }
 
 function fillQuestion(text) {
@@ -262,20 +288,31 @@ function askToken() {
 
 // ---------------- 首页内容 ----------------
 async function loadCatalog() {
+  const requestedMode = queryMode;
+  queryReady = false;
+  updateComposer();
   let data;
   try {
-    const resp = await apiFetch('/api/catalog');
+    const resp = await apiFetch('/api/catalog?query_mode=' + requestedMode);
+    if (requestedMode !== queryMode) return;
     const denied = await apiError(resp);
     if (denied) {
       // 以前这里只捕 `fetch`/`json()` 的异常，而 401 时 `.json()` 是**成功**的
       // （回的是 `{detail}`），于是下一行 `data.metrics.forEach` 抛 TypeError，
       // 首页的指标区一片空白、控制台一条 unhandled rejection——用户不知道是没权限。
       $('metricChips').innerHTML = '<tr><td colspan="3" class="catalog-empty">' + esc(denied) + '</td></tr>';
+      $('serviceStatus').textContent = denied;
+      queryReady = catalogReady;
+      updateComposer();
       return;
     }
     data = await resp.json();
-  } catch (e) { return; }
+  } catch (e) {
+    if (requestedMode === queryMode) { queryReady = catalogReady; updateComposer(); }
+    return;
+  }
 
+  if (requestedMode !== queryMode) return;
   $('sourceName').textContent = data.datasource === 'odps' ? 'MaxCompute' : '样例数据';
   $('mobileSourceName').textContent = $('sourceName').textContent;
   $('sourceBadge').classList.toggle('is-fixture', data.datasource === 'fixture');
@@ -285,7 +322,7 @@ async function loadCatalog() {
   // QIULIWA_DATASOURCE，就会拿假数字一本正经地回答真实问题，而界面上
   // 看不出任何异常。这正是项目第一原则里说的那种失败。
   if (data.datasource === 'fixture') {
-    const bar = document.createElement('div');
+    const bar = document.querySelector('.fixture-bar') || document.createElement('div');
     bar.className = 'fixture-bar';
     bar.textContent = '样例数据模式 · 当前结果仅用于演示，不代表真实业务';
     document.body.insertBefore(bar, document.body.firstChild);
@@ -295,7 +332,8 @@ async function loadCatalog() {
     if (layout) layout.style.height = 'calc(100vh - ' + bar.offsetHeight + 'px)';
   }
 
-  queryReady = data.query_ready !== false;
+  catalogReady = data.query_ready !== false;
+  queryReady = catalogReady;
   $('serviceStatus').textContent = queryReady
     ? '点击指标名称填入查询，悬停可查看可拆维度。'
     : '自然语言取数尚未启用，请联系管理员。当前可浏览指标目录和历史。';
@@ -432,6 +470,10 @@ async function openConversation(id) {
   if (!data.found) { loadHistory(); return; }
 
   conversationId = id;
+  if (queryMode !== (data.query_mode || 'knowledge')) {
+    setQueryMode(data.query_mode);
+    loadCatalog();
+  }
   disposeCharts();
   inner.innerHTML = '';
   setEmpty(false);
@@ -454,7 +496,7 @@ async function openConversation(id) {
     card.render({ok: true, message: m.message, sql: m.sql, option: m.chart,
                  queries: m.queries || [], metric: m.meta || {}, data: {},
                  export: (m.meta || {}).export,
-                 tools_used: [], from_history: true});
+                 tools_used: [], query_mode: data.query_mode || 'knowledge', from_history: true});
   }
   scrollDown();
 }
@@ -522,6 +564,10 @@ function addAssistant() {
 }
 
 function renderResult(body, r) {
+  const mode = document.createElement('div');
+  mode.className = 'result-mode';
+  mode.textContent = r.query_mode === 'ossie' ? 'Ossie 语义模型' : '指标知识库';
+  body.appendChild(mode);
   const d = r.data || {}, m = r.metric || {};
 
   // 从历史打开的回答：数据明细没有存（几百行会让会话库涨得很快），说清楚而不是
@@ -1002,7 +1048,7 @@ async function send() {
     const resp = await apiFetch('/api/ask', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({question, conversation_id: conversationId}),
+      body: JSON.stringify({question, conversation_id: conversationId, query_mode: queryMode}),
       signal: inFlight.signal,
     });
     // **先看 status**：401 / 403 / 429 的正文是 `{"detail": "…"}`，不以 `data: ` 开头，
@@ -1104,6 +1150,9 @@ window.addEventListener('storage', (event) => {
   }
 });
 
+$('modeKnowledge').onclick = () => changeQueryMode('knowledge');
+$('modeOssie').onclick = () => changeQueryMode('ossie');
+setQueryMode(queryMode);
 setEmpty(true);
 loadCatalog();
 loadHistory();
