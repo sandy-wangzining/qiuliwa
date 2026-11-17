@@ -1325,8 +1325,12 @@ def _run_attribution(
     # `_written_limit` 里排除了。不区分的话，自己补进去的 `LIMIT 10000` 会被当成
     # "SQL 自己带了 LIMIT"，于是每一片都多一句"序列可能不全"：假警报同样有害，
     # 它会训练用户忽略这一行。
-    truncated = result.row_count >= settings.row_limit or written_limit is not None
-    if written_limit is not None:
+    # **只有真的顶到那个 LIMIT 才算截断**：模型常常随手写 `LIMIT 1000`，而结果只有
+    # 27 行——按"写了 LIMIT 就警告"判，用户会看到"只取了前 1000 行，合计可能不是全量"，
+    # 而那条结果其实是完整的。假警报一多，真正截断时那句提示就没人看了。
+    hit_written_limit = written_limit is not None and result.row_count >= written_limit
+    truncated = result.row_count >= settings.row_limit or hit_written_limit
+    if hit_written_limit:
         impact += f"；注：SQL 自己带了 LIMIT {written_limit}，序列可能不全"
     if result.row_count >= settings.row_limit:
         impact += f"；注：结果顶到行数上限 {settings.row_limit}，序列可能不全"
@@ -1858,13 +1862,17 @@ def _run_impl(
                 f"结果达到行数上限 {settings.row_limit} 行，只取了前 {settings.row_limit} 行，"
                 f"下面的合计不是全量——需要全量请加过滤条件缩小范围"
             )
-        elif written_limit is not None:
+        elif written_limit is not None and result.row_count >= written_limit:
+            # 同上：只有真顶到这个 LIMIT 才算截断。模型随手写 `LIMIT 1000` 而结果只有
+            # 几十行时，"下面的合计可能不是全量"是**假警报**，会让人不再看这一行。
             result.truncated = True
             truncation_note = (
                 f"这条 SQL 自己带了 LIMIT {written_limit}，只取了前 {written_limit} 行，"
                 f"下面的合计可能不是全量"
             )
             note("execute", f"SQL 自带 LIMIT {written_limit}，结果可能不全")
+        elif written_limit is not None:
+            note("execute", f"SQL 自带 LIMIT {written_limit}，但只返回 {result.row_count} 行，未截断")
         note("execute", f"查询完成，返回 {result.row_count} 行")
 
         # 口径透明：SQL 里多出来的、没被卡片/实体/分区认领的过滤条件**必须报出来**。
