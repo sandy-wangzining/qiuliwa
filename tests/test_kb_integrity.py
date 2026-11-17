@@ -116,6 +116,34 @@ def test_口径过滤条件是可满足的(kb):
     assert not broken, "这些卡片的过滤条件永远匹配不上：\n" + "\n".join(broken)
 
 
+def test_口径过滤的括号说明必须能被剥掉(kb):
+    """`required_filters` 里 `（…）` 的说明必须真的被剥掉。
+
+    `guard._NOTE` 是 `[（(](?=[^)）]*[\\s一-鿿])[^)）'",]*[)）]`——**说明里不能出现
+    单引号或英文逗号**，出了就匹配不上，整段说明会被当成要核对的 SQL 片段。
+
+    踩过的坑（2026-11-17 发现）：`withdraw_auto_approve_rate` 的说明里写了
+    ``dry_run = 'false'`` 这个反例，于是片段变成
+    `dry_run = FALSE（true 是 … 写 dry_run = 'false' 会报 …）`。生成 SQL 里明明带了
+    `dry_run = FALSE`，护栏仍判"缺少口径要求的过滤条件"，重试 3 次全败——**这个指标
+    两种查询模式都查不出数**，而报错指向口径，看不出是说明文字的问题。
+
+    判据用全角括号：能剥掉的话片段里不会再有 `（`/`）`。这不是在限制说明的内容，
+    而是在要求"说明要么能剥掉，要么别写进 required_filters"（正文里随便写）。
+    """
+    bad: list[str] = []
+    for card in kb.cards:
+        for item in card.required_filters:
+            for fragment in required_filter_fragments([item]):
+                if "（" in fragment or "）" in fragment:
+                    bad.append(f"{card.metric}: {fragment[:60]}…")
+    assert not bad, (
+        "这些卡片的括号说明剥不掉，护栏会永远判「缺少口径过滤」：\n"
+        + "\n".join(bad)
+        + "\n说明里不能有单引号或英文逗号；长解释请写进正文。"
+    )
+
+
 def test_过滤条件里不能用只会渲染在参考_sql_里的占位符(kb):
     """`required_filters` / 分量的 `filters` 只认 `{date}` 和 `{date_compact}`。
 
