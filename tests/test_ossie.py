@@ -468,3 +468,50 @@ def test_invalid_mode_and_ossie_catalog(service):
     assert catalog["query_mode"] == "ossie"
     assert any(item["metric"] == "payment_amount" for item in catalog["metrics"])
     assert calls == []
+
+
+def test_快照与指标卡片保持同一口径():
+    """Ossie 快照是导出产物，**口径必须与 Markdown 卡片一致**。
+
+    两个模式各读一份定义：知识库读 `knowledge/metrics/*.md`，Ossie 读
+    `knowledge/ossie/sitin.yaml`。卡片改了而快照没重新导出时，同一句话在两种模式下
+    会给出**不同数字**，界面上完全看不出来——这是这套双轨设计最危险的漂移。
+
+    实锤过一次（PR #23）：卡片 `required_filters` 里的说明带单引号，护栏判"缺少口径
+    过滤"导致指标查不出数；只改卡片的话 Ossie 模式仍是坏的，因为快照里还留着旧写法。
+
+    口径比的是**影响数字的三样**：聚合表达式、`required_filters`、指标是否都存在。
+    不比 YAML 的具体排版和 `expression: ""` 这类字段增减——那是导出格式的细节，
+    整体重导出时自然会变（当前就积着 700 多行这种差异）。
+    """
+    import re
+
+    def bare(sql: str) -> str:
+        text = re.sub(r"\s+as\s+[a-z_]\w*\s*$", "", " ".join(str(sql).lower().split()))
+        return re.sub(r"\s+", "", text.replace("`", ""))
+
+    cards = {card.metric: card for card in KnowledgeBase().cards}
+    snapshot = {card.metric: card for card in OssieKnowledgeBase().cards}
+    missing = sorted(set(cards) - set(snapshot))
+    assert not missing, f"这些指标在 Markdown 卡片里有、Ossie 快照里没有：{missing}"
+
+    expr_diff, filter_diff = [], []
+    for name in sorted(cards):
+        if bare(cards[name].compute.expression) != bare(snapshot[name].compute.expression):
+            expr_diff.append(
+                f"{name}\n    卡片: {cards[name].compute.expression}\n"
+                f"    快照: {snapshot[name].compute.expression}"
+            )
+        declared = sorted(item.strip() for item in cards[name].required_filters)
+        exported = sorted(item.strip() for item in snapshot[name].required_filters)
+        if declared != exported:
+            filter_diff.append(f"{name}\n    卡片: {declared}\n    快照: {exported}")
+
+    assert not expr_diff, (
+        "这些指标的聚合表达式两边不一致，同一句话会算出不同的数：\n" + "\n".join(expr_diff)
+        + "\n改完卡片后跑：python -m src.ossie --export knowledge/ossie/sitin.yaml"
+    )
+    assert not filter_diff, (
+        "这些指标的口径过滤两边不一致：\n" + "\n".join(filter_diff)
+        + "\n改完卡片后跑：python -m src.ossie --export knowledge/ossie/sitin.yaml"
+    )
