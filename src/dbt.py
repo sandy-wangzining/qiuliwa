@@ -78,6 +78,26 @@ def export_dbt(document: dict, path: Path) -> int:
         ]
         partition_key = next((part.get("key", "pt") for part in metadata.get("partitions", [])), "pt")
         dimensions = []
+        declared = {
+            (item.get("name") or item.get("column")) for item in metadata.get("dimensions", [])
+        }
+        if partition_key not in declared:
+            # dbt 的 `defaults.agg_time_dimension` 必须指向一个**真实存在的 time 维度**。
+            # 之前只在卡片自己声明了 pt 时才生成，于是 50 个模型全都悬空引用 pt，
+            # dbt 侧解析就过不去。这里无条件补上分区维度。
+            dimensions.append({
+                "name": partition_key,
+                "type": "time",
+                "expr": partition_key,
+                "description": f"分区键（{partition_key}，yyyyMMdd 字符串；按它切日）",
+                "type_params": {"time_granularity": "day"},
+                "meta": {
+                    "synonyms": [],
+                    "values": [],
+                    "computed": False,
+                    "qiuliwa_partition": True,
+                },
+            })
         for item in metadata.get("dimensions", []):
             dimension_name = item.get("name") or item.get("column")
             expr = str(item.get("expression") or dimension_name)

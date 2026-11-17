@@ -43,16 +43,40 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # 测试里不要访问日志
         pass
 
+    def do_GET(self):
+        _Handler.seen.append({"path": self.path, "auth": self.headers.get("Authorization")})
+        if self.path == "/cubejs-api/v1/meta":
+            names = sorted(c.name for c in CubeKnowledgeBase().schema.values())
+            payload = {"cubes": [{"name": name} for name in names]}
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self._send(payload)
+
+    def _send(self, payload):
+        encoded = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
         _Handler.seen.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
 
-        if self.path == "/cubejs-api/v1/load":
+        if self.path == "/cubejs-api/v1/meta":
+            names = sorted(c.name for c in CubeKnowledgeBase().schema.values())
+            payload = {"cubes": [{"name": name} for name in names]}
+        elif self.path == "/cubejs-api/v1/load":
             payload = {"data": CUBE_ROWS}
         elif self.path == "/api/graphql":
             query = body.get("query", "")
-            if "createQuery" in query:
+            if "environmentInfo" in query:
+                payload = {"data": {"environmentInfo": {"dialect": "trino"}}}
+            elif "createQuery" in query:
                 payload = {"data": {"createQuery": {"queryId": "q-1"}}}
             else:
                 payload = {"data": {"query": {
@@ -63,12 +87,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
-        encoded = json.dumps(payload).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        self.wfile.write(encoded)
+        self._send(payload)
 
 
 @pytest.fixture(scope="module")
@@ -100,12 +119,16 @@ def test_cube_查询按_cube_的协议发出去(stub):
     body_query = sent["body"]["query"]
     assert body_query["measures"] == ["dwd_trade_payment_di.payment_amount"]
     assert body_query["dimensions"] == ["dwd_trade_payment_di.app_name"]
-    assert body_query["timeDimensions"][0]["dimension"] == "dwd_trade_payment_di.pt"
-    assert body_query["timeDimensions"][0]["dateRange"] == ["20261116", "20261116"]
-    assert body_query["filters"] == [{
+    # 按分区过滤走 `in` 枚举（pt 是 yyyymmdd 字符串，不交给 Cube 做日期解析）
+    assert body_query.get("timeDimensions") is None
+    by_member = {item["member"]: item for item in body_query["filters"]}
+    assert by_member["dwd_trade_payment_di.pt"] == {
+        "member": "dwd_trade_payment_di.pt", "operator": "in", "values": ["20261116"],
+    }
+    assert by_member["dwd_trade_payment_di.platform"] == {
         "member": "dwd_trade_payment_di.platform", "operator": "equals",
         "values": ["ios", "android"],
-    }]
+    }
     # 列名去掉 `cube.` 前缀，图表和表格按裸名对齐
     assert list(result.rows.columns) == ["app_name", "payment_amount"]
     assert result.rows["payment_amount"].sum() == pytest.approx(10734.91)
@@ -128,8 +151,9 @@ def test_dbt_查询走_createQuery_再轮询(stub):
     assert create["body"]["variables"]["groupBy"] == [
         {"name": "app_name"}, {"name": "metric_time", "grain": "DAY"},
     ]
-    assert "TimeDimension('metric_time', 'day')" in create["body"]["variables"]["where"][0]["sql"]
-    assert "2026-11-16" in create["body"]["variables"]["where"][0]["sql"]
+    # 分区过滤用 Dimension('pt') 的字符串区间，不要求对方把 pt 转成日期类型
+    assert "Dimension('pt')" in create["body"]["variables"]["where"][0]["sql"]
+    assert "'20261116'" in create["body"]["variables"]["where"][0]["sql"]
     assert "queryId" in fetch["body"]["query"]
     assert fetch["body"]["variables"]["queryId"] == "q-1"
     assert list(result.rows.columns) == ["app_name", "payment_amount"]
@@ -185,3 +209,32 @@ def test_远程模式不参与本地编译(monkeypatch):
     )
     with pytest.raises(AssertionError, match="本地编译被调用"):
         query_metric._generate_guard_execute(spec)
+
+
+def test_连通性自检两边都通(stub, monkeypatch, capsys):
+    monkeypatch.setattr(remote, "get_settings", lambda: SimpleNamespace(
+        cube_api_url=stub, cube_api_token="cube-token",
+        dbt_sl_url=f"{stub}/api/graphql", dbt_sl_token="dbt-token",
+        dbt_environment_id="12345", semantic_http_timeout_seconds=5,
+        datasource="odps",
+    ))
+    assert remote.check() == 0
+    output = capsys.readouterr().out
+    assert "对方有" in output and "dialect = trino" in output
+    assert "两边都可用" in output
+
+
+def test_连通性自检发现模型没部署(stub, monkeypatch, capsys):
+    """Cube 上没有我们的 cube 名时必须指出来——否则查询只会报 member not found。"""
+    monkeypatch.setattr(remote, "get_settings", lambda: SimpleNamespace(
+        cube_api_url=stub, cube_api_token="cube-token",
+        dbt_sl_url=f"{stub}/api/graphql", dbt_sl_token="dbt-token",
+        dbt_environment_id="12345", semantic_http_timeout_seconds=5,
+        datasource="odps",
+    ))
+    class FakeKB:
+        schema: ClassVar[dict] = {"x": SimpleNamespace(name="not_deployed")}
+
+    monkeypatch.setattr("src.cube.CubeKnowledgeBase", FakeKB)
+    assert remote.check() == 1
+    assert "缺 1 个" in capsys.readouterr().out

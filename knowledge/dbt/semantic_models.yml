@@ -245,7 +245,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_pub_app_df
   model: ref('dim_pub_app_df')
@@ -279,7 +290,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_trade_fee_rate_df
   model: ref('dim_trade_fee_rate_df')
@@ -304,7 +326,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_trade_product_price_df
   model: ref('dim_trade_product_price_df')
@@ -335,7 +368,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_ug_promotion_detail_df
   model: ref('dim_ug_promotion_detail_df')
@@ -393,7 +437,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_user_device_df
   model: ref('dim_user_device_df')
@@ -424,7 +479,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_user_info_df
   model: ref('dim_user_info_df')
@@ -609,7 +675,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_user_social_account_df
   model: ref('dim_user_social_account_df')
@@ -652,7 +729,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_appsflyer_event_di
   model: ref('dwd_appsflyer_event_di')
@@ -785,6 +873,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: source
     type: categorical
     expr: source
@@ -998,7 +1097,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_currency_flow_di
   model: ref('dwd_currency_flow_di')
@@ -1045,6 +1155,17 @@ semantic_models:
         comment: ''
   entities: []
   dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: type
     type: categorical
     expr: type
@@ -1170,7 +1291,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_llm_raw_hi
   model: ref('dwd_llm_raw_hi')
@@ -1205,7 +1337,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_sitin_event_hi
   model: ref('dwd_sitin_event_hi')
@@ -1284,7 +1427,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_sitin_message_hi
   model: ref('dwd_sitin_message_hi')
@@ -1394,7 +1548,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_sitin_obs_event_hi
   model: ref('dwd_sitin_obs_event_hi')
@@ -1461,7 +1626,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_social_call_di
   model: ref('dwd_social_call_di')
@@ -1588,6 +1764,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: call_avg_duration
     agg: sum
@@ -1749,6 +1936,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: source_platform
     type: categorical
     expr: source_platform
@@ -1820,6 +2018,17 @@ semantic_models:
       - android
       - unknown
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: online_duration
     agg: sum
@@ -1893,6 +2102,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: target_type
     type: categorical
     expr: target_type
@@ -1986,6 +2206,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: target_type
     type: categorical
     expr: target_type
@@ -2037,7 +2268,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: ai_cost
     agg: sum
@@ -2197,6 +2439,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: region
     type: categorical
     expr: region
@@ -2358,6 +2611,17 @@ semantic_models:
       - 付款方式
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: settlement_currency
     type: categorical
     expr: settlement_currency
@@ -2536,6 +2800,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: settlement_currency
     type: categorical
     expr: settlement_currency
@@ -2755,6 +3030,17 @@ semantic_models:
       - subscription
       - coin
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: arppu
     agg: sum
@@ -2840,6 +3126,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: pwa_female_income
     agg: sum
@@ -2900,6 +3197,17 @@ semantic_models:
         comment: ''
   entities: []
   dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: source
     type: categorical
     expr: source
@@ -3065,6 +3373,17 @@ semantic_models:
       - subscription
       - coin
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: refund_hour
     type: categorical
     expr: substr(refund_time, 12, 2)
@@ -3264,6 +3583,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: settlement_currency
     type: categorical
     expr: settlement_currency
@@ -3366,6 +3696,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: withdraw_auto_approve_rate
     agg: sum
@@ -3472,6 +3813,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: status
     type: categorical
     expr: status
@@ -3591,6 +3943,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: af_revenue
     agg: sum
@@ -3781,6 +4144,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: xmp_spend
     agg: sum
@@ -3957,6 +4331,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: xmp_adset_spend
     agg: sum
@@ -4111,6 +4496,17 @@ semantic_models:
       - android
       - unknown
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: xmp_campaign_spend
     agg: sum
@@ -4209,6 +4605,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: status_name
     type: categorical
     expr: status_name
@@ -4333,7 +4740,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: female_user_total
     agg: count_distinct
@@ -4450,7 +4868,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: female_reply_rate
     agg: sum
@@ -4488,7 +4917,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dws_female_profile_hf
   model: ref('dws_female_profile_hf')
@@ -4603,7 +5043,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dws_female_profile_hf_5min
   model: ref('dws_female_profile_hf_5min')
@@ -4721,7 +5172,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dws_female_profile_pd_hf
   model: ref('dws_female_profile_pd_hf')
@@ -4788,7 +5250,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dws_male_profile_df
   model: ref('dws_male_profile_df')
@@ -4847,6 +5320,17 @@ semantic_models:
       - 产品名称
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: male_user_total
     agg: count_distinct
@@ -5124,6 +5608,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: sender_role
     type: categorical
     expr: sender_role
@@ -5255,6 +5750,17 @@ semantic_models:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: status_name
     type: categorical
     expr: status_name
@@ -5319,7 +5825,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: dau
     agg: count_distinct
@@ -5633,6 +6150,17 @@ semantic_models:
       - android
       - unknown
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: user_source
     type: categorical
     expr: user_source
@@ -5729,7 +6257,18 @@ semantic_models:
         type: STRING
         comment: ''
   entities: []
-  dimensions: []
+  dimensions:
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: pwa_video_income
     agg: sum
@@ -5846,6 +6385,17 @@ semantic_models:
       - 渠道
       values: []
       computed: false
+  - name: pt
+    type: time
+    expr: pt
+    description: 分区键（pt，yyyyMMdd 字符串；按它切日）
+    type_params:
+      time_granularity: day
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: ug_register_uv
     agg: count_distinct

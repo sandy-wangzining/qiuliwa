@@ -241,7 +241,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_pub_app_df
   sql_table: dim_pub_app_df
@@ -271,7 +280,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_trade_fee_rate_df
   sql_table: dim_trade_fee_rate_df
@@ -292,7 +310,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_trade_product_price_df
   sql_table: dim_trade_product_price_df
@@ -319,7 +346,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_ug_promotion_detail_df
   sql_table: dim_ug_promotion_detail_df
@@ -373,7 +409,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_user_device_df
   sql_table: dim_user_device_df
@@ -400,7 +445,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_user_info_df
   sql_table: dim_user_info_df
@@ -581,7 +635,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dim_user_social_account_df
   sql_table: dim_user_social_account_df
@@ -620,7 +683,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_appsflyer_event_di
   sql_table: sitindw.dwd_appsflyer_event_di
@@ -749,6 +821,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: source
     sql: source
     type: string
@@ -1018,7 +1099,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_currency_flow_di
   sql_table: sitindw.dwd_currency_flow_di
@@ -1061,6 +1151,15 @@ cubes:
         type: STRING
         comment: ''
   dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: type
     sql: type
     type: string
@@ -1215,7 +1314,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_llm_raw_hi
   sql_table: dwd_llm_raw_hi
@@ -1246,7 +1354,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_sitin_event_hi
   sql_table: dwd_sitin_event_hi
@@ -1321,7 +1438,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_sitin_message_hi
   sql_table: dwd_sitin_message_hi
@@ -1427,7 +1553,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_sitin_obs_event_hi
   sql_table: dwd_sitin_obs_event_hi
@@ -1490,7 +1625,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dwd_social_call_di
   sql_table: sitindw.dwd_social_call_di
@@ -1613,6 +1757,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: call_avg_duration
     description: 已结算通话的平均时长（秒）= 通话总时长 / 通话笔数
@@ -1951,6 +2104,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: source_platform
     sql: source_platform
     type: string
@@ -2114,6 +2276,15 @@ cubes:
       - android
       - unknown
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: online_duration
     description: 当日开始的已闭合设备在线会话总时长（秒，按会话开始日归集）
@@ -2214,6 +2385,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: target_type
     sql: target_type
     type: string
@@ -2384,6 +2564,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: target_type
     sql: target_type
     type: string
@@ -2470,7 +2659,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: ai_cost
     description: 当日推理成本合计（美元，折后），含 LLM 对话、AI 素材、员工 coding 三部分
@@ -2656,6 +2854,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: region
     sql: region
     type: string
@@ -2866,6 +3073,15 @@ cubes:
       - 付款方式
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: settlement_currency
     sql: settlement_currency
     type: string
@@ -3083,6 +3299,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: settlement_currency
     sql: settlement_currency
     type: string
@@ -3339,6 +3564,15 @@ cubes:
       - subscription
       - coin
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: arppu
     description: 每付费用户平均收入（美元）= 支付金额 / 付费用户数（同表口径）
@@ -3660,6 +3894,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: pwa_female_income
     description: 当日女端（PWA）余额账本里所有正数入账之和（美元，含通话/消息收益与任务奖励）
@@ -3751,6 +3994,15 @@ cubes:
         type: STRING
         comment: ''
   dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: source
     sql: source
     type: string
@@ -3946,6 +4198,15 @@ cubes:
       - subscription
       - coin
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: refund_hour
     sql: substr(refund_time, 12, 2)
     type: string
@@ -4279,6 +4540,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: settlement_currency
     sql: settlement_currency
     type: string
@@ -4419,6 +4689,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: withdraw_auto_approve_rate
     description: 当日提现自动审批钩子的决策中 APPROVE（自动批准）的占比，仅统计真实执行（非 dry_run）的审计记录
@@ -4565,6 +4844,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: status
     sql: status
     type: string
@@ -4728,6 +5016,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: af_revenue
     description: 当日 AF/Adjust 回传事件里带金额的购买事件收入合计（USD）
@@ -4963,6 +5260,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: xmp_spend
     description: 当日 XMP 三渠道广告消耗（账户币种，一般为 USD，未做汇率换算）
@@ -5194,6 +5500,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: xmp_adset_spend
     description: 当日 XMP 三渠道按广告组粒度汇总的买量消耗（账户币种，一般为 USD）
@@ -5400,6 +5715,15 @@ cubes:
       - android
       - unknown
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: xmp_campaign_spend
     description: 当日 XMP 三渠道按广告系列粒度汇总的买量消耗（账户币种，一般为 USD）
@@ -5541,6 +5865,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: status_name
     sql: status_name
     type: string
@@ -5701,7 +6034,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: female_user_total
     description: 截至分区日进入女端标签表的用户数（快照去重人数）
@@ -5841,7 +6183,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: female_reply_rate
     description: 近 7 天女端收到的黄/红/探针/社交消息中，「有回复且探针未超时」的消息占比（探针超时即使后来打了字也算未回复）
@@ -5905,7 +6256,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dws_female_profile_hf
   sql_table: dws_female_profile_hf
@@ -6016,7 +6376,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dws_female_profile_hf_5min
   sql_table: dws_female_profile_hf_5min
@@ -6130,7 +6499,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dws_female_profile_pd_hf
   sql_table: dws_female_profile_pd_hf
@@ -6193,7 +6571,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures: []
 - name: dws_male_profile_df
   sql_table: sitindw.dws_male_profile_df
@@ -6248,6 +6635,15 @@ cubes:
       - 产品名称
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: male_user_total
     description: 截至分区日的男端用户数（userinfo 中 gender=1 且未删除的去重人数）
@@ -6555,6 +6951,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: sender_role
     sql: sender_role
     type: string
@@ -6763,6 +7168,15 @@ cubes:
       synonyms: []
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: status_name
     sql: status_name
     type: string
@@ -6908,7 +7322,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: dau
     description: 当日活跃的去重用户数（末次活跃日期 = 当天的用户）
@@ -7305,6 +7728,15 @@ cubes:
       - android
       - unknown
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   - name: user_source
     sql: user_source
     type: string
@@ -7447,7 +7879,16 @@ cubes:
       - name: pt
         type: STRING
         comment: ''
-  dimensions: []
+  dimensions:
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: pwa_video_income
     description: 当日女端（PWA）非 mock 视频通话产生的收入（美元）
@@ -7587,6 +8028,15 @@ cubes:
       - 渠道
       values: []
       computed: false
+  - name: pt
+    sql: pt
+    type: string
+    description: 分区键（pt，yyyyMMdd 字符串）
+    meta:
+      synonyms: []
+      values: []
+      computed: false
+      qiuliwa_partition: true
   measures:
   - name: ug_register_uv
     description: 截至分区日、带投放归因信息的注册用户数（快照去重人数）

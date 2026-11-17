@@ -92,6 +92,23 @@ def export_cube(document: dict, path: Path) -> int:
     for dataset in document["datasets"]:
         metadata = _extension(dataset)
         dimensions = []
+        declared = {
+            (item.get("name") or item.get("column")) for item in metadata.get("dimensions", [])
+        }
+        partition_key = next(
+            (part.get("key", "pt") for part in metadata.get("partitions", [])), "pt"
+        )
+        if partition_key not in declared:
+            # 分区列必须可被查询引用，否则 `timeDimensions` / `filters` 里的成员名不存在。
+            # 它是 yyyymmdd 字符串，按 string 声明（不谎报成 time，避免 Cube 侧做日期解析）。
+            dimensions.append({
+                "name": partition_key,
+                "sql": partition_key,
+                "type": "string",
+                "description": f"分区键（{partition_key}，yyyyMMdd 字符串）",
+                "meta": {"synonyms": [], "values": [], "computed": False,
+                         "qiuliwa_partition": True},
+            })
         for item in metadata.get("dimensions", []):
             name = item.get("name") or item.get("column")
             sql = str(item.get("expression") or name)

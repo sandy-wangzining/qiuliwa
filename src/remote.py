@@ -102,14 +102,14 @@ def cube_query(
         "dimensions": [f"{cube}.{name}" for name in dimensions],
         "limit": limit,
     }
-    if partition_key:
-        time_dimension = {
+    if partition_key and time_grain:
+        # 只有要按时间粒度分组时才用 timeDimensions——它要求该成员是日期类型；
+        # 我们的 pt 是 yyyymmdd 字符串，所以仅在显式要粒度时才交给 Cube 去解析。
+        query["timeDimensions"] = [{
             "dimension": f"{cube}.{partition_key}",
             "dateRange": [p_start, p_end],
-        }
-        if time_grain:
-            time_dimension["granularity"] = time_grain
-        query["timeDimensions"] = [time_dimension]
+            "granularity": time_grain,
+        }]
     filters = []
     for column, value in entity_filters.items():
         # Cube 的 `equals` 配多个 values 就是 IN 语义，不需要单独判断单值/多值。
@@ -118,6 +118,18 @@ def cube_query(
             "operator": "equals",
             "values": [value] if isinstance(value, str) else [str(item) for item in value],
         })
+    if partition_key and not time_grain and p_start and p_end:
+        # 按分区过滤用 `in` 枚举，而不是 dateRange：pt 是字符串，交给 Cube 做日期解析
+        # 在不同数据源上行为不一致。超过一年的区间退回 dateRange（枚举太长）。
+        partitions = _date_range(p_start, p_end)
+        if partitions:
+            filters.append({
+                "member": f"{cube}.{partition_key}", "operator": "in", "values": partitions,
+            })
+        else:
+            query["timeDimensions"] = [{
+                "dimension": f"{cube}.{partition_key}", "dateRange": [p_start, p_end],
+            }]
     for fragment in card.required_filters:
         parsed = _parse_simple_filter(fragment)
         if parsed is not None:
@@ -126,6 +138,25 @@ def cube_query(
     if filters:
         query["filters"] = filters
     return query
+
+
+def _date_range(p_start: str, p_end: str, cap: int = 366) -> list[str]:
+    """`20261101`~`20261116` → 逐日分区号列表；解析不了或区间过长返回空。"""
+    from datetime import date, timedelta
+
+    def parse(text: str) -> date | None:
+        text = str(text)
+        if len(text) != 8 or not text.isdigit():
+            return None
+        return date(int(text[:4]), int(text[4:6]), int(text[6:]))
+
+    start, end = parse(p_start), parse(p_end)
+    if start is None or end is None or end < start:
+        return []
+    days = (end - start).days + 1
+    if days > cap:
+        return []
+    return [(start + timedelta(days=offset)).strftime("%Y%m%d") for offset in range(days)]
 
 
 def _parse_simple_filter(fragment: str) -> tuple[str, str] | None:
@@ -237,9 +268,11 @@ def dbt_query(
         group_by.append(entry)
     where: list[dict] = []
     if partition_key:
+        # pt 是 yyyymmdd 字符串：用 Dimension 做字符串区间比较，不逼对方把 time 维度
+        # 转成日期类型（TimeDimension 会要求 grain，且对字符串分区不成立）。
         where.append({"sql": (
-            "{{ TimeDimension('metric_time', 'day') }} between "
-            f"'{_iso(p_start)}' and '{_iso(p_end)}'"
+            f"{{{{ Dimension('{partition_key}') }}}} between "
+            f"'{p_start}' and '{p_end}'"
         )})
     for column, value in entity_filters.items():
         values = [value] if isinstance(value, str) else list(value)
@@ -369,3 +402,114 @@ __all__ = [
     "get_cube_client",
     "get_dbt_client",
 ]
+
+
+# ---------------------------------------------------------------------------
+# 连通性自检：拿到地址与令牌后，先跑这一条
+# ---------------------------------------------------------------------------
+
+_CUBE_META = "/cubejs-api/v1/meta"
+_DBT_ENV = "{ environmentInfo(environmentId: %s) { dialect } }"
+
+
+def check(verbose: bool = True) -> int:
+    """检查两边的配置与连通性。返回非 0 表示至少一边不可用。
+
+    Cube 侧还会核对"我们模型里的 cube 名在对方服务上是否存在"——名字对不上时，
+    查询会一直报 member not found，而报错信息看不出是模型没部署。
+    """
+    from src.cube import CubeKnowledgeBase
+
+    problems = 0
+    settings = get_settings()
+
+    cube = get_cube_client()
+    if cube is None:
+        if verbose:
+            print("Cube   : 未配置（QIULIWA_CUBE_API_URL / QIULIWA_CUBE_API_TOKEN）")
+        problems += 1
+    else:
+        try:
+            meta = _get_json(
+                f"{cube.base_url}{_CUBE_META}", {"Authorization": cube.token}, cube.timeout
+            )
+        except RemoteSemanticError as error:
+            if verbose:
+                print(f"Cube   : 连不上 —— {error}")
+            problems += 1
+        else:
+            remote_cubes = {item.get("name") for item in meta.get("cubes", [])}
+            local_cubes = {cube.name for cube in CubeKnowledgeBase().schema.values()}
+            missing = sorted(local_cubes - remote_cubes)
+            if verbose:
+                print(f"Cube   : 通了，对方有 {len(remote_cubes)} 个 cube")
+                if missing:
+                    print(
+                        f"         缺 {len(missing)} 个：{'、'.join(missing[:5])}"
+                        f"{' …' if len(missing) > 5 else ''}"
+                        f"（把 knowledge/cube/cubes.yml 部署到 Cube 再重试）"
+                    )
+                    problems += 1
+                else:
+                    print("         模型里的 cube 名都能在对方服务上找到")
+
+    dbt = get_dbt_client()
+    if dbt is None:
+        if verbose:
+            print("dbt    : 未配置（QIULIWA_DBT_SL_URL / QIULIWA_DBT_SL_TOKEN / "
+                  "QIULIWA_DBT_ENVIRONMENT_ID）")
+        problems += 1
+    else:
+        try:
+            data = _graphql(dbt, _DBT_ENV % dbt.environment_id)
+        except RemoteSemanticError as error:
+            if verbose:
+                print(f"dbt    : 连不上 —— {error}")
+            problems += 1
+        else:
+            dialect = ((data.get("environmentInfo") or {}).get("dialect"))
+            if verbose:
+                print(f"dbt    : 通了，对方 dialect = {dialect}")
+            if not dialect:
+                problems += 1
+                if verbose:
+                    print("         environmentInfo 没返回 dialect，检查 environmentId 是否正确")
+
+    if verbose:
+        print("\n结论：" + ("两边都可用" if problems == 0 else f"{problems} 项待处理"))
+    if verbose:
+        print(f"当前配置：datasource={settings.datasource}")
+    return problems
+
+
+def _get_json(url: str, headers: dict[str, str], timeout: float) -> dict:
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:300]
+        raise RemoteSemanticError(f"HTTP {error.code}：{detail}") from error
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+        raise RemoteSemanticError(str(error)) from error
+
+
+def _graphql(client: "DbtClient", query: str) -> dict:
+    payload = _post(client.url, {"query": query}, client._headers, client.timeout)
+    if payload.get("errors"):
+        message = "; ".join(str(item.get("message")) for item in payload["errors"])
+        raise RemoteSemanticError(message)
+    return payload.get("data") or {}
+
+
+if __name__ == "__main__":
+    import argparse
+    import logging
+
+    logging.basicConfig(level=logging.WARNING)
+    parser = argparse.ArgumentParser(description="检查 Cube / dbt 语义层的配置与连通性")
+    parser.add_argument("--check", action="store_true", help="执行连通性自检")
+    arguments = parser.parse_args()
+    if arguments.check:
+        raise SystemExit(check())
+    parser.print_help()

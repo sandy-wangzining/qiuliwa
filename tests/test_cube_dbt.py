@@ -72,9 +72,12 @@ def test_两种格式的表达式与口径和_ossie_一致(ossie, cube, dbt):
             assert _bare(card.compute.expression) == _bare(source.compute.expression), card.metric
             assert card.required_filters == source.required_filters, card.metric
             assert card.partition.key == source.partition.key, card.metric
-            assert sorted(c.name for c in card.entity_columns) == sorted(
-                c.name for c in source.entity_columns
-            ), card.metric
+            # Cube/dbt 会**无条件**补上分区维度（dbt 的 agg_time_dimension 必须有实体），
+            # 所以比的是"除分区键外"的维度集合。
+            def dims(item):
+                return sorted(c.name for c in item.entity_columns if c.name != item.partition.key)
+
+            assert dims(card) == dims(source), card.metric
 
 
 def test_导出是可重复的(tmp_path, cube, dbt):
