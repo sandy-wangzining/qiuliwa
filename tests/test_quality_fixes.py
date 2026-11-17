@@ -66,6 +66,47 @@ def test_没有额外筛选时不检查(card):
     assert _unapplied_extra_filters(sql, _spec(card, filters=[])) == []
 
 
+def test_按维度拆时漏筛照样拦下(card):
+    """**曾经拦不住的那一类**：只要 SQL 带 GROUP BY，`app_name` 作为投影出现，
+    就被当成"新增了一列"、判定为已落实。实测第一版就是这样，「按 app 拆 + 新用户」
+    漏掉筛选会静默返回全量拆分。
+
+    判据必须是"某个列被**加了条件**"，不是"某个列名出现了"。
+    """
+    sql = (
+        "select app_name, sum(amount) AS payment_amount from sitindw.dwd_trade_payment_di "
+        "where pt = '20261116' group by app_name LIMIT 10000"
+    )
+    assert _unapplied_extra_filters(sql, _spec(card, filters=["新用户"])) == ["新用户"]
+
+
+def test_按筛选列本身分组不算落实(card):
+    """`group by is_new_user` 是拆分，不是筛选——两行结果和"只看新用户"不是一回事。"""
+    sql = (
+        "select is_new_user, sum(amount) AS payment_amount from sitindw.dwd_trade_payment_di "
+        "where pt = '20261116' group by is_new_user LIMIT 10000"
+    )
+    assert _unapplied_extra_filters(sql, _spec(card, filters=["平台为ios"])) == ["平台为ios"]
+
+
+def test_按度量列过滤不算漏筛(card):
+    """「金额大于 50 的部分」是拿度量列做条件，那是真加了筛选，不能因为
+    `amount` 也出现在度量表达式里就判成没加（会白重试三轮）。"""
+    sql = (
+        "select sum(amount) AS payment_amount from sitindw.dwd_trade_payment_di "
+        "where pt = '20261116' and amount > 50 LIMIT 10000"
+    )
+    assert _unapplied_extra_filters(sql, _spec(card, filters=["金额大于50"])) == []
+
+
+def test_in_过滤也算落实(card):
+    sql = (
+        "select sum(amount) AS payment_amount from sitindw.dwd_trade_payment_di "
+        "where pt = '20261116' and platform in ('ios', 'android') LIMIT 10000"
+    )
+    assert _unapplied_extra_filters(sql, _spec(card, filters=["平台为ios"])) == []
+
+
 def test_实体过滤的列不算筛选落实(card):
     """SQL 里出现的 `app_name` 来自实体过滤，不能当成"筛选已经加过了"。"""
     sql = (
@@ -114,3 +155,48 @@ def test_思考吃满预算时放大重试一次(monkeypatch):
     assert budgets == [4000, 8000]
     assert reply.text == "报告正文"
     assert reply.finish_reason == "stop"
+
+
+def test_无工具路径也会在思考吃满预算时放大重试():
+    """`complete()` 跑的是 **SQL 生成 / 出图 / 解读**，静默返回空串比报错更难查：
+    上层只会看到"解析失败"或干脆没有解读。同一条坑必须一起兜住。
+    """
+    client = llm_mod.OpenAICompatibleClient.__new__(llm_mod.OpenAICompatibleClient)
+    client._no_required_tool_choice = False
+    budgets: list[int] = []
+
+    class Flaky:
+        def create(self, **kwargs):
+            budgets.append(kwargs.get("max_tokens"))
+            if len(budgets) == 1:
+                message = SimpleNamespace(content="", tool_calls=None)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=message, finish_reason="length")]
+                )
+            message = SimpleNamespace(content="select 1", tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
+
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=Flaky()))
+    text = client.complete("sys", "生成 SQL", model="m", max_tokens=3000)
+    assert budgets == [3000, 6000]
+    assert text == "select 1"
+
+
+def test_有正文的截断不乱重试():
+    """正文写了一半被切（finish_reason=length 但 content 非空）不许重试：
+    那可能是本来就该更长的问题，重试会把真实的超长掩盖成"再要一次就好"。"""
+    client = llm_mod.OpenAICompatibleClient.__new__(llm_mod.OpenAICompatibleClient)
+    client._no_required_tool_choice = False
+    calls: list[int] = []
+
+    class Truncated:
+        def create(self, **kwargs):
+            calls.append(kwargs.get("max_tokens"))
+            message = SimpleNamespace(content="select 1 fro", tool_calls=None)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=message, finish_reason="length")]
+            )
+
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=Truncated()))
+    assert client.complete("sys", "q", model="m", max_tokens=3000) == "select 1 fro"
+    assert calls == [3000]

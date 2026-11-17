@@ -41,6 +41,17 @@ class ToolCall:
 _TOKEN_CEILING = 16000
 
 
+def _truncated_by_thinking(choice: Any) -> bool:
+    """这次回复是不是**被思考过程吃光了预算**（正文空、finish_reason=length）。
+
+    只认这一种形状。别的截断（正文写了一半被切）不算——那种情况重试一次确实能
+    写完，但也可能掩盖"本来就该更长"的真问题，交给上层按内容判断更合适。
+    """
+    message = getattr(choice, "message", None)
+    content = getattr(message, "content", "") or ""
+    return not content.strip() and str(getattr(choice, "finish_reason", "") or "") == "length"
+
+
 @dataclass
 class LLMReply:
     """一次带工具的回复。可能只有文本、只有工具调用，或者两者都有。"""
@@ -187,15 +198,28 @@ class OpenAICompatibleClient:
         self._no_required_tool_choice = False
 
     def complete(self, system: str, user: str, *, model: str, max_tokens: int = 2000) -> str:
-        resp = self._client.chat.completions.create(
-            model=model,
-            max_tokens=max_tokens,
-            messages=[
+        request: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-        )
-        return resp.choices[0].message.content or ""
+        }
+        resp = self._client.chat.completions.create(**request)
+        choice = resp.choices[0]
+        # 与 `complete_with_tools` 同一条坑：思考模型可能把预算全吃在 reasoning 上，
+        # 正文为空而 `finish_reason=length`。这条路径跑的是 **SQL 生成 / 出图 / 解读**，
+        # 静默返回空串等于"模型没说话"，上层只会看到一句莫名其妙的解析失败。
+        if _truncated_by_thinking(choice):
+            bigger = min(max_tokens * 2, _TOKEN_CEILING)
+            if bigger > max_tokens:
+                logger.warning(
+                    "正文为空且 finish_reason=length（思考占满预算），放大到 %d 重试一次", bigger
+                )
+                request["max_tokens"] = bigger
+                choice = self._client.chat.completions.create(**request).choices[0]
+        return choice.message.content or ""
 
     def complete_with_tools(
         self,
@@ -262,7 +286,7 @@ class OpenAICompatibleClient:
         # 上层看到的就是"模型没写出结论"——归因报告因此整轮报废。
         # 这里只对这一种形状重试一次（放大到 2 倍，封顶 `_TOKEN_CEILING`），
         # 别的情况原样返回：把"输出被截断"当成"再要一次就好"会掩盖真的超长。
-        if not (message.content or "").strip() and not message.tool_calls and finish_reason == "length":
+        if _truncated_by_thinking(choice) and not message.tool_calls:
             bigger = min(max_tokens * 2, _TOKEN_CEILING)
             if bigger > max_tokens:
                 logger.warning(
