@@ -1081,6 +1081,55 @@ def test_结果被截断时必须说出来(kb, ds, out, monkeypatch):
     assert "只取了前 2 行" in result.message
 
 
+def test_sql_自带_limit_但没顶到就不能报截断(kb, ds, out):
+    """**假警报同样有害**：模型经常随手写 `LIMIT 1000`，而结果只有二十几行。
+
+    以前只要看到模型写了小于上限的 LIMIT 就提示"只取了前 N 行、合计可能不是全量"，
+    可那条结果其实是完整的。提示一多，真正截断时那句话就没人看了。
+    """
+    llm = StubLLM(
+        sql=CALL_BY_APP_SQL + "\nLIMIT 1000",
+        intent={
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "昨天"},
+            "dimensions": ["app_name"],
+        },
+    )
+
+    result = pipeline.run(
+        "拆一下昨天各产品的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
+    )
+
+    assert result.ok, result.message
+    assert result.result.row_count < 1000
+    assert not result.result.truncated
+    assert "只取了前" not in result.message
+    assert "可能不是全量" not in result.message
+
+
+def test_sql_自带_limit_且真顶到时必须说出来(kb, ds, out):
+    """真顶到模型自己写的 LIMIT 时，仍然要说"合计可能不是全量"。"""
+    llm = StubLLM(
+        sql=CALL_BY_APP_SQL + "\nLIMIT 2",
+        intent={
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "昨天"},
+            "dimensions": ["app_name"],
+        },
+    )
+
+    result = pipeline.run(
+        "拆一下昨天各产品的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
+    )
+
+    assert result.ok, result.message
+    assert result.result.row_count == 2
+    assert result.result.truncated is True
+    assert "只取了前 2 行" in result.message
+
+
 # ---------------------------------------------------------------------------
 # 分区检查失败（权限 / 网络）：不能谎报成"没产出"
 # ---------------------------------------------------------------------------
