@@ -583,7 +583,7 @@ entity_columns:
 - {name: app_name, desc: 产品名称（由 dim_pub_app_df 映射，未命中为 unknown）}
 - {name: decision, desc: 决策结果：APPROVE 自动批、REJECT 自动拒（shadow-ban）、HUMAN 转人工}
 - {name: ab_group, desc: AB 实验分组：userId 个位数 0-9，仅实验组参与}
-required_filters: ["dry_run = FALSE（true 是 2026-09-10～09-21 模拟期的判定，只记「本会怎么判」、没真翻状态；该列是 BOOLEAN，写 dry_run = 'false' 会被 MaxCompute 报 ODPS-0130071：BOOLEAN 与 STRING 不能比较）"]
+required_filters: ["dry_run = FALSE"]
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
 ```
@@ -593,6 +593,8 @@ owner: 待口径 owner 确认
 分子分母都来自同一张审计表：`decision = 'APPROVE'` 的条数 / 全部条数，**且只算真实执行**。
 ETL 不过滤 `dry_run`，模拟期（2026-09-10～09-21，2026-09-22 当天两批并存）的记录照样落表，所以这个条件必须写在查询里，参考 SQL 已经带上。
 `dry_run` 是 **BOOLEAN**：写 `dry_run = FALSE`；写成 `dry_run = 'false'` 会直接报 `ODPS-0130071`（BOOLEAN 与 STRING 不能比较），白跑一轮。
+上面这些解释只能写在正文里，**不能塞进 `required_filters` 的括号说明**：说明里一旦出现单引号（`'false'`），
+`guard._NOTE` 就剥不掉它，整段说明会被当成要核对的 SQL 片段——于是这张卡片每次都判"缺少口径过滤"、重试 3 次全败。
 兄弟表达：自动批准笔数 = sum(if(decision = 'APPROVE', 1, 0))、转人工笔数 = sum(if(decision = 'HUMAN', 1, 0))、审批金额 = sum(amount)。
 
 #### 上游

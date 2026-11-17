@@ -8354,8 +8354,7 @@ metrics:
       "yyyymmdd", "timezone": "America/New_York"}, "entity_columns": [{"name": "app_name", "desc": "产品名称（由 dim_pub_app_df
       映射，未命中为 unknown）", "synonyms": [], "values": []}, {"name": "decision", "desc": "决策结果：APPROVE 自动批、REJECT 自动拒（shadow-ban）、HUMAN
       转人工", "synonyms": [], "values": []}, {"name": "ab_group", "desc": "AB 实验分组：userId 个位数 0-9，仅实验组参与", "synonyms":
-      [], "values": []}], "rolling_window": false, "required_filters": ["dry_run = FALSE（true 是 2026-09-10～09-21
-      模拟期的判定，只记「本会怎么判」、没真翻状态；该列是 BOOLEAN，写 dry_run = ''false'' 会被 MaxCompute 报 ODPS-0130071：BOOLEAN 与 STRING 不能比较）"],
+      [], "values": []}], "rolling_window": false, "required_filters": ["dry_run = FALSE"],
       "reference_sql": "select sum(if(decision = ''APPROVE'', 1, 0)) / count(1) AS withdraw_auto_approve_rate\nfrom
       sitindw.dwd_trade_withdraw_audit_di\nwhere {partition}\n  and dry_run = FALSE", "upstream": "PG `withdraw_auto_approve_audit`
       实时同步，每个提现单**至多一条**审计记录（withdraw_id 唯一、幂等写入）。\n只记录钩子处理过的单：总开关关闭期间不产审计，所以审计量 ≠ 提现申请量。", "refresh": "每日产出 T-1",
