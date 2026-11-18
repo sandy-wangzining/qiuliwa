@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import logging
 
-from src.kb import KnowledgeBase, KnowledgeBaseError
+from src.catalog import KnowledgeBaseError, MetricCatalog
 from src.models import EntitySlot
 
 logger = logging.getLogger(__name__)
 
 
-def resolve_entity(slot: EntitySlot | None, kb: KnowledgeBase) -> dict[str, str | list[str]]:
+def resolve_entity(slot: EntitySlot | None, kb: MetricCatalog) -> dict[str, str | list[str]]:
     """返回要注入 SQL 的过滤条件，如 {"pkg_name": "com.companion.omigo.android"}。
 
     返回空字典表示这次查询没有实体过滤（用户问的是全量）。

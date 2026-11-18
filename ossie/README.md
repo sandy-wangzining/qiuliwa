@@ -1,7 +1,7 @@
 # Ossie 查询模式
 
 当前适配固定版本的官方 `0.3.0.dev0` 规范，兼容现存 `0.2.0.dev0` 文件。
-版本依据、模型规范、校验和迁移见 [Apache Ossie 接入](../../docs/ossie-integration.md)。
+版本依据、模型规范、校验和迁移见 [Apache Ossie 接入](../docs/ossie-integration.md)。
 
 网页查询框旁可以选择「知识库」或「Ossie」。切换时新建查询并保留输入草稿；
 打开历史会自动恢复原模式，服务端也会拒绝使用另一模式续问同一个会话。
@@ -10,7 +10,10 @@
 
 - `sitin.yaml` 是从 Markdown 指标卡片导出的主模型。指标计算使用模型级或数据集级的 `metrics[].expression`。
 - `extra.yaml` 是单独维护的增量，与主模型合并后供 Ossie 查询。计算字段、额外指标和枚举可以放在这里。
-- 主模型或增量文件改动后，下次请求自动重新加载；模型不合法时明确报错。
+- 主模型与增量在首次使用时加载，更新后一起校验。校验失败时仅 Ossie 暂不可用，修正后可直接重试。
+- 默认读取仓库根目录的 `ossie/sitin.yaml`。可用 `QIULIWA_OSSIE_MODEL_PATH` 指定另一份主模型，
+  相对路径以仓库根目录为准，增量仍读取主模型同目录的 `extra.yaml`。
+- 产品、渠道的实体解析使用 [两种模式共用的业务字典](../entities/README.md)。
 
 ## 定义计算字段
 
@@ -71,6 +74,6 @@ python -m src.ossie --dump output/ossie-model-0.3.yaml
 ```
 
 从卡片更新主模型时，用 `python -m src.ossie --export output/ossie-from-cards.yaml`
-生成候选文件，核对差异后再同步正式定义。[知识库维护](../README.md#ossie-语义模型)
+生成候选文件。校验、核对差异，确认后同步正式定义。[知识库维护](../knowledge/README.md)
 
 规范来源：[Apache Ossie](https://github.com/apache/ossie)。

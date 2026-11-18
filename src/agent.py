@@ -49,6 +49,7 @@ from src.harness.metrics import (
     seal,
 )
 from src.harness.registry import ToolRegistry, default_registry, record_tool_call
+from src.catalog import KnowledgeBaseError, MetricCatalog
 from src.kb import KnowledgeBase
 from src.llm import LLMClient, build_llm
 from src.models import Intent, QueryConditions
@@ -113,7 +114,7 @@ def ask(
     question: str,
     *,
     llm: LLMClient | None = None,
-    kb: KnowledgeBase | None = None,
+    kb: MetricCatalog | None = None,
     datasource: DataSource | None = None,
     registry: ToolRegistry | None = None,
     emit=None,
@@ -151,10 +152,10 @@ def ask(
         # 而这句话的真意是"你的 .env 还没配好"——正是新人第一步会踩的地方。
         logger.warning("构建 LLM 客户端失败：%s", e)
         return loop.AgentResult(ok=False, message=f"启动取数失败：{e}", metrics={})
-    # 长命的知识库实例（网页持有导入时那一份）在这里对齐磁盘：
-    # 用户刚改完卡片，下一次提问就该用上新卡片，不用重启服务。
-    knowledge = kb if kb is not None else KnowledgeBase()
-    knowledge.refresh_if_changed()
+    try:
+        knowledge = (kb if kb is not None else KnowledgeBase()).snapshot()
+    except KnowledgeBaseError as error:
+        return loop.AgentResult(ok=False, message=str(error), metrics={})
     tools = registry or default_registry()
     ctx = ToolContext(
         kb=knowledge,

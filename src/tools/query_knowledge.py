@@ -22,7 +22,7 @@ from typing import Any
 
 from src.harness.base import ToolContext, ToolResult
 from src.harness.metrics import ERR_INVALID_CALL, ERR_TOOL_FAILED
-from src.kb import KnowledgeBase
+from src.catalog import MetricCatalog
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ KIND_CATALOG = "catalog"
 VALID_KINDS = (KIND_CATALOG, KIND_TABLES, KIND_TABLE_FIELDS, KIND_METRIC_LIST, KIND_METRIC_DETAIL)
 
 
-def _match_table(kb: KnowledgeBase, target: str):
+def _match_table(kb: MetricCatalog, target: str):
     """按 全名 → 裸名 → 后缀 → 包含 → 表注释 逐级放宽，候选必须唯一。"""
     needle = (target or "").strip().lower()
     if not needle:
@@ -69,14 +69,14 @@ def _match_table(kb: KnowledgeBase, target: str):
     return hits[0] if len(hits) == 1 else None
 
 
-def _match_card(kb: KnowledgeBase, target: str):
+def _match_card(kb: MetricCatalog, target: str):
     try:
         return kb.match_metric(target)
     except Exception:  # noqa: BLE001 — 匹配不到就走"相近提示"分支
         return None
 
 
-def _suggest_tables(kb: KnowledgeBase, target: str, limit: int = 5) -> str:
+def _suggest_tables(kb: MetricCatalog, target: str, limit: int = 5) -> str:
     needle = (target or "").strip().lower()
     tokens = [t for t in needle.replace("-", "_").split("_") if len(t) >= 3]
     hits = [n for n in kb.schema if any(t in n.lower() for t in tokens)]
@@ -125,7 +125,7 @@ class QueryKnowledgeTool:
         if kb is None:
             return ToolResult(ok=False, message="知识库未初始化", error_type=ERR_TOOL_FAILED)
         # 表结构 / 指标卡片改了要立刻反映在回答里，不能等重启
-        kb.refresh_if_changed()
+        kb = kb.snapshot()
         if kind not in VALID_KINDS:
             return ToolResult(
                 ok=False,
@@ -148,7 +148,7 @@ class QueryKnowledgeTool:
 
     # ---- 各类查询：纯本地读 ----
 
-    def _catalog(self, kb: KnowledgeBase, target: str) -> ToolResult:
+    def _catalog(self, kb: MetricCatalog, target: str) -> ToolResult:
         # 子调用失败时不能把错误文案当"表清单"拼进一个成功的结果里——
         # 那会让模型（和用户）以为知识库是空的，而真正的原因（缓存没同步）被吞掉了
         tables = self._tables(kb, "")
@@ -164,7 +164,7 @@ class QueryKnowledgeTool:
             data={"metric_count": len(kb.cards), "table_count": len(kb.schema)},
         )
 
-    def _tables(self, kb: KnowledgeBase, target: str) -> ToolResult:
+    def _tables(self, kb: MetricCatalog, target: str) -> ToolResult:
         if not kb.schema:
             return ToolResult(
                 ok=False,
@@ -178,7 +178,7 @@ class QueryKnowledgeTool:
             lines.append(f"- {schema.bare_name}（{len(schema.columns)} 字段，分区 {parts}）：{comment}")
         return ToolResult(ok=True, message="\n".join(lines), data={"tables": sorted(kb.schema)})
 
-    def _table_fields(self, kb: KnowledgeBase, target: str) -> ToolResult:
+    def _table_fields(self, kb: MetricCatalog, target: str) -> ToolResult:
         if not target:
             return ToolResult(ok=False, message="要查哪张表？请给表名", error_type=ERR_INVALID_CALL)
         schema = _match_table(kb, target)
@@ -209,7 +209,7 @@ class QueryKnowledgeTool:
             data={"table": schema.name, "column_count": len(schema.columns)},
         )
 
-    def _metric_list(self, kb: KnowledgeBase, target: str) -> ToolResult:
+    def _metric_list(self, kb: MetricCatalog, target: str) -> ToolResult:
         if not kb.cards:
             return ToolResult(ok=False, message="知识库里还没有指标卡片", error_type=ERR_TOOL_FAILED)
         lines = [f"已录入 {len(kb.cards)} 个指标：", ""]
@@ -221,7 +221,7 @@ class QueryKnowledgeTool:
             ok=True, message="\n".join(lines), data={"metrics": [c.qualified for c in kb.cards]}
         )
 
-    def _metric_detail(self, kb: KnowledgeBase, target: str) -> ToolResult:
+    def _metric_detail(self, kb: MetricCatalog, target: str) -> ToolResult:
         if not target:
             return ToolResult(ok=False, message="要查哪个指标？请给指标名", error_type=ERR_INVALID_CALL)
         card = _match_card(kb, target)

@@ -37,7 +37,7 @@ from pathlib import Path
 import yaml
 
 from src.cardfile import load_yaml
-from src.config import KB_DIR, ROOT
+from src.config import ENTITIES_DIR, KB_DIR, ROOT
 from src.models import ColumnSchema, PartitionSchema, TableSchema
 
 logger = logging.getLogger(__name__)
@@ -817,8 +817,7 @@ def render_markdown(cache: dict[str, TableSchema], project: str = "") -> str:
 def load_cache(path: Path = SCHEMA_CACHE) -> dict[str, TableSchema]:
     """读缓存。损坏时给一句能照着做的错，而不是一句 JSON 解析错。
 
-    这个函数在 web.py 的 import 期被调用（构造 KnowledgeBase），所以它的异常会
-    直接决定"服务能不能起来"——报错文案就是唯一的线索。
+    知识库模式首次查询或热更新时使用。Ossie 模式从自己的模型读取表结构。
     """
     if not path.exists():
         return {}
@@ -863,7 +862,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--entities",
         action="store_true",
-        help="同时从维表 dim_pub_app_df 同步业务字典到 knowledge/entities/apps.yaml",
+        help="同时从维表 dim_pub_app_df 同步业务字典到 entities/apps.yaml",
     )
     parser.add_argument(
         "--etl",
@@ -939,7 +938,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.entities:
                 # 产品：有专门维表，直接读
                 apps = sync_entities_from_odps(project, endpoint)
-                apps_path = KB_DIR / "entities" / "apps.yaml"
+                apps_path = ENTITIES_DIR / "apps.yaml"
                 write_entities(apps, kind="app", column="app_name", path=apps_path)
                 print(f"业务字典 app      {len(apps):3} 条 → {apps_path}")
 
@@ -948,7 +947,7 @@ def main(argv: list[str] | None = None) -> int:
                     channels = sync_distinct_values(
                         project, endpoint, "dwd_ug_ad_data_di", "channel"
                     )
-                    ch_path = KB_DIR / "entities" / "channels.yaml"
+                    ch_path = ENTITIES_DIR / "channels.yaml"
                     write_entities(channels, kind="channel", column="channel", path=ch_path)
                     print(f"业务字典 channel  {len(channels):3} 条 → {ch_path}")
                 except Exception as e:  # noqa: BLE001

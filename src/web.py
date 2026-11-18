@@ -19,7 +19,6 @@ import time
 import urllib.parse
 from contextlib import asynccontextmanager
 from queue import Empty, Queue
-from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
@@ -27,15 +26,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from src import agent, chart, pipeline
+from src.catalog import KnowledgeBaseError, MetricCatalog, QueryMode
 from src.config import OUTPUT_DIR, STATIC_DIR, get_settings
 from src.conversation import Conversation
 from src.datasource import FixtureDataSource, build_datasource
 from src.export import write_csv
 from src.history import SqliteConversationStore
-from src.kb import KnowledgeBase, KnowledgeBaseError
+from src.kb import KnowledgeBase
 from src.llm import public_error_text
 from src.models import QueryConditions
-from src.ossie import get_ossie_kb
 
 logger = logging.getLogger(__name__)
 
@@ -115,11 +114,9 @@ async def lifespan(_: FastAPI):
     # 这里再来一次会变成两条一模一样的"浏览器打开"。这行留着是因为
     # 直接 `uvicorn src.web:app` 起服务时它才是唯一的地址来源。
     logger.info(
-        "qiuliwa 已启动 url=%s 数据源=%s 指标=%d 表=%d keyword=service_started",
+        "qiuliwa 已启动 url=%s 数据源=%s keyword=service_started",
         url,
         settings.datasource,
-        len(_kb.cards),
-        len(_kb.schema),
     )
     # 顺手清一次历史产物；失败只告警，不影响启动（见 _prune_output 的说明）
     _prune_output()
@@ -139,7 +136,8 @@ app = FastAPI(
     openapi_url=None,
 )
 
-_kb = KnowledgeBase()
+_kb: KnowledgeBase | None = None
+_kb_lock = threading.Lock()
 _datasource = build_datasource()
 # 历史落 SQLite：重启不丢，且用户能自己拿 SQL 去看
 _conversations = SqliteConversationStore(get_settings().data_dir / "history.db")
@@ -261,17 +259,31 @@ class AskRequest(BaseModel):
     # 长度上限：它进 SQLite 主键、进会话锁表、原样回灌进 SSE 和前端 DOM——
     # 与 `question` 是同一类约束，之前只给了 question。
     conversation_id: str | None = Field(default=None, max_length=64)
-    query_mode: Literal["knowledge", "ossie"] = "knowledge"
+    query_mode: QueryMode = "knowledge"
     conditions: QueryConditions | None = None
 
 
-def _query_kb(query_mode: str) -> KnowledgeBase:
-    return get_ossie_kb() if query_mode == "ossie" else _kb
+def _query_kb(query_mode: QueryMode) -> MetricCatalog:
+    if query_mode == "ossie":
+        from src.ossie import get_ossie_kb
+
+        return get_ossie_kb()
+    global _kb
+    with _kb_lock:
+        if _kb is None:
+            _kb = KnowledgeBase()
+        return _kb
 
 
-def _history_query_mode(messages: list[dict]) -> str:
-    mode = (messages[-1].get("meta") or {}).get("query_mode") if messages else None
-    return mode if mode in ("knowledge", "ossie") else "knowledge"
+def _stored_query_mode(meta: dict | None) -> QueryMode:
+    return "ossie" if (meta or {}).get("query_mode") == "ossie" else "knowledge"
+
+
+def _history_query_mode(messages: list[dict]) -> QueryMode:
+    return _stored_query_mode(messages[-1].get("meta") if messages else None)
+
+
+_MODE_CONFLICT = "查询模式与历史会话不同，请新建查询后切换模式。"
 
 
 def _result_payload(
@@ -381,7 +393,7 @@ async def _ask(
         # 还没有任何一轮的会话不锁定模式：首轮失败（如模型配置缺失）也会落一条空会话，
         # 若按默认 knowledge 判，Ossie 模式下重试会被自己的 409 挡住。
         if latest and _history_query_mode(latest) != req.query_mode:
-            raise HTTPException(status_code=409, detail="查询模式与历史会话不同，请新建查询后切换模式。")
+            raise HTTPException(status_code=409, detail=_MODE_CONFLICT)
     # 并发闸放在**开流之前**：超限时给一个干脆的 429，而不是先 200 开流、
     # 再让用户对着一个永远不动的页面等下去。
     if not _ask_slots.acquire(blocking=False):
@@ -425,11 +437,20 @@ def _start_ask(
             queue.put_nowait, {"type": "step", "step": step, "message": message}
         )
 
+    def fail(message: str) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, {
+            "type": "result", "ok": False, "query_mode": req.query_mode, "message": message,
+        })
+
     def work() -> None:
         try:
             # 同一个会话串行：并发请求各自读一份、各自写回，后写的会盖掉先写的
             with _conversations.lock_for(conversation_id):
                 conversation = _conversations.get_or_create(conversation_id, owner_id=owner_id)
+                last = conversation.last_turn()
+                if last is not None and _stored_query_mode(last.meta) != req.query_mode:
+                    fail(_MODE_CONFLICT)
+                    return
                 before = len(conversation.turns)
                 result = agent.ask(
                     req.question,
@@ -476,17 +497,16 @@ def _start_ask(
             loop.call_soon_threadsafe(
                 queue.put_nowait, payload
             )
-        except Exception as e:  # 兜底：任何未捕获异常都要如实告诉用户，不能静默
+        except KnowledgeBaseError as error:
+            logger.warning("%s 模式无法加载指标：%s", req.query_mode, error)
+            fail(public_error_text(error))
+        except Exception as e:
             logger.exception("取数失败")
             # **这句话也要过一遍净化**：链路上其它地方都做了（`loop` / 取数工具），
             # 唯独这层兜底没有——而它捕的是漏网异常，可能是 pyodps/驱动抛的，
             # 正文里带内网 endpoint、project、SQL 片段。完整堆栈进服务端日志，
             # 给用户的那句只留净化后的摘要。
-            loop.call_soon_threadsafe(
-                queue.put_nowait,
-                {"type": "result", "ok": False, "query_mode": req.query_mode,
-                 "message": f"系统出错：{public_error_text(e)}"},
-            )
+            fail(f"系统出错：{public_error_text(e)}")
         finally:
             # 槽位在这里还（不是 ask 里）：提问真正结束才释放，否则"线程池里排着队"
             # 的那几个请求会一起挤进闸门，闸就没意义了
@@ -536,7 +556,7 @@ def _start_ask(
 
 
 @app.get("/api/catalog", dependencies=[Depends(require_token)])
-async def catalog(query_mode: Literal["knowledge", "ossie"] = "knowledge") -> dict:
+async def catalog(query_mode: QueryMode = "knowledge") -> dict:
     """首页要用的东西：有什么指标、有哪些表。
 
     空状态首页最忌讳一片白——把"这里能干什么"直接摆出来，用户点一下就问了。
@@ -550,8 +570,7 @@ async def catalog(query_mode: Literal["knowledge", "ossie"] = "knowledge") -> di
     `loadCatalog()` 只读 `metrics`，删掉它不影响页面。
     """
     try:
-        knowledge = await asyncio.to_thread(_query_kb, query_mode)
-        await asyncio.to_thread(knowledge.refresh_if_changed)
+        knowledge = await asyncio.to_thread(lambda: _query_kb(query_mode).snapshot())
     except (KnowledgeBaseError, OSError) as error:
         raise HTTPException(status_code=503, detail=public_error_text(error)) from error
     metrics = []

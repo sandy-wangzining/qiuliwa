@@ -168,7 +168,7 @@ def test_名字边界判据只有一份实现():
     于是「`beth_ios` 静默解析成 `beth`」这个洞——查的是**另一个 app 的数**，
     而界面上完全看不出来——在四个审查轮次里都没被看出来。
 
-    现在唯一实现是 `src/kb.py::name_boundary_re`（`resolve_entity` 与
+    现在唯一实现是 `src/catalog.py::name_boundary_re`（`resolve_entity` 与
     `retrieve._normalize_dimension` 共用）。这条断言同时管两件事：
       1. 不许再冒出第二份边界写法（判据按字符串扫，改名字也逃不掉）；
       2. 那份实现必须还在 —— 否则这条会退化成永远绿。
@@ -189,7 +189,7 @@ def test_名字边界判据只有一份实现():
     )
     assert not offenders, (
         "冒出了第二份名字边界实现（会与实体解析漂移，`beth_ios` 那类洞会回来）。"
-        "请改用 `src.kb.name_boundary_re`：\n" + "\n".join(offenders)
+        "请改用 `src.catalog.name_boundary_re`：\n" + "\n".join(offenders)
     )
 
 

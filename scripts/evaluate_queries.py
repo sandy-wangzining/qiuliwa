@@ -92,7 +92,7 @@ def main() -> int:
         from src.datasource import build_datasource
         from src.kb import KnowledgeBase
         from src.llm import build_llm, public_error_text
-        from src.ossie import OssieKnowledgeBase
+        from src.ossie import get_ossie_kb
 
         cleanup.callback(default_log().close)
 
@@ -108,7 +108,7 @@ def main() -> int:
         target = args.report or ROOT / "output" / f"evaluation-{args.source}-{int(time.time())}.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         for mode in modes:
-            kb = KnowledgeBase() if mode == "knowledge" else OssieKnowledgeBase()
+            kb = KnowledgeBase() if mode == "knowledge" else get_ossie_kb()
             for case in cases:
                 conversation = Conversation()
                 for turn, sample in enumerate([case, *case.get("followups", [])]):

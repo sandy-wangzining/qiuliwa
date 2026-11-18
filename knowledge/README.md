@@ -1,16 +1,14 @@
-# knowledge/
+# 知识库模式维护
 
-取数 agent 的全部知识都在这里。**改这个目录就能改它的行为**，不用动代码。
-
-分两类，改动方式完全不同：
+本目录维护知识库模式的指标卡片、业务说明和表结构。业务字典位于共用的 `entities/`。
+Ossie 的模型单独维护。[Ossie 模型维护](../ossie/README.md)
 
 | 目录 | 谁维护 | 怎么更新 |
 |---|---|---|
 | `metrics/` | 手工维护 | 知识库模式读取 Markdown + YAML。修改后运行 `python -m pytest tests/test_kb_integrity.py` |
-| `ossie/` | 导出主模型，手工维护增量 | Ossie 模式读取 `sitin.yaml` 和 `extra.yaml`。修改后运行 `python -m src.ossie --validate` |
 | `sitin_指标 wiki.md` | ★ **你手工写** | 人读的口径文档，与 `metrics/` 保持一致 |
 | `boundaries/` | ★ **你手工写** | 直接编辑 Markdown |
-| `entities/` | 脚本同步 | `python -m src.sync_schema --source odps --entities` |
+| [业务字典](../entities/README.md) | 脚本同步，两种模式共用 | `python -m src.sync_schema --source odps --entities` |
 | `tables/` | 脚本同步 | `python -m src.sync_schema --source odps --ddl --etl` |
 
 一句话：**口径和边界是你的事，表结构、ETL 和枚举值交给脚本。**
@@ -97,29 +95,9 @@ python -m src.card_draft knowledge/metrics/sitin.md --write
 
 新建卡片的流程：先在 `tables/schema.md` 里找到目标表和字段（确认字段名和注释），手算一条 SQL 跟口径 owner 核对数字，对得上再写卡片。
 
-## Ossie 语义模型
-
-网页切到 Ossie 时加载 `ossie/sitin.yaml`，再合并同目录下的 `extra.yaml`。
-两种模式要同步口径时，先更新卡片，再将主模型重新导出到 `output/`，对照差异同步正式文件。
-单独维护的 Ossie 指标、计算字段和枚举放在 `extra.yaml`。
-
-```bash
-python -m src.ossie --export output/ossie-from-cards.yaml
-python -m src.ossie --validate
-python -m pytest tests/test_ossie.py tests/test_ossie_standard.py tests/test_query_acceptance.py
-```
-
-`--validate` 校验当前正式文件与增量。需要校验导出的完整候选文件时，可传 `--model output/ossie-from-cards.yaml`。
-用 `--dump output/ossie-model.yaml` 可以导出主模型和增量合并后的完整标准文档。
-[Ossie 模式维护](ossie/README.md) · [规范、迁移和执行边界](../docs/ossie-integration.md)
-
 ## boundaries/ —— 边界声明
 
 哪些问题必须拒答。每条边界后面都对应一个代码或账号层的拦截，不靠模型自觉。
-
-## entities/ —— 业务字典
-
-用户说的产品名 → 库里哪一列等于什么值。**从 `dim_pub_app_df` 自动同步，不要手工编辑**——手写的迟早和线上脱节，而脱节的字典会造成静默错误（用户问一个产品，字典里是旧拼写，查出 0 行，看起来像"没有数据"）。
 
 ## tables/ —— 表结构与 ETL
 
@@ -157,15 +135,13 @@ is_recharge int -- 是否充值：1=充值成功, 0=未充值  ← 精确
 
 ## 更新之后
 
-修改 `metrics/` 或 `ossie/` 后可刷新网页目录，再在对应模式查询。服务按文件修改时间重新加载。
+修改 `metrics/` 或同步表结构后，刷新网页目录即可加载新版本。首轮加载失败时只影响知识库模式。
+运行中如果卡片写到一半、表缓存缺失或指标引用了未同步的表，服务保留上一份已验证版本并记录告警。
+进行中的查询继续使用开始时的同一份指标与表结构。
 验证旧知识库入口的 SQL 可使用 CLI 的 `--dry-run`。
 
 ```bash
 python -m src.cli "你的问题" --dry-run   # 只看生成的 SQL，不执行
 ```
 
-两个细节：
-
-- **编辑过程中问到不会被带坏。** 文件只写了一半（YAML 没闭合）时加载会失败，
-  这时服务**继续用上一版**并打一条告警——不会因为一次手滑让所有取数都开始报错。
-- `entities/` 的业务字典同样按 mtime 热更新，改完也立即生效。
+若同一指标也维护在 Ossie，请核对两份定义并执行 [双模式对账](../docs/query-conditions.md#问题回放)。
