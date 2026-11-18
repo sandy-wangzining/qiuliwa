@@ -30,6 +30,7 @@ _TEST_DATA_DIR = Path(tempfile.mkdtemp(prefix="qiuliwa-tests-"))
 os.environ["QIULIWA_DATA_DIR"] = str(_TEST_DATA_DIR)
 # 本机可能有真实 .env；测试不继承生产数据源、凭证或通知收件人。
 os.environ["QIULIWA_DATASOURCE"] = "fixture"
+os.environ["QIULIWA_OSSIE_MODEL_PATH"] = str(ROOT / "ossie" / "sitin.yaml")
 os.environ["QIULIWA_API_TOKENS"] = "{}"
 for _test_key in (
     "QIULIWA_API_TOKEN", "QIULIWA_LLM_API_KEY", "QIULIWA_LARK_APP_ID", "QIULIWA_LARK_APP_SECRET",

@@ -27,6 +27,11 @@ def test_datasource_合法值放行(monkeypatch):
         assert Settings(_env_file=None).datasource == value
 
 
+def test_ossie_model_path_留空时用默认模型(monkeypatch):
+    monkeypatch.setenv("QIULIWA_OSSIE_MODEL_PATH", "")
+    assert Settings(_env_file=None).ossie_model_path == config.OSSIE_MODEL_PATH
+
+
 def test_load_settings_把_datasource_错误翻成人话(monkeypatch):
     """入口用的是 load_settings()：它要报**字段名**（QIULIWA_DATASOURCE），不是甩栈。"""
     monkeypatch.setenv("QIULIWA_DATASOURCE", "odps2")

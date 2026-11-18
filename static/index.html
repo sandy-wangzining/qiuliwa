@@ -135,10 +135,8 @@ let queryMode = localStorage.getItem('qiuliwa_query_mode') === 'ossie' ? 'ossie'
 let inFlight = null;        // 在飞请求的 AbortController（"新会话"时用它取消）
 let queryReady = false, catalogSeq = 0;
 let confirmedConditions = null, catalogMetrics = [];
-let cancelledByUser = false; // 用户主动取消（区别于连接断了）——两者都不该报"失败"，但话术不同
-// 每次提问自增。回来的事件要跟自己的序号对上才作数——中途点了「新会话」或别的
-// 会话之后，旧流的结果不该再往界面上写（否则会话会被串掉）。
-let requestSeq = 0;
+// 新提问或切换会话后，旧结果不能覆盖当前页面。
+let selectionSeq = 0;
 // 输入框的原提示语。`send()` 在"上一个还在查"时会临时改掉它，发得出去就恢复
 // ——以前没有恢复这一步，提示会一直挂在那儿。
 const Q_PLACEHOLDER = $('q').placeholder;
@@ -224,9 +222,10 @@ function setEmpty(empty) {
 }
 
 function startNew() {
+  ++selectionSeq;
   // 旧流还在跑就先掐掉：否则它的结果回来会把 conversationId 又设回旧会话，
   // 用户以为清空了上下文，其实又回来了
-  if (busy && inFlight) { cancelledByUser = true; inFlight.abort(); }
+  if (inFlight) inFlight.abort();
   conversationId = null;
   setConfirmedConditions(null);
   disposeCharts();
@@ -484,24 +483,29 @@ function markActive(id) {
 }
 
 async function openConversation(id) {
+  const seq = ++selectionSeq;
   // **先把在途的流掐掉**（和 `startNew` 一样）。不掐的话，它的 `result` 事件回来会把
   // `conversationId` 设回**旧会话**——屏幕上是这个会话、侧栏高亮的是那个；用户接着
   // 在这里提问，问题会写进**另一个**会话里。而那条答案被追加进一个已经脱离文档的
   // 节点，他根本看不到，却看到按钮恢复了、以为跑完了。
-  if (busy && inFlight) { cancelledByUser = true; inFlight.abort(); }
+  if (inFlight) inFlight.abort();
 
   let data;
   try {
     const resp = await apiFetch('/api/conversations/' + encodeURIComponent(id));
+    if (seq !== selectionSeq) return;
     const denied = await apiError(resp);
+    if (seq !== selectionSeq) return;
     if (denied) { $('convList').innerHTML = '<div class="group">' + esc(denied) + '</div>'; return; }
     data = await resp.json();
   } catch (e) {
+    if (seq !== selectionSeq) return;
     // 以前这里没有 try：网络抖一下，用户点侧栏的会话**什么都不发生**，
     // 界面上没有任何反馈，连"是不是我点错了"都判断不了
     $('convList').innerHTML = '<div class="group">打不开这个会话（网络问题？再点一次试试）</div>';
     return;
   }
+  if (seq !== selectionSeq) return;
   if (!data.found) { loadHistory(); return; }
 
   conversationId = id;
@@ -1073,7 +1077,7 @@ async function send(conditions = null) {
   let gotResult = false;
   // 已经给用户看过明确原因（HTTP 错误 / 请求异常）时，finally 的兜底别再盖一遍
   let reported = false;
-  const mySeq = ++requestSeq;
+  const mySeq = ++selectionSeq;
   // **本地超时**：后端的墙钟预算（300 秒）和 15 秒 SSE 心跳覆盖了大多数情况，
   // 但连接半开时（TCP 没 RST、网关也没发 FIN）`reader.read()` 会一直 pending——
   // 按钮永久禁用、用户只能刷新页面。这里给一个比后端预算宽裕的上限兜底。
@@ -1093,7 +1097,9 @@ async function send(conditions = null) {
     // **先看 status**：401 / 403 / 429 的正文是 `{"detail": "…"}`，不以 `data: ` 开头，
     // 会一路走到 finally 那句"连接中断，请重问一次"——把"没配令牌"说成"网关超时"，
     // 而 429 时那句"重问一次"正好又撞上一次。
+    if (mySeq !== selectionSeq) return;
     const denied = await apiError(resp);
+    if (mySeq !== selectionSeq) return;
     if (denied) { reported = true; card.fail(denied); return; }
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
@@ -1108,7 +1114,7 @@ async function send(conditions = null) {
         if (!part.startsWith('data: ')) continue;
         // 这一轮已经被取代（用户点了「新会话」或别的会话）：旧流的事件不该再往
         // 界面上写——`conversation_id` 一旦被它设回去，用户接着问就写进别的会话了
-        if (mySeq !== requestSeq) return;
+        if (mySeq !== selectionSeq) return;
         const evt = JSON.parse(part.slice(6));
         if (evt.type === 'step') {
           card.step(evt.message, /失败|拦下|出错/.test(evt.message) ? 'warn' : 'done');
@@ -1122,6 +1128,7 @@ async function send(conditions = null) {
       }
     }
   } catch (e) {
+    if (mySeq !== selectionSeq) return;
     // 用户点了"新会话"导致的取消不是故障，别弹错误
     if (e && e.name !== 'AbortError') {
       reported = true; card.fail('请求失败：' + e);
@@ -1141,13 +1148,12 @@ async function send(conditions = null) {
     // 以前这里什么都不说，用户看到的是"工具调用集合 N"加一片空白——
     // 既没有答案也没有错误，只能重问一次（再花一次扫描量）。
     try {
-      if (!gotResult && !cancelledByUser && !reported) {
+      if (mySeq === selectionSeq && !gotResult && !reported) {
         card.fail('连接中断，本次结果没拿到（服务重启或网关超时都可能），请重问一次');
       }
     } catch (err) { /* 诊断失败不能影响按钮恢复 */ }
-    cancelledByUser = false;
     loadHistory();
-    $('q').focus();
+    if (mySeq === selectionSeq) $('q').focus();
   }
 }
 

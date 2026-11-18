@@ -13,7 +13,7 @@ import yaml
 from sqlglot import exp
 
 from src.catalog import KnowledgeBaseError, MetricCatalog
-from src.config import OSSIE_MODEL_PATH, ROOT, get_settings
+from src.config import OSSIE_MODEL_PATH, ROOT, get_settings, load_settings
 from src.models import ColumnSchema, MetricCard, PartitionSchema, TableSchema
 from src.ossie_format import (
     VERSION, expression as _expression, extension as _extension, load_document, normalize_document,
@@ -394,7 +394,7 @@ def _validate_metric(
 
 
 class OssieKnowledgeBase(MetricCatalog):
-    """把 Ossie 声明适配到共用的解析、护栏和呈现契约，SQL 编译走独立实现。"""
+    """把独立的 Ossie 模型映射到共用指标目录。"""
 
     def __init__(self, path: Path = MODEL_PATH):
         self.path = Path(path)
@@ -607,7 +607,7 @@ if __name__ == "__main__":
     action.add_argument("--export", type=Path, help="从 Markdown 卡片导出新的标准模型")
     action.add_argument("--validate", action="store_true", help="校验模型格式与当前执行器的全部约束")
     action.add_argument("--dump", type=Path, help="导出已合并增量的标准模型，保留独立维护的指标")
-    parser.add_argument("--model", type=Path, default=ROOT / get_settings().ossie_model_path)
+    parser.add_argument("--model", type=Path, help="完整主模型路径，默认取配置的 Ossie 模型")
     arguments = parser.parse_args()
     if arguments.export:
         from src.kb import KnowledgeBase
@@ -615,7 +615,8 @@ if __name__ == "__main__":
         export_model(KnowledgeBase(), arguments.export)
         print(f"已导出 Ossie {VERSION} 模型：{arguments.export}")
     else:
-        model = OssieKnowledgeBase(arguments.model)
+        model_path = arguments.model or ROOT / load_settings().ossie_model_path
+        model = OssieKnowledgeBase(model_path)
         if arguments.dump:
             arguments.dump.parent.mkdir(parents=True, exist_ok=True)
             arguments.dump.write_text(

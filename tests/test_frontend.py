@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -309,3 +310,62 @@ def test_复制导出_接线():
     # 剪贴板要留退路：`navigator.clipboard` 只在安全上下文里有，而这份服务常是 http://内网IP
     assert "navigator.clipboard && window.isSecureContext" in html
     assert "document.execCommand('copy')" in html, "非安全上下文下复制会失败"
+
+
+_HISTORY_PROBE = r"""
+const assert = require('node:assert/strict');
+function grab(name) {
+  const pattern = new RegExp('(?:^|\\n)(?:async )?function ' + name + '\\([\\s\\S]*?\\n\\}', 'm');
+  return source.match(pattern)[0];
+}
+
+const pending = new Map();
+const app = new Function('apiFetch', [
+  'let conversationId = null, queryMode = "knowledge", title = "", selectionSeq = 0, busy = false;',
+  'let inFlight = null;',
+  'const field = {}, inner = {}, Q_PLACEHOLDER = "", $ = () => field;',
+  'field.focus = () => {}; const apiError = async () => "", esc = String;',
+  'const disposeCharts = () => {}, markActive = () => {}, setSidebarOpen = () => {}, scrollDown = () => {};',
+  'const setConfirmedConditions = () => {}, loadCatalog = () => {}, loadHistory = () => {};',
+  'const setEmpty = empty => { if (empty) title = "数据查询"; };',
+  'const setSessionTitle = value => { title = value; };',
+  'const setQueryMode = mode => { queryMode = mode; };',
+  grab('startNew'), grab('openConversation'),
+  'return {openConversation, startNew, state: () => [conversationId, queryMode, title]};',
+].join('\n'))(url => new Promise(resolve => pending.set(url.split('/').pop(), resolve)));
+
+function resolve(id, mode) {
+  pending.get(id)({json: async () => ({found: true, query_mode: mode, title: id, messages: []})});
+}
+
+async function check() {
+  const older = app.openConversation('older');
+  const newer = app.openConversation('newer');
+  resolve('newer', 'knowledge');
+  await newer;
+  resolve('older', 'ossie');
+  await older;
+  assert.deepEqual(app.state(), ['newer', 'knowledge', 'newer']);
+
+  const late = app.openConversation('late');
+  app.startNew();
+  resolve('late', 'ossie');
+  await late;
+  assert.deepEqual(app.state(), [null, 'knowledge', '数据查询']);
+}
+check().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+
+
+def test_较早打开的历史不能覆盖后续操作(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("这台机器没装 node")
+    script = tmp_path / "history.js"
+    script.write_text(
+        "const source = " + json.dumps(_inline_script()) + ";\n" + _HISTORY_PROBE, encoding="utf-8",
+    )
+    result = subprocess.run(
+        [node, str(script)], capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr

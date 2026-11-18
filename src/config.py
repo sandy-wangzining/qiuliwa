@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     fixture_dir: str = str(ROOT / "tests" / "fixtures")
     ossie_model_path: Path = OSSIE_MODEL_PATH
 
+    @field_validator("ossie_model_path", mode="before")
+    @classmethod
+    def _empty_ossie_model_path_means_default(cls, value: object) -> object:
+        return OSSIE_MODEL_PATH if value is None or not str(value).strip() else value
+
     # ---- 链路参数 ----
     max_sql_retry: int = 3  # 取数内部 generate→guard→execute 的硬上限
     # **快路径**：像"要一个数"的问题直连取数工具，跳过循环的路由轮与收尾轮。
