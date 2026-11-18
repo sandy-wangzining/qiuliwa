@@ -31,6 +31,27 @@ def _literal(value) -> str:
     raise ValueError("筛选值必须是有限数值、布尔值或字符串")
 
 
+#: 数值列。布尔字面量落到这些列上要写成 1 / 0。
+_NUMERIC_TYPES = frozenset(
+    {"INT", "BIGINT", "SMALLINT", "TINYINT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC"}
+)
+
+
+def _value_literal(column: str, value, column_types: dict[str, str] | None) -> str:
+    """把筛选值写成 SQL 字面量，**按列类型把布尔值落到 1/0**。
+
+    `is_new_user` 是 INT，条件里写 `is_new_user = TRUE` 会被 MaxCompute 判
+    `ODPS-0130071 Semantic analysis exception`；而条件编译是**确定性**的，重试三次
+    得到的是同一条 SQL，整轮直接失败（实测「布尔筛选」3 次重试全废）。
+    类型未知时保持布尔字面量——那说明这列是计算维度，不走物理列。
+    """
+    if isinstance(value, bool) and column_types:
+        ctype = str(column_types.get(column, "")).split("(")[0].strip().upper()
+        if ctype in _NUMERIC_TYPES:
+            return "1" if value else "0"
+    return _literal(value)
+
+
 def _value_keys(value) -> set[str]:
     """取值归一用的候选集合：大小写、布尔/0-1、数字补零都能对上。"""
     keys = {str(value).lower()}
@@ -60,6 +81,7 @@ def _match_domain_value(column: str, value, domain: list) -> object:
 def compile_sql(
     question, ctx, intent, partition_clause, entity_filters, row_limit, llm, model, error_feedback="",
     *, columns: set[str], previous_plan: QueryPlan | None = None,
+    column_types: dict[str, str] | None = None,
 ):
     """模型返回受限参数；表、字段、聚合、分区和 SQL 结构均取自已验证的语义声明。"""
     dimension_expressions = {
@@ -195,11 +217,14 @@ def compile_sql(
                 raise ValueError("IN 筛选需要非空的值列表")
             if domain:
                 value = [_match_domain_value(field, item, domain) for item in value]
-            conditions.append(f"{field} {op.upper()} ({', '.join(_literal(item) for item in value)})")
+            conditions.append(
+                f"{field} {op.upper()} "
+                f"({', '.join(_value_literal(predicate.column, item, column_types) for item in value)})"
+            )
             continue
         if domain and value is not None:
             value = _match_domain_value(field, value, domain)
-        conditions.append(f"{field} {op.upper()} {_literal(value)}")
+        conditions.append(f"{field} {op.upper()} {_value_literal(predicate.column, value, column_types)}")
     grains = [time_grain_sql(grain, ctx.card.partition.key) for grain in ctx.time_grains]
     select_dimensions, group_dimensions = [], []
     for dimension in ctx.dimensions:

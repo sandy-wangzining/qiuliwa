@@ -43,7 +43,7 @@ ORDER BY call_revenue DESC
 SPEND_SQL = """
 SELECT channel, sum(spend) AS ug_spend
 FROM sitindw.dws_ug_level_stat_di
-WHERE pt = '20260925' AND level = 'account'
+WHERE pt = '20260925' AND level = 'campaign'
 GROUP BY channel
 ORDER BY ug_spend DESC
 """
@@ -66,7 +66,7 @@ ORDER BY payment_amount DESC
 SPEND_RANGE_SQL = """
 SELECT channel, sum(spend) AS ug_spend
 FROM sitindw.dws_ug_level_stat_di
-WHERE pt >= '20260919' AND pt <= '20260925' AND level = 'account'
+WHERE pt >= '20260919' AND pt <= '20260925' AND level = 'campaign'
 GROUP BY channel
 ORDER BY ug_spend DESC
 """

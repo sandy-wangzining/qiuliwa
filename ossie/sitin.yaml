@@ -9116,12 +9116,12 @@ metrics:
       "yyyymmdd", "timezone": "Asia/Shanghai"}, "entity_columns": [{"name": "channel", "desc": "广告渠道：Facebook /
       Google / TikTok", "synonyms": [], "values": []}, {"name": "level_name", "desc": "本层对象名称，如账户名、计划名", "synonyms":
       [], "values": []}, {"name": "status_name", "desc": "本层对象状态含义", "synonyms": [], "values": []}], "rolling_window":
-      false, "required_filters": ["level = ''account''（必须锁单层。同一批花费在 account / campaign / adset / ad 四层各存一份，不锁层直接求和会翻几倍）"],
+      false, "required_filters": ["level = ''campaign''（必须锁单层。同一批花费在 campaign / adset / ad 三层各存一份，不锁层直接求和会翻几倍。上游从 2026-11-02 起不再产出 account 层，campaign 与它等值）"],
       "reference_sql": "select sum(spend) AS ug_spend\nfrom sitindw.dws_ug_level_stat_di\nwhere {partition}\n  and
-      level = ''account''", "upstream": "三渠道（Facebook / Google / TikTok）广告 API 各层明细按日汇总，经 dim_ug_promotion_detail_df
+      level = ''campaign''", "upstream": "三渠道（Facebook / Google / TikTok）广告 API 各层明细按日汇总，经 dim_ug_promotion_detail_df
       关联。\nETL 里四个层级是四次 union all 各聚合一份。\nspend 为账户币种金额，未做汇率换算 （Google 已从 cost_micros/1e6 换算）。\nETL 原话：「不要用 budget
       当花费」。", "refresh": "每日产出 T-1", "owner": "待口径 owner 确认", "caveats": ["必须带 level 过滤，这是本表最容易算错的地方。按渠道看总量用 level
-      = ''account''，看某个计划用 level = campaign", "表里的行是 **`spend > 0` 或 `revenue > 0`**（ETL 结尾 `where nvl(spend,0)
+      = ''campaign''（account 层 2026-11-02 起停产），看某个具体对象再按 level_name 过滤", "表里的行是 **`spend > 0` 或 `revenue > 0`**（ETL 结尾 `where nvl(spend,0)
       > 0 or nvl(purchase_stat.revenue,0) > 0`）。所以 `spend = 0` 的行可能存在（如 Google 有归因收入但无消耗）；某渠道今天没花费也可能**没有行**，不要用行数判断有没有花费",
       "spend 是账户币种原始值未做汇率换算；跨币种相加前先确认 currency 一致（currency 仅账户层有值）", "installs 和 conversions 不要相加（安装口径 vs 平台主转化口径，会重复计数）",
       "分区按北京时间（投放账号挂在北京时区下，ETL 里有显式的 Asia/Shanghai 换算）"], "compute_note": "同一张卡片上的兄弟表达：曝光 = sum(impressions)，点击
@@ -9147,9 +9147,9 @@ metrics:
     data: '{"domain": "sitin", "components": [], "join": null, "layer": "DWS", "partition": {"key": "pt", "format":
       "yyyymmdd", "timezone": "Asia/Shanghai"}, "entity_columns": [{"name": "channel", "desc": "广告渠道：Facebook /
       Google / TikTok", "synonyms": [], "values": []}, {"name": "level_name", "desc": "本层对象名称", "synonyms": [],
-      "values": []}], "rolling_window": false, "required_filters": ["level = ''account''（必须锁单层。分子分母都会跨层重复计算，不锁层结果完全失真）"],
+      "values": []}], "rolling_window": false, "required_filters": ["level = ''campaign''（必须锁单层。分子分母都会跨层重复计算，不锁层结果完全失真。account 层 2026-11-02 起停产，campaign 与它等值）"],
       "reference_sql": "select sum(revenue) / nullif(sum(spend), 0) AS ug_roas\nfrom sitindw.dws_ug_level_stat_di\nwhere
-      {partition}\n  and level = ''account''", "upstream": "revenue 是基于 AppsFlyer 付费归因事件关联统计得到的付费金额；\nnew_revenue
+      {partition}\n  and level = ''campaign''", "upstream": "revenue 是基于 AppsFlyer 付费归因事件关联统计得到的付费金额；\nnew_revenue
       是同口径下的新用户付费金额——ETL 里「新用户」的定义是 安装时间与付费时间间隔小于 24 小时，不是「注册当天付费」。", "refresh": "每日产出 T-1", "owner": "待口径 owner
       确认", "caveats": ["禁止 sum(roas) 或 avg(roas)。ROAS 是比值，只能 sum(分子) / sum(分母)", "表里可能存在 `spend = 0` 但 `revenue
       > 0` 的行（如 Google）；`sum(revenue) / sum(spend)` 会把这类收入算进总 ROAS，抬高整体。看总 ROAS 时是否排除 `spend = 0` 需业务确认，按渠道看更稳妥",
