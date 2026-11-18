@@ -14,7 +14,7 @@ from src.history import SqliteConversationStore
 from src.kb import KnowledgeBase
 from src.models import QueryConditions
 from src.ossie import OssieKnowledgeBase
-from src.conversation import Conversation
+from src.conversation import Conversation, Turn
 from tests.test_ossie import SemanticStub
 from tests.test_pipeline import StubLLM, TODAY
 
@@ -243,48 +243,96 @@ def test_page_endpoint_returns_conditions_and_can_edit_and_restore(service):
     }).status_code == 422
 
 
-def test_布尔筛选值按列类型落成_1_0():
-    """`is_new_user` 是 INT，条件里写 `= TRUE` 会被 MaxCompute 判 ODPS-0130071。
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_catalog_distinguishes_campaign_and_account_filters(service, mode):
+    client, _ = service
+    response = client.get("/api/catalog", params={"query_mode": mode})
+    assert response.status_code == 200
+    filters = {
+        item["metric"]: {option["name"]: option["label"] for option in item["filter_options"]}
+        for item in response.json()["metrics"]
+    }
+    for metric in ("ug_spend", "ug_roas"):
+        assert "currency" not in filters[metric] and "level" not in filters[metric]
+        assert filters[metric]["level_name"] == "广告计划名称"
+    assert "currency" in filters["ad_account_spend"]
+    assert filters["ad_account_spend"]["level_name"] == "广告账户名称"
 
-    实测：条件面板选 `is_new_user = true` → 编译出 `is_new_user = TRUE` → 三次重试
-    全是同一条 SQL（条件编译是确定性的）→ 整轮失败。落字面量时必须看列类型。
-    """
-    from src.query_compile import _value_literal
 
-    assert _value_literal("is_new_user", True, {"is_new_user": "INT"}) == "1"
-    assert _value_literal("is_new_user", False, {"is_new_user": "INT"}) == "0"
-    # 真的是布尔列就保持 TRUE/FALSE
-    assert _value_literal("flag", True, {"flag": "BOOLEAN"}) == "TRUE"
-    # 类型未知（计算维度）时保持原样，别乱猜
-    assert _value_literal("computed", True, None) == "TRUE"
-    # 非布尔值不受影响
-    assert _value_literal("platform", "ios", {"platform": "STRING"}) == "'ios'"
-    assert _value_literal("amount", 12.5, {"amount": "DECIMAL(19,4)"}) == "12.5"
+@pytest.mark.parametrize("kind,metric", [(KnowledgeBase, "ug_spend"), (OssieKnowledgeBase, "ug_roas")])
+def test_saved_account_scope_is_not_replayed_as_campaign(kind, metric, tmp_path):
+    kb = kind()
+    conditions = QueryConditions(metric=metric, time="2026-09-25", dimensions=["level_name"], plan={})
+    conversation = Conversation()
+    conversation.add(Turn(
+        question="各账户的投放表现", intent=conditions.to_intent(), metric=metric,
+        sql="SELECT t.level_name FROM sitindw.dws_ug_level_stat_di t "
+            "WHERE t.pt='20260925' AND t.`level` IN ('account') GROUP BY t.level_name",
+        ok=True, meta={"query_conditions": conditions.model_dump()},
+    ))
+    store = SqliteConversationStore(tmp_path / "history.db")
+    store.save(conversation)
+    restored = store.load(conversation.id)
+    first = restored.last_turn()
+    replay = QueryConditions.model_validate(first.meta["query_conditions"])
+    source = FixtureDataSource()
+    source.execute = lambda *args, **kwargs: pytest.fail("原账户层历史不能提交计划层 SQL")
+    for _ in range(2):  # 失败的复跑不应覆盖原口径，第二次仍须明确拒绝。
+        result = pipeline.run(
+            "按条件查询", conditions=replay, conversation=restored, kb=kb, llm=PresentationOnly(),
+            datasource=source, today=TODAY, output_dir=tmp_path,
+        )
+        assert not result.ok and "历史使用原账户层" in result.message
+    followup = pipeline.run(
+        "近7天呢", structured=True, conversation=restored, kb=kb, datasource=source,
+        llm=SemanticStub({"is_followup": True, "time": {"expr": "近7天"}}), today=TODAY,
+        output_dir=tmp_path,
+    )
+    assert not followup.ok and "历史使用原账户层" in followup.message
+    assert restored.turns[0].sql == first.sql and restored.turns[0].ok
+    result = pipeline.run(
+        "按条件查询计划", conditions=replay, kb=kb, llm=PresentationOnly(),
+        datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok and "level = 'campaign'" in result.sql, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_campaign_currency_is_refused_before_execution(kind, tmp_path):
+    source = FixtureDataSource()
+    source.execute = lambda *args, **kwargs: pytest.fail("计划层币种为空，不能提交 SQL")
+    kb = kind()
+    result = pipeline.run(
+        "按条件查询", conditions=QueryConditions(
+            metric="ug_spend", time="2026-09-25",
+            plan={"filters": [{"column": "currency", "op": "=", "value": "USD"}]},
+        ), llm=PresentationOnly(), kb=kb, datasource=source, today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok and "没有币种字段值" in result.message
+
+
+def test_legacy_sql_does_not_filter_campaign_currency(tmp_path):
+    source = FixtureDataSource()
+    source.execute = lambda *args, **kwargs: pytest.fail("计划层币种为空，不能提交 SQL")
+    llm = StubLLM(
+        intent={"metric": "ug_spend", "time": {"expr": "昨天"}, "filters": ["币种为 USD"]},
+        sql="SELECT sum(spend) AS ug_spend FROM sitindw.dws_ug_level_stat_di "
+            "WHERE pt = '20260925' AND level = 'campaign' AND currency = 'USD'",
+    )
+    result = pipeline.run(
+        "昨天美元的投放花费", llm=llm, kb=KnowledgeBase(), datasource=source,
+        today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok and "没有币种字段值" in result.message
 
 
 def test_布尔筛选走完整条件编译产出可执行_sql(tmp_path):
-    """端到端：条件里给 `true`，编译出来的 SQL 必须是 `= 1`。"""
-    import re
-
-    from src import query_compile
-
-    kb = KnowledgeBase()
-    card = kb.match_metric("payment_amount")
     conditions = QueryConditions(
-        metric="payment_amount",
-        time="2026-09-25",
+        metric="payment_amount", time="2026-09-25",
         plan={"filters": [{"column": "is_new_user", "op": "=", "value": True}]},
     )
-    def fake_llm(*args, **kwargs):
-        raise AssertionError("已确认条件不该再调模型")
-
-    from src.retrieve import build_context
-
-    ctx = build_context(card, [], kb)
-    sql = query_compile.compile_sql(
-        "条件查询", ctx, conditions.to_intent(), "pt = '20260925'", {}, 10000,
-        fake_llm, "m", columns={c.name for c in kb.table(card.source_table).columns},
-        column_types={c.name: str(c.type) for c in kb.table(card.source_table).columns},
+    result = pipeline.run(
+        "按条件查询", conditions=conditions, llm=PresentationOnly(), kb=KnowledgeBase(),
+        datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
     )
-    assert re.search(r"is_new_user\)?\s*=\s*1\b", sql), sql
-    assert "TRUE" not in sql
+    assert result.ok and "is_new_user = 1)" in result.sql, result.message

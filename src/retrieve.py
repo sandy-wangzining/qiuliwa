@@ -290,7 +290,10 @@ def build_context(
                 f"卡片和表结构对不上了——先核对 knowledge/metrics 下这张卡片的 entity_columns"
             )
 
-    columns_text = table.render_columns()
+    columns_text = table.render_columns(
+        [column.name for column in table.columns if column.name not in card.blocked_filters]
+        if card.blocked_filters else None
+    )
     computed = [column for column in card.entity_columns if column.expression]
     if computed:
         lines = ["", "计算维度（按表达式分组，并用维度名作为列别名）："]

@@ -35,6 +35,7 @@ from src.history import SqliteConversationStore
 from src.kb import KnowledgeBase
 from src.llm import public_error_text
 from src.models import QueryConditions
+from src.query_compile import filter_columns
 
 logger = logging.getLogger(__name__)
 
@@ -591,11 +592,7 @@ async def catalog(query_mode: QueryMode = "knowledge") -> dict:
                 "multi_table": card.is_multi_table,
                 "filter_options": [] if card.is_multi_table else [
                     {"name": column.name, "label": column.comment or column.name, "type": column.type}
-                    for column in knowledge.table(card.source_table).columns
-                    if column.name != card.partition.key
-                ] + [
-                    {"name": column.name, "label": column.desc or column.name, "type": column.type}
-                    for column in card.entity_columns if column.expression
+                    for column in filter_columns(card, knowledge.table(card.source_table)).values()
                 ],
                 "refresh": card.refresh,
                 "owner": card.owner,

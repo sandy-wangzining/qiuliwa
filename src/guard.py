@@ -1270,6 +1270,14 @@ def _where_only_clauses(sql: str) -> list[str]:
     return [text for kind, text in _filter_clause_segments(sql) if kind == "WHERE"]
 
 
+def mentions_where_filter(sql: str, fragment: str) -> bool:
+    """识别单表历史 SQL 中保存的固定筛选，兼容表别名与单值 IN。"""
+    return any(
+        _mentions(clause, fragment, strip_qualifier=True)
+        for clause in _where_only_clauses(_strip_comments(sql))
+    )
+
+
 def _where_clauses(sql: str) -> list[str]:
     """所有 WHERE / HAVING 段的文本。
 

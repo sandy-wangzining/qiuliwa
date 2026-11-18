@@ -36,6 +36,7 @@
   它不会被挪到查询 `WHERE`，例如只计算 iOS 金额时，原有 Android 分组仍可返回 NULL 或 0。
 - 导出使用 `nonportable_extensions` 和对象类型 `data`；旧的 `custom_extensions` / JSON 字符串
   只在旧版兼容入口转换。新导出不再使用旧结构。
+- 指标扩展里的 `blocked_filters` 可声明不适用于该指标的筛选字段及原因，例如计划层无值的币种字段。
 - schema 之外还检查名称冲突、主键/唯一键引用、关系两侧字段及数量，以及当前执行器的能力边界。
   YAML 重复键、循环别名、NaN、隐式日期对象和未知属性会明确报错。
 

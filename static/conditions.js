@@ -101,6 +101,7 @@ function readConditionEditor() {
         return /^(true|1)$/i.test(text.trim());
       }
       if (!numeric) return text.trim();
+      if (!aggregate && /^(true|false)$/i.test(text.trim())) return /^true$/i.test(text.trim());
       const number = Number(text);
       if (!Number.isFinite(number) || (Number.isInteger(number) && !Number.isSafeInteger(number))) {
         throw Error('数值格式不正确或超出可精确表示的范围');

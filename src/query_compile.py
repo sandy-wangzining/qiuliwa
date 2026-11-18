@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from src.entity import filter_fragments
 from src.guard import required_filter_fragments
 from src.llm import complete_json
-from src.models import QueryPlan
+from src.models import ColumnSchema, MetricCard, QueryPlan, TableSchema
 from src.partition import render_card_filters, time_grain_sql
 from src.sql_expression import bare_measure, parse_expression
 
@@ -37,16 +37,10 @@ _NUMERIC_TYPES = frozenset(
 )
 
 
-def _value_literal(column: str, value, column_types: dict[str, str] | None) -> str:
-    """把筛选值写成 SQL 字面量，**按列类型把布尔值落到 1/0**。
-
-    `is_new_user` 是 INT，条件里写 `is_new_user = TRUE` 会被 MaxCompute 判
-    `ODPS-0130071 Semantic analysis exception`；而条件编译是**确定性**的，重试三次
-    得到的是同一条 SQL，整轮直接失败（实测「布尔筛选」3 次重试全废）。
-    类型未知时保持布尔字面量——那说明这列是计算维度，不走物理列。
-    """
-    if isinstance(value, bool) and column_types:
-        ctype = str(column_types.get(column, "")).split("(")[0].strip().upper()
+def _value_literal(value, column_type: str) -> str:
+    """MaxCompute 不会隐式转换布尔和数值；数值字段用 1/0。"""
+    if isinstance(value, bool):
+        ctype = column_type.split("(")[0].strip().upper()
         if ctype in _NUMERIC_TYPES:
             return "1" if value else "0"
     return _literal(value)
@@ -78,19 +72,30 @@ def _match_domain_value(column: str, value, domain: list) -> object:
     raise ValueError(f"字段「{column}」只允许 {allowed}，收到 {value!r}")
 
 
+def filter_columns(card: MetricCard, table: TableSchema) -> dict[str, ColumnSchema]:
+    """页面和编译器使用同一组筛选字段，表达式优先于同名物理字段。"""
+    columns = {column.name: column for column in table.columns}
+    for column in card.entity_columns:
+        physical = columns.get(column.name)
+        if column.expression:
+            columns[column.name] = ColumnSchema(name=column.name, type=column.type, comment=column.desc)
+        elif physical is not None and column.desc:
+            columns[column.name] = physical.model_copy(update={"comment": column.desc})
+    blocked = {card.partition.key, *card.blocked_filters}
+    return {name: column for name, column in columns.items() if name not in blocked}
+
+
 def compile_sql(
     question, ctx, intent, partition_clause, entity_filters, row_limit, llm, model, error_feedback="",
-    *, columns: set[str], previous_plan: QueryPlan | None = None,
-    column_types: dict[str, str] | None = None,
+    *, table: TableSchema, previous_plan: QueryPlan | None = None,
 ):
     """模型返回受限参数；表、字段、聚合、分区和 SQL 结构均取自已验证的语义声明。"""
     dimension_expressions = {
         column.name: column.expression
         for column in ctx.card.entity_columns if column.expression
     }
-    allowed = (
-        set(columns) | set(dimension_expressions)
-    ) - {ctx.card.partition.key} - set(entity_filters)
+    columns = filter_columns(ctx.card, table)
+    allowed = columns.keys() - entity_filters.keys()
     domains = {
         column.name: column.values
         for column in ctx.card.entity_columns
@@ -98,8 +103,8 @@ def compile_sql(
     }
     measure = bare_measure(ctx.card.compute.expression)
     measure_columns = {
-        column for column in columns
-        if re.search(rf"\b{re.escape(column)}\b", measure, re.IGNORECASE)
+        column.name for column in table.columns
+        if re.search(rf"\b{re.escape(column.name)}\b", measure, re.IGNORECASE)
     }
     measure_nodes = {node.sql(dialect="hive") for node in parse_expression(measure).walk()}
     measure_columns.update(
@@ -154,6 +159,10 @@ def compile_sql(
             + "。这是连续追问，本轮没有要求修改的筛选、排序、Top N 应保留；"
             "本轮已合并槽位中明确修改或清除的条件以本轮为准。"
         )
+    if ctx.card.blocked_filters:
+        prompt += "\n本指标不支持的附加筛选：" + "；".join(
+            f"{name}：{reason}" for name, reason in ctx.card.blocked_filters.items()
+        )
     if error_feedback:
         prompt += "\n上次错误，请修正参数：" + error_feedback
     try:
@@ -202,9 +211,12 @@ def compile_sql(
         ctx.card.required_filters, partition_clause,
     )), *filter_fragments(entity_filters)]
     for predicate in plan.filters:
+        if predicate.column in ctx.card.blocked_filters:
+            raise ValueError(ctx.card.blocked_filters[predicate.column])
         if predicate.column not in allowed:
             raise ValueError(f"不允许筛选字段「{predicate.column}」或覆盖已固定的分区、实体")
         field, op, value = predicate.column, predicate.op, predicate.value
+        field_type = columns[field].type
         expression = dimension_expressions.get(predicate.column)
         if expression:
             field = f"({expression})"
@@ -219,12 +231,12 @@ def compile_sql(
                 value = [_match_domain_value(field, item, domain) for item in value]
             conditions.append(
                 f"{field} {op.upper()} "
-                f"({', '.join(_value_literal(predicate.column, item, column_types) for item in value)})"
+                f"({', '.join(_value_literal(item, field_type) for item in value)})"
             )
             continue
         if domain and value is not None:
             value = _match_domain_value(field, value, domain)
-        conditions.append(f"{field} {op.upper()} {_value_literal(predicate.column, value, column_types)}")
+        conditions.append(f"{field} {op.upper()} {_value_literal(value, field_type)}")
     grains = [time_grain_sql(grain, ctx.card.partition.key) for grain in ctx.time_grains]
     select_dimensions, group_dimensions = [], []
     for dimension in ctx.dimensions:
