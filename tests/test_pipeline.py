@@ -287,7 +287,7 @@ def test_渠道实体过滤按_lower_比较(kb, ds, out):
     """
     sql = (
         "SELECT sum(spend) AS ug_spend FROM sitindw.dws_ug_level_stat_di "
-        "WHERE pt = '20260925' AND level = 'account' AND lower(channel) = lower('Facebook')"
+        "WHERE pt = '20260925' AND level = 'campaign' AND lower(channel) = lower('Facebook')"
     )
     llm = StubLLM(
         sql=sql,

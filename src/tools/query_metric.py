@@ -677,11 +677,16 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         sql = spec.slice_sql
     elif structured:
         note("generate", "按已确认的指标与查询参数编译 SQL…")
+        table = spec.kb.table(spec.ctx.table)
         try:
             sql = compile_sql(
                 spec.question, spec.ctx, spec.intent, spec.partition_clause, spec.entity_filters,
                 spec.row_limit, spec.llm, get_settings().model_sql, error_feedback=spec.error_feedback,
-                columns={column.name for column in spec.kb.table(spec.ctx.table).columns},
+                columns={column.name for column in table.columns},
+                # 列类型要给编译器：布尔值落到 INT 列上必须写成 1/0，
+                # 否则 `is_new_user = TRUE` 会被 MaxCompute 判 ODPS-0130071，
+                # 而条件编译是确定性的，重试三次还是同一条 SQL。
+                column_types={column.name: str(column.type) for column in table.columns},
                 previous_plan=spec.previous_plan,
             )
         except ValueError as error:

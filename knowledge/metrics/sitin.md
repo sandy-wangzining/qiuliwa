@@ -1787,7 +1787,7 @@ entity_columns:
 - {name: channel, desc: 广告渠道：Facebook / Google / TikTok}
 - {name: level_name, desc: 本层对象名称，如账户名、计划名}
 - {name: status_name, desc: 本层对象状态含义}
-required_filters: [level = 'account'（必须锁单层。同一批花费在 account / campaign / adset / ad 四层各存一份，不锁层直接求和会翻几倍）]
+required_filters: [level = 'campaign'（必须锁单层。同一批花费在 campaign / adset / ad 三层各存一份，不锁层直接求和会翻几倍。上游从 2026-11-02 起不再产出 account 层，campaign 与它等值）]
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
 ```
@@ -1796,6 +1796,12 @@ owner: 待口径 owner 确认
 
 同一张卡片上的兄弟表达：曝光 = sum(impressions)，点击 = sum(clicks)， 安装 = sum(installs)，平台转化 = sum(conversions)，平台付费次数 = sum(purchase_cnt)。
 按天看趋势时把 pt 加进 GROUP BY。
+
+**层级变更（2026-11-02 起）**：这张表原本有 account / campaign / adset / ad 四层，每层各存一份同样的花费，
+锁任一层都能拿到当日总花费。实测 2026-11-02 之后 **account 层不再产出**（11-10、11-17 都只有 ad / adset / campaign），
+而 campaign 与 account 在还有 account 的日期上**完全等值**（2026-11-01 两者都是 18,455.93；
+2026-11-17 campaign 25,120.56）。所以卡片暂时锁 campaign。
+上游恢复 account 层后可以切回，两者结果相同；`dwd_ug_ad_data_di`（ad_account_spend）仍然有 account 层，不要一起改。
 
 #### 上游
 
@@ -1810,12 +1816,12 @@ ETL 原话：「不要用 budget 当花费」。
 select sum(spend) AS ug_spend
 from sitindw.dws_ug_level_stat_di
 where {partition}
-  and level = 'account'
+  and level = 'campaign'
 ```
 
 #### 坑
 
-- 必须带 level 过滤，这是本表最容易算错的地方。按渠道看总量用 level = 'account'，看某个计划用 level = campaign
+- 必须带 level 过滤，这是本表最容易算错的地方。按渠道看总量用 level = 'campaign'（account 层已停产，见上面「层级变更」）；看某个具体对象时再按 level_name 过滤
 - 表里的行是 **`spend > 0` 或 `revenue > 0`**（ETL 结尾 `where nvl(spend,0) > 0 or nvl(purchase_stat.revenue,0) > 0`）。所以 `spend = 0` 的行可能存在（如 Google 有归因收入但无消耗）；某渠道今天没花费也可能**没有行**，不要用行数判断有没有花费
 - spend 是账户币种原始值未做汇率换算；跨币种相加前先确认 currency 一致（currency 仅账户层有值）
 - installs 和 conversions 不要相加（安装口径 vs 平台主转化口径，会重复计数）
@@ -1835,7 +1841,7 @@ compute: {expression: 'sum(revenue) / nullif(sum(spend), 0) AS ug_roas'}
 entity_columns:
 - {name: channel, desc: 广告渠道：Facebook / Google / TikTok}
 - {name: level_name, desc: 本层对象名称}
-required_filters: [level = 'account'（必须锁单层。分子分母都会跨层重复计算，不锁层结果完全失真）]
+required_filters: [level = 'campaign'（必须锁单层。分子分母都会跨层重复计算，不锁层结果完全失真。account 层 2026-11-02 起停产，campaign 与它等值）]
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
 ```
@@ -1857,7 +1863,7 @@ new_revenue 是同口径下的新用户付费金额——ETL 里「新用户」�
 select sum(revenue) / nullif(sum(spend), 0) AS ug_roas
 from sitindw.dws_ug_level_stat_di
 where {partition}
-  and level = 'account'
+  and level = 'campaign'
 ```
 
 #### 坑

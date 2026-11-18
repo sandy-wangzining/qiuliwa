@@ -241,3 +241,50 @@ def test_page_endpoint_returns_conditions_and_can_edit_and_restore(service):
     assert client.post("/api/query", json={
         "question": "按条件查询", "conditions": {"metric": "payment_amount", "table": "other"},
     }).status_code == 422
+
+
+def test_布尔筛选值按列类型落成_1_0():
+    """`is_new_user` 是 INT，条件里写 `= TRUE` 会被 MaxCompute 判 ODPS-0130071。
+
+    实测：条件面板选 `is_new_user = true` → 编译出 `is_new_user = TRUE` → 三次重试
+    全是同一条 SQL（条件编译是确定性的）→ 整轮失败。落字面量时必须看列类型。
+    """
+    from src.query_compile import _value_literal
+
+    assert _value_literal("is_new_user", True, {"is_new_user": "INT"}) == "1"
+    assert _value_literal("is_new_user", False, {"is_new_user": "INT"}) == "0"
+    # 真的是布尔列就保持 TRUE/FALSE
+    assert _value_literal("flag", True, {"flag": "BOOLEAN"}) == "TRUE"
+    # 类型未知（计算维度）时保持原样，别乱猜
+    assert _value_literal("computed", True, None) == "TRUE"
+    # 非布尔值不受影响
+    assert _value_literal("platform", "ios", {"platform": "STRING"}) == "'ios'"
+    assert _value_literal("amount", 12.5, {"amount": "DECIMAL(19,4)"}) == "12.5"
+
+
+def test_布尔筛选走完整条件编译产出可执行_sql(tmp_path):
+    """端到端：条件里给 `true`，编译出来的 SQL 必须是 `= 1`。"""
+    import re
+
+    from src import query_compile
+
+    kb = KnowledgeBase()
+    card = kb.match_metric("payment_amount")
+    conditions = QueryConditions(
+        metric="payment_amount",
+        time="2026-09-25",
+        plan={"filters": [{"column": "is_new_user", "op": "=", "value": True}]},
+    )
+    def fake_llm(*args, **kwargs):
+        raise AssertionError("已确认条件不该再调模型")
+
+    from src.retrieve import build_context
+
+    ctx = build_context(card, [], kb)
+    sql = query_compile.compile_sql(
+        "条件查询", ctx, conditions.to_intent(), "pt = '20260925'", {}, 10000,
+        fake_llm, "m", columns={c.name for c in kb.table(card.source_table).columns},
+        column_types={c.name: str(c.type) for c in kb.table(card.source_table).columns},
+    )
+    assert re.search(r"is_new_user\)?\s*=\s*1\b", sql), sql
+    assert "TRUE" not in sql

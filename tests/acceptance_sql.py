@@ -43,8 +43,8 @@ QUESTIONS: list[tuple[str, str]] = [
     ("昨天的支付金额", "表=dwd_trade_payment_di，无 status 过滤，sum(amount)"),
     ("昨天各产品各平台的支付金额", "GROUP BY app_name, platform"),
     ("昨天新用户的支付金额", "is_new_user=1 过滤"),
-    ("近7天各渠道的投放花费", "level='account'，GROUP BY channel，按 pt 分组"),
-    ("上周各渠道的 ROAS", "sum(revenue)/sum(spend)，level='account'"),
+    ("近7天各渠道的投放花费", "level='campaign'，GROUP BY channel，按 pt 分组"),
+    ("上周各渠道的 ROAS", "sum(revenue)/sum(spend)，level='campaign'"),
 ]
 
 

@@ -63,7 +63,7 @@ def test_free_text_filters_reach_sql_generation_and_change_results(tmp_path, con
             "metric": "ug_spend", "time": {"expr": "昨天"},
             "entity": {"type": "channel", "value": "Facebook"},
         }, "SELECT sum(spend) AS ug_spend FROM sitindw.dws_ug_level_stat_di "
-        "WHERE pt = '20260925' AND level = 'account' AND lower(channel) = lower('Facebook')"),
+        "WHERE pt = '20260925' AND level = 'campaign' AND lower(channel) = lower('Facebook')"),
     ],
 )
 def test_free_text_queries_use_sql_model_and_preserve_basic_constraints(tmp_path, question, intent, sql):
