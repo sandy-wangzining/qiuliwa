@@ -1,12 +1,11 @@
 # qiuliwa
 
-自助取数 Agent：**自然语言 → SQL → 图表**。数据源阿里云 MaxCompute，生产库 `sitindw`（美国硅谷）。
+自助取数 Agent。**用自然语言提问，核对查询条件，再查看数字、图表、口径和实际执行的 SQL。**
+生产数据来自阿里云 MaxCompute `sitindw`，本地开发使用 SQLite 样例数据。
 
-用户问一句「拆一下 sitin 昨天各产品的通话收入」，系统给出四样东西：**数字、口径解释、实际执行的 SQL、数据来源（哪张表、哪个分区）**。
-
-网页支持修改已识别条件并直接复跑，使用方式和真实模型对账命令见 [查询条件与业务对账](docs/query-conditions.md)。
-
-Ossie 的官方版本依据、标准字段语义和查询执行边界见 [Apache Ossie 接入](docs/ossie-integration.md)。
+网页可以在「知识库」和「Ossie」之间切换。两种模式都能修改已识别的条件并直接复跑，历史会保留所用模式和条件。
+Ossie 模式读取独立语义模型，支持 Apache Ossie `0.3.0.dev0` 规范及已有 `0.2.0.dev0` 文件。
+[查询条件与业务对账](docs/query-conditions.md) · [Apache Ossie 接入](docs/ossie-integration.md)
 
 ## 目录
 
@@ -24,7 +23,7 @@ Ossie 的官方版本依据、标准字段语义和查询执行边界见 [Apache
 | [三个入口](#三个入口) · [现在能问什么](#现在能问什么) | 网页 / 命令行 / HTTP API，已录入的指标清单，以及「为什么会跌」怎么答 |
 | [一次问答花几次调用、扫多少数据](#一次问答花几次调用扫多少数据) | 成本与时延画像（含实测数字） |
 | [实现细节](#实现细节) | 8 步各自的坑：别名喂给模型、为什么不做向量检索、护栏四个易错点…… |
-| [模块职责](#模块职责) · [测试怎么组织的](#测试怎么组织的) | 每个文件的职责与行数；1057 个测试各钉住什么 |
+| [模块职责](#模块职责) · [测试怎么组织的](#测试怎么组织的) | 各模块职责、自动化回归与真实模型对账 |
 | [知识库](#知识库) · [知识库怎么长大](#知识库怎么长大) | 卡片怎么写、缺口怎么变成需求 |
 | [失败路径](#失败路径一半的代码在处理失败) · [防护三层](#防护三层) | 十几种失败各自的处置，以及绝不做什么 |
 | [接 MaxCompute](#接-maxcompute) | 换数据源、AK 只读、先 fixture 再 odps |
@@ -38,8 +37,8 @@ Ossie 的官方版本依据、标准字段语义和查询执行边界见 [Apache
 **1. 主干是流水线，不是 agent 循环。**
 取数的步骤是确定的——解析、检索、生成、校验、执行、呈现，顺序不变。让模型自由决定"下一步调什么工具"只会带来三个问题：可能跳步骤（不查 schema 直接编字段名）、可能乱调（浪费 token）、出了错难以定位。唯一的循环嵌在 SQL 生成环节：`生成 → 校验 → 失败带错误重来`，硬上限 3 次。
 
-**2. LLM 只做四件事**：意图解析、SQL 生成、ECharts option、结果解读。其余全是普通 Python 代码。模型碰的地方越少，不可控的地方就越少。
-（这四件还在继续往里收：多表指标的 SQL、归因切片的 SQL 已经收回到代码里了——见「多表指标：SQL 不交给模型」。）
+**2. 网页单表取数由代码编译 SQL。** 模型解析问题并填写筛选、排序和 Top N，代码根据模式选定的指标定义生成 SQL。
+用户确认条件后可以直接复跑。模型也负责出图和解读，原有 CLI 及 `/api/ask` 的知识库模式仍使用 SQL 生成模型。
 
 **3. 信任放在代码上，不是提示词上。**
 MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张历史表。护栏在 `src/guard.py` 里硬拦，不指望模型自觉。
@@ -49,8 +48,9 @@ MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张�
 ```
 用户："拆一下 sitin 昨天各产品的通话收入"
   │
-  ├─[1] 意图解析   src/parse.py       LLM → {指标, 实体, 时间, 拆解维度}
-  ├─[2] 指标定位   src/retrieve.py    代码，按 name + aliases 精确匹配卡片
+  ├─[1] 意图解析   src/parse.py       自然语言 → {指标, 实体, 时间, 维度, 筛选}
+  │                                 已确认的查询条件直接进入 [2]
+  ├─[2] 指标定位   src/retrieve.py    在当前模式的定义里按名称或别名匹配
   ├─[3] 实体解析   src/entity.py      代码，只查字典，查不到就报错
   │
   │   ┌── 问「为什么」时在这里分岔（见下面「还能问『为什么』」）────────┐
@@ -59,14 +59,16 @@ MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张�
   │      模型可以再要几个切片，最后自己写报告
   │
   ├─[4] 时间换算   src/partition.py   代码，日期运算 + 分区存在性检查
-  ├─[5] SQL 生成   src/generate.py    单表自由文本由模型生成；多表与归因切片由代码拼
+  ├─[5] 准备 SQL   src/ossie.py       网页与 Ossie 单表查询用结构化参数编译
+  │               src/generate.py    旧知识库入口由模型写 SQL
+  │               src/multitable.py  按声明拼装多表 SQL
   ├─[6] 护栏校验   src/guard.py       代码，结构检查 + 四族义务（分区/口径/粒度/度量）
-  ├─[7] 执行       src/datasource.py  pyodps
+  ├─[7] 执行       src/datasource.py  MaxCompute 或 SQLite 样例数据
   └─[8] 呈现       src/chart.py       LLM 出 option JSON，代码套 HTML 模板
                    src/interpret.py   LLM，禁止编造因果
 ```
 
-前 5 步是取数，后 3 步是呈现。**SQL 不对，图画得再漂亮也是错的**，所以顺序不能颠倒。
+第 [1] 到 [7] 步完成取数，第 [8] 步呈现结果。结果可核对来源表、统计分区和实际执行的 SQL。
 
 第 [1] 步有上一轮时会走**槽位合并**而不是从零解析——见下面「多轮追问」一节。
 
@@ -81,7 +83,8 @@ MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张�
 
 | 问法 | 次数 | 花在哪 |
 |---|---|---|
-| 单表指标取值（例："昨天各产品的通话收入"） | **4** | 意图解析 1 + SQL 生成 1 + 解读 1 + 图表 1；原始问题完整进入 SQL 模型，保留用户的筛选和排序要求 |
+| 单表自然语言取数 | **通常 4** | 意图解析 1 + 查询参数 1 + 解读 1 + 图表 1。旧知识库入口把查询参数这一步替换成 SQL 生成 |
+| 按确认条件复跑 | **最多 2 次用于呈现** | 指标定位、时间和分区检查、参数编译与取数都由代码处理。普通有数据结果可再调用模型解读和出图 |
 | 多表指标（例："昨天的退款率"） | **3** | 意图解析 1 + 解读 1 + 图表 1；SQL 由 `src/multitable.py` 拼装 |
 | 问结构（"这张表有哪些字段""有哪些指标"） | **3** | 路由 + 工具 + 收尾；**零 SQL、零扫描** |
 | 闲聊（"你好"） | **1** | 不强制调工具 |
@@ -105,14 +108,14 @@ MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张�
 **解读与出图是并发跑的**：两者只吃"问题 + 结果"，串行做等于白等一个完整往返。
 
 历史基准（DeepSeek，`sitin 昨天各产品的通话收入`）：**6 次调用 / 4.2 秒 → 4 次调用 / 3.0 秒**。
-单表自由文本保持 4 次调用；多表与归因切片的 SQL 仍由代码拼装。
+网页已确认的查询条件也会直连取数工具，跳过意图解析和查询参数生成。
 
 多出来的次数只在失败时发生：护栏拦下或执行报错会带着错误回灌再生成一次 SQL（上限
 `QIULIWA_MAX_SQL_RETRY`，默认 3）；图表数据点数和结果行数对不上会再要一次 option（默认 3 次）。
 **这两条重试都是有界的**，不会无限烧。
 
 调小 `QIULIWA_MODEL_PARSE` / `QIULIWA_MODEL_INTERPRET` 到便宜模型是最直接的省钱办法——
-只有 `MODEL_SQL` 必须用旗舰（便宜模型会编字段名）。
+`QIULIWA_MODEL_SQL` 用于生成受限查询参数、旧入口的 SQL，以及 agent 路由，建议选择能稳定遵循结构约束的模型。
 
 ### 扫描量
 
@@ -191,17 +194,25 @@ ToolEntry(name=QueryDataWorksTool.name, tool=QueryDataWorksTool())
 
 ## 快速开始
 
-网页查询框旁支持「知识库 / Ossie」两种查询模式。Ossie 使用独立语义模型并由代码编译 SQL，
-模型文件、支持范围和维护方式见 [Ossie 模式](knowledge/ossie/README.md)。历史会记住所用模式。
+从仓库根目录安装依赖。
 
 ```bash
-uv venv --python 3.12 && uv pip install -e ".[dev]"
-
-# 一次拉齐所有同步产物：表结构 + 线上 ETL + 业务字典（需要 .env 里的 AK 和 MC 配置）
-python -m src.sync_schema --source odps \
-    --ddl --etl --entities \
-    --markdown knowledge/tables/schema.md
+uv venv --python 3.12
+uv pip install -e ".[dev]"
 ```
+
+首次启动时将 `.env.example` 复制成 `.env`。保留 `QIULIWA_DATASOURCE=fixture`，
+填好 `QIULIWA_LLM_API_KEY`、`QIULIWA_MODEL_SQL` 及所用服务的地址，再启动网页。
+未配置模型时仍可浏览指标目录，配置模型后可用本地样例数据提问。
+
+```powershell
+# Windows
+.\.venv\Scripts\python.exe run.py
+```
+
+macOS / Linux 使用 `.venv/bin/python run.py`。在浏览器打开 `http://127.0.0.1:18050`，
+试问「2026-09-25 各产品的通话收入」。拿到结果后展开「修改条件」，调整产品范围或时间，再点「按条件重新查询」。
+接真实数据源见 [接 MaxCompute](#接-maxcompute)。解释器配置见 [跨平台说明](docs/cross-platform.md)。
 
 ## 目录结构
 
@@ -226,6 +237,8 @@ qiuliwa/
 │   ├── generate.py  guard.py  datasource.py                 [5]~[7]
 │   ├── chart.py  interpret.py                               [8a][8b]
 │   ├── multitable.py           多表指标的 SQL 拼装（模型不参与）
+│   ├── ossie.py  ossie_format.py   受限查询编译、Ossie 加载、标准校验和字段解析
+│   ├── vendor/apache_ossie/    固定上游版本的 schema、加载器和许可证
 │   ├── kb.py  cardfile.py      知识库加载 / 匹配 / 热更新 / 卡片解析
 │   ├── card_draft.py           从参考 SQL 起草卡片字段（维护者命令行工具）
 │   ├── sync_schema.py          表结构 / ETL / 业务字典同步（维护者命令行工具）
@@ -237,22 +250,24 @@ qiuliwa/
 │   └── render.py               服务端出图（Playwright，可选依赖）
 │
 ├── knowledge/                  ★ 改这里就能改它的行为
-│   ├── metrics/sitin.md        ★ 手写：全部指标卡片（21 张）
+│   ├── metrics/sitin.md        ★ 手写：知识库模式的指标卡片
 │   ├── metrics/_模板.md        ★ 手写：新卡片照它写
+│   ├── ossie/                  Ossie 模式的主模型与手写增量
 │   ├── entities/*.yaml         脚本同步：业务字典（app / channel）
-│   ├── tables/schema_cache.json 脚本同步：表结构缓存（41 张表）
-│   ├── tables/ddl/  etl/       脚本同步：建表语句 / 线上 ETL（62 个）
+│   ├── tables/schema_cache.json 脚本同步：表结构缓存
+│   ├── tables/ddl/  etl/       脚本同步：建表语句和线上 ETL
 │   ├── boundaries/README.md    ★ 手写：哪些问题必须拒答
 │   └── sitin_指标 wiki.md       ★ 手写：人读的口径文档
 │
-├── static/                     网页前端（index.html + echarts.min.js）
-├── tests/                      1057 个测试 + 三个需要真模型的验收脚本
+├── static/                     网页、查询条件编辑器与图表库
+├── scripts/evaluate_queries.py  真实模型回放与独立 SQL 对账
+├── tests/                      自动化测试、样例数据与问题用例
 ├── output/                     图表 HTML 与查询结果 CSV（gitignore，每账号每种产物保留最新 500 个）
 └── data/                       历史对话 history.db / 缺口台账 gaps.db（gitignore）
 ```
 
-一句话分界：**`knowledge/` 里的内容和 `src/` 里的代码是两件事**——加指标只动 `knowledge/metrics/`，
-加能力才动 `src/`。
+指标维护按查询模式分别进行。知识库模式读取 `knowledge/metrics/`，Ossie 模式读取 `knowledge/ossie/`。
+两种模式都要支持同一口径时需同步对应定义，再做对账。参见 [知识库维护](knowledge/README.md)。
 
 ## 配置项速查
 
@@ -265,11 +280,11 @@ qiuliwa/
 |---|---|---|---|
 | `QIULIWA_LLM_PROVIDER` | `openai` | `openai`（兼容端点，含 DeepSeek/内网网关）或 `anthropic` | 换供应商 |
 | `QIULIWA_LLM_BASE_URL` | 空 | 兼容端点的地址 | 内网网关；留空走官方 |
-| `QIULIWA_LLM_API_KEY` | 空 | 密钥。**不填就跑不起来**（会明确告诉你缺它） | 必填 |
-| `QIULIWA_MODEL_SQL` | 空 | 生成 SQL 的模型。**必须旗舰**——便宜模型会编字段名 | 换模型 |
+| `QIULIWA_LLM_API_KEY` | 空 | 模型服务密钥，未配置时网页可浏览目录和历史 | 启用自然语言取数时填写 |
+| `QIULIWA_MODEL_SQL` | 空 | 网页取数的参数模型、旧入口的 SQL 生成模型、agent 路由模型 | 换模型 |
 | `QIULIWA_MODEL_PARSE` | 空 | 意图解析的模型（留空回落到 `MODEL_SQL`） | 想省钱 |
 | `QIULIWA_MODEL_INTERPRET` | 空 | 解读的模型（同上） | 想省钱 |
-| `QIULIWA_MODEL_CHART` | 空 | 出图 option 的模型。它是"格式转换"级别的判断题，可以配便宜模型；留空回落到 `MODEL_SQL` | 想省钱 |
+| `QIULIWA_MODEL_CHART` | 空 | 出图 option 的模型，留空依次回落到 `MODEL_INTERPRET` 和 `MODEL_SQL` | 单独指定出图模型 |
 | `QIULIWA_LLM_TIMEOUT_SECONDS` | `120` | 每次模型请求的上限，实际还取整轮剩余时间的较小值 | 网关慢/想更快失败 |
 | `QIULIWA_LLM_MAX_RETRIES` | `2` | 模型网络错误最多重试次数，退避和 `Retry-After` 计入整轮预算 | 同上 |
 
@@ -290,7 +305,7 @@ qiuliwa/
 | 键 | 默认 | 作用 | 什么时候改 |
 |---|---|---|---|
 | `QIULIWA_MAX_SQL_RETRY` | `3` | 取数内部 `生成→护栏→执行` 的硬上限 | 想更省钱就调到 2 |
-| `QIULIWA_FAST_PATH` | `true` | 像"要一个数"的问题**直连取数工具**，跳过循环的路由轮与收尾轮；单表普通取数共 4 次模型调用。判不准的一律走循环 | 想完全回到"每一问都先问一次模型"就设 `false` |
+| `QIULIWA_FAST_PATH` | `true` | 明确的自然语言取数问题直连取数工具。已确认的条件复跑始终直连 | 需要检查 agent 路由时设 `false` |
 | `QIULIWA_MAX_AGENT_STEPS` | `8` | 模型的 think 轮数上限 | 复杂问题多时放宽 |
 | `QIULIWA_MAX_TOOL_CALLS_PER_TOOL` | `4` | 同一个工具在一轮里最多被调几次 | 防"反复查同一张表" |
 | `QIULIWA_MAX_AGENT_SECONDS` | `300` | 解析、路由、取数、解读和出图共用的截止时间；归因不自动延长 | 按机器和耐心调 |
@@ -375,9 +390,9 @@ python run.py                 # 默认 http://127.0.0.1:18050（只绑本机）
 python run.py --port 8080     # 换端口
 ```
 
-浏览器打开先是**首页**：中间是问候语和数据概览（项目、表数、指标数、数据源），
-下面把已录入的指标和几张表摆成可点的标签——点一下就直接帮你问，不用自己组织语言。
-问过一句之后，输入框落到页面底部，内容变成**对话流**往上叠。
+首页可以搜索指标、点击指标名填入示例问题，也可以直接输入自然语言。
+在查询框旁选择「知识库」或「Ossie」，切换模式会开始新查询并保留输入草稿。
+完成查询后，输入框移到结果下方，可以继续追问或展开「修改条件」。
 
 回答卡片里有：
 - **工具调用集合**（可折叠）——实时显示系统在做什么：选了哪个工具、命中了哪张卡片、
@@ -390,8 +405,9 @@ python run.py --port 8080     # 换端口
 
 **左边是历史对话**，按今天 / 昨天 / 年月分组，点一下打开、接着聊。
 历史存在 `data/history.db`（SQLite），重启不丢，你可以直接拿 SQL 去查。
-每条历史存的不只是问答，还有**意图槽位和图表配置**——所以重开旧对话
-既能看到当时的图，问「那近7天呢」也仍然是在延续它，不是新会话。
+历史会保存**查询模式、意图、已解析的查询条件和图表配置**。重开查询可继续追问或按已保存条件复跑。
+相对时间会按执行当天重新解析，复现原日期时可把统计时间改为原结果里的绝对日期。
+[查询条件与业务对账](docs/query-conditions.md)
 
 多人部署时，在 `.env` 设置 `QIULIWA_API_TOKENS='{"alice":"随机令牌A","bob":"随机令牌B"}'`。
 每人使用自己的令牌登录；侧边栏的「切换账号」会清除当前浏览器凭证并同步刷新其他标签页。
@@ -418,7 +434,7 @@ python -m src.cli "sitindw 昨天的通话收入"
 # 交互模式：不给问题就进，可以连着问，/new 忘掉上文，/exit 退出
 python -m src.cli
 
-# 只看生成的 SQL，不执行（不花钱、不扫数据）
+# 只看生成的 SQL，仍会调用模型
 python -m src.cli "昨天各渠道的投放花费" --dry-run
 
 # 跳过"先看 SQL 再执行"的人工确认
@@ -431,19 +447,22 @@ python -m src.cli "..." --yes
 ### 3. HTTP API（给别的系统调）
 
 ```bash
-curl -N -X POST http://127.0.0.1:18050/api/ask \
+curl -N -X POST http://127.0.0.1:18050/api/query \
   -H "Content-Type: application/json" \
-  -d '{"question":"昨天各渠道的投放花费"}'
+  -d '{"question":"2026-09-25 各产品的通话收入","query_mode":"knowledge"}'
 ```
 
-SSE 流式返回，事件类型见 `src/web.py`。带 `conversation_id` 就能接着上一轮问
-（响应里会回一个新的）。`GET /api/health` 是存活探针，只回 `{"ok": true}`
-（**不暴露指标名和表数**——它不需要认证，局域网里谁都能调；要看数据源和知识库状态看启动日志）。
+`/api/query` 使用 SSE 返回进度和结果。继续追问时传回结果里的 `conversation_id`，并沿用原 `query_mode`。
+支持 `knowledge`（默认）和 `ossie`。需要复跑时提交结果返回的 `query_conditions`，请求字段名为 `conditions`。
+启用令牌的服务需传 `X-QIULIWA-Token` 请求头。`/api/ask` 保留旧调用方式。`GET /api/health` 是存活探针，
+`GET /api/catalog?query_mode=ossie` 用来读取对应的指标目录。
+[请求字段和复跑示例](docs/query-conditions.md#http-api)
 
 ## 现在能问什么
 
-指标卡片在 `knowledge/metrics/sitin.md` 里，按域分章节。**全部来自公共层（DWD / DWS / DIM），
-没有一张 ADS**——ADS 是报表产物，口径会被单张报表绑死：
+下面是知识库模式的常用指标。完整清单以网页指标目录和 `knowledge/metrics/sitin.md` 为准。
+Ossie 另有 ARPPU、客单价及金额档位、支付小时等指标和计算维度，切换模式后可在目录查看。
+[Ossie 模式](knowledge/ossie/README.md)
 
 | 域 | 指标 | 来源表 |
 |---|---|---|
@@ -635,7 +654,7 @@ call_revenue 的口径是什么
 | 2 指标定位 | 代码 | 指标名 → 卡片 | 匹配不到说"未录入"，不猜表 |
 | 3 实体解析 | 代码 | "sitin" → `app_name='sitin'` | 查不到就报错让用户确认 |
 | 4 时间换算 | 代码 | "昨天" → `pt='20260925'` | 分区未产出 → 回退或明确报错 |
-| 5 SQL 生成 | LLM | 卡片+字段+槽位 → SQL 文本 | 走重试循环 |
+| 5 准备 SQL | LLM + 代码 | 网页单表编译结构化参数，多表按声明拼装，旧知识库入口生成 SQL | 自然语言请求可带错误重试，已确认条件校验不通过时直接返回原因 |
 | 6 护栏校验 | 代码 | SQL → 通过 / 拒绝+原因 | 拒绝原因回灌给模型重来 |
 | 7 执行 | 代码 | SQL → DataFrame | 报错信息回灌给模型重来 |
 | 8a 图表 | LLM+代码 | DataFrame → ECharts option | 校验不过重试，最终降级为只给数 |
@@ -770,11 +789,16 @@ partition: {key: pt, format: yyyymmdd, timezone: America/New_York} # 其他表�
 
 **绝不返回空结果当 0。** 用户看到"昨天通话收入为 0"会以为业务出了问题，而实际只是分区没跑完。宁可说"我查不到"，也不要给一个看起来正常的错数。这条有专门的测试钉住（`tests/test_partition.py::test_partition_missing_raises_never_returns_zero`）。
 
-## [5] SQL 生成：prompt 是怎么"填"出来的
+## [5] 查询参数与 SQL
 
-单表自由文本查询将原始问题、卡片口径和代码算出的约束一起交给 SQL 模型，再经过严格护栏。
-基础意图槽位不能完整表达「少于」「不足」「非零」等额外要求，因此不再用关键词排除法决定是否跳过 SQL 模型。
-多表指标与归因切片的形状由卡片和工具参数确定，仍由代码拼装。
+网页的 `/api/query` 和 Ossie 单表取数都先生成受限的查询参数 `QueryPlan`。参数包括明细筛选
+`filters`、汇总筛选 `having`、排序方式和 Top N，服务端从当前模式的定义、业务字典和分区检查取得
+来源表、指标表达式、固定过滤和统计范围。代码编译后的 SQL 仍要通过同一套护栏。
+提交带 `plan` 的已确认条件时直接执行这套编译与检查，省去模型的意图解析和参数生成。
+[查询条件](docs/query-conditions.md)
+
+CLI 和 `/api/ask` 的旧知识库单表路径仍将原始问题、卡片口径和代码算出的约束交给 SQL 模型。
+多表指标和归因切片优先按声明拼装。
 
 prompt 不是手写的，是从知识库填出来的。四个来源拼在一起：
 
@@ -815,9 +839,10 @@ os  string  -- 操作系统：1=iOS, 2=Android        ← 模型知道要过滤 
 模型一次都不参与：
 
 ```
-单表指标：模型写 SQL    →  严格护栏核对    （原始问题、卡片口径和字段约束完整传入）
-多表指标：代码拼 SQL    →  护栏同样核对    （死板，但关联规则一点都不能错）
-归因切片：代码拼 SQL    →  护栏同样核对    （形状是确定的：卡片口径 × 粒度 × 维度）
+网页单表：参数编译 SQL    → 护栏校验
+旧入口单表：模型生成 SQL  → 护栏校验
+多表指标：按关联规则拼 SQL → 护栏校验
+归因切片：按口径和维度拼 SQL → 护栏校验
 ```
 
 多表指标关联键漏一个、左右表调个顺序、求和类用了明细关联——这三种都跑得通、有数、图画得出来，
@@ -836,7 +861,7 @@ os  string  -- 操作系统：1=iOS, 2=Android        ← 模型知道要过滤 
 
 ```python
 for attempt in range(MAX_RETRY):          # 默认 3
-    sql = generate_sql(..., error_feedback=error_feedback)
+    sql = prepare_sql(..., error_feedback=error_feedback)  # 示意：按入口编译查询参数或生成 SQL
     verdict = check_sql(sql, allowed_tables, partition_key)
     if not verdict.ok:
         error_feedback = f"SQL 校验未通过：{verdict.reason}"
@@ -848,7 +873,7 @@ for attempt in range(MAX_RETRY):          # 默认 3
         error_feedback = f"执行报错：{str(e)[:500]}"   # 原样喂回，不做摘要
 ```
 
-三个特征：直线主干、有界重试、**错误信息回灌**。最后一条是循环真正产生价值的地方——数据库报错里的行号、字段名、类型不一致信息都是修复的线索，摘要会丢信息。
+自然语言请求可以带着失败原因重试。用户提交的确定参数不会交给模型改写，校验失败时直接说明原因。
 
 重试耗尽后**如实失败**，打印最后一版 SQL 和错误交人工，不假装成功。
 
@@ -992,6 +1017,9 @@ prompt 里明确写：**不要编造数据里没有的因果关系**，不要写
 
 实现方式是把上一轮的**意图槽位**存下来，新问题做**槽位合并**而不是从零解析——"近7天呢"这种句子单独看没有指标，接上上一轮才有意义。是不是接着问交给 LLM 判断（判据：这句话能不能单独成立），代码不猜。
 
+接着问同一个指标时，如果只改时间、产品或分组，且模型确认查询选项未变，会复用上一轮的结构化计划。
+例如追问「只看老用户」会更新筛选，并把原有的排序和 Top N 提供给参数模型合并。
+
 四个容易做错的地方：
 
 **① 存时间"表达式"而不是算好的日期。** 存 `expr="昨天"` 而不是 `resolved="20260925"`。用户两天后再问"昨天"，指的是另一天——每次都用当前时间重新解析，才不会拿到过期的日期。这正是 `TimeSlot` 里 expr 和 resolved 分开的原因。
@@ -1007,7 +1035,9 @@ prompt 里明确写：**不要编造数据里没有的因果关系**，不要写
 会把先写的盖掉（网页入口按会话加锁处理了这件事，见 `SqliteConversationStore.lock_for`）。
 换成 Redis 也只是把"进程内"换成"跨进程"，这条约束本身不变。
 
-## 一个真实问题的全链路
+## 一个 CLI 查询的历史记录
+
+下面是旧知识库 CLI 路径的实测片段。网页会显示查询参数编译过程，核对条件的入口在输入框上方。
 
 ```
 $ python -m src.cli "sitindw 昨天各产品的通话收入" --show-steps
@@ -1045,7 +1075,7 @@ LIMIT 10000
 | `src/harness/loop.py` | think → act → observe 主循环（含打转检测、归因轮预算放宽、最后回答的交付优先级） | 753 |
 | `src/harness/budget.py` | 四层预算：步数 / 单工具次数 / 时间 / token | 108 |
 | `src/harness/metrics.py` | 终止原因 / 错误分桶 / 治理摘要 | 135 |
-| `src/tools/query_metric.py` | 取数工具（单表模型写 SQL，多表与**归因切片**由代码拼）+ 归因分支 | 1878 |
+| `src/tools/query_metric.py` | 取数流水线、查询参数与 SQL 路径分流、归因分支 | 1878 |
 | `src/tools/query_knowledge.py` | 查知识库（表结构 / 指标清单，零 SQL） | 253 |
 | `src/attribution.py` | 归因：把这一片数据 + 还能按什么拆交给模型；报告格式（`REPORT_SPEC`）归系统提示词 | 294 |
 | `src/multitable.py` | 多表指标的 SQL 拼装、时间粒度外层聚合、关联规则校验 | 371 |
@@ -1078,18 +1108,23 @@ LIMIT 10000
 
 合计约 16700 行 Python（**2026-10-03 实测**：`src/` 16519 行 / 40 个模块，`run.py` 199 行），
 另外 14692 行在 `tests/`。
-表里每个文件的行数是**加它那一刻的快照**，会滞后——要看准数就现算一遍（`wc -l`）。
+表中行数是历史快照。当前版本新增了以下入口与组件。
+
+- `src/ossie.py` 负责 Ossie 模型加载、受限参数编译、校验与导出命令。
+- `src/ossie_format.py` 负责固定版本的官方 schema、逻辑字段解析与表达式转换。
+- `static/conditions.js` 提供查询条件的编辑、复跑与历史恢复。
+- `scripts/evaluate_queries.py` 在 fixture 或 MaxCompute 上用独立 SQL 核对真实模型的查询结果。
 
 ## 测试怎么组织的
 
 ```
-pytest                          # 1000 个（2026-10-03），不依赖网络和 LLM
-python tests/acceptance_sql.py  # 10 个典型问题，用真实 LLM，验 SQL 正确率
-python tests/probe_retrieval.py # 10 个口语问法，验指标定位命中率
-python tests/web_smoke.py       # 网页端冒烟：真浏览器点一遍（需要起服务，见下）
+python -m pytest -q                                     # 自动化回归，仅用本地数据和桩模型
+python -m src.ossie --validate                           # 官方 schema 和项目执行约束
+python scripts/evaluate_queries.py --source fixture      # 真模型 + 样例数据，独立 SQL 对账
 ```
 
-1057 个测试（2026-11-01）不依赖外部服务和真实 LLM。`pytest` 用桩 LLM 驱动整条链路，**fixture 数据源是 SQLite 真跑 SQL**，所以断言验的是真行为。重点覆盖失败路径——正常路径只有一条，失败方式有十几种：
+`pytest` 通过 **SQLite fixture 实际执行 SQL**，覆盖字段映射、分区、指标口径、会话和失败处理。
+真实模型回放单独运行，CI 使用本地数据。
 
 | 测试 | 钉住的约定 |
 |---|---|
@@ -1108,6 +1143,9 @@ python tests/web_smoke.py       # 网页端冒烟：真浏览器点一遍（需�
 | `test_interpret.py` | **数字由代码给**（Decimal 精度、度量列识别、极值标签只取维度） |
 | `test_tool_query_knowledge.py` | 表/字段/指标查询；**断言绝不碰数据源** |
 | `test_multitable.py` | **多表拼装规则**：关联键一个不少、左右表顺序不变、列名都限定别名、生成的 SQL 能过护栏 |
+| `test_query_conditions.py` | 结构化参数复跑、会话恢复、参数校验及多表能力边界 |
+| `test_query_acceptance.py` | 双模式按已标注条件执行，逐条与独立参考 SQL 对账 |
+| `test_ossie.py` / `test_ossie_standard.py` | 旧模型兼容、官方 schema 和示例、标准字段解析和聚合筛选的执行结果 |
 | `test_cardfile.py` | 卡片解析：**写下的内容一条都不能丢**（认不出的标题并进口径而不是丢掉）、参考 SQL 没写死日期 |
 | `test_notify.py` | 未知指标推飞书（卡片内容、节流、计数、两条推送通道、退出前 flush） |
 | `test_agent.py` / `test_cli.py` | **入口边界**：`.env` 没配好、卡片写坏了、知识库读不出来时报一句人话，而不是甩 provider 的栈；dry-run 只打 SQL、失败走 stderr + 非零退出码 |
@@ -1115,21 +1153,22 @@ python tests/web_smoke.py       # 网页端冒烟：真浏览器点一遍（需�
 | `test_lark.py` | 飞书**进方向**的接线：网页启动时真的去拉长连接、没装 SDK / 没配凭证只影响飞书通道本身、处理消息出错也要回一条而不是静默 |
 | `test_frontend.py` | 网页内联脚本过 `node --check`（网页那部分没有 linter 兜底）；回答里必须有**直接可见的数据表**；分区号那种整数字符串不许被加千分位；归因的**查询明细要真的渲染出来**（它只躺在 payload 里等于没有）；**markdown 渲染器**真跑一遍——表格要出结构、分隔行不能当数据行、模型写的 HTML 必须被转义 |
 
-另外三个**不进 pytest** 的脚本，因为它们依赖外部 LLM 或一个跑着的服务：
+用真实模型或运行中的服务验证时，可以单独运行以下脚本。
 
-- `acceptance_sql.py`：用真实模型生成 SQL，再把 SQL 拿到 fixture 上执行（表名字段与生产一致），零生产开销地验证"模型写得对不对"。当前 **10/10**，验收标准是 ≥ 8。
-- `probe_retrieval.py`：口语问法的指标定位命中率。当前 **10/10**。
-- `web_smoke.py`：用真实浏览器把网页点一遍——**后端测试看不到的那些**都在这儿：
-  图表出没出、数据表是不是直接可见、表里有没有浮点尾巴、连着问第二句按钮还灵不灵、
-  失败之后能不能继续提问、「新会话」取消在途请求之后按钮恢不恢复、全程有没有 JS 报错。
-  用法（**用 fixture 启服务，零扫描成本**）：
+- `scripts/evaluate_queries.py` 回放网页使用的取数编译路径，支持知识库和 Ossie 模式，默认在 fixture 上对账。
+  执行真实库查询时显式指定 `--source odps`、数据日期和产品。报告写入 `output/`。[命令与用例](docs/query-conditions.md#问题回放)
+- `tests/acceptance_sql.py` 验证旧 SQL 生成路径，`tests/probe_retrieval.py` 验证口语问法的指标定位。
 
-  ```bash
-  QIULIWA_DATASOURCE=fixture QIULIWA_DATA_DIR=%TEMP%\qiuliwa_smoke python run.py --port 18052
-  python tests/web_smoke.py --url http://127.0.0.1:18052     # 另一个终端
-  ```
+验证网页交互时，用 fixture 启动临时实例，给测试历史单独设置目录。
 
-  `QIULIWA_DATA_DIR` 是为了**不往你的真实历史里写测试问答**；不加也能跑，但会在侧边栏留下几条。
+```powershell
+$env:QIULIWA_DATASOURCE = 'fixture'
+$env:QIULIWA_DATA_DIR = Join-Path $env:TEMP 'qiuliwa_smoke'
+.\.venv\Scripts\python.exe run.py --port 18052
+```
+
+打开 `http://127.0.0.1:18052`，分别在「知识库」和「Ossie」中问「2026-09-25 各产品的通话收入」。
+展开「修改条件」，改变产品范围或排序后复跑，再从历史重开，核对模式和复跑条件。
 
 ---
 
@@ -1249,7 +1288,7 @@ python -m src.card_draft knowledge/metrics/sitin.md --write  # 起草并写回
 
 | 层 | 位置 | 内容 |
 |---|---|---|
-| 生成期 | `src/generate.py` 的 prompt | 分区必须字面量、禁止 `SELECT *`、只允许知识库里的表、WHERE 只能用卡片声明的字段 |
+| 生成期 | `src/ossie.py` / `src/generate.py` | 网页使用受限参数和代码编译，旧入口用提示词约束 SQL。编译只接收声明过的字段、算子和值 |
 | 提交期 | `src/guard.py` | 结构检查 + **四族义务**（partition / row_filter / group_by / measure），见「[6] 护栏](#6-护栏结构检查--四族义务以及四个容易写错的地方)」。关键一条：义务要**在每个顶层 OR 分支里各自成立**——`pt='x' OR 1=1` 里字面量在场、分区裁剪却失效，只查"在不在"是拦不住的 |
 | 账号层 | RAM 子账号 | 只给 Select。SQL 被绕过也改不了数据 |
 
@@ -1329,6 +1368,8 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 | 飞书里问了没反应 | `keyword=lark_bot_started` | 没装 `lark-oapi`（日志会写怎么装），或凭证 / 长连接订阅有问题。**只有 `lark_bot_disabled`** 说明双向问答是关着的，设 `QIULIWA_LARK_BOT_ENABLED=true` 再重启 |
 | 通知收不到 | `src.notify.enabled()` | 两个通道至少配一个：`QIULIWA_LARK_WEBHOOK` 或 `QIULIWA_LARK_NOTIFY_TO` |
 | 改了卡片没生效 | `keyword=kb_reloaded` | 现在按 mtime 热更新；没这行说明文件没变，或改坏了（日志会写"继续用上一版"） |
+| Ossie 模式报模型无法加载 | `python -m src.ossie --validate` | 按报错检查主模型与 `extra.yaml` 的字段、表达式和扩展。知识库卡片修改后需单独同步 Ossie 定义 |
+| 历史查询里没有「修改条件」 | 打开历史的查询模式与条件 | 用 `/api/query` 或网页重新查询，让新结果保存结构化参数 |
 
 ### 两个容易误判的"故障"
 
@@ -1341,8 +1382,9 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 
 | 想做什么 | 怎么做 | 要重启吗 |
 |---|---|---|
-| 加一个指标 | 在 `knowledge/metrics/sitin.md` 新开一节，先写「口径」和「参考 SQL」→ `python -m src.card_draft knowledge/metrics/sitin.md` 起草字段块 → 人工核对 → `pytest tests/test_kb_integrity.py` | 不用 |
-| 改口径 | 直接改卡片的 yaml / 散文，下一次提问就生效 | 不用 |
+| 加一个知识库指标 | 在 `knowledge/metrics/sitin.md` 补口径和参考 SQL，核对后运行 `python -m pytest tests/test_kb_integrity.py` | 不用 |
+| 同步两种模式的口径 | 改卡片后同步对应的 Ossie 定义，再运行 `python -m src.ossie --validate` 和双模式对账。[知识库维护](knowledge/README.md#ossie-语义模型) | 不用 |
+| 导出完整 Ossie 模型 | `python -m src.ossie --dump output/ossie-model-0.3.yaml`，合并主模型与增量 | 不用 |
 | 加一张表 | `python -m src.sync_schema --source odps`（结构）+ `--ddl --etl`（建表语句 / 线上算法） | 不用 |
 | 加多表指标 | 卡片写 `components` + `join`（不写 `source_table`），写法见 `docs/multi-table-cards.md` | 不用 |
 | 换模型 | 改 `.env` 的 `MODEL_SQL` / `MODEL_PARSE` / `MODEL_INTERPRET` | **要** |
@@ -1357,7 +1399,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 | 清审计 | 删 `data/audit.db`（下次写入自动重建）。**审计不能补录**——清掉就真没了，别当缓存删 | 不用 |
 | 把结果带走 | 「复制 Markdown」复制网页预览（最多 500 行，超出会在按钮标明）；「导出查询结果 CSV」下载本次查询已返回的全部行（默认最多 10000 行，带 BOM），不重新扫描数仓，历史会话也保留下载入口。图表与 CSV 都按账号认证并受保留策略管理 | 不用 |
 | 重新生成样例数据 | `python tests/fixtures/make_fixtures.py` | 不用 |
-| 全套自检 | `ruff check src tests scripts run.py` → `pytest` →（改了前端或要发版时）起 fixture 服务跑 `python tests/web_smoke.py` →（要真模型时）`python tests/probe_retrieval.py`、`python tests/acceptance_sql.py` | — |
+| 全套自检 | `ruff check src tests scripts run.py` 和 `python -m pytest -q`。模型改动加跑 `python -m src.ossie --validate`，取数链路改动用 `python scripts/evaluate_queries.py` 对账 | — |
 | 重建 venv | `uv venv --python 3.12 && uv pip install -e ".[dev]"` | **要** |
 | 启用「别直接推 main」的拦截 | `git config core.hooksPath .githooks`（**每个 clone 各配一次**：Git 的 hook 配置不进版本控制） | — |
 
@@ -1392,7 +1434,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 - [ ] 多实例部署前把"同会话并发"换成跨进程锁（`lock_for` 只在单进程内有效）
 - [ ] 编排层保证 SIGTERM 后等待 ≥ `timeout_graceful_shutdown`（600 秒），否则在途 SSE 被硬掐
 - [ ] 按机器能力调预算：`MAX_AGENT_SECONDS` / `MAX_DIALOGUE_TOKENS` / `MAX_TOOL_CALLS_PER_TOOL`
-- [ ] 21 张卡片的**口径由 owner 点头**（算法是从线上 ETL 抄的、数字在生产库跑通过，但业务确认没走完）
+- [ ] 请业务 owner 确认待发布指标的口径，两种模式共用的指标需要复核结果一致
 - [ ] 成本护栏补上"按**字节数**"的事前预估：用 `EXPLAIN` 或 MC 成本接口（现在有执行时的 50GB 硬门控，加上按**分区数**的事前提醒——但分区数不等于字节数）
 
 **已经做完的**（留在这里，好让后来的人知道做到哪了）：
@@ -1404,7 +1446,19 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 
 ## 验收记录
 
-真实跑出来的成绩单（**2026-09-27**，本机 Windows + DeepSeek + 生产库 `sitindw`）：
+**2026-11-18，网页结构化取数与 Ossie `0.3.0.dev0` 接入**
+
+- Windows / Python 3.12 全量回归通过 **1281 项**，`ruff` 和 `git diff --check` 通过。
+- Apache Ossie 官方验证器接受合并模型和卡片导出模型 **2/2**。MaxCompute 方言表达式由项目校验并执行验证。
+- 真实模型在 fixture 上回放初始双模式用例 **30/30**，Ossie 更新后复验 **15/15**。
+- MaxCompute 以 2026-11-16 分区为主做独立 SQL 对账。Ossie 常用问法和追问 **9/9**，
+  ARPPU 与金额档位另验 **2/2**。
+- 浏览器验证知识库与 Ossie 模式、编辑条件复跑、明细与汇总筛选、时间排序和历史恢复。
+
+真实模型与数据库的复测命令见 [查询条件与业务对账](docs/query-conditions.md)。Ossie 的实现范围和限制见
+[Apache Ossie 接入](docs/ossie-integration.md)。
+
+**历史记录，2026-09-27（Windows + DeepSeek + 生产库 `sitindw`）**
 
 | 项 | 标准 | 实测 | 怎么跑的 |
 |---|---|---|---|
@@ -1517,7 +1571,7 @@ QIULIWA_LARK_NOTIFY_ID_TYPE=open_id    # open_id | user_id | email | chat_id
 
 | 缺口 | 说明 |
 |---|---|
-| **卡片口径待 owner 确认** | 21 张卡片的算法是从线上 ETL 抄的、数字在生产库跑通过，但**业务口径本身要 owner 点头**才作数。这是唯一一条"功能都好了但流程没走完"的 |
+| **业务口径待 owner 确认** | 对账样本已验证执行结果。正式给业务使用前，仍需由 owner 确认适用场景、口径和可用维度 |
 | **抽成和预计到账做不了** | `fee_amount` = `sum(amount × rate)` 要按 channel 关联 `dim_trade_fee_rate_df` 取费率，**分量内部还要 join 一张维表**，而现在的分量只支持"一张表 + 一个聚合表达式"。要支持得给 `MetricComponent` 加 `joins` |
 | **分区时区仍有一处没坐实** | 投放表的北京时间有硬证据（ETL 里有显式的 `Asia/Shanghai` 换算）；交易/社交表的美东是**推断**（依据是 AF 表和结算表的注释）。要坐实得看调度配置的 bizdate 偏移 |
 | **指标和数据表仍使用统一权限** | 会话表已增加 `owner_id`，个人令牌隔离历史、追问、删除和独立图表；表和指标白名单仍是全局的，尚未区分业务线角色 |
@@ -1526,7 +1580,8 @@ QIULIWA_LARK_NOTIFY_ID_TYPE=open_id    # open_id | user_id | email | chat_id
 | **反馈闭环** | 用户说"数不对"只能靠人排查。缺一个"这条结论有问题"的按钮，把失败案例收集起来反哺知识库 |
 | **产物已加保留策略** | 每个账号使用独立目录，访问时校验账号。写完产物后按 `QIULIWA_OUTPUT_KEEP`（默认 500）分别保留该账号最新 HTML 与 CSV、不递归；设 0 不清理。被清理掉的老链接会 404，这是预期的 |
 | **去重计数类的多表指标不能换时间粒度** | 退款率、净营收这类**求和类**多表指标现在支持按月/按季/按年（代码在关联结果外面再汇总一层，月度比率 = `sum(分子)/sum(分母)`，不是把每天的比率平均）。**去重计数类**（未来的角色 CTR：分子分母靠明细关联后 `count(distinct)`）不行——把每天的去重人数加总毫无意义，那种会明确说不支持 |
-| **口径覆盖还薄** | 21 个指标，按需求频次扩到 30 个才算能用。**补哪些是算出来的**——`data/gaps.db` 里记着每个未录入指标被问了几次，飞书通知的排行就照它排的 |
+| **持续补口径与真实问法** | 用 `data/gaps.db` 的未录入指标频次定优先级。把业务确认过的高频问法、追问和参考 SQL 补入对账集 |
+| **Ossie 跨表能力** | 当前执行已声明的多表分量与关联规则。完整 Layer 2 / 3 语义、任意关系图查询与跨指标 `AGG()` 未实现。[接入边界](docs/ossie-integration.md#仍然属于项目执行契约的部分) |
 | **归因报告里的数字不经过校验** | 归因**这一条路**是照思语的形态做的：查询结果交给模型，由它写报告（含数字）。这是明确选的，代价也是明确的——**模型转述的数字与查出来的数是否一致，代码不保证**（其余路径仍然是"数字由代码写、模型不复述"）。可对账的来源有三样，而且**重开会话都还在**：序列的每一期原始值都在材料里（模型引用的必须是其中某一期）、「归因查询的 SQL」列出每次查询的原文、以及每次查询的**口径影响**（有没有被改窄）。**这一步已经把能挪回代码的挪回去了**：切片 SQL 不再由模型写（谓词只有卡片和代码两个来源）。剩下"模型把查到的数抄进正文"这一段，现在有一个**确定性兜底**（`src/report_check.py`）：把每一片查到的值攒成"允许集合"，扫报告里的数字，量级 ≥ 1000 且对不上的（金额被写错/编造的那一类）在报告末尾如实标注，并说明以「归因查询的 SQL」为准。判据刻意保守——**只抓金额写错，不报百分比/天数/年份/分区日期**，因为假警报会让整行提示彻底失效。它**不阻断交付** |
 | **归因收尾的核对是秒级 CPU** | `report_check` 的允许集合在归因轮可达百万级（12 片 × 1 万行的每个单元格 + 所有窗口累加），而它按候选逐个线性扫——实测 12 片 × 200 行 ≈ 1.1 秒、× 1 万行 ≈ 2.2 秒，且跑在**报告收尾处**（用户正等着）。不急着改是因为那 0.5% 的相对容差判据是这一列的全部价值（误报会让提示失效），换近似查找等于拿准确性买时间。真要优化得先想清楚「允许哪些漏报」 |
 | **归因不做时间维度的兜底** | 卡片没声明 `entity_columns`（多表卡片都是）就**不做归因**，如实说明并给趋势。想拆就得先给卡片加维度声明。不给一份看着完整的假归因：多表卡片的 SQL 本来就是每天一行、指标是比率，「区间总计」不是一个能直接查出来的数 |

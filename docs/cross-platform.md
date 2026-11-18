@@ -108,14 +108,15 @@ Windows / macOS 的配置目录都会自动找，多个 PyCharm 版本都写一�
 在任何平台上，下面这些应该全过：
 
 ```bash
-ruff check src tests scripts run.py   # 静态检查，无平台相关告警
-pytest                           # 428 个测试（2026-09-28），不依赖网络和 LLM
-python -m src.cli --dry-run      # 交互入口能起
-python run.py                    # 网页能起，浏览器打开能问
+ruff check src tests scripts run.py  # 静态检查
+python -m pytest -q                   # 使用本地数据和桩模型
+python -m src.ossie --validate        # 模型校验，使用本地文件
+python run.py                        # 启动网页服务
 ```
 
 有几个测试会读 `knowledge/tables/schema_cache.json`（本地文件，已入库），
-**不需要 MaxCompute 网络**；取数相关的测试用的是 SQLite fixture 数据源。
+取数测试使用 SQLite fixture。网页需配置模型才能提问，可以用「2026-09-25 各产品的通话收入」验证。
+[快速开始](../README.md#快速开始)
 
 ## 还没验证的
 

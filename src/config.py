@@ -31,15 +31,10 @@ class Settings(BaseSettings):
     llm_provider: str = "openai"  # anthropic | openai（兼容端点）
     llm_base_url: str = ""
     llm_api_key: str = ""
-    model_sql: str = ""  # 生成 SQL，必须旗舰模型
+    model_sql: str = ""  # 查询参数、旧入口 SQL 生成和 agent 路由
     model_parse: str = ""  # 意图解析，可小模型
     model_interpret: str = ""  # 解读，可小模型
-    # 出图 option（数据 → ECharts JSON）与循环里的**首轮路由**。两者都是
-    # "格式转换 / 二选一"级别的判断题，不需要旗舰；留空则回落到 model_sql
-    # （保持老行为，配了才生效——免得换了便宜模型反而把工具调用格式写坏）。
-    # （曾经还有一个 `model_route`——"循环首轮路由用便宜模型"。它只有定义、
-    #   没有任何读取点：首轮路由实际用的是 `model_sql`。和 `Intent.explain` 一样
-    #   是"配了不生效"的空转键，已删。）
+    # 出图 option（数据 → ECharts JSON），留空时依次使用 model_interpret、model_sql。
     model_chart: str = ""
     # 显式限制单次请求超时与网络重试，避免沿用 SDK 默认的十分钟超时。
     # 整轮取数会进一步按剩余预算缩短超时，重试也受同一个截止时间约束。

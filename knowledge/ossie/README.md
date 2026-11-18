@@ -1,53 +1,50 @@
 # Ossie 查询模式
 
 当前适配固定版本的官方 `0.3.0.dev0` 规范，兼容现存 `0.2.0.dev0` 文件。
-标准字段写法、版本依据、校验/迁移命令与执行能力边界见 [Apache Ossie 接入](../../docs/ossie-integration.md)。
-下面的扩展维度写法作为旧模型兼容；新模型优先使用标准 `fields`、`ai_context` 和 `datatype`。
+版本依据、模型规范、校验和迁移见 [Apache Ossie 接入](../../docs/ossie-integration.md)。
 
 网页查询框旁可以选择「知识库」或「Ossie」。切换时新建查询并保留输入草稿；
 打开历史会自动恢复原模式，服务端也会拒绝使用另一模式续问同一个会话。
 
 ## 模型组成
 
-- `sitin.yaml`：从 Markdown 指标卡片导出的主模型，初始包含 45 个指标和 50 张表。
-  运行 Ossie 模式时直接读取它，其 `metrics[].expression` 是指标计算的来源，不回读卡片。
-- `extra.yaml`：手写的语义层增量，放知识库没有、但语义模型能表达的指标和维度。
-  加载时合并到主模型；用 `python -m src.ossie --export` 重新导出主模型不会覆盖它。
+- `sitin.yaml` 是从 Markdown 指标卡片导出的主模型。指标计算使用模型级或数据集级的 `metrics[].expression`。
+- `extra.yaml` 是单独维护的增量，与主模型合并后供 Ossie 查询。计算字段、额外指标和枚举可以放在这里。
 - 主模型或增量文件改动后，下次请求自动重新加载；模型不合法时明确报错。
 
-## 语义层能力
+## 定义计算字段
 
-数据集扩展里可以声明 `dimensions`：
+新模型用 `fields` 声明逻辑字段，`expression.sql` 写计算表达式，`ai_context.synonyms` 写业务叫法。
+针对本项目的枚举和可查询范围放在 `QIULIWA` 扩展。以下示例是 `extra.yaml` 里的一个数据集增量。
 
 ```yaml
-# 物理维度
-- column: platform
-  description: 用户所属平台
-  synonyms: [系统, 操作系统, 平台]
-  values: [ios, android, unknown]
-
-# 计算维度
-- name: amount_band
-  expression: >-
-    case when amount >= 50 then 'high'
-    when amount >= 10 then 'mid' else 'low' end
-  synonyms: [金额档位, 价格带]
-  values: [high, mid, low]
+version: 0.3.0.dev0
+name: sitin
+datasets:
+  - name: dwd_trade_payment_di
+    fields:
+      - name: amount_band
+        label: 支付金额档位
+        datatype: String
+        expression:
+          sql: >-
+            CASE WHEN amount >= 50 THEN 'high'
+            WHEN amount >= 10 THEN 'mid' ELSE 'low' END
+        ai_context:
+          synonyms: [金额档位, 价格带]
+        nonportable_extensions:
+          - vendor_name: QIULIWA
+            data:
+              values: [high, mid, low]
+    nonportable_extensions:
+      - vendor_name: QIULIWA
+        data:
+          query_dimensions: [amount_band]
 ```
 
-这些信息用于四件事：
-
-1. **维度解析**：`synonyms` 让「按系统拆」「按金额档位看」落到声明过的维度。
-   知识库模式只认卡片里声明的物理列，这些维度在那边会明确拒绝。
-2. **取值约束**：`values` 会写进编译器 prompt；模型给的取值会归一成声明写法
-   （`iOS` → `ios`，`8` → `08`），不在枚举里的值直接拒绝，不会拼进 SQL。
-3. **维度契约**：指标声明的维度是硬约束。模型生成的 SQL 少分一列会被拦下并重试，
-   不会把另一个维度当成你要的维度。
-4. **加载期校验**：维度列、计算维度表达式、分区列、指标表达式引用的字段、
-   多表分量与关联规则必须在模型里自洽；改错会直接报出文件名和原因。
-
-单表指标会自动继承所属数据集的全部维度，所以增量文件里新增的维度对同表的既有指标
-也生效；多表指标的产出维度仍由 join 决定，不能这样加。
+筛选时会按声明归一枚举取值，例如 `iOS` 转为 `ios`。超出枚举的值会报错。
+单表指标继承所在数据集的可查询维度，多表指标的产出维度由关联规则确定。
+加载时会检查字段引用、计算表达式、分区和多表规则。已有文件中的 `dimensions` 扩展会在加载时转换。
 
 ## 当前接入的能力与边界
 
@@ -66,13 +63,14 @@
 任意关系图、跨表自由 join 和跨字段 OR 尚未接入；不支持的请求会要求明确条件。
 多表与归因查询继续遵守现有能力边界，不能静默丢弃额外筛选。
 
-需要从知识库重新生成主模型时显式执行：
+修改模型后校验当前主模型和增量。需要完整交换文档时将合并结果导出到 `output/`。
 
 ```bash
-python -m src.ossie --export knowledge/ossie/sitin.yaml
+python -m src.ossie --validate
+python -m src.ossie --dump output/ossie-model-0.3.yaml
 ```
 
-该命令会覆盖主模型文件，但不会动 `extra.yaml`。请先确认是否需要保留主模型里已经
-独立调整的语义定义。
+从卡片更新主模型时，用 `python -m src.ossie --export output/ossie-from-cards.yaml`
+生成候选文件，核对差异后再同步正式定义。[知识库维护](../README.md#ossie-语义模型)
 
 规范来源：[Apache Ossie](https://github.com/apache/ossie)。
