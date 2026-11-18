@@ -83,8 +83,7 @@
               <tbody id="metricChips"></tbody>
             </table>
           </div>
-          <p class="service-status" id="serviceStatus" role="status"></p>
-          <button type="button" class="metric-tab" id="catalogRetry" hidden>重试加载目录</button>
+          <p class="service-status" id="catalogHint" hidden>点击指标名称填入查询，悬停可查看可拆维度。</p>
         </div>
       </section>
     </div>
@@ -98,6 +97,8 @@
               <button type="button" id="modeOssie" aria-pressed="false" title="使用 Ossie 语义模型">Ossie</button>
             </div>
           </div>
+          <p class="service-status" id="serviceStatus" role="status" hidden></p>
+          <button type="button" class="metric-tab" id="catalogRetry" hidden>重试加载目录</button>
           <details class="condition-editor" id="conditionEditor" hidden>
             <summary><span id="conditionSummary"></span><span class="condition-edit-label">修改条件</span></summary>
             <div class="condition-fields">
@@ -126,7 +127,7 @@
   </main>
 </div>
 
-<script src="/static/conditions.js?v=1"></script>
+<script src="/static/conditions.js?v=2"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const thread = $('thread'), inner = $('threadInner'), hero = $('hero'), composer = $('composer');
@@ -315,6 +316,7 @@ async function loadCatalog() {
   const seq = ++catalogSeq;
   const retry = $('catalogRetry');
   const status = $('serviceStatus');
+  const hint = $('catalogHint');
   queryReady = false;
   catalogMetrics = [];
   $('metricCount').textContent = '读取中';
@@ -323,6 +325,8 @@ async function loadCatalog() {
   $('metricChips').replaceChildren();
   $('metricSearch').oninput = null;
   retry.hidden = true;
+  hint.hidden = true;
+  status.hidden = false;
   status.textContent = '正在加载指标目录…';
   updateComposer();
   let data;
@@ -366,9 +370,9 @@ async function loadCatalog() {
   queryReady = data.query_ready === true;
   catalogMetrics = data.metrics;
   if (confirmedConditions) setConfirmedConditions(confirmedConditions);
-  status.textContent = queryReady
-    ? '点击指标名称填入查询，悬停可查看可拆维度。'
-    : '自然语言取数尚未启用，请联系管理员。当前可浏览指标目录和历史。';
+  hint.hidden = !queryReady;
+  status.hidden = queryReady;
+  status.textContent = queryReady ? '' : '自然语言取数尚未启用，请联系管理员。当前可浏览指标目录和历史。';
   $('metricCount').textContent = data.metrics.length;
   $('metricCount').setAttribute('aria-label', '共 ' + data.metrics.length + ' 项指标');
   updateComposer();

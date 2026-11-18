@@ -9092,7 +9092,7 @@ metrics:
       = sum(receive_video_count)、接通次数 = sum(connected_video_count)、mock 视频收入 = sum(mock_video_income)。", "is_ratio":
       null, "dataset": "dws_user_pwa_behavior_di"}'
 - name: ug_spend
-  description: 当日广告投放花费（账户币种，一般为 USD，未做汇率换算）
+  description: 当日广告计划层的投放花费（沿用账户原币种，未做汇率换算）
   ai_context:
     synonyms:
     - 投放花费
@@ -9114,21 +9114,23 @@ metrics:
   - vendor_name: QIULIWA
     data: '{"domain": "sitin", "components": [], "join": null, "layer": "DWS", "partition": {"key": "pt", "format":
       "yyyymmdd", "timezone": "Asia/Shanghai"}, "entity_columns": [{"name": "channel", "desc": "广告渠道：Facebook /
-      Google / TikTok", "synonyms": [], "values": []}, {"name": "level_name", "desc": "本层对象名称，如账户名、计划名", "synonyms":
-      [], "values": []}, {"name": "status_name", "desc": "本层对象状态含义", "synonyms": [], "values": []}], "rolling_window":
-      false, "required_filters": ["level = ''campaign''（必须锁单层。同一批花费在 campaign / adset / ad 三层各存一份，不锁层直接求和会翻几倍。上游从 2026-11-02 起不再产出 account 层，campaign 与它等值）"],
+      Google / TikTok", "synonyms": [], "values": []}, {"name": "level_name", "desc": "广告计划名称", "synonyms":
+      [], "values": []}, {"name": "status_name", "desc": "广告计划状态", "synonyms": [], "values": []}], "rolling_window":
+      false, "required_filters": ["level = ''campaign''（锁定广告计划层，避免不同层级重复统计）"],
+      "blocked_filters": {"currency": "广告计划层没有币种字段值。按币种查账户花费，请选择「账户级花费」。",
+      "level": "该指标固定使用广告计划层。查账户花费，请选择「账户级花费」。"},
       "reference_sql": "select sum(spend) AS ug_spend\nfrom sitindw.dws_ug_level_stat_di\nwhere {partition}\n  and
       level = ''campaign''", "upstream": "三渠道（Facebook / Google / TikTok）广告 API 各层明细按日汇总，经 dim_ug_promotion_detail_df
       关联。\nETL 里四个层级是四次 union all 各聚合一份。\nspend 为账户币种金额，未做汇率换算 （Google 已从 cost_micros/1e6 换算）。\nETL 原话：「不要用 budget
-      当花费」。", "refresh": "每日产出 T-1", "owner": "待口径 owner 确认", "caveats": ["必须带 level 过滤，这是本表最容易算错的地方。按渠道看总量用 level
-      = ''campaign''（account 层 2026-11-02 起停产），看某个具体对象再按 level_name 过滤", "表里的行是 **`spend > 0` 或 `revenue > 0`**（ETL 结尾 `where nvl(spend,0)
+      当花费」。", "refresh": "每日产出 T-1", "owner": "待口径 owner 确认", "caveats": ["固定使用广告计划层；查某个计划时按 level_name
+      筛选。旧账户层历史保留原结果，需查账户花费时使用 ad_account_spend。", "表里的行是 **`spend > 0` 或 `revenue > 0`**（ETL 结尾 `where nvl(spend,0)
       > 0 or nvl(purchase_stat.revenue,0) > 0`）。所以 `spend = 0` 的行可能存在（如 Google 有归因收入但无消耗）；某渠道今天没花费也可能**没有行**，不要用行数判断有没有花费",
-      "spend 是账户币种原始值未做汇率换算；跨币种相加前先确认 currency 一致（currency 仅账户层有值）", "installs 和 conversions 不要相加（安装口径 vs 平台主转化口径，会重复计数）",
+      "spend 沿用账户原币种，未做汇率换算。计划层的 currency 为空，无法筛选币种。", "installs 和 conversions 不要相加（安装口径 vs 平台主转化口径，会重复计数）",
       "分区按北京时间（投放账号挂在北京时区下，ETL 里有显式的 Asia/Shanghai 换算）"], "compute_note": "同一张卡片上的兄弟表达：曝光 = sum(impressions)，点击
       = sum(clicks)， 安装 = sum(installs)，平台转化 = sum(conversions)，平台付费次数 = sum(purchase_cnt)。\n按天看趋势时把 pt 加进 GROUP
       BY。", "is_ratio": null, "dataset": "dws_ug_level_stat_di"}'
 - name: ug_roas
-  description: 投放回报率 = 归因付费金额 / 投放花费
+  description: 广告计划层的投放回报率 = 归因付费金额 / 投放花费
   ai_context:
     synonyms:
     - ROAS
@@ -9146,14 +9148,16 @@ metrics:
   - vendor_name: QIULIWA
     data: '{"domain": "sitin", "components": [], "join": null, "layer": "DWS", "partition": {"key": "pt", "format":
       "yyyymmdd", "timezone": "Asia/Shanghai"}, "entity_columns": [{"name": "channel", "desc": "广告渠道：Facebook /
-      Google / TikTok", "synonyms": [], "values": []}, {"name": "level_name", "desc": "本层对象名称", "synonyms": [],
-      "values": []}], "rolling_window": false, "required_filters": ["level = ''campaign''（必须锁单层。分子分母都会跨层重复计算，不锁层结果完全失真。account 层 2026-11-02 起停产，campaign 与它等值）"],
+      Google / TikTok", "synonyms": [], "values": []}, {"name": "level_name", "desc": "广告计划名称", "synonyms": [],
+      "values": []}], "rolling_window": false, "required_filters": ["level = ''campaign''（锁定广告计划层，避免不同层级重复统计）"],
+      "blocked_filters": {"currency": "广告计划层没有币种字段值，当前 ROAS 不支持按币种筛选。",
+      "level": "ROAS 固定使用广告计划层，当前不提供账户层 ROAS。"},
       "reference_sql": "select sum(revenue) / nullif(sum(spend), 0) AS ug_roas\nfrom sitindw.dws_ug_level_stat_di\nwhere
       {partition}\n  and level = ''campaign''", "upstream": "revenue 是基于 AppsFlyer 付费归因事件关联统计得到的付费金额；\nnew_revenue
       是同口径下的新用户付费金额——ETL 里「新用户」的定义是 安装时间与付费时间间隔小于 24 小时，不是「注册当天付费」。", "refresh": "每日产出 T-1", "owner": "待口径 owner
       确认", "caveats": ["禁止 sum(roas) 或 avg(roas)。ROAS 是比值，只能 sum(分子) / sum(分母)", "表里可能存在 `spend = 0` 但 `revenue
       > 0` 的行（如 Google）；`sum(revenue) / sum(spend)` 会把这类收入算进总 ROAS，抬高整体。看总 ROAS 时是否排除 `spend = 0` 需业务确认，按渠道看更稳妥",
-      "必须带 level 过滤，理由同 ug_spend", "ROAS 是归因口径（AF 付费归因事件），与支付表里的实际到账金额不是一回事，不要拿两边互相验证", "new_revenue 的「新用户」口径由 ETL
+      "固定使用广告计划层，不支持账户维度和币种筛选。", "ROAS 是归因口径（AF 付费归因事件），与支付表里的实际到账金额不是一回事，不要拿两边互相验证", "new_revenue 的「新用户」口径由 ETL
       固定为安装→付费 < 24 小时，取数侧不要再加条件", "分区按北京时间"], "compute_note": "必须用 sum(revenue) / sum(spend) 重算，不能 sum(roas) 也不能
       avg(roas)—— 表里的 roas 是行级值，各行花费差异很大，直接平均会被小花费的行带偏。\nnullif 用来避免除零，无花费时返回 NULL 而不是报错。\n新用户口径同理：sum(new_revenue)
       / nullif(sum(spend), 0)。", "is_ratio": null, "dataset": "dws_ug_level_stat_di"}'
@@ -9189,7 +9193,7 @@ metrics:
       `spend > 0`", "`spend` 是账户币种原值，未做汇率换算；跨币种相加前先确认 `currency` 一致（当前均为 USD）", "分区 `pt` 是广告日期，按账户时区 UTC+8 切；不是美东",
       "不含 geo；Google 广告报表带 geo 时广告层会退化为系列级，故统一不取"], "compute_note": "`dwd_traffic_xmp_ad_di` 是广告粒度明细，一行 = 广告日期 ×
       账户 × 系列 × 广告组 × 广告 × 产品 × 平台 × 包名；同一维度组合可能有多行（接口分页的完全重复行已按整行 JSON 去重，不是按业务键去重），`sum(spend)` 就是总消耗，不需要像 `dws_ug_level_stat_di`
-      那样锁 `level = ''account''`。\n兄弟表达：曝光 = `sum(impressions)`，点击 = `sum(clicks)`，安装 = `sum(installs)`；CTR / CPC
+      那样固定层级。\n兄弟表达：曝光 = `sum(impressions)`，点击 = `sum(clicks)`，安装 = `sum(installs)`；CTR / CPC
       / CPM 不能对行级值求和或平均，必须用 `sum(clicks)/sum(impressions)`、`sum(spend)/sum(clicks)`、`sum(spend)/sum(impressions)*1000`
       重算。", "is_ratio": null, "dataset": "dwd_traffic_xmp_ad_di"}'
 - name: xmp_adset_spend
@@ -9266,7 +9270,7 @@ metrics:
   - vendor_name: QIULIWA
     data: '{"domain": "sitin", "components": [], "join": null, "layer": "DWD", "partition": {"key": "pt", "format":
       "yyyymmdd", "timezone": "Asia/Shanghai"}, "entity_columns": [{"name": "channel", "desc": "投放渠道：Facebook /
-      Google / TikTok", "synonyms": [], "values": []}, {"name": "level_name", "desc": "本层对象官方名称（账户名）", "synonyms":
+      Google / TikTok", "synonyms": [], "values": []}, {"name": "level_name", "desc": "广告账户名称", "synonyms":
       [], "values": []}, {"name": "status_name", "desc": "本层对象状态含义", "synonyms": [], "values": []}], "rolling_window":
       false, "required_filters": ["level = ''account''（同一批花费在 account / campaign / adset / ad / adgroup 五层各存一份，不锁层直接求和会翻几倍）"],
       "reference_sql": "select sum(spend) AS ad_account_spend\nfrom sitindw.dwd_ug_ad_data_di\nwhere {partition}\n  and

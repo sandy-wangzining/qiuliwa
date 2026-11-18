@@ -215,6 +215,8 @@ class MetricCard(BaseModel):
     rolling_window: bool = False
     # 口径要求的固定过滤（如 status=5）不可遗漏，用户指定的额外筛选可在其基础上收窄。
     required_filters: list[str] = Field(default_factory=list)
+    # 表里有该字段，但它不能用于这个指标的附加筛选。值为给用户的原因。
+    blocked_filters: dict[str, str] = Field(default_factory=dict)
     # 已验证过的 SQL 写法，会作为例子进 prompt（单表指标）。
     # 用 {partition} 占位分区条件——**不能写死日期**，否则模型会照着抄一个过期日期，
     # 而那个日期恰好能跑通、恰好返回空结果，看起来像"那天没数据"。

@@ -1778,16 +1778,19 @@ where {partition}
 metric: ug_spend
 aliases: [投放花费, 买量花费, 广告花费, 广告消耗, 投放消耗, 投放费用, 买量花的钱, 广告花了多少, 媒体花费, 渠道花费, 投放成本]
 domain: sitin
-definition: 当日广告投放花费（账户币种，一般为 USD，未做汇率换算）
+definition: 当日广告计划层的投放花费（沿用账户原币种，未做汇率换算）
 source_table: sitindw.dws_ug_level_stat_di
 layer: DWS
 partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
 compute: {expression: sum(spend) AS ug_spend}
 entity_columns:
 - {name: channel, desc: 广告渠道：Facebook / Google / TikTok}
-- {name: level_name, desc: 本层对象名称，如账户名、计划名}
-- {name: status_name, desc: 本层对象状态含义}
-required_filters: [level = 'campaign'（必须锁单层。同一批花费在 campaign / adset / ad 三层各存一份，不锁层直接求和会翻几倍。上游从 2026-11-02 起不再产出 account 层，campaign 与它等值）]
+- {name: level_name, desc: 广告计划名称}
+- {name: status_name, desc: 广告计划状态}
+required_filters: [level = 'campaign'（锁定广告计划层，避免不同层级重复统计）]
+blocked_filters:
+  currency: 广告计划层没有币种字段值。按币种查账户花费，请选择「账户级花费」。
+  level: 该指标固定使用广告计划层。查账户花费，请选择「账户级花费」。
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
 ```
@@ -1797,11 +1800,9 @@ owner: 待口径 owner 确认
 同一张卡片上的兄弟表达：曝光 = sum(impressions)，点击 = sum(clicks)， 安装 = sum(installs)，平台转化 = sum(conversions)，平台付费次数 = sum(purchase_cnt)。
 按天看趋势时把 pt 加进 GROUP BY。
 
-**层级变更（2026-11-02 起）**：这张表原本有 account / campaign / adset / ad 四层，每层各存一份同样的花费，
-锁任一层都能拿到当日总花费。实测 2026-11-02 之后 **account 层不再产出**（11-10、11-17 都只有 ad / adset / campaign），
-而 campaign 与 account 在还有 account 的日期上**完全等值**（2026-11-01 两者都是 18,455.93；
-2026-11-17 campaign 25,120.56）。所以卡片暂时锁 campaign。
-上游恢复 account 层后可以切回，两者结果相同；`dwd_ug_ad_data_di`（ad_account_spend）仍然有 account 层，不要一起改。
+**层级变更**：上游从 2026-11-02 起不再产出账户层，本指标固定查询计划层。
+2026-11-01 的两层花费总额对账一致，但账户和计划的名称、分组与币种字段不同。
+旧账户层历史保留原结果；需要查询账户花费时，请使用独立的 `ad_account_spend`，其来源与此指标不同。
 
 #### 上游
 
@@ -1821,9 +1822,9 @@ where {partition}
 
 #### 坑
 
-- 必须带 level 过滤，这是本表最容易算错的地方。按渠道看总量用 level = 'campaign'（account 层已停产，见上面「层级变更」）；看某个具体对象时再按 level_name 过滤
+- 固定使用 `level = 'campaign'`；查某个计划时按 `level_name` 筛选。
 - 表里的行是 **`spend > 0` 或 `revenue > 0`**（ETL 结尾 `where nvl(spend,0) > 0 or nvl(purchase_stat.revenue,0) > 0`）。所以 `spend = 0` 的行可能存在（如 Google 有归因收入但无消耗）；某渠道今天没花费也可能**没有行**，不要用行数判断有没有花费
-- spend 是账户币种原始值未做汇率换算；跨币种相加前先确认 currency 一致（currency 仅账户层有值）
+- spend 沿用账户原币种，未做汇率换算。计划层的 `currency` 为空，无法在此指标中筛选币种。
 - installs 和 conversions 不要相加（安装口径 vs 平台主转化口径，会重复计数）
 - 分区按北京时间（投放账号挂在北京时区下，ETL 里有显式的 Asia/Shanghai 换算）
 
@@ -1833,15 +1834,18 @@ where {partition}
 metric: ug_roas
 aliases: [ROAS, 投放ROI, 广告ROI, 投放回报, 投放回报率, 投放产出比, 投入产出比]
 domain: sitin
-definition: 投放回报率 = 归因付费金额 / 投放花费
+definition: 广告计划层的投放回报率 = 归因付费金额 / 投放花费
 source_table: sitindw.dws_ug_level_stat_di
 layer: DWS
 partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
 compute: {expression: 'sum(revenue) / nullif(sum(spend), 0) AS ug_roas'}
 entity_columns:
 - {name: channel, desc: 广告渠道：Facebook / Google / TikTok}
-- {name: level_name, desc: 本层对象名称}
-required_filters: [level = 'campaign'（必须锁单层。分子分母都会跨层重复计算，不锁层结果完全失真。account 层 2026-11-02 起停产，campaign 与它等值）]
+- {name: level_name, desc: 广告计划名称}
+required_filters: [level = 'campaign'（锁定广告计划层，避免不同层级重复统计）]
+blocked_filters:
+  currency: 广告计划层没有币种字段值，当前 ROAS 不支持按币种筛选。
+  level: ROAS 固定使用广告计划层，当前不提供账户层 ROAS。
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
 ```
@@ -1870,7 +1874,7 @@ where {partition}
 
 - 禁止 sum(roas) 或 avg(roas)。ROAS 是比值，只能 sum(分子) / sum(分母)
 - 表里可能存在 `spend = 0` 但 `revenue > 0` 的行（如 Google）；`sum(revenue) / sum(spend)` 会把这类收入算进总 ROAS，抬高整体。看总 ROAS 时是否排除 `spend = 0` 需业务确认，按渠道看更稳妥
-- 必须带 level 过滤，理由同 ug_spend
+- 固定使用广告计划层，不支持账户维度和币种筛选。
 - ROAS 是归因口径（AF 付费归因事件），与支付表里的实际到账金额不是一回事，不要拿两边互相验证
 - new_revenue 的「新用户」口径由 ETL 固定为安装→付费 < 24 小时，取数侧不要再加条件
 - 分区按北京时间
@@ -1902,7 +1906,7 @@ owner: 待口径 owner 确认
 
 #### 口径
 
-`dwd_traffic_xmp_ad_di` 是广告粒度明细，一行 = 广告日期 × 账户 × 系列 × 广告组 × 广告 × 产品 × 平台 × 包名；同一维度组合可能有多行（接口分页的完全重复行已按整行 JSON 去重，不是按业务键去重），`sum(spend)` 就是总消耗，不需要像 `dws_ug_level_stat_di` 那样锁 `level = 'account'`。
+`dwd_traffic_xmp_ad_di` 是广告粒度明细，一行 = 广告日期 × 账户 × 系列 × 广告组 × 广告 × 产品 × 平台 × 包名；同一维度组合可能有多行（接口分页的完全重复行已按整行 JSON 去重，不是按业务键去重），`sum(spend)` 就是总消耗，不需要像 `dws_ug_level_stat_di` 那样固定层级。
 兄弟表达：曝光 = `sum(impressions)`，点击 = `sum(clicks)`，安装 = `sum(installs)`；CTR / CPC / CPM 不能对行级值求和或平均，必须用 `sum(clicks)/sum(impressions)`、`sum(spend)/sum(clicks)`、`sum(spend)/sum(impressions)*1000` 重算。
 
 #### 上游
@@ -2034,7 +2038,7 @@ partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
 compute: {expression: sum(spend) AS ad_account_spend}
 entity_columns:
 - {name: channel, desc: 投放渠道：Facebook / Google / TikTok}
-- {name: level_name, desc: 本层对象官方名称（账户名）}
+- {name: level_name, desc: 广告账户名称}
 - {name: status_name, desc: 本层对象状态含义}
 required_filters: [level = 'account'（同一批花费在 account / campaign / adset / ad / adgroup 五层各存一份，不锁层直接求和会翻几倍）]
 refresh: 每日产出 T-1

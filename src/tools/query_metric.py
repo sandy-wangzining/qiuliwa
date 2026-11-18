@@ -40,13 +40,15 @@ from typing import Any
 from src import attribution, generate, interpret, multitable, notify, parse, retrieve
 from src import chart as chart_mod
 from src.budgeted_llm import ModelCallCancelled, ModelDeadlineExceeded, with_budget
+from src.catalog import KnowledgeBaseError, MetricCatalog, MetricNotRecorded, name_boundary_re
 from src.config import OUTPUT_DIR, get_settings
 from src.conversation import Conversation, Turn
 from src.datasource import BudgetedDataSource, DataSource, QueryCancelled, build_datasource, to_query_result
 from src.entity import filter_fragments as entity_filter_fragments
 from src.entity import resolve_entity
 from src.guard import (
-    OB_MEASURE, check_sql, ensure_limit, extra_filters, extract_tables, mask_literals, qualify_tables,
+    OB_MEASURE, check_sql, ensure_limit, extra_filters, extract_tables, mask_literals, mentions_where_filter,
+    qualify_tables,
 )
 from src.guard import required_filter_fragments as card_filter_fragments
 from src.harness.base import ToolContext, ToolResult
@@ -57,7 +59,6 @@ from src.harness.metrics import (
     M_ATTRIBUTION_ROWS,
     M_ATTRIBUTION_SLICES,
 )
-from src.catalog import KnowledgeBaseError, MetricCatalog, MetricNotRecorded
 from src.kb import KnowledgeBase
 from src.llm import LLMClient, build_llm, public_error_text
 from src.models import (
@@ -145,6 +146,21 @@ def _recheck_metric_by_alias(card: MetricCard, question: str, kb: MetricCatalog,
     )
     logger.info("按别名契约纠正指标 was=%s now=%s question=%r", card.metric, hit.metric, text[:60])
     return hit
+
+
+def _reuses_account_level(conversation: Conversation) -> bool:
+    for turn in reversed(conversation.turns):
+        if turn.metric not in {"ug_spend", "ug_roas"}:
+            continue
+        sqls = [turn.sql, *(
+            query["sql"] for query in turn.queries
+            if isinstance(query, dict) and query.get("ok") and isinstance(query.get("sql"), str)
+        )]
+        if any(mentions_where_filter(sql, "level = 'account'") for sql in sqls if sql):
+            return True
+        if turn.ok and any(sqls):
+            return False
+    return False
 
 
 def _resolve_followup_dimensions(
@@ -677,16 +693,11 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         sql = spec.slice_sql
     elif structured:
         note("generate", "按已确认的指标与查询参数编译 SQL…")
-        table = spec.kb.table(spec.ctx.table)
         try:
             sql = compile_sql(
                 spec.question, spec.ctx, spec.intent, spec.partition_clause, spec.entity_filters,
                 spec.row_limit, spec.llm, get_settings().model_sql, error_feedback=spec.error_feedback,
-                columns={column.name for column in table.columns},
-                # 列类型要给编译器：布尔值落到 INT 列上必须写成 1/0，
-                # 否则 `is_new_user = TRUE` 会被 MaxCompute 判 ODPS-0130071，
-                # 而条件编译是确定性的，重试三次还是同一条 SQL。
-                column_types={column.name: str(column.type) for column in table.columns},
+                table=spec.kb.table(spec.ctx.table),
                 previous_plan=spec.previous_plan,
             )
         except ValueError as error:
@@ -772,6 +783,17 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
                 ),
             )
         return _Outcome(sql=sql, error_feedback=f"SQL 校验未通过：{verdict.reason}")
+
+    if card.blocked_filters and not structured and not card.is_multi_table:
+        extra = extra_filters(
+            sql, partition_key=spec.partition_key,
+            required_filters=multitable.declared_filters(card, spec.partition_clause),
+            strip_qualifier=True,
+        )
+        text = mask_literals(" ".join(extra)).replace("`", "").lower()
+        for name, reason in card.blocked_filters.items():
+            if name_boundary_re(name).search(text):
+                return _Outcome(fatal=reason)
 
     # 只有旧入口的单表 SQL 由模型直接写，需要额外核对原话中的筛选。
     if structured or card.is_multi_table:
@@ -1518,6 +1540,31 @@ def _run_impl(
         # 用户看到的是一句"这次没做归因"。
         if card.metric and card.metric != intent.metric:
             intent.metric = card.metric
+        if (
+            card.metric in {"ug_spend", "ug_roas"}
+            and card.source_table.split(".")[-1] == "dws_ug_level_stat_di"
+            and "level = 'campaign'" in card_filter_fragments(card.required_filters)
+        ):
+            old_scope = (
+                (conditions is not None or is_followup)
+                and conversation is not None and _reuses_account_level(conversation)
+            )
+            hints = list(intent.dimensions)
+            if conditions is None:
+                hints.extend([question, *intent.filters])
+            if old_scope or re.search(r"账户|帐户|账号|\baccount\b", " ".join(hints), re.IGNORECASE):
+                reason = (
+                    "这条历史使用原账户层，不能按原口径复跑。"
+                    if old_scope else "此指标不支持按账户查询。"
+                )
+                return _result(
+                    ok=False, question=question, card=card, intent=intent, steps=steps,
+                    message=(
+                        reason
+                        + "当前投放花费和 ROAS 使用计划层。查账户花费请新建查询并选择「账户级花费」；"
+                        "要查计划层，请新建查询并选择「广告计划名称」。"
+                    ),
+                )
         if card.is_multi_table and (structured or kb.mode == "ossie") and not intent.plan and re.search(
             r"排名|最高|最低|排序|升序|降序|\btop\s*\d+\b|前\s*[一二两三四五六七八九十百\d]+\s*[名条位]",
             question, re.IGNORECASE,

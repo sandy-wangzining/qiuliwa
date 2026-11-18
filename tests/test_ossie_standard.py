@@ -105,6 +105,25 @@ def test_native_dataset_metric_and_computed_field_match_reference_sql(tmp_path):
     assert "AS product" in result.sql and "sum((amount / 100))" in result.sql.lower()
 
 
+def test_boolean_filters_use_renamed_and_computed_field_types(tmp_path):
+    document = native_document()
+    document["datasets"][0]["fields"].extend([
+        {"name": "new_user", "expression": {"sql": "is_new_user"}, "datatype": "Integer"},
+        {"name": "is_new_user", "expression": {"sql": "is_new_user = 1"}, "datatype": "Boolean"},
+    ])
+    _, result = run_native(tmp_path, document, plan={"filters": [
+        {"column": "new_user", "op": "in", "value": [True, False]},
+        {"column": "is_new_user", "op": "=", "value": True},
+    ]})
+    assert result.ok, result.message
+    assert "(is_new_user) IN (1, 0)" in result.sql
+    assert "(is_new_user = 1) = TRUE" in result.sql
+    expected = FixtureDataSource().execute(
+        "SELECT SUM(amount / 100.0) FROM dwd_trade_payment_di WHERE pt='20260925' AND is_new_user=1"
+    ).iloc[0, 0]
+    assert result.result.rows[0][0] == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("text,multiplier", [("sum(amount)", 2), ("sum(SOURCE.amount)", 1)])
 def test_dataset_metric_distinguishes_field_from_source_column(tmp_path, text, multiplier):
     document = native_document()
