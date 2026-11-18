@@ -1290,3 +1290,23 @@ def test_空问题也要给调用方一个结果而不是_None():
     assert result is not None, "不许返回 None"
     assert not result.ok
     assert result.message, "要说清为什么没成"
+
+
+def test_没有_group_by_的_limit_不算截断():
+    """聚合查询最多返回一行，`LIMIT 1` 截不断它。
+
+    条件面板上把「前 N 条」设成 1（或任何值），聚合结果只有一行却会挂一句
+    "只取了前 1 行，下面的合计可能不是全量"——数字是全量的，提示是假的。
+    实测：`select sum(amount) … limit 1` 返回 42,295.07，回答里却说不全。
+    """
+    from src.tools.query_metric import _written_limit
+
+    assert _written_limit("select sum(amount) from t where pt = '20261117' limit 1", 10000) is None
+    # 有 GROUP BY 才可能被截断，这时必须照旧报出来
+    assert _written_limit(
+        "select app_name, sum(amount) from t where pt = '20261117' group by app_name limit 3", 10000
+    ) == 3
+    # 比上限还大的 LIMIT 本来就不算"自己写的限制"（兜底会把它钳到上限）
+    assert _written_limit(
+        "select a, sum(x) from t group by a limit 99999", 10000
+    ) is None

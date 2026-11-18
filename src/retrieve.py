@@ -100,6 +100,24 @@ def resolve_dimensions(
     )
 
 
+def _contains(haystack: str, needle: str) -> bool:
+    """子串包含判断。**ASCII 词按名字边界比**，中文按裸子串比。
+
+    裸子串匹配在短英文词上会出错：`"pt" in "…subscription…"` 成立，
+    于是「按 pt 拆」会静默落到 `product_type` 上（实测：返回 3 行商品类型，
+    而用户要的是 7 天日期序列）。中文没有词边界，`"支付" in "支付渠道：…"` 正是想要的。
+
+    英文那一支**复用 `catalog.name_boundary_re`**，不另写边界正则——那份实现是唯一的，
+    `tests/test_invariants.py` 会扫描并拦下第二份（以前实体侧和维度侧各写一遍，
+    漏了一个 `_`，四个轮次都没看出来）。
+    """
+    if not needle:
+        return False
+    if re.fullmatch(r"[a-z0-9_]+", needle):
+        return name_boundary_re(needle).search(haystack) is not None
+    return needle in haystack
+
+
 def _normalize_dimension(dim: str, card: MetricCard) -> str:
     """把用户原话（"产品""按国家"）映射到卡片声明的字段名。
 
@@ -109,6 +127,12 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     needle = (dim or "").strip().lower()
     if not needle:
         return ""
+    # **分区键不是可拆维度**：它只负责圈时间范围，拆它等于拆时间（那要走时间粒度）。
+    # 不显式挡住的话，"pt" 会一路走到描述子串匹配——`"pt" in "…subscription…"` 命中
+    # `product_type`，于是「按 pt 拆」静默变成「按商品类型拆」：3 行结果、数字看着
+    # 正常、拆的不是你要的东西。原样返回，交给白名单去拒（那句报错会带上可拆清单）。
+    if needle == str(card.partition.key).lower():
+        return dim
     # 已经是字段名
     for column in card.entity_columns:
         if column.name.lower() == needle:
@@ -137,6 +161,9 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
     # 「拆分」这类空壳于是会静默落到**第一张能命中的列**上（只有一列的卡片，比如 dau，
     # 必中）。白名单拦不住它（命中的是卡片真声明过的列），拆错维度界面上看不出来。
     if not stripped:
+        return dim
+    # 剥掉「按/各/分」之后也要挡一次：`按pt` 剥完就是 `pt`。
+    if stripped == str(card.partition.key).lower():
         return dim
 
     aliases = {
@@ -200,7 +227,10 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
         column
         for column in card.entity_columns
         if column.desc
-        and (column.desc.strip().lower() in stripped or stripped in column.desc.strip().lower())
+        and (
+            _contains(column.desc.strip().lower(), stripped)
+            or _contains(stripped, column.desc.strip().lower())
+        )
     ]
     if len(described) == 1:
         return described[0].name

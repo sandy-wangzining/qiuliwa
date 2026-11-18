@@ -297,6 +297,26 @@ def test_维度名反向包含要按词边界(spoken, expected):
     assert retrieve._normalize_dimension(spoken, card) == expected
 
 
+def test_分区键不能被当成拆解维度(kb):
+    """`pt` 是分区键，只负责圈时间范围，**不是可拆维度**。
+
+    以前 `_normalize_dimension("pt")` 会一路走到描述子串匹配：
+    `"pt" in "商品类型：subscription 订阅…"` 成立 → 命中 `product_type`。于是
+    「按 pt 拆」静默变成「按商品类型拆」——实测接口传 `dimensions: ["pt"]` 返回的是
+    `GROUP BY product_type` 的 3 行，用户要的 7 天日期序列没了，而数字看着完全正常。
+
+    正确行为是交回白名单去拒，报错里带上"这张卡片能按什么拆"的清单。
+    """
+    from src import retrieve
+    from src.kb import KnowledgeBaseError
+
+    card = kb.match_metric("payment_amount")
+    assert retrieve._normalize_dimension("pt", card) == "pt"
+    assert retrieve._normalize_dimension("按pt", card) == "按pt"
+    with pytest.raises(KnowledgeBaseError, match="不支持按 pt 拆分"):
+        retrieve.resolve_dimensions(card, ["pt"], kb)
+
+
 @pytest.mark.parametrize("spoken", ["拆", "拆分", "按", "各", "每"])
 def test_只剩壳子的维度串也要被拒(kb, spoken):
     """「拆」「按」剥掉前后缀之后是**空串**，而 `"" in desc` 恒真——

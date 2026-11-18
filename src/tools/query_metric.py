@@ -544,11 +544,19 @@ def _written_limit(sql: str, row_limit: int) -> int | None:
 
     比 `row_limit` 大的不算：那种情况 `ensure_limit` 会把它钳到 `row_limit`，
     结果同样会顶到上限、走"行数上限"那条提示。
+
+    **没有 GROUP BY 的聚合查询不算**：`select sum(amount) … limit 1` 最多返回一行，
+    LIMIT 根本截不断它。以前这里一律返回，于是条件面板上「前 1 条」就会给聚合结果
+    挂一句"只取了前 1 行，下面的合计可能不是全量"——数字是全量的，提示是假的。
+    （本仓库的 SQL 都由编译器产出：没有维度就没有 GROUP BY，也就只有一行。）
     """
-    match = re.search(r"\blimit\s+(\d+)", mask_literals(sql), re.IGNORECASE)
-    if match and int(match.group(1)) < row_limit:
-        return int(match.group(1))
-    return None
+    masked = mask_literals(sql)
+    match = re.search(r"\blimit\s+(\d+)", masked, re.IGNORECASE)
+    if not match or int(match.group(1)) >= row_limit:
+        return None
+    if not re.search(r"\bgroup\s+by\b", masked, re.IGNORECASE):
+        return None
+    return int(match.group(1))
 
 
 #: 判"筛选有没有落实"时要忽略的词：SQL 结构词 + 聚合函数名 + 类型名。
