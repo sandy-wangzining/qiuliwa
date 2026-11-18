@@ -1587,7 +1587,7 @@ def _norm_atom(text: str, *, strip_qualifier: bool = False) -> tuple[str, ...]:
        **只在单表 SQL 上可以这么做**：`a.status` / `b.status` 归一后同形，
        JOIN 下会认错表，所以调用方必须先确认"这条 SQL 只有一张表"。别默认打开。
 
-    `_norm_tokens` 是它的不去前缀版本——`extra_filters` 用它，那边多表下前缀有意义。
+    多表查询必须保留限定前缀，避免把不同来源的同名列认作同一个条件。
     """
     tokens: list[str] = []
     for token in _FRAGMENT_TOKEN.findall((text or "").replace("`", "")):
@@ -1597,7 +1597,7 @@ def _norm_atom(text: str, *, strip_qualifier: bool = False) -> tuple[str, ...]:
             tokens.append(token)
             continue
         token = token.lower()
-        if strip_qualifier and "." in token:
+        if strip_qualifier and "." in token and re.match(r"[a-z_]", token):
             token = token.split(".")[-1]
         tokens.append(token)
     return _collapse_single_in(tuple(tokens))
@@ -1630,11 +1630,6 @@ def _collapse_single_in(tokens: tuple[str, ...]) -> tuple[str, ...]:
                 rebuilt.extend([",", value])
             return (tokens[0], "in", "(", *rebuilt, ")")
     return tokens
-
-
-def _norm_tokens(text: str) -> tuple[str, ...]:
-    """`_norm_atom` 的不去限定前缀版本。"""
-    return _norm_atom(text, strip_qualifier=False)
 
 
 def _is_partition_crop(condition: str, key: str) -> bool:
@@ -1750,7 +1745,7 @@ def _claims(condition: str, fragment: str, *, strip_qualifier: bool) -> bool:
 
 
 def _unclaimed(condition: str, known_tokens: set[tuple[str, ...]], key: str,
-               depth: int = 0) -> list[str]:
+               depth: int = 0, *, strip_qualifier: bool = False) -> list[str]:
     """把一条条件拆到原子级，返回**没被认领**的那些。整条/整组都被认领 → 返回空。
 
     两层的判据是分开的，缺一不可：
@@ -1768,19 +1763,22 @@ def _unclaimed(condition: str, known_tokens: set[tuple[str, ...]], key: str,
     inner = _unwrap(condition)
     if not inner:
         return []
-    if _norm_tokens(inner) in known_tokens:
+    tokens = _norm_atom(inner, strip_qualifier=strip_qualifier)
+    if tokens in known_tokens:
         return []
-    if _is_partition_crop(inner, key):
+    if _is_partition_crop(inner.replace("`", ""), key):
         return []
     if depth < 4:
         parts = _split_top_level(inner)
         if len(parts) > 1:
             found: list[str] = []
             for part in parts:
-                found.extend(_unclaimed(part, known_tokens, key, depth + 1))
+                found.extend(_unclaimed(
+                    part, known_tokens, key, depth + 1, strip_qualifier=strip_qualifier,
+                ))
             return found
         if inner != condition:
-            return _unclaimed(inner, known_tokens, key, depth + 1)
+            return _unclaimed(inner, known_tokens, key, depth + 1, strip_qualifier=strip_qualifier)
     if not _COMPARISON.search(inner):
         return []
     return [" ".join(inner.split())]
@@ -1793,6 +1791,7 @@ def extra_filters(
     required_filters: list[str] | None = None,
     entity_filters: list[str] | None = None,
     extra_allowed: list[str] | None = None,
+    strip_qualifier: bool = False,
 ) -> list[str]:
     """SQL 里出现了、但**没被任何东西认领**的过滤条件。
 
@@ -1804,23 +1803,25 @@ def extra_filters(
     认领者有四类：分区裁剪（`pt` 上的合法区间写法）、卡片声明的口径过滤、用户指定的
     实体过滤、代码算好交给模型照抄的分组表达式。剩下的原样返回（人话片段）。
 
-    传进来的必须是**去过注释、保留字面量**的那一版：写在 `--` 注释里的条件不算数。
+    保留字面量、忽略注释；仅在单表查询中允许 strip_qualifier，忽略字段的表限定符。
     """
     known = [
         *(required_filter_fragments(required_filters) or []),
         *(entity_filters or []),
         *(extra_allowed or []),
     ]
-    known_tokens = {_norm_tokens(fragment) for fragment in known if fragment}
+    known_tokens = {
+        _norm_atom(fragment, strip_qualifier=strip_qualifier) for fragment in known if fragment
+    }
     key = partition_key.strip().strip("`").lower()
     found: list[str] = []
-    for segment, literal_only in _filter_segments(sql):
+    for segment, literal_only in _filter_segments(_strip_comments(sql)):
         for part in _split_top_level(segment):
             condition = part.strip()
             # ON 段里不带字面量的比较是关联键（`t1.uid = t2.uid`），不是过滤条件
             if literal_only and not _LITERAL_IN_CONDITION.search(condition):
                 continue
-            found.extend(_unclaimed(condition, known_tokens, key))
+            found.extend(_unclaimed(condition, known_tokens, key, strip_qualifier=strip_qualifier))
     return found
 
 

@@ -1000,6 +1000,33 @@ def test_extra_filters(sql, kwargs, expected):
     assert extra_filters(sql, **kwargs) == expected
 
 
+def test_single_table_filter_normalization_keeps_decimal_values():
+    from src.guard import extra_filters
+
+    sql = "SELECT sum(t.amount) FROM t WHERE t.pt='20260925' AND t.amount = 2.5"
+    assert extra_filters(
+        sql, required_filters=["amount = 1.5"], strip_qualifier=True,
+    ) == ["t.amount = 2.5"]
+
+
+def test_extra_filter_comments_are_not_applied_conditions():
+    from src.guard import extra_filters
+
+    sql = "SELECT sum(t.amount) FROM t WHERE t.pt='20260925' -- AND t.is_new_user = 1"
+    assert extra_filters(sql, strip_qualifier=True) == []
+
+
+@pytest.mark.parametrize("strip_qualifier", [False, True])
+def test_partition_exclusion_is_an_extra_filter_with_qualifiers(strip_qualifier):
+    from src.guard import extra_filters
+
+    sql = (
+        "SELECT 1 FROM t WHERE `t`.`pt` >= '20260901' AND `t`.`pt` <= '20260925' "
+        "AND `t`.`pt` <> '20260910'"
+    )
+    assert extra_filters(sql, strip_qualifier=strip_qualifier) == ["`t`.`pt` <> '20260910'"]
+
+
 # ---------------------------------------------------------------------------
 # 语义对抗：布尔组合把义务架空（在场 ≠ 生效）
 #

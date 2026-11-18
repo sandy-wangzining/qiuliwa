@@ -60,7 +60,9 @@ from src.harness.metrics import (
 from src.kb import KnowledgeBase, KnowledgeBaseError, MetricNotRecorded
 from src.ossie import OssieKnowledgeBase, compile_sql as compile_ossie_sql
 from src.llm import LLMClient, build_llm, public_error_text
-from src.models import EntityColumn, Intent, MetricCard, QueryRecord, QueryResult, TimeSlot
+from src.models import (
+    EntityColumn, Intent, MetricCard, QueryConditions, QueryPlan, QueryRecord, QueryResult, TimeSlot,
+)
 from src.partition import (
     GRAIN_LABELS,
     PartitionCheckUnavailable,
@@ -219,6 +221,7 @@ class PipelineResult:
     # 这个说的是"走了归因那条路"——失败时 `data_only` 是 False，但这一轮的
     # 查询记录照样要进对账区。
     attribution: bool = False
+    conditions: QueryConditions | None = None
 
 
 def _noop(step: str, message: str) -> None:
@@ -290,6 +293,8 @@ class QueryMetricTool:
                 output_dir=ctx.output_dir,
                 conversation=ctx.conversation,
                 is_cancelled=ctx.cancelled,
+                conditions=ctx.conditions,
+                structured=ctx.structured,
             )
         except Exception as e:
             # `_run_impl` 已经接住了知识库 / 时间 / 业务类异常；能走到这里的是没预料到的
@@ -388,6 +393,8 @@ class QueryMetricTool:
         attribution_slices: list[list[str]] | None = None,
         loop_driven: bool = False,
         deadline: float = 0.0,
+        conditions: QueryConditions | None = None,
+        structured: bool = False,
     ) -> PipelineResult:
         """跑一轮取数，并把这一轮记进会话。
 
@@ -409,7 +416,11 @@ class QueryMetricTool:
             attribution_slices=attribution_slices,
             loop_driven=loop_driven,
             deadline=deadline,
+            conditions=conditions,
+            structured=structured,
         )
+        if result.intent and result.card and not result.attribution:
+            result.conditions = QueryConditions.from_intent(result.intent)
         # **这一条产物是不是"归因轮里的查询"，在这里一处标完。**
         # 判据是三个来源取或——少任何一个都会漏掉一条边：
         #   - `_run_impl` 置的（`is_attribution_round`）：确认进了归因分支的那条；
@@ -455,7 +466,11 @@ class QueryMetricTool:
                         ok=result.ok,
                         is_followup=result.is_followup,
                         # 口径 / 注意事项 / 来源表也要留档：重开会话时它们和数字一样重要
-                        meta=(result.card.archive if result.card else {}),
+                        meta={
+                            **(result.card.archive if result.card else {}),
+                            **({"query_conditions": result.conditions.model_dump()}
+                               if result.conditions else {}),
+                        },
                     )
                 )
         return result
@@ -500,6 +515,8 @@ class _QuerySpec:
     is_cancelled: Callable[[], bool] | None = None
     # 这一轮的墙钟截止时刻（`time.monotonic()`；0 = 不限）。执行层用它压 MC 侧超时。
     deadline: float = 0.0
+    structured: bool = False
+    previous_plan: QueryPlan | None = None
 
 
 @dataclass
@@ -548,25 +565,9 @@ _SQL_NOISE = frozenset({
 })
 
 
-#: 谓词子句的结束标记。`where` / `having` 之后、这些词之前的都算条件。
-_CLAUSE_END = (" group by ", " order by ", " limit ", " qualify ", " window ", " where ", " having ")
-
 #: 比较类运算符。**"列名出现"和"列被拿来比"是两件事**：`app_name` 作为投影或
 #: `group by` 出现很常见，只有出现在比较里才说明"这个列上加了条件"。
 _COMPARISON = r"(?:=|<>|!=|<=|>=|<|>|\bin\b|\bnot\s+in\b|\bbetween\b|\blike\b|\bis\b)"
-
-
-def _predicate_columns(masked: str) -> set[str]:
-    """WHERE / HAVING 段里出现的列名（子查询里的每一处都算）。"""
-    columns: set[str] = set()
-    for match in re.finditer(r"\b(?:where|having)\b", masked):
-        tail = masked[match.end():]
-        for stop in _CLAUSE_END:
-            index = tail.find(stop)
-            if index >= 0:
-                tail = tail[:index]
-        columns.update(re.findall(r"[a-z_][a-z0-9_]*", tail))
-    return columns
 
 
 def _compared_columns(masked: str, candidates: set[str]) -> set[str]:
@@ -593,12 +594,11 @@ def _unapplied_extra_filters(sql: str, spec: _QuerySpec) -> list[str]:
 
     判据是**"有没有某一个列被加上条件"**，分两条路：
 
-    1. **谓词**（WHERE / HAVING）里出现基线之外的列 → 已落实；
+    1. **谓词**（WHERE / HAVING）里出现固定口径之外的条件 → 已落实；
     2. **条件聚合**里被比较的列（`sum(if(is_new_user = 1, …))`）→ 已落实。
 
-    基线只算"每条 SQL 必然出现"的：分区键 + 卡片口径过滤的列 + 实体过滤的列。
-    刻意**不**把度量表达式里的列算进基线——用户完全可能按度量列过滤
-    （"支付金额里大于 50 的部分"），算进基线就会被误判成没加。
+    谓词复用 extra_filters 的归一化与认领：表别名不是条件，同一列的新增约束仍是筛选。
+    条件聚合则排除分区、固定口径、实体和度量本身使用的列，避免把原口径误认成新增筛选。
 
     两条路都走不通才拦下。宁可放过"加了但加错"，也不误拦"确实加了"——
     误拦会让正常查询反复重试三轮，最后给用户一句失败。
@@ -608,15 +608,18 @@ def _unapplied_extra_filters(sql: str, spec: _QuerySpec) -> list[str]:
     ]
     if not phrases:
         return []
+    required = multitable.declared_filters(spec.card, spec.partition_clause)
+    if extra_filters(
+        sql, partition_key=spec.partition_key, required_filters=required,
+        entity_filters=entity_filter_fragments(spec.entity_filters), strip_qualifier=True,
+    ):
+        return []
     masked = mask_literals(sql).lower()
 
     baseline = {str(spec.partition_key).lower()}
-    for fragment in spec.card.required_filters:
+    for fragment in required:
         baseline.update(re.findall(r"[a-z_][a-z0-9_]*", mask_literals(str(fragment)).lower()))
     baseline.update(str(column).lower() for column in spec.entity_filters)
-
-    if _predicate_columns(masked) - baseline - _SQL_NOISE:
-        return []
 
     # 度量表达式自己的列不参与"条件聚合"的判断：`withdraw_auto_approve_rate` 的
     # `if(decision = 'APPROVE', …)` 就是口径本身，不是模型加的筛选。
@@ -663,15 +666,18 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         # 的静默改口径；顺带省掉每个切片约一次 LLM 调用。
         note("generate", "按指标卡片生成 SQL…")
         sql = spec.slice_sql
-    elif isinstance(spec.kb, OssieKnowledgeBase):
-        note("generate", "读取 Ossie 语义定义，将查询参数编译为 SQL…")
+    elif isinstance(spec.kb, OssieKnowledgeBase) or getattr(spec, "structured", False):
+        note("generate", "按已确认的指标与查询参数编译 SQL…")
         try:
             sql = compile_ossie_sql(
                 spec.question, spec.ctx, spec.intent, spec.partition_clause, spec.entity_filters,
                 spec.row_limit, spec.llm, get_settings().model_sql, error_feedback=spec.error_feedback,
                 columns={column.name for column in spec.kb.table(spec.ctx.table).columns},
+                previous_plan=spec.previous_plan,
             )
         except ValueError as error:
+            if spec.intent.plan is not None:
+                return _Outcome(fatal=f"查询条件无法执行：{error}")
             # 参数是模型填的，把具体原因带回去重试；重试仍失败再如实报给用户。
             # 直接抛出去会让一次可修正的参数错误变成整轮失败。
             return _Outcome(error_feedback=str(error))
@@ -758,7 +764,7 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     #   编成表达式（`case when amount >= 50 ...`），按列名判会误拦；
     # - 多表指标的 SQL 由 `multitable.build_sql` 按关联规则拼，模型不参与，且卡片
     #   没有 `compute.expression` 可参照。
-    if isinstance(spec.kb, OssieKnowledgeBase) or card.is_multi_table:
+    if isinstance(spec.kb, OssieKnowledgeBase) or card.is_multi_table or getattr(spec, "structured", False):
         miss: list[str] = []
     else:
         miss = _unapplied_extra_filters(sql, spec)
@@ -1388,6 +1394,8 @@ def _run_impl(
     attribution_slices: list[list[str]] | None = None,
     loop_driven: bool = False,
     deadline: float = 0.0,
+    conditions: QueryConditions | None = None,
+    structured: bool = False,
 ) -> PipelineResult:
     settings = get_settings()
     emit = emit or _noop
@@ -1445,7 +1453,11 @@ def _run_impl(
         # 接上上一轮才有意义。判断是接上还是换话题交给 LLM，代码不猜。
         note("parse", "正在理解你的问题…")
         previous = conversation.last_intent() if conversation else None
-        if previous is not None:
+        if conditions is not None:
+            intent = conditions.to_intent()
+            is_followup = previous is not None
+            note("parse", "使用已确认的查询条件，跳过自然语言解析")
+        elif previous is not None:
             intent, is_followup = parse.parse_followup(
                 question, previous, llm, settings.model_parse or settings.model_sql, kb.cards, today=today
             )
@@ -1486,7 +1498,8 @@ def _run_impl(
         card = retrieve.locate_metric(intent.metric, kb)
         # 别名契约复核：模型偶尔会把「总收入」选成「净营收」——那个数看着完全正常，
         # 用户分不出来。证据一边倒时才纠正，并写进过程里（可审计）
-        card = _recheck_metric_by_alias(card, question, kb, note)
+        if conditions is None:
+            card = _recheck_metric_by_alias(card, question, kb, note)
         # **纠正要写回意图**：下一轮追问继承的是 `Turn.intent`，而 `Turn.metric`
         # 用的是 `card.metric`——只改卡片不改意图的话，两者会不一致，用户接着问
         # 「分析下什么原因」时继承到的是**没纠正的那个指标**。
@@ -1495,6 +1508,22 @@ def _run_impl(
         # 用户看到的是一句"这次没做归因"。
         if card.metric and card.metric != intent.metric:
             intent.metric = card.metric
+        if card.is_multi_table and structured and not intent.plan and re.search(
+            r"排名|最高|最低|排序|升序|降序|\btop\s*\d+\b|前\s*[一二两三四五六七八九十百\d]+\s*[名条位]",
+            question, re.IGNORECASE,
+        ):
+            return _result(
+                ok=False, question=question, card=card, intent=intent, steps=steps,
+                message="该多表指标暂不支持自定义排序或 Top N，请去掉排名条件后重试。",
+            )
+        if card.is_multi_table and intent.plan and (
+            intent.plan.filters or intent.plan.having or intent.plan.limit is not None
+            or intent.plan.order_by != "metric" or intent.plan.descending is not None
+        ):
+            return _result(
+                ok=False, question=question, card=card, intent=intent, steps=steps,
+                message="该多表指标暂不支持附加筛选、排序或 Top N，请清除这些条件后重试。",
+            )
         if intent.filters and (card.is_multi_table or intent.attribution or attribution_mode):
             return _result(
                 ok=False, question=question, card=card, intent=intent, steps=steps,
@@ -1802,6 +1831,11 @@ def _run_impl(
                     note=note,
                     deadline=deadline,
                     is_cancelled=cancelled,
+                    structured=structured or conditions is not None,
+                    previous_plan=(
+                        previous.plan
+                        if is_followup and previous and previous.metric == intent.metric else None
+                    ),
                 )
             )
             sql = outcome.sql

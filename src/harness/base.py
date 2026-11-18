@@ -74,6 +74,8 @@ class ToolContext:
     # 会把网页上正常的追问打回普通取数，还回一句"这条通道做不了分析"——
     # 而用户就在能做的那个通道里。
     loop_driven: bool = False
+    structured: bool = False
+    conditions: Any = None
 
     def note(self, step: str, message: str) -> None:
         (self.emit or _noop)(step, message)

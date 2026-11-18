@@ -141,6 +141,10 @@ class AuditLog:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(1) FROM audit").fetchone()[0])
 
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
 
 #: 进程内共用一份（和 `web._conversations` 同一个取舍：懒建、进程级）。
 _LOG: AuditLog | None = None
