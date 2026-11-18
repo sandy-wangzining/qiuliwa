@@ -343,28 +343,50 @@ def test_model_rejects_unknown_partition_column(tmp_path):
         OssieKnowledgeBase(path)
 
 
-def test_measure_column_comparison_must_use_having(semantic_kb, tmp_path):
-    """「支付金额超过200」错放成行级 amount > 200 会悄悄缩小 SUM 范围。"""
+@pytest.mark.parametrize("op", [">", "="])
+def test_measure_column_comparison_must_use_having(semantic_kb, tmp_path, op):
+    """聚合金额的比较错放成行级筛选会悄悄缩小 SUM 范围，等号也不能例外。"""
     result = pipeline.run(
-        "昨天产品支付超过200的", llm=SemanticStub({
+        f"昨天产品支付金额{op}0.99的", llm=SemanticStub({
             "metric": "payment_amount", "time": {"expr": "昨天"},
-            "dimensions": ["产品"], "filters": ["支付金额超过200"],
-        }, {"filters": [{"column": "amount", "op": ">", "value": 200}]}),
+            "dimensions": ["产品"], "filters": [f"支付金额{op}0.99"],
+        }, {"filters": [{"column": "amount", "op": op, "value": 0.99}]}),
         kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
     )
     assert not result.ok and "having" in result.message
 
 
-def test_explicit_row_level_measure_filter_is_allowed(semantic_kb, tmp_path):
+@pytest.mark.parametrize("op", [">", "="])
+def test_explicit_row_level_measure_filter_is_allowed(semantic_kb, tmp_path, op):
     result = pipeline.run(
-        "昨天单笔支付超过0的金额", llm=SemanticStub({
+        f"昨天单笔支付金额{op}0.99的金额", llm=SemanticStub({
             "metric": "payment_amount", "time": {"expr": "昨天"},
-            "filters": ["单笔金额超过0"],
-        }, {"filters": [{"column": "amount", "op": ">", "value": 0}]}),
+            "filters": [f"单笔金额{op}0.99"],
+        }, {"filters": [{"column": "amount", "op": op, "value": 0.99}]}),
         kb=semantic_kb, datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
     )
     assert result.ok, result.message
-    assert "amount > 0" in result.sql
+    assert f"amount {op} 0.99" in result.sql
+
+
+def test_aggregate_equality_in_having_returns_matching_products(semantic_kb, tmp_path):
+    datasource = FixtureDataSource()
+    reference = (
+        "SELECT app_name, sum(amount) AS payment_amount FROM dwd_trade_payment_di "
+        "WHERE pt='20260925' GROUP BY app_name"
+    )
+    value = float(datasource.execute(reference).iloc[0, 1])
+    expected = datasource.execute(reference + f" HAVING sum(amount) = {value}")
+    result = pipeline.run(
+        f"昨天支付金额等于{value}的产品", llm=SemanticStub({
+            "metric": "payment_amount", "time": {"expr": "昨天"},
+            "dimensions": ["产品"], "filters": [f"支付金额等于{value}"],
+        }, {"having": [{"op": "=", "value": value}]}),
+        kb=semantic_kb, datasource=datasource, today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert {row[0] for row in result.result.rows} == set(expected["app_name"])
+    assert all(row[1] == pytest.approx(value) for row in result.result.rows)
 
 
 def test_invented_filter_without_upstream_declaration_is_rejected(semantic_kb, tmp_path):

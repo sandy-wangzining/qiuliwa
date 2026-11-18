@@ -30,13 +30,18 @@ def _inline_script() -> str:
     return match.group(1)
 
 
-def test_内联脚本能过_node_语法检查(tmp_path):
+@pytest.mark.parametrize("script_name", ["inline", "conditions"])
+def test_内联脚本能过_node_语法检查(tmp_path, script_name):
     node = shutil.which("node")
     if node is None:
         pytest.skip("这台机器没装 node，跳过（它不是运行时依赖）")
 
     script = tmp_path / "inline.js"
-    script.write_text(_inline_script(), encoding="utf-8")
+    script.write_text(
+        _inline_script() if script_name == "inline" else (ROOT / "static" / "conditions.js").read_text(
+            encoding="utf-8",
+        ), encoding="utf-8",
+    )
 
     result = subprocess.run(
         [node, "--check", str(script)],

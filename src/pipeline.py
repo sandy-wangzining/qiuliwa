@@ -23,6 +23,7 @@ from src import audit
 from src.harness.base import ToolContext
 from src.kb import KnowledgeBase
 from src.llm import LLMClient
+from src.models import QueryConditions
 from src.tools.query_metric import (
     NAME as TOOL_NAME,
 )
@@ -49,6 +50,8 @@ def run(
     output_dir: Path | None = None,
     conversation: Conversation | None = None,
     source: str = "",
+    conditions: QueryConditions | None = None,
+    structured: bool = False,
 ) -> PipelineResult:
     """跑一轮取数。依赖传 None 表示用默认的——构造时机与重构前一致。
 
@@ -66,6 +69,8 @@ def run(
         today=today,
         output_dir=output_dir,
         approve=approve,
+        conditions=conditions,
+        structured=structured,
         deadline=started + get_settings().max_agent_seconds,
     )
     result = _TOOL.run({"question": question}, ctx)

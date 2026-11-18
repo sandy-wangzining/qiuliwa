@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>qiuliwa · 自助取数</title>
 <script src="/static/echarts.min.js"></script>
-<link rel="stylesheet" href="/static/app.css?v=ossie-1">
+<link rel="stylesheet" href="/static/app.css?v=conditions-1">
 </head>
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:none">
@@ -97,6 +97,23 @@
               <button type="button" id="modeOssie" aria-pressed="false" title="使用 Ossie 语义模型">Ossie</button>
             </div>
           </div>
+          <details class="condition-editor" id="conditionEditor" hidden>
+            <summary><span id="conditionSummary"></span><span class="condition-edit-label">修改条件</span></summary>
+            <div class="condition-fields">
+              <label>指标<select id="conditionMetric"></select></label>
+              <label>统计时间<input id="conditionTime" maxlength="200" placeholder="昨天、近7天或日期区间"></label>
+              <label>对象类型<select id="conditionEntityType"><option value="app">产品</option><option value="channel">渠道</option><option value="country">国家</option></select></label>
+              <label>限定对象<input id="conditionEntities" maxlength="1000" placeholder="多个名称用逗号分隔，留空查全部"></label>
+              <label>拆解维度<select id="conditionDimensions" multiple size="3"></select><small>不选表示汇总；可多选</small></label>
+              <label>排序<select id="conditionOrder"><option value="metric">按指标</option><option value="time">按时间</option><option value="dimension">按维度</option></select></label>
+              <label>方向<select id="conditionDirection"><option value="auto">默认方向</option><option value="asc">升序</option><option value="desc">降序</option></select></label>
+              <label>前 N 条<input id="conditionLimit" type="number" min="1" max="10000" placeholder="不限制排名"></label>
+            </div>
+            <div class="condition-filter-heading"><b>筛选条件</b><button type="button" id="conditionAddFilter">添加筛选</button></div>
+            <div id="conditionFilters"></div>
+            <p class="condition-error" id="conditionError" role="alert" hidden></p>
+            <div class="condition-actions"><button type="button" id="conditionReset">恢复原条件</button><button type="button" class="btn-send" id="conditionRun">按条件重新查询</button></div>
+          </details>
           <textarea id="q" rows="1" placeholder="例如：昨天各产品的通话收入" autocomplete="off"></textarea>
           <div class="composer-toolbar">
             <div class="hint"><kbd>Enter</kbd> 运行<span>·</span><kbd>Shift + Enter</kbd> 换行</div>
@@ -108,6 +125,7 @@
   </main>
 </div>
 
+<script src="/static/conditions.js?v=1"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const thread = $('thread'), inner = $('threadInner'), hero = $('hero'), composer = $('composer');
@@ -116,6 +134,7 @@ let queryMode = localStorage.getItem('qiuliwa_query_mode') === 'ossie' ? 'ossie'
 let inFlight = null;        // 在飞请求的 AbortController（"新会话"时用它取消）
 let queryReady = true;
 let catalogReady = true;    // 服务端最近一次确认的可查状态；目录加载失败时恢复到它，避免永久禁用输入框
+let confirmedConditions = null, catalogMetrics = [];
 let cancelledByUser = false; // 用户主动取消（区别于连接断了）——两者都不该报"失败"，但话术不同
 // 每次提问自增。回来的事件要跟自己的序号对上才作数——中途点了「新会话」或别的
 // 会话之后，旧流的结果不该再往界面上写（否则会话会被串掉）。
@@ -142,6 +161,10 @@ function updateComposer() {
   $('goLabel').textContent = busy ? '查询中' : '运行查询';
   $('modeKnowledge').disabled = busy;
   $('modeOssie').disabled = busy;
+  $('conditionEditor').querySelectorAll('input, select, button').forEach(el => {
+    const op = el.dataset.field === 'value' && el.parentElement.querySelector('[data-field="op"]').value;
+    el.disabled = busy || !queryReady || ['is null', 'is not null'].includes(op);
+  });
 }
 
 function setQueryMode(mode) {
@@ -205,6 +228,7 @@ function startNew() {
   // 用户以为清空了上下文，其实又回来了
   if (busy && inFlight) { cancelledByUser = true; inFlight.abort(); }
   conversationId = null;
+  setConfirmedConditions(null);
   disposeCharts();
   inner.innerHTML = '';
   setEmpty(true);
@@ -333,6 +357,8 @@ async function loadCatalog() {
   }
 
   catalogReady = data.query_ready !== false;
+  catalogMetrics = data.metrics;
+  if (confirmedConditions) setConfirmedConditions(confirmedConditions);
   queryReady = catalogReady;
   $('serviceStatus').textContent = queryReady
     ? '点击指标名称填入查询，悬停可查看可拆维度。'
@@ -480,6 +506,7 @@ async function openConversation(id) {
   setSessionTitle(data.title || '历史会话');
   setSidebarOpen(false);
   markActive(id);
+  setConfirmedConditions(data.messages.length ? (data.messages[data.messages.length - 1].meta || {}).query_conditions : null);
 
   for (const m of data.messages) {
     addUser(m.question + (m.is_followup ? '（接着上一轮）' : ''));
@@ -1009,9 +1036,11 @@ function renderQueries(body, queries) {
 }
 
 // ---------------- 提问 ----------------
-async function send() {
+async function send(conditions = null) {
+  if (conditions instanceof Event) conditions = null;
   if (!queryReady) return;
-  const question = $('q').value.trim();
+  const question = conditions ? '按条件查询：' + ((conditionMetric() || {}).label || conditions.metric) + ' · ' + conditions.time
+    : $('q').value.trim();
   if (!question) return;
   if (busy) {
     // 以前这里静默 return：用户回车之后什么都没发生，会以为界面卡了
@@ -1045,10 +1074,11 @@ async function send() {
     if (inFlight) inFlight.abort();
   }, 10 * 60 * 1000);
   try {
-    const resp = await apiFetch('/api/ask', {
+    const resp = await apiFetch('/api/query', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({question, conversation_id: conversationId, query_mode: queryMode}),
+      body: JSON.stringify({question, conversation_id: conversationId, query_mode: queryMode,
+        ...(conditions ? {conditions} : {})}),
       signal: inFlight.signal,
     });
     // **先看 status**：401 / 403 / 429 的正文是 `{"detail": "…"}`，不以 `data: ` 开头，
@@ -1076,6 +1106,7 @@ async function send() {
         } else if (evt.type === 'result') {
           gotResult = true;
           if (evt.conversation_id) { conversationId = evt.conversation_id; markActive(conversationId); }
+          setConfirmedConditions(evt.query_conditions || null);
           card.finishTools();
           if (!evt.ok) card.fail(evt.message); else card.render(evt);
         }
@@ -1152,6 +1183,7 @@ window.addEventListener('storage', (event) => {
 
 $('modeKnowledge').onclick = () => changeQueryMode('knowledge');
 $('modeOssie').onclick = () => changeQueryMode('ossie');
+setupConditionEditor();
 setQueryMode(queryMode);
 setEmpty(true);
 loadCatalog();

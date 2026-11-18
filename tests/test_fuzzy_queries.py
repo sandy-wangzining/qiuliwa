@@ -82,6 +82,28 @@ def test_total_amount_followup_keeps_previous_entity(kb):
     assert intent.entity.value == "haven"
 
 
+@pytest.mark.parametrize("question", ["合起来呢", "这两个产品合起来呢"])
+def test_combining_groups_keeps_selected_products(kb, question):
+    previous = Intent(
+        metric="payment_amount", entity=EntitySlot(type="app", value=["haven", "sitin"]),
+        time=TimeSlot(expr="昨天"), dimensions=["产品"],
+    )
+    llm = ParseReply({"is_followup": True, "entity": None, "dimensions": []})
+    intent, followup = parse_followup(question, previous, llm, "stub", kb.cards)
+    assert followup and intent.entity.value == ["haven", "sitin"]
+    assert intent.dimensions == [] and intent.time.expr == "昨天"
+
+
+def test_combining_all_products_clears_selected_products(kb):
+    previous = Intent(
+        metric="payment_amount", entity=EntitySlot(type="app", value=["haven", "sitin"]),
+        time=TimeSlot(expr="昨天"), dimensions=["产品"],
+    )
+    llm = ParseReply({"is_followup": True, "entity": None, "dimensions": []})
+    intent, _ = parse_followup("所有产品合起来呢", previous, llm, "stub", kb.cards)
+    assert intent.entity is None and intent.dimensions == []
+
+
 def test_new_topic_does_not_inherit_filters_or_entity(kb):
     previous = Intent(
         metric="ug_spend", entity=EntitySlot(type="channel", value="Facebook"),

@@ -1,0 +1,316 @@
+{
+  "description": "已实测问题与现有业务场景的对账集；不代表已收集业务用户的完整问题集。新增业务问法时补问题、预期条件与独立对照 SQL。",
+  "cases": [
+    {
+      "id": "payment_total",
+      "source": "existing_acceptance",
+      "question": "{date}的支付金额",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "{date}",
+        "plan": {}
+      },
+      "reference": "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='{pt}'"
+    },
+    {
+      "id": "new_users",
+      "source": "live_validation_20261117",
+      "question": "{date}新用户的支付金额",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "{date}",
+        "plan": {
+          "filters": [
+            {
+              "column": "is_new_user",
+              "op": "=",
+              "value": 1
+            }
+          ]
+        }
+      },
+      "reference": "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='{pt}' AND is_new_user=1"
+    },
+    {
+      "id": "ios",
+      "source": "existing_ossie_regression",
+      "question": "{date}iOS的支付金额",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "{date}",
+        "plan": {
+          "filters": [
+            {
+              "column": "platform",
+              "op": "=",
+              "value": "ios"
+            }
+          ]
+        }
+      },
+      "reference": "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='{pt}' AND platform='ios'"
+    },
+    {
+      "id": "platform_values",
+      "source": "existing_ossie_regression",
+      "question": "{date}ios和安卓分别支付多少",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "{date}",
+        "dimensions": [
+          "平台"
+        ],
+        "plan": {
+          "filters": [
+            {
+              "column": "platform",
+              "op": "in",
+              "value": [
+                "ios",
+                "android"
+              ]
+            }
+          ]
+        }
+      },
+      "reference": "SELECT platform, sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='{pt}' AND platform IN ('ios','android') GROUP BY platform"
+    },
+    {
+      "id": "video_calls",
+      "source": "live_validation_20261117",
+      "question": "{date}的通话收入，只看视频通话（VIDEO_CALL）",
+      "metric": "call_revenue",
+      "conditions": {
+        "metric": "call_revenue",
+        "time": "{date}",
+        "plan": {
+          "filters": [
+            {
+              "column": "order_type",
+              "op": "=",
+              "value": "VIDEO_CALL"
+            }
+          ]
+        }
+      },
+      "reference": "SELECT sum(amount) AS call_revenue FROM dwd_social_call_di WHERE pt='{pt}' AND status='PAID' AND order_type='VIDEO_CALL'"
+    },
+    {
+      "id": "aggregate_threshold",
+      "source": "existing_ossie_regression",
+      "question": "{date}支付金额超过200美元的产品",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "{date}",
+        "dimensions": [
+          "产品"
+        ],
+        "plan": {
+          "having": [
+            {
+              "op": ">",
+              "value": 200
+            }
+          ]
+        }
+      },
+      "reference": "SELECT app_name, sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='{pt}' GROUP BY app_name HAVING sum(amount)>200"
+    },
+    {
+      "id": "aggregate_equality",
+      "source": "live_validation_20261117",
+      "question": "{date}各产品的支付金额恰好等于0.99美元的有哪些",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "{date}",
+        "dimensions": [
+          "产品"
+        ],
+        "plan": {
+          "having": [
+            {
+              "op": "=",
+              "value": 0.99
+            }
+          ]
+        }
+      },
+      "reference": "SELECT app_name, sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='{pt}' GROUP BY app_name HAVING sum(amount)=0.99"
+    },
+    {
+      "id": "row_threshold",
+      "source": "existing_ossie_regression",
+      "question": "{date}单笔支付超过10美元的支付金额合计",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "{date}",
+        "plan": {
+          "filters": [
+            {
+              "column": "amount",
+              "op": ">",
+              "value": 10
+            }
+          ]
+        }
+      },
+      "reference": "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='{pt}' AND amount>10"
+    },
+    {
+      "id": "row_equality",
+      "source": "live_validation_20261117",
+      "question": "{date}单笔支付金额等于3.99美元的支付金额合计",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "{date}",
+        "plan": {
+          "filters": [
+            {
+              "column": "amount",
+              "op": "=",
+              "value": 3.99
+            }
+          ]
+        }
+      },
+      "reference": "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='{pt}' AND amount=3.99"
+    },
+    {
+      "id": "products_then_combine",
+      "source": "live_validation_20261117",
+      "question": "{date} {app1} 和 {app2} 分别的支付金额",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "{date}",
+        "entity": {
+          "type": "app",
+          "value": [
+            "{app1}",
+            "{app2}"
+          ]
+        },
+        "dimensions": [
+          "产品"
+        ],
+        "plan": {}
+      },
+      "reference": "SELECT app_name, sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='{pt}' AND app_name IN ('{app1}','{app2}') GROUP BY app_name",
+      "followups": [
+        {
+          "question": "这两个产品合起来呢",
+          "metric": "payment_amount",
+          "conditions": {
+            "metric": "payment_amount",
+            "time": "{date}",
+            "entity": {
+              "type": "app",
+              "value": [
+                "{app1}",
+                "{app2}"
+              ]
+            },
+            "plan": {}
+          },
+          "reference": "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='{pt}' AND app_name IN ('{app1}','{app2}')"
+        }
+      ]
+    },
+    {
+      "id": "top_n_followup",
+      "source": "existing_query_regression",
+      "question": "{date}新用户支付金额最多的前3个产品",
+      "metric": "payment_amount",
+      "ordered": true,
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "{date}",
+        "dimensions": [
+          "产品"
+        ],
+        "plan": {
+          "filters": [
+            {
+              "column": "is_new_user",
+              "op": "=",
+              "value": 1
+            }
+          ],
+          "limit": 3
+        }
+      },
+      "reference": "SELECT app_name, sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='{pt}' AND is_new_user=1 GROUP BY app_name ORDER BY payment_amount DESC LIMIT 3",
+      "followups": [
+        {
+          "question": "近7天呢",
+          "metric": "payment_amount",
+          "ordered": true,
+          "conditions": {
+            "metric": "payment_amount",
+            "time": "{start7} 到 {date}",
+            "dimensions": [
+              "产品"
+            ],
+            "plan": {
+              "filters": [
+                {
+                  "column": "is_new_user",
+                  "op": "=",
+                  "value": 1
+                }
+              ],
+              "limit": 3
+            }
+          },
+          "reference": "SELECT app_name, sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt>='{start_pt}' AND pt<='{pt}' AND is_new_user=1 GROUP BY app_name ORDER BY payment_amount DESC LIMIT 3"
+        },
+        {
+          "question": "只看老用户呢",
+          "metric": "payment_amount",
+          "ordered": true,
+          "conditions": {
+            "metric": "payment_amount",
+            "time": "{start7} 到 {date}",
+            "dimensions": [
+              "产品"
+            ],
+            "plan": {
+              "filters": [
+                {
+                  "column": "is_new_user",
+                  "op": "=",
+                  "value": 0
+                }
+              ],
+              "limit": 3
+            }
+          },
+          "reference": "SELECT app_name, sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt>='{start_pt}' AND pt<='{pt}' AND is_new_user=0 GROUP BY app_name ORDER BY payment_amount DESC LIMIT 3"
+        }
+      ]
+    },
+    {
+      "id": "unsupported_multitable_dimension",
+      "source": "existing_multitable_boundary",
+      "question": "{date}各产品的退款率",
+      "metric": "refund_rate",
+      "expect": "refuse",
+      "conditions": {
+        "metric": "refund_rate",
+        "time": "{date}",
+        "dimensions": [
+          "产品"
+        ],
+        "plan": {}
+      }
+    }
+  ]
+}

@@ -51,7 +51,7 @@ from src.harness.metrics import (
 from src.harness.registry import ToolRegistry, default_registry, record_tool_call
 from src.kb import KnowledgeBase
 from src.llm import LLMClient, build_llm
-from src.models import Intent
+from src.models import Intent, QueryConditions
 from src.tools.query_metric import NAME as QUERY_METRIC_TOOL
 
 logger = logging.getLogger(__name__)
@@ -124,6 +124,8 @@ def ask(
     budget: Budget | None = None,
     cancel=None,
     source: str = "",
+    conditions: QueryConditions | None = None,
+    structured: bool = False,
 ) -> loop.AgentResult:
     """跑一轮 agent。
 
@@ -164,6 +166,8 @@ def ask(
         output_dir=output_dir or OUTPUT_DIR,
         approve=approve,
         cancel=cancel,
+        conditions=conditions,
+        structured=structured,
         # 这条路上有循环：归因时工具回数据、模型在循环末尾写报告。
         # 飞书那条直接调 `pipeline.run` 的没有这一环，所以那边保持 False。
         #
@@ -177,7 +181,7 @@ def ask(
     client = with_budget(client, ctx.deadline, ctx.cancelled)
     ctx.llm = client
     result = None
-    if settings.fast_path and not _needs_loop(question, conversation):
+    if conditions is not None or (settings.fast_path and not _needs_loop(question, conversation)):
         # **快路径也要设墙钟截止时刻。** `loop.run` 会自己设（`_sync_deadline`），
         # 但快路径不跑循环——不设的话 `ctx.deadline` 停在默认的 0.0，于是
         # `datasource.execute` 拿不到剩余预算、直接按 `odps_query_timeout_seconds`
@@ -263,7 +267,11 @@ def ask(
                 ok=result.ok,
                 is_followup=metric.is_followup if metric else False,
                 # 口径 / 注意事项 / 来源表也要留档：重开会话时它们和数字一样重要
-                meta=(metric.card.archive if metric and metric.card else {}),
+                meta={
+                    **(metric.card.archive if metric and metric.card else {}),
+                    **({"query_conditions": metric.conditions.model_dump()}
+                       if metric and metric.conditions else {}),
+                },
             )
         )
     return result
@@ -304,7 +312,7 @@ def _direct_query(
     if getattr(raw, "data_only", False):
         logger.info("快路径发现这一轮其实是归因，交给循环 keyword=fast_path_handover")
         return None
-    if not result.ok and raw is not None and getattr(raw, "card", None) is None:
+    if not result.ok and raw is not None and getattr(raw, "card", None) is None and ctx.conditions is None:
         logger.info("快路径没能定位到指标卡片，交给循环重新分流 keyword=fast_path_handover")
         return None
     metrics.update(loop.budget_metrics(budget))

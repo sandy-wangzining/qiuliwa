@@ -13,9 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from src import interpret, llm as llm_mod
+from src import interpret, llm as llm_mod, pipeline
+from src.datasource import FixtureDataSource
 from src.kb import KnowledgeBase
 from src.tools.query_metric import _unapplied_extra_filters
+from tests.test_pipeline import CALL_SQL, TODAY, StubLLM
 
 
 def _spec(card, *, filters: list[str], sql_entity: dict | None = None):
@@ -23,6 +25,7 @@ def _spec(card, *, filters: list[str], sql_entity: dict | None = None):
         card=card,
         intent=SimpleNamespace(filters=filters),
         partition_key="pt",
+        partition_clause="pt = '20261116'",
         entity_filters=sql_entity or {},
     )
 
@@ -115,6 +118,59 @@ def test_实体过滤的列不算筛选落实(card):
     )
     spec = _spec(card, filters=["平台为ios"], sql_entity={"app_name": "haven"})
     assert _unapplied_extra_filters(sql, spec) == ["平台为ios"]
+
+
+@pytest.mark.parametrize("field", ["t.pt", "`t`.`pt`", "dwd_trade_payment_di.pt"])
+def test_带限定符的分区不算额外筛选(card, field):
+    sql = (
+        "select sum(amount) AS payment_amount from sitindw.dwd_trade_payment_di t "
+        f"where {field} = '20261116' LIMIT 10000"
+    )
+    assert _unapplied_extra_filters(sql, _spec(card, filters=["新用户"])) == ["新用户"]
+
+
+@pytest.mark.parametrize("extra", ["", " AND t.order_type = 'VIDEO_CALL'"])
+def test_按具体谓词区分固定口径与同列追加筛选(extra):
+    card = KnowledgeBase().match_metric("call_revenue")
+    sql = (
+        "select sum(t.amount) AS call_revenue from sitindw.dwd_social_call_di t "
+        "where t.pt = '20261116' AND (t.status IN ('PAID') "
+        "AND t.order_type IN ('MOCK_VIDEO', 'VOICE_CALL', 'VIDEO_CALL'))" + extra
+    )
+    assert _unapplied_extra_filters(sql, _spec(card, filters=["仅视频通话"])) == (
+        [] if extra else ["仅视频通话"]
+    )
+
+
+def test_带别名的漏筛在执行前拦下(tmp_path):
+    datasource = FixtureDataSource()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("缺少新用户筛选时不能执行全量查询")
+
+    datasource.execute = forbidden
+    result = pipeline.run(
+        "昨天新用户的支付金额", llm=StubLLM(
+            sql="SELECT sum(t.amount) AS payment_amount FROM sitindw.dwd_trade_payment_di t "
+                "WHERE t.pt='20260925'",
+            intent={"metric": "payment_amount", "time": {"expr": "昨天"}, "filters": ["新用户"]},
+        ), kb=KnowledgeBase(), datasource=datasource, today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok and result.result is None
+    assert "拦下：额外筛选没有落实到 SQL" in result.steps
+
+
+def test_同列追加视频筛选能执行并返回正确金额(tmp_path):
+    datasource = FixtureDataSource()
+    sql = CALL_SQL + " AND order_type='VIDEO_CALL'"
+    result = pipeline.run(
+        "昨天通话收入，只看视频通话", llm=StubLLM(
+            sql=sql,
+            intent={"metric": "call_revenue", "time": {"expr": "昨天"}, "filters": ["仅视频通话"]},
+        ), kb=KnowledgeBase(), datasource=datasource, today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert result.result.rows[0][0] == pytest.approx(datasource.execute(sql).iloc[0, 0])
 
 
 def test_单行_null_说没有数据而不是空():

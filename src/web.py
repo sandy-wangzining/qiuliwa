@@ -34,6 +34,7 @@ from src.export import write_csv
 from src.history import SqliteConversationStore
 from src.kb import KnowledgeBase, KnowledgeBaseError
 from src.llm import public_error_text
+from src.models import QueryConditions
 from src.ossie import get_ossie_kb
 
 logger = logging.getLogger(__name__)
@@ -261,6 +262,7 @@ class AskRequest(BaseModel):
     # 与 `question` 是同一类约束，之前只给了 question。
     conversation_id: str | None = Field(default=None, max_length=64)
     query_mode: Literal["knowledge", "ossie"] = "knowledge"
+    conditions: QueryConditions | None = None
 
 
 def _query_kb(query_mode: str) -> KnowledgeBase:
@@ -305,6 +307,8 @@ def _result_payload(
         # 查知识库这类回答：只有文本，没有图表和数据集
         return payload
     result = metric
+    if result.conditions is not None:
+        payload["query_conditions"] = result.conditions.model_dump()
     if result.card:
         # **用 `MetricCard.archive` 那一份投影，不再手写一遍。**
         # 手写两份必然漂移——实测已经漂了（archive 有 `metric` 无 `table`，
@@ -353,6 +357,20 @@ async def health() -> dict:
 
 @app.post("/api/ask", dependencies=[Depends(require_token)])
 async def ask(req: AskRequest, request: Request, owner_id: str = Depends(require_token)) -> StreamingResponse:
+    return await _ask(req, request, owner_id=owner_id)
+
+
+@app.post("/api/query", dependencies=[Depends(require_token)])
+async def query(
+    req: AskRequest, request: Request, owner_id: str = Depends(require_token),
+) -> StreamingResponse:
+    """页面主入口：两种知识来源共用受限参数编译，旧 /api/ask 保持兼容。"""
+    return await _ask(req, request, owner_id=owner_id, structured=True)
+
+
+async def _ask(
+    req: AskRequest, request: Request, *, owner_id: str, structured: bool = False,
+) -> StreamingResponse:
     if req.conversation_id:
         meta = await asyncio.to_thread(_conversations.meta, req.conversation_id, owner_id=owner_id)
         if meta is None:
@@ -385,7 +403,8 @@ async def ask(req: AskRequest, request: Request, owner_id: str = Depends(require
     # 服务对新请求全部 429，只能重启。
     try:
         return _start_ask(
-            req, request, conversation_id=req.conversation_id or Conversation().id, owner_id=owner_id
+            req, request, conversation_id=req.conversation_id or Conversation().id, owner_id=owner_id,
+            **({"structured": True} if structured else {}),
         )
     except BaseException:
         _release_ask(owner_id)
@@ -393,7 +412,8 @@ async def ask(req: AskRequest, request: Request, owner_id: str = Depends(require
 
 
 def _start_ask(
-    req: AskRequest, request: Request, *, conversation_id: str, owner_id: str = "local"
+    req: AskRequest, request: Request, *, conversation_id: str, owner_id: str = "local",
+    structured: bool = False,
 ) -> StreamingResponse:
     loop = asyncio.get_running_loop()
     queue: Queue = Queue()
@@ -421,6 +441,8 @@ def _start_ask(
                     output_dir=OUTPUT_DIR / _output_scope(owner_id),
                     # 审计同时记录认证身份和来源地址，便于追溯个人令牌对应的请求。
                     source=f"{owner_id}@{request.client.host if request.client else ''}",
+                    **({"conditions": req.conditions} if req.conditions is not None else {}),
+                    **({"structured": True} if structured else {}),
                 )
                 payload = _result_payload(
                     result, conversation_id=conversation_id, output_scope=_output_scope(owner_id)
@@ -543,6 +565,19 @@ async def catalog(query_mode: Literal["knowledge", "ossie"] = "knowledge") -> di
                 "definition": card.definition,
                 "source_table": card.source_table,
                 "dimensions": [column.desc or column.name for column in card.entity_columns],
+                "dimension_options": [
+                    {"name": column.name, "label": column.desc or column.name}
+                    for column in card.entity_columns
+                ],
+                "multi_table": card.is_multi_table,
+                "filter_options": [] if card.is_multi_table else [
+                    {"name": column.name, "label": column.comment or column.name, "type": column.type}
+                    for column in knowledge.table(card.source_table).columns
+                    if column.name != card.partition.key
+                ] + [
+                    {"name": column.name, "label": column.desc or column.name, "type": column.type}
+                    for column in card.entity_columns if column.expression
+                ],
                 "refresh": card.refresh,
                 "owner": card.owner,
                 "example_date": _datasource.sample_date(card.tables) if isinstance(

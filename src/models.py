@@ -136,6 +136,8 @@ class EntityColumn(BaseModel):
     # 计算维度：为空时这一维就是 name 对应的物理列；非空时用它作为 SQL 表达式
     # （例如金额档位 `case when amount >= 50 then 'high' ... end`）。
     expression: str = ""
+    type: str = "string"
+    is_time: bool = False
 
 
 class MetricComponent(BaseModel):
@@ -327,6 +329,42 @@ class EntityEntry(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class QueryFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    column: str = Field(min_length=1, max_length=128)
+    op: Literal["=", "!=", ">", ">=", "<", "<=", "in", "not in", "like", "is null", "is not null"]
+    value: str | int | float | bool | list[str | int | float | bool] | None = None
+
+    @field_validator("value")
+    @classmethod
+    def _bounded_value(cls, value):
+        values = value if isinstance(value, list) else [value]
+        if len(values) > 100 or any(isinstance(item, str) and len(item) > 500 for item in values):
+            raise ValueError("每个筛选最多 100 个值，每个值不能超过 500 字")
+        return value
+
+
+class AggregateFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    op: Literal["=", "!=", ">", ">=", "<", "<="]
+    value: int | float
+
+
+class QueryPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    filters: list[QueryFilter] = Field(default_factory=list, max_length=20)
+    having: list[AggregateFilter] = Field(default_factory=list, max_length=10)
+    order_by: Literal["metric", "time", "dimension"] = "metric"
+    descending: bool | None = None
+    limit: int | None = Field(default=None, ge=1, le=10000)
+    unsupported: str = ""
+
+    @field_validator("filters", "having", mode="before")
+    @classmethod
+    def _empty_lists(cls, value):
+        return [] if value is None else value
+
+
 class TimeSlot(BaseModel):
     expr: str = ""
     resolved: str = ""  # yyyy-MM-dd
@@ -359,6 +397,7 @@ class Intent(BaseModel):
     dimensions: list[str] = Field(default_factory=list)
     # 用户的额外筛选原话，随追问保存；不把这些文本直接拼成 SQL。
     filters: list[str] = Field(default_factory=list)
+    plan: QueryPlan | None = None
     # "为什么跌/涨""什么原因" 这类要归因的信号。
     # （曾经还有一个 `explain`——"问口径"的信号。它只有写入方、没有任何消费方，
     #   prompt 里那条"explain 填 true 当用户问口径"于是纯属空转，已删。）
@@ -373,6 +412,57 @@ class Intent(BaseModel):
         if isinstance(v, str):
             return [v] if v.strip() else []
         return list(v)  # type: ignore[arg-type]
+
+
+class QueryConditions(BaseModel):
+    """可编辑、可保存的查询输入；来源表、表达式和分区仍由服务端查知识库决定。"""
+
+    model_config = ConfigDict(extra="forbid")
+    metric: str = Field(min_length=1, max_length=128)
+    time: str = Field(default="昨天", max_length=200)
+    entity: EntitySlot | None = None
+    dimensions: list[str] = Field(default_factory=list, max_length=20)
+    filters: list[str] = Field(default_factory=list, max_length=30)
+    plan: QueryPlan | None = None
+
+    @field_validator("dimensions", "filters")
+    @classmethod
+    def _bounded_text(cls, values):
+        if any(len(value) > 500 for value in values):
+            raise ValueError("每条维度或筛选不能超过 500 字")
+        return values
+
+    @field_validator("entity")
+    @classmethod
+    def _bounded_entity(cls, entity):
+        if entity is not None:
+            values = entity.value if isinstance(entity.value, list) else [entity.value]
+            if len(values) > 50 or any(len(value) > 200 for value in values):
+                raise ValueError("最多选择 50 个实体，每个名称不能超过 200 字")
+        return entity
+
+    def to_intent(self) -> Intent:
+        phrases = list(self.filters)
+        if self.plan and (self.plan.filters or self.plan.having):
+            phrases = [
+                f"明细筛选：{item.column} {item.op}" + (f" {item.value}" if item.value is not None else "")
+                for item in self.plan.filters
+            ]
+            phrases.extend(f"汇总值 {item.op} {item.value}" for item in self.plan.having)
+        return Intent(
+            metric=self.metric, time=TimeSlot(expr=self.time),
+            entity=self.entity.model_copy(deep=True) if self.entity else None,
+            dimensions=list(self.dimensions), filters=phrases,
+            plan=self.plan.model_copy(deep=True) if self.plan else None,
+        )
+
+    @classmethod
+    def from_intent(cls, intent: Intent) -> QueryConditions:
+        return cls(
+            metric=intent.metric, time=intent.time.expr, entity=intent.entity,
+            dimensions=intent.dimensions, filters=[phrase[:500] for phrase in intent.filters[:30]],
+            plan=intent.plan,
+        )
 
 
 class GuardResult(BaseModel):

@@ -6,7 +6,8 @@
 
 | 目录 | 谁维护 | 怎么更新 |
 |---|---|---|
-| `metrics/` | ★ **你手工写** | 直接编辑 Markdown + YAML，加完就能用——**不用重启**，服务每次请求都比对文件的 mtime，变了就重载。改完跑 `pytest tests/test_kb_integrity.py` 自检 |
+| `metrics/` | 手工维护 | 知识库模式读取 Markdown + YAML。修改后运行 `python -m pytest tests/test_kb_integrity.py` |
+| `ossie/` | 导出主模型，手工维护增量 | Ossie 模式读取 `sitin.yaml` 和 `extra.yaml`。修改后运行 `python -m src.ossie --validate` |
 | `sitin_指标 wiki.md` | ★ **你手工写** | 人读的口径文档，与 `metrics/` 保持一致 |
 | `boundaries/` | ★ **你手工写** | 直接编辑 Markdown |
 | `entities/` | 脚本同步 | `python -m src.sync_schema --source odps --entities` |
@@ -72,8 +73,9 @@ where {partition}
 必须结构化；下面的 Markdown 是**给人读的**，引号括号随便用，没有转义问题。
 散文小节标题认 `口径` / `参考 SQL` / `上游` / `坑` 这些关键字，认不出的内容会并进口径说明，不会丢。
 
-**参考 SQL 会进 prompt 当例子。** 分区必须写 `{partition}` 占位符（或 `{pt}` 只换日期值）——
-写死日期的话模型会照抄一个过期日期，而那个日期恰好能跑通、恰好返回空结果，看起来像「那天没数据」。
+**参考 SQL 用来核对口径，也用于旧知识库入口的 SQL 生成提示。** 分区用 `{partition}` 或 `{pt}` 占位。
+网页结构化取数使用卡片的 `compute.expression`、`required_filters`、`partition` 和 `entity_columns` 编译 SQL，
+修改参考 SQL 时也要核对对应声明。
 
 **只写散文，让工具起草字段块：**
 
@@ -91,9 +93,25 @@ python -m src.card_draft knowledge/metrics/sitin.md --write
 - **分区字段是 `pt`，不是 `dt`**。格式 `yyyyMMdd`。
 - **时区默认美东**（`America/New_York`），只有投放域的卡片显式写 `Asia/Shanghai`。写错会在日期边界上整体偏一天，查出来的数看着完全正常。
 - **`required_filters` 是防模型自作聪明的**。它看到 SQL 常会主动补一个 `status = 1`，而它不知道那会改变口径。
-- **`caveats` 会进 prompt**，当作 SQL 生成时的注意事项。把"这个指标可能出什么错"提前写下来，比出事后排查便宜。
+- **`caveats` 用来展示口径注意事项**，也用于旧入口的 SQL 生成提示。需要在查询中强制生效的条件应写入 `required_filters`。
 
 新建卡片的流程：先在 `tables/schema.md` 里找到目标表和字段（确认字段名和注释），手算一条 SQL 跟口径 owner 核对数字，对得上再写卡片。
+
+## Ossie 语义模型
+
+网页切到 Ossie 时加载 `ossie/sitin.yaml`，再合并同目录下的 `extra.yaml`。
+两种模式要同步口径时，先更新卡片，再将主模型重新导出到 `output/`，对照差异同步正式文件。
+单独维护的 Ossie 指标、计算字段和枚举放在 `extra.yaml`。
+
+```bash
+python -m src.ossie --export output/ossie-from-cards.yaml
+python -m src.ossie --validate
+python -m pytest tests/test_ossie.py tests/test_ossie_standard.py tests/test_query_acceptance.py
+```
+
+`--validate` 校验当前正式文件与增量。需要校验导出的完整候选文件时，可传 `--model output/ossie-from-cards.yaml`。
+用 `--dump output/ossie-model.yaml` 可以导出主模型和增量合并后的完整标准文档。
+[Ossie 模式维护](ossie/README.md) · [规范、迁移和执行边界](../docs/ossie-integration.md)
 
 ## boundaries/ —— 边界声明
 
@@ -139,8 +157,8 @@ is_recharge int -- 是否充值：1=充值成功, 0=未充值  ← 精确
 
 ## 更新之后
 
-改了 `metrics/` **不需要重启服务**——`KnowledgeBase` 每次请求都会比对文件的 mtime，
-变了就重载（`refresh_if_changed()`）。改完可以直接问一句验证：
+修改 `metrics/` 或 `ossie/` 后可刷新网页目录，再在对应模式查询。服务按文件修改时间重新加载。
+验证旧知识库入口的 SQL 可使用 CLI 的 `--dry-run`。
 
 ```bash
 python -m src.cli "你的问题" --dry-run   # 只看生成的 SQL，不执行

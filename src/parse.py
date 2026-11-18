@@ -54,6 +54,9 @@ SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆�
    指定多个产品或渠道时，entity.value 用数组完整保留，不能只取其中一个；
    「haven和sitin分别充值多少」应填 entity={"type":"app","value":["haven","sitin"]}，
    dimensions=["产品"]。单个对象仍用字符串。
+   数值比较也必须放 filters，等于不能漏掉；保留「单笔/每笔」限定，不能改写成汇总筛选。
+   「单笔支付金额等于12.34的金额合计」→ filters=["单笔支付金额等于12.34"]；
+   「各产品支付金额等于200」→ dimensions=["产品"]、filters=["支付金额等于200"]。
 8. attribution 填 true 当用户问的是**某个指标为什么变**："为什么跌/涨""是什么原因"
    "怎么回事""是谁导致的""分析一下为什么"。只是要一个数（"9月收入多少"）不填。
    注意：问"有哪些表""某个字段是什么意思"是**查结构**，不是归因，不填。
@@ -73,6 +76,7 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
   "time": {"expr": "..."},
   "dimensions": [...],
   "filters": null 或 ["合并后的额外筛选原话"],
+  "query_options_changed": true 或 false,
   "attribution": false
 }
 
@@ -111,7 +115,8 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
     「把新老用户都算上」改为 []，但仍保留 haven 等产品实体、时间和分组。
     不要把 entity、时间或分组重复写进 filters；多个值的或条件放在一条里，如「平台为ios或安卓」。
 12. 同一指标只换时间、实体或筛选时，未改变的 dimensions 填 null，代码继承；
-    「合起来」「不拆分」才清为 []；「不分系统，按产品汇总」填 ["产品"]。
+    「合起来」「不拆分」才清为 []；「合起来」保留已选产品或渠道，明确要求全平台才清实体。
+    「不分系统，按产品汇总」填 ["产品"]。
 13. 一句已经包含新指标和明确时间时，即使以「换成」开头也视为新话题，
     不继承旧筛选或实体。例如从 Facebook 的投放回报换成「昨天的充值总额」，
     应查全平台昨天的支付金额，不能继承 Facebook 广告渠道。
@@ -119,6 +124,8 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
     「昨天下午3点」→ time 只留「昨天」，小时放 filters（如「支付小时为15点」）。
     系统、手机系统等维度保留原话；「按支付拆」不能猜成支付方式。
     多个产品或渠道用 entity.value 数组，逐个保留。
+15. 只改时间、产品或分组时 query_options_changed=false；修改额外筛选、排序、Top N
+    或聚合值条件时填 true。这个标志决定是否复用已经确认的查询参数。
 """
 
 
@@ -137,6 +144,7 @@ def parse_followup(
         "time": {"expr": previous.time.expr},
         "dimensions": previous.dimensions,
         "filters": previous.filters,
+        "query_plan": previous.plan.model_dump() if previous.plan else None,
         # 上一轮是不是在问原因。`FOLLOWUP_SYSTEM` 要求"接着上一轮的归因"，
         # 但上一轮的 attribution **从来没喂给它**——模型只能猜。不带上它的话，
         # 「那9月12到9月20呢」这种既没有归因词、又看不出上一轮在问什么的追问，
@@ -177,7 +185,38 @@ def parse_followup(
             intent.filters = list(previous.filters)
         if data.get("dimensions") is None:
             intent.dimensions = list(previous.dimensions)
+        if (
+            data.get("query_options_changed") is False and previous.plan is not None
+            and intent.filters == previous.filters
+        ):
+            intent.plan = previous.plan.model_copy(deep=True)
+            if data.get("dimensions") is not None and intent.dimensions != previous.dimensions:
+                from src.partition import normalize_time_grain
+
+                intent.plan.order_by = "time" if any(
+                    normalize_time_grain(dimension) for dimension in intent.dimensions
+                ) else "metric"
+                intent.plan.descending = None
+    _normalize_platform_entity(intent, question, previous if is_followup else None)
     return intent, is_followup
+
+
+def _normalize_platform_entity(intent: Intent, question: str, previous: Intent | None = None) -> None:
+    """模型偶尔把 iOS/Android 填成产品；原话明确提到时归回平台筛选。"""
+    entity = intent.entity
+    if entity is None or entity.type.lower() not in ("app", "platform", "os"):
+        return
+    values = entity.value if isinstance(entity.value, list) else [entity.value]
+    platforms = [value.strip().lower() for value in values]
+    if not platforms or any(
+        value not in ("ios", "android")
+        or not re.search(rf"(?<![a-z]){value}(?![a-z])", question, re.IGNORECASE)
+        for value in platforms
+    ):
+        return
+    intent.entity = previous.entity.model_copy(deep=True) if previous and previous.entity else None
+    intent.filters.append("平台限定为" + "或".join(platforms))
+    intent.plan = None
 
 
 #: 用户明确"不要实体"的说法。命中时**不继承**上一轮的实体。
@@ -192,7 +231,7 @@ def parse_followup(
 #: 漏掉的话用户要全平台、拿到的还是上一轮那个 app 的数。
 _NO_ENTITY_MARKERS = (
     "总的", "整体", "全部", "所有", "不分", "不拆", "都算", "总共", "一共",
-    "全平台", "全渠道", "全量", "全网", "全地区", "合起来",
+    "全平台", "全渠道", "全量", "全网", "全地区",
 )
 
 
@@ -331,4 +370,6 @@ def parse_intent(question: str, llm: LLMClient, model: str, cards, today: date |
         llm, system=SYSTEM, user=_date_hint(today) + question + hint, model=model, max_tokens=800
     )
     # 槽位缺失由代码判定（在 _to_intent 里），不交给模型自述——模型倾向说"齐了"
-    return _to_intent(data)
+    intent = _to_intent(data)
+    _normalize_platform_entity(intent, question)
+    return intent
