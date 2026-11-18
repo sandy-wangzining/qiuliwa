@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 
-from src.kb import KnowledgeBase
+from src.catalog import MetricCatalog
 from src.models import MetricCard, MetricComponent
 from src.partition import render_card_filters, time_grain_sql
 
@@ -61,7 +61,7 @@ def output_dimensions(card: MetricCard) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def validate_card(card: MetricCard, kb: KnowledgeBase) -> list[str]:
+def validate_card(card: MetricCard, kb: MetricCatalog) -> list[str]:
     """检查一张多表卡片写对没有。返回问题清单，空列表表示没问题。
 
     这些都是**写卡片时就能发现**的错误，但如果不检查，它们不会让程序崩，
@@ -238,7 +238,7 @@ def _join_clause(card: MetricCard, aliases: dict[str, str], subqueries: list[str
 
 
 def build_sql(
-    card: MetricCard, partition_clause: str, kb: KnowledgeBase, time_grain: str | None = None
+    card: MetricCard, partition_clause: str, kb: MetricCatalog, time_grain: str | None = None
 ) -> str:
     """拼出多表指标的完整 SQL。
 
@@ -251,7 +251,7 @@ def build_sql(
     return _wrap_by_time_grain(card, core, time_grain)
 
 
-def _build_core(card: MetricCard, partition_clause: str, kb: KnowledgeBase) -> str:
+def _build_core(card: MetricCard, partition_clause: str, kb: MetricCatalog) -> str:
     """按关联键（通常是 pt）逐一对齐的那层 SQL——即"每天一行"的那份结果。"""
     join = card.join
     aliases = component_aliases(card)

@@ -9,12 +9,11 @@ from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
-import sqlglot
 import yaml
 from jsonschema import Draft202012Validator
 from sqlglot import exp
-from sqlglot.errors import ParseError, TokenError
 
+from src.sql_expression import parse_expression
 from src.vendor.apache_ossie.loading import UniqueKeyLoader, unique_json_object
 
 VERSION = "0.3.0.dev0"
@@ -69,29 +68,6 @@ def expression(node: dict) -> str:
                 return parse_expression(text, dialect="").sql(dialect="hive")
             return text.strip()
     raise ValueError(f"{node.get('name', '表达式')} 没有当前执行器支持的 SQL 方言")
-
-
-@lru_cache(maxsize=2048)
-def parse_expression(text: str, *, field: bool = False, dialect: str = "hive") -> exp.Expression:
-    try:
-        statements = sqlglot.parse(text, read=dialect)
-    except (ParseError, TokenError) as error:
-        raise ValueError("语义表达式不是有效的受限 SQL 表达式") from error
-    if len(statements) != 1 or statements[0] is None:
-        raise ValueError("语义表达式只能有一个标量表达式")
-    tree = statements[0]
-    if tree.find(exp.Query, exp.DDL, exp.DML, exp.Command, exp.Window, exp.Placeholder, exp.Parameter):
-        raise ValueError("当前语义表达式不支持子查询、语句、窗口函数或参数占位符")
-    if isinstance(tree, exp.Alias) or tree.find(exp.Agg):
-        raise ValueError("当前执行器不支持表达式别名或 AGG；不能当作完整的 Ossie 查询引擎使用")
-    if field and tree.find(exp.AggFunc):
-        raise ValueError("Ossie field 必须是行级表达式，不能包含聚合")
-    for column in tree.find_all(exp.Column):
-        if not all(
-            isinstance(part, exp.Identifier) and _IDENTIFIER.fullmatch(part.name) for part in column.parts
-        ):
-            raise ValueError("当前执行器只支持普通字段标识符")
-    return tree
 
 
 def rewrite_columns(text: str, tree: exp.Expression, replace: Callable[[exp.Column], str]) -> str:

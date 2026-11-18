@@ -4,13 +4,15 @@ import json
 import os
 import shutil
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 import yaml
 from fastapi.testclient import TestClient
 
-from src import pipeline, web
+from src import kb as knowledge_module
+from src import ossie, pipeline, web
 from src.conversation import Conversation, Turn
 from src.datasource import FixtureDataSource
 from src.harness.loop import AgentResult
@@ -476,11 +478,79 @@ def test_unavailable_ossie_does_not_fall_back_to_knowledge(service, monkeypatch)
     def missing():
         raise KnowledgeBaseError("Ossie 模型不存在")
 
-    monkeypatch.setattr(web, "get_ossie_kb", missing)
+    monkeypatch.setattr("src.ossie.get_ossie_kb", missing)
     assert client.get("/api/catalog?query_mode=ossie").status_code == 503
     assert client.get("/api/catalog").status_code == 200
     failed = _ask(client, query_mode="ossie")
     assert not failed["ok"] and "Ossie" in failed["message"] and calls == []
+
+
+@pytest.mark.parametrize("mode,other", [("knowledge", "ossie"), ("ossie", "knowledge")])
+def test_broken_mode_isolated_and_recovers_without_restart(service, monkeypatch, tmp_path, mode, other):
+    client, _, calls = service
+    monkeypatch.setattr(web, "_kb", None)
+    if mode == "knowledge":
+        good = knowledge_module.SCHEMA_CACHE
+        broken = tmp_path / good.name
+        monkeypatch.setattr(knowledge_module, "SCHEMA_CACHE", broken)
+    else:
+        good = MODEL_PATH
+        broken = tmp_path / good.name
+        monkeypatch.setattr(ossie, "get_settings", lambda: SimpleNamespace(ossie_model_path=broken))
+    broken.write_text("{", encoding="utf-8")
+
+    assert client.get("/api/health").json() == {"ok": True}
+    assert client.get("/api/catalog", params={"query_mode": mode}).status_code == 503
+    result = _ask(client, query_mode=mode)
+    assert not result["ok"] and result["query_mode"] == mode
+    assert not calls
+    healthy = client.get("/api/catalog", params={"query_mode": other})
+    assert healthy.status_code == 200 and healthy.json()["metrics"]
+    assert _ask(client, query_mode=other)["ok"]
+
+    shutil.copyfile(good, broken)
+    assert client.get("/api/catalog", params={"query_mode": mode}).status_code == 200
+    assert _ask(client, query_mode=mode)["ok"]
+    assert [catalog.mode for catalog in calls] == [other, mode]
+
+
+def test_parallel_first_turns_cannot_mix_modes_in_one_history(service, monkeypatch):
+    client, store, calls = service
+    store.save(Conversation(id="empty", owner_id="user:alice"))
+    read_messages = store.messages
+    both_read = threading.Barrier(2, timeout=5)
+
+    def read_before_either_request_starts(conversation_id, limit, *, owner_id):
+        messages = read_messages(conversation_id, limit, owner_id=owner_id)
+        if conversation_id == "empty" and limit == 1:
+            both_read.wait()
+        return messages
+
+    monkeypatch.setattr(store, "messages", read_before_either_request_starts)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(
+            lambda mode: _ask(client, query_mode=mode, conversation_id="empty"), ("knowledge", "ossie"),
+        ))
+
+    assert len(calls) == 1
+    assert sum(result["ok"] for result in results) == 1
+    assert "查询模式与历史会话不同" in next(result for result in results if not result["ok"])["message"]
+    saved = store.load("empty", owner_id="user:alice")
+    assert len(saved.turns) == 1 and saved.last_turn().meta["query_mode"] == calls[0].mode
+
+
+def test_ossie_missing_metric_does_not_write_knowledge_gap(tmp_path, monkeypatch):
+    def no_gap(*args, **kwargs):
+        pytest.fail("Ossie 缺少指标不应登记到 Markdown 知识库台账")
+
+    monkeypatch.setattr("src.tools.query_metric.notify.notify_missing_metric", no_gap)
+    result = pipeline.run(
+        "查询尚未录入的指标",
+        kb=OssieKnowledgeBase(),
+        llm=SemanticStub({"metric": "only_missing_in_this_model", "time": {"expr": "昨天"}}),
+        datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok and "还没有录入Ossie 模型" in result.message
 
 
 def test_invalid_mode_and_ossie_catalog(service):
@@ -492,20 +562,8 @@ def test_invalid_mode_and_ossie_catalog(service):
     assert calls == []
 
 
-def test_快照与指标卡片保持同一口径():
-    """Ossie 快照是导出产物，**口径必须与 Markdown 卡片一致**。
-
-    两个模式各读一份定义：知识库读 `knowledge/metrics/*.md`，Ossie 读
-    `knowledge/ossie/sitin.yaml`。卡片改了而快照没重新导出时，同一句话在两种模式下
-    会给出**不同数字**，界面上完全看不出来——这是这套双轨设计最危险的漂移。
-
-    实锤过一次（PR #23）：卡片 `required_filters` 里的说明带单引号，护栏判"缺少口径
-    过滤"导致指标查不出数；只改卡片的话 Ossie 模式仍是坏的，因为快照里还留着旧写法。
-
-    口径比的是**影响数字的三样**：聚合表达式、`required_filters`、指标是否都存在。
-    不比 YAML 的具体排版和 `expression: ""` 这类字段增减——那是导出格式的细节，
-    整体重导出时自然会变（当前就积着 700 多行这种差异）。
-    """
+def test_两种模式的共用指标保持相同口径():
+    """各模式可以独立增加指标。共用指标的表达式和口径过滤必须一致。"""
     import re
 
     def bare(sql: str) -> str:
@@ -514,11 +572,11 @@ def test_快照与指标卡片保持同一口径():
 
     cards = {card.metric: card for card in KnowledgeBase().cards}
     snapshot = {card.metric: card for card in OssieKnowledgeBase().cards}
-    missing = sorted(set(cards) - set(snapshot))
-    assert not missing, f"这些指标在 Markdown 卡片里有、Ossie 快照里没有：{missing}"
+    shared = cards.keys() & snapshot.keys()
+    assert shared, "两种模式没有可对账的共用指标"
 
     expr_diff, filter_diff = [], []
-    for name in sorted(cards):
+    for name in sorted(shared):
         if bare(cards[name].compute.expression) != bare(snapshot[name].compute.expression):
             expr_diff.append(
                 f"{name}\n    卡片: {cards[name].compute.expression}\n"
@@ -531,9 +589,9 @@ def test_快照与指标卡片保持同一口径():
 
     assert not expr_diff, (
         "这些指标的聚合表达式两边不一致，同一句话会算出不同的数：\n" + "\n".join(expr_diff)
-        + "\n改完卡片后跑：python -m src.ossie --export knowledge/ossie/sitin.yaml"
+        + "\n先导出候选模型到 output/，核对后再同步两份定义"
     )
     assert not filter_diff, (
         "这些指标的口径过滤两边不一致：\n" + "\n".join(filter_diff)
-        + "\n改完卡片后跑：python -m src.ossie --export knowledge/ossie/sitin.yaml"
+        + "\n先导出候选模型到 output/，核对后再同步两份定义"
     )

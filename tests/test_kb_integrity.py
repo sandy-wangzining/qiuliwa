@@ -381,6 +381,35 @@ def test_半截卡片不会让知识库变得不可用(tmp_path):
     assert [c.metric for c in kb.cards] == ["payment_amount"]
 
 
+def test_missing_or_incomplete_schema_retains_snapshot_until_repaired(tmp_path):
+    import json
+
+    from src.kb import SCHEMA_CACHE
+
+    schema_path = tmp_path / SCHEMA_CACHE.name
+    original = json.loads(SCHEMA_CACHE.read_text(encoding="utf-8"))
+    schema_path.write_text(json.dumps(original), encoding="utf-8")
+    kb = KnowledgeBase(schema_path=schema_path)
+    previous = kb.snapshot()
+    table = previous.match_metric("payment_amount").source_table
+    bare = table.split(".")[-1]
+    old_comment = previous.table(table).comment
+
+    schema_path.unlink()
+    assert not kb.refresh_if_changed()
+    assert kb.table(table).comment == old_comment
+    schema_path.write_text(json.dumps({key: value for key, value in original.items() if key != bare}),
+                           encoding="utf-8")
+    assert not kb.refresh_if_changed()
+    assert kb.table(table).comment == old_comment
+
+    original[bare]["comment"] = "更新后的测试说明"
+    schema_path.write_text(json.dumps(original), encoding="utf-8")
+    assert kb.refresh_if_changed()
+    assert kb.snapshot().table(table).comment == "更新后的测试说明"
+    assert previous.table(table).comment == old_comment
+
+
 def _write_entities(path: Path, keys: list[str]) -> None:
     body = "\n".join(f"  - key: {key}\n    value: {key}" for key in keys)
     path.write_text(f"column: app_name\nentries:\n{body}\n", encoding="utf-8")
@@ -443,7 +472,7 @@ def test_业务字典缓存并发载入不抛异常():
     """
     import threading
 
-    from src import kb
+    from src import catalog
 
     errors: list[BaseException] = []
 
@@ -451,8 +480,8 @@ def test_业务字典缓存并发载入不抛异常():
         try:
             for _ in range(80):
                 # 清空缓存，逼出「未命中 → 遍历清理 → 写入」这条完整路径
-                with kb._ENTITIES_CACHE_LOCK:
-                    kb._ENTITIES_CACHE.clear()
+                with catalog._ENTITIES_CACHE_LOCK:
+                    catalog._ENTITIES_CACHE.clear()
                 load_entities(kind)
         except BaseException as e:  # noqa: BLE001 — 要抓住任何异常，包括 RuntimeError
             errors.append(e)
@@ -495,7 +524,7 @@ def test_业务字典的类型大小写不敏感():
 # 边界写成 `[a-z0-9]`（漏掉 `_`）时，`beth_ios` 这种**字典里没有**的写法会静默命中
 # `beth` —— 查出来的是另一个 app 的数据，而界面上完全看不出来。
 # 这是 `resolve_entity` docstring 里"绝不猜"要防的第一类错。
-# 边界现在只有一份实现（`src/kb.py::name_boundary_re`），实体与维度共用。
+# 边界现在只有一份实现（`src/catalog.py::name_boundary_re`），实体与维度共用。
 # ---------------------------------------------------------------------------
 
 

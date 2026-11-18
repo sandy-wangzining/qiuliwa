@@ -57,8 +57,8 @@ from src.harness.metrics import (
     M_ATTRIBUTION_ROWS,
     M_ATTRIBUTION_SLICES,
 )
-from src.kb import KnowledgeBase, KnowledgeBaseError, MetricNotRecorded
-from src.ossie import OssieKnowledgeBase, compile_sql as compile_ossie_sql
+from src.catalog import KnowledgeBaseError, MetricCatalog, MetricNotRecorded
+from src.kb import KnowledgeBase
 from src.llm import LLMClient, build_llm, public_error_text
 from src.models import (
     EntityColumn, Intent, MetricCard, QueryConditions, QueryPlan, QueryRecord, QueryResult, TimeSlot,
@@ -71,6 +71,7 @@ from src.partition import (
     resolve_partition_or_raise,
     time_grain_sql,
 )
+from src.query_compile import compile_sql
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +117,7 @@ def _slot_summary(intent: Intent) -> str:
     return "，".join(parts)
 
 
-def _recheck_metric_by_alias(card: MetricCard, question: str, kb: KnowledgeBase, note) -> MetricCard:
+def _recheck_metric_by_alias(card: MetricCard, question: str, kb: MetricCatalog, note) -> MetricCard:
     """按**别名契约**复核模型选的指标，必要时纠正（并把纠正写进过程）。
 
     别名清单就是契约——[1] 步把别名喂给模型，就是为了让它把口语归一化到指标名。
@@ -149,7 +150,7 @@ def _recheck_metric_by_alias(card: MetricCard, question: str, kb: KnowledgeBase,
 def _resolve_followup_dimensions(
     intent: Intent,
     card: MetricCard,
-    kb: KnowledgeBase,
+    kb: MetricCatalog,
     is_followup: bool,
     previous: Intent | None,
     note,
@@ -269,9 +270,6 @@ class QueryMetricTool:
             return ToolResult(
                 ok=False, message="没收到要查的问题", error_type=ERR_INVALID_CALL
             )
-        # 走 pipeline / 飞书时绕过了 agent 那层，这里自己对齐一次磁盘上的知识库
-        if ctx.kb is not None:
-            ctx.kb.refresh_if_changed()
         try:
             result = self._run(
                 question,
@@ -285,7 +283,7 @@ class QueryMetricTool:
                 # 往下传——材料要据此算出"卡片声明的维度里还有哪几个没查过"。
                 attribution_slices=[list(s) for s in ctx.metrics.get("attribution_slices", [])],
                 llm=ctx.llm,
-                kb=ctx.kb,
+                kb=ctx.kb.snapshot() if ctx.kb is not None else None,
                 datasource=ctx.datasource,
                 emit=ctx.emit,
                 approve=ctx.approve,
@@ -296,6 +294,8 @@ class QueryMetricTool:
                 conditions=ctx.conditions,
                 structured=ctx.structured,
             )
+        except KnowledgeBaseError as error:
+            result = PipelineResult(ok=False, question=question, message=str(error))
         except Exception as e:
             # `_run_impl` 已经接住了知识库 / 时间 / 业务类异常；能走到这里的是没预料到的
             # （LLM 网关超时、pydantic 校验失败、驱动抛的怪东西）。
@@ -381,7 +381,7 @@ class QueryMetricTool:
         question: str,
         *,
         llm: LLMClient | None = None,
-        kb: KnowledgeBase | None = None,
+        kb: MetricCatalog | None = None,
         datasource: DataSource | None = None,
         emit: Emitter | None = None,
         approve: Approver | None = None,
@@ -489,7 +489,7 @@ class _QuerySpec:
     ctx: retrieve.RetrievalContext
     intent: Intent
     card: MetricCard
-    kb: KnowledgeBase
+    kb: MetricCatalog
     llm: LLMClient
     datasource: DataSource
     partition_clause: str
@@ -647,6 +647,7 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     """跑一遍 [5][6][7]。**不重试**——重试循环留在调用方（`_run_impl` / 归因各自决定）。"""
     card = spec.card
     note = spec.note
+    structured = spec.kb.mode == "ossie" or getattr(spec, "structured", False)
     if card.is_multi_table:
         # 多表指标的 SQL 由代码按卡片的关联规则拼，不给模型插手的机会——
         # 关联键漏一个、左右表调个顺序，数字就虚高几倍而界面看不出来。
@@ -666,10 +667,10 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         # 的静默改口径；顺带省掉每个切片约一次 LLM 调用。
         note("generate", "按指标卡片生成 SQL…")
         sql = spec.slice_sql
-    elif isinstance(spec.kb, OssieKnowledgeBase) or getattr(spec, "structured", False):
+    elif structured:
         note("generate", "按已确认的指标与查询参数编译 SQL…")
         try:
-            sql = compile_ossie_sql(
+            sql = compile_sql(
                 spec.question, spec.ctx, spec.intent, spec.partition_clause, spec.entity_filters,
                 spec.row_limit, spec.llm, get_settings().model_sql, error_feedback=spec.error_feedback,
                 columns={column.name for column in spec.kb.table(spec.ctx.table).columns},
@@ -759,12 +760,8 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
             )
         return _Outcome(sql=sql, error_feedback=f"SQL 校验未通过：{verdict.reason}")
 
-    # 只看知识库模式的单表指标：
-    # - Ossie 的筛选是**代码编译**出来的，本来就不会漏，而且它的计算维度会把条件
-    #   编成表达式（`case when amount >= 50 ...`），按列名判会误拦；
-    # - 多表指标的 SQL 由 `multitable.build_sql` 按关联规则拼，模型不参与，且卡片
-    #   没有 `compute.expression` 可参照。
-    if isinstance(spec.kb, OssieKnowledgeBase) or card.is_multi_table or getattr(spec, "structured", False):
+    # 只有旧入口的单表 SQL 由模型直接写，需要额外核对原话中的筛选。
+    if structured or card.is_multi_table:
         miss: list[str] = []
     else:
         miss = _unapplied_extra_filters(sql, spec)
@@ -1115,7 +1112,7 @@ def _run_attribution(
     question: str,
     card: MetricCard,
     intent: Intent,
-    kb: KnowledgeBase,
+    kb: MetricCatalog,
     llm: LLMClient,
     datasource: DataSource,
     entity_filters: dict[str, str | list[str]],
@@ -1382,7 +1379,7 @@ def _run_impl(
     question: str,
     *,
     llm: LLMClient | None = None,
-    kb: KnowledgeBase | None = None,
+    kb: MetricCatalog | None = None,
     datasource: DataSource | None = None,
     emit: Emitter | None = None,
     approve: Approver | None = None,
@@ -1508,7 +1505,7 @@ def _run_impl(
         # 用户看到的是一句"这次没做归因"。
         if card.metric and card.metric != intent.metric:
             intent.metric = card.metric
-        if card.is_multi_table and structured and not intent.plan and re.search(
+        if card.is_multi_table and (structured or kb.mode == "ossie") and not intent.plan and re.search(
             r"排名|最高|最低|排序|升序|降序|\btop\s*\d+\b|前\s*[一二两三四五六七八九十百\d]+\s*[名条位]",
             question, re.IGNORECASE,
         ):
@@ -2020,6 +2017,8 @@ def _run_impl(
     except (ModelCallCancelled, ModelDeadlineExceeded) as e:
         return _result(ok=False, question=question, message=str(e), intent=intent, card=card, steps=steps)
     except MetricNotRecorded as e:
+        if kb.mode == "ossie":
+            return _result(ok=False, question=question, message=str(e), intent=intent, steps=steps)
         # 指标没录入：如实说，绝不挑一张表试。顺手推一条给维护者——
         # 知识库里该有哪些指标是用户问出来的，不问不知道
         try:
@@ -2043,7 +2042,7 @@ def _run_impl(
         return _result(ok=False, question=question, message=str(e), intent=intent, card=card, steps=steps)
 
 
-def _entity_filter_error(filters: dict[str, str | list[str]], card: MetricCard, kb: KnowledgeBase) -> str:
+def _entity_filter_error(filters: dict[str, str | list[str]], card: MetricCard, kb: MetricCatalog) -> str:
     """实体过滤落不到这张卡片上时，给一句人话；能落上返回空字符串。
 
     判"落不下"而不是"猜一个列名去试"，是因为这条链路上静默错数的代价比拒答高：
@@ -2073,7 +2072,7 @@ def _entity_filter_error(filters: dict[str, str | list[str]], card: MetricCard, 
     return (
         f"这张卡片查的是 {schema.bare_name}，表里没有字段 { '、'.join(missing) }，"
         f"所以没法按「{conditions}」过滤。请去掉实体条件，或换一张带这个字段的指标；"
-        f"如果字典里这个实体的 column 写错了，改 knowledge/entities/ 下对应的 yaml"
+        f"如果字典里这个实体的 column 写错了，改 entities/ 下对应的 yaml"
     )
 
 

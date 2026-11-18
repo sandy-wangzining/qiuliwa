@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 
 from src import multitable
-from src.kb import KnowledgeBase, KnowledgeBaseError, name_boundary_re
+from src.catalog import KnowledgeBaseError, MetricCatalog, name_boundary_re
 from src.models import MetricCard
 from src.partition import normalize_time_grain
 
@@ -43,7 +43,7 @@ class RetrievalContext:
         return "、".join(self.dimensions) if self.dimensions else ""
 
 
-def locate_metric(metric_name: str, kb: KnowledgeBase) -> MetricCard:
+def locate_metric(metric_name: str, kb: MetricCatalog) -> MetricCard:
     """指标名 → 卡片。确定性匹配，日志里能说清命中了哪张卡片、哪个别名。"""
     card = kb.match_metric(metric_name)
     logger.info(
@@ -70,7 +70,7 @@ class ResolvedDimensions:
 
 
 def resolve_dimensions(
-    card: MetricCard, requested: list[str], kb: KnowledgeBase
+    card: MetricCard, requested: list[str], kb: MetricCatalog
 ) -> ResolvedDimensions:
     """"拆"的维度：业务维度必须是卡片声明过的字段（模型不能自己发明），时间粒度由代码认。
 
@@ -160,7 +160,7 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
 
     # 列名按**词边界**匹配：`os` / `ct` / `id` 这种两字母列名不能被 `cost`、`posts`
     # 命中——命中了就静默映射到错误的拆解维度，数字看着正常、维度不是你问的那个。
-    # 边界用 `kb.name_boundary_re`（与实体解析**共用同一份**，别在这里另写一个：
+    # 边界用 `catalog.name_boundary_re`（与实体解析**共用同一份**，别在这里另写一个：
     # 以前两边各写一遍、实体那侧漏了 `_`，注释还都声称"同款"，四个轮次都没看出来）。
     named = [
         column
@@ -211,7 +211,7 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
 
 
 def build_multi_context(
-    card: MetricCard, kb: KnowledgeBase, time_grains: list[str] | None = None
+    card: MetricCard, kb: MetricCatalog, time_grains: list[str] | None = None
 ) -> RetrievalContext:
     """多表指标的上下文。
 
@@ -239,7 +239,7 @@ def build_multi_context(
 def build_context(
     card: MetricCard,
     dimensions: list[str],
-    kb: KnowledgeBase,
+    kb: MetricCatalog,
     time_grains: list[str] | None = None,
 ) -> RetrievalContext:
     """组装注入 prompt 的上下文。

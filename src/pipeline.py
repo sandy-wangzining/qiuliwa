@@ -16,12 +16,12 @@ import time
 from datetime import date
 from pathlib import Path
 
+from src.catalog import MetricCatalog
 from src.conversation import Conversation
 from src.config import get_settings
 from src.datasource import DataSource
 from src import audit
 from src.harness.base import ToolContext
-from src.kb import KnowledgeBase
 from src.llm import LLMClient
 from src.models import QueryConditions
 from src.tools.query_metric import (
@@ -42,7 +42,7 @@ def run(
     question: str,
     *,
     llm: LLMClient | None = None,
-    kb: KnowledgeBase | None = None,
+    kb: MetricCatalog | None = None,
     datasource: DataSource | None = None,
     emit=None,
     approve=None,

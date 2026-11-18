@@ -84,6 +84,7 @@
             </table>
           </div>
           <p class="service-status" id="serviceStatus" role="status"></p>
+          <button type="button" class="metric-tab" id="catalogRetry" hidden>重试加载目录</button>
         </div>
       </section>
     </div>
@@ -132,8 +133,7 @@ const thread = $('thread'), inner = $('threadInner'), hero = $('hero'), composer
 let conversationId = null, busy = false;
 let queryMode = localStorage.getItem('qiuliwa_query_mode') === 'ossie' ? 'ossie' : 'knowledge';
 let inFlight = null;        // 在飞请求的 AbortController（"新会话"时用它取消）
-let queryReady = true;
-let catalogReady = true;    // 服务端最近一次确认的可查状态；目录加载失败时恢复到它，避免永久禁用输入框
+let queryReady = false, catalogSeq = 0;
 let confirmedConditions = null, catalogMetrics = [];
 let cancelledByUser = false; // 用户主动取消（区别于连接断了）——两者都不该报"失败"，但话术不同
 // 每次提问自增。回来的事件要跟自己的序号对上才作数——中途点了「新会话」或别的
@@ -313,30 +313,38 @@ function askToken() {
 // ---------------- 首页内容 ----------------
 async function loadCatalog() {
   const requestedMode = queryMode;
+  const seq = ++catalogSeq;
+  const retry = $('catalogRetry');
+  const status = $('serviceStatus');
   queryReady = false;
+  catalogMetrics = [];
+  $('metricCount').textContent = '读取中';
+  $('metricCount').removeAttribute('aria-label');
+  $('metricTabs').replaceChildren();
+  $('metricChips').replaceChildren();
+  $('metricSearch').oninput = null;
+  retry.hidden = true;
+  status.textContent = '正在加载指标目录…';
   updateComposer();
   let data;
   try {
     const resp = await apiFetch('/api/catalog?query_mode=' + requestedMode);
-    if (requestedMode !== queryMode) return;
+    if (seq !== catalogSeq) return;
     const denied = await apiError(resp);
-    if (denied) {
-      // 以前这里只捕 `fetch`/`json()` 的异常，而 401 时 `.json()` 是**成功**的
-      // （回的是 `{detail}`），于是下一行 `data.metrics.forEach` 抛 TypeError，
-      // 首页的指标区一片空白、控制台一条 unhandled rejection——用户不知道是没权限。
-      $('metricChips').innerHTML = '<tr><td colspan="3" class="catalog-empty">' + esc(denied) + '</td></tr>';
-      $('serviceStatus').textContent = denied;
-      queryReady = catalogReady;
-      updateComposer();
-      return;
-    }
+    if (denied) throw new Error(denied);
     data = await resp.json();
+    if (data.query_mode !== requestedMode || !Array.isArray(data.metrics)) {
+      throw new Error('指标目录响应不完整，请重试。');
+    }
   } catch (e) {
-    if (requestedMode === queryMode) { queryReady = catalogReady; updateComposer(); }
+    if (seq !== catalogSeq) return;
+    $('metricCount').textContent = '加载失败';
+    status.textContent = e instanceof TypeError ? '无法连接服务，请重试加载指标目录。' : e.message;
+    retry.hidden = false;
     return;
   }
 
-  if (requestedMode !== queryMode) return;
+  if (seq !== catalogSeq) return;
   $('sourceName').textContent = data.datasource === 'odps' ? 'MaxCompute' : '样例数据';
   $('mobileSourceName').textContent = $('sourceName').textContent;
   $('sourceBadge').classList.toggle('is-fixture', data.datasource === 'fixture');
@@ -356,11 +364,10 @@ async function loadCatalog() {
     if (layout) layout.style.height = 'calc(100vh - ' + bar.offsetHeight + 'px)';
   }
 
-  catalogReady = data.query_ready !== false;
+  queryReady = data.query_ready === true;
   catalogMetrics = data.metrics;
   if (confirmedConditions) setConfirmedConditions(confirmedConditions);
-  queryReady = catalogReady;
-  $('serviceStatus').textContent = queryReady
+  status.textContent = queryReady
     ? '点击指标名称填入查询，悬停可查看可拆维度。'
     : '自然语言取数尚未启用，请联系管理员。当前可浏览指标目录和历史。';
   $('metricCount').textContent = data.metrics.length;
@@ -419,6 +426,8 @@ async function loadCatalog() {
   };
   renderMetrics();
 }
+
+$('catalogRetry').onclick = loadCatalog;
 
 function metricCategory(metric) {
   const name = metric.metric || '';

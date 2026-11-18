@@ -12,6 +12,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parent.parent
 KB_DIR = ROOT / "knowledge"
+ENTITIES_DIR = ROOT / "entities"
+OSSIE_MODEL_PATH = ROOT / "ossie" / "sitin.yaml"
 STATIC_DIR = ROOT / "static"
 OUTPUT_DIR = ROOT / "output"
 
@@ -47,6 +49,7 @@ class Settings(BaseSettings):
     # 中途了。改成枚举后，load_settings() 那句人话报错能把它覆盖住。
     datasource: Literal["fixture", "odps"] = "fixture"
     fixture_dir: str = str(ROOT / "tests" / "fixtures")
+    ossie_model_path: Path = OSSIE_MODEL_PATH
 
     # ---- 链路参数 ----
     max_sql_retry: int = 3  # 取数内部 generate→guard→execute 的硬上限
