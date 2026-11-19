@@ -11,6 +11,7 @@ from src.config import MCS_MODEL_PATH
 from src.datasource import FixtureDataSource
 from src.mcs import McsCatalog
 from src.models import QueryConditions
+from tests.test_ossie import SemanticStub
 from tests.test_pipeline import TODAY
 from tests.test_query_conditions import PresentationOnly
 
@@ -43,6 +44,45 @@ def test_export_executes_on_fixture(metric, dimensions, plan, reference, tmp_pat
         assert {r[0]: r[1] for r in result.result.rows} == pytest.approx(dict(rows))
     else:
         assert result.result.rows[0][0] == pytest.approx(rows[0][0])
+
+
+def test_daily_unique_payers_do_not_show_a_sum(tmp_path):
+    source = FixtureDataSource()
+    result = pipeline.run(
+        "按天查付费用户数", kb=McsCatalog(MCS_MODEL_PATH), datasource=source, llm=PresentationOnly(),
+        conditions=QueryConditions(
+            metric="pay_uv", time="2026-09-19到2026-09-25", dimensions=["天"], plan={"order_by": "time"},
+        ),
+        today=TODAY, output_dir=tmp_path,
+    )
+    total = source.execute(
+        "SELECT COUNT(DISTINCT user_id) FROM dwd_trade_payment_di WHERE pt BETWEEN '20260919' AND '20260925'"
+    ).iloc[0, 0]
+    assert result.ok, result.message
+    assert sum(row[1] for row in result.result.rows) > total
+    headline = result.message.splitlines()[0]
+    assert "各组独立去重" in headline and "合计" not in headline
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_compiled_query_does_not_resubmit_failed_sql(tmp_path, monkeypatch, confirmed):
+    source = FixtureDataSource()
+    queries = []
+
+    def fail(sql, **kwargs):
+        queries.append(sql)
+        raise ValueError("SQL 执行失败示例")
+
+    monkeypatch.setattr(source, "execute", fail)
+    conditions = QueryConditions(metric="pay_count", time="昨天", plan={}) if confirmed else None
+    llm = PresentationOnly() if confirmed else SemanticStub({"metric": "pay_count", "time": {"expr": "昨天"}})
+    result = pipeline.run(
+        "昨天的付费笔数", kb=McsCatalog(MCS_MODEL_PATH), datasource=source, llm=llm,
+        conditions=conditions, today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok
+    assert "SQL 执行失败示例" in result.message
+    assert queries == [result.sql]
 
 
 @pytest.fixture

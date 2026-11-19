@@ -200,6 +200,8 @@ def build_headline(
     measure_name: str = "",
     is_ratio: bool = False,
     ratio_columns: tuple[str, str] | None = None,
+    *,
+    is_distinct_count: bool = False,
 ) -> str:
     """用代码拼出回答里的数字部分——不让模型经手。
 
@@ -209,6 +211,7 @@ def build_headline(
     把 7 天的比率加起来得到 0.0212，是个没有任何含义的数，而它看着很正常。
     `ratio_columns` 是能拿到分子分母列时的（分子列, 分母列），
     用来算真正有意义的整体值 sum(分子)/sum(分母)。
+    `is_distinct_count` 表示每组独立去重，跨组求和会重复计数。
     """
     if result.row_count == 0:
         return f"{definition}：查不到数据"
@@ -251,6 +254,8 @@ def build_headline(
             if overall is not None
             else "比率不跨行相加，逐行如下"
         )
+    elif is_distinct_count:
+        middle = "各组独立去重，整体去重数需汇总查询"
     else:
         middle = f"合计 {format_number(_sum_values([r[measure] for r in present]))}"
 
@@ -305,9 +310,13 @@ def interpret(
     measure_name: str = "",
     is_ratio: bool = False,
     ratio_columns: tuple[str, str] | None = None,
+    *,
+    is_distinct_count: bool = False,
 ) -> str:
     """最终回答 = 代码给的数字 + 模型的解读。"""
-    headline = build_headline(result, definition, measure_name, is_ratio, ratio_columns)
+    headline = build_headline(
+        result, definition, measure_name, is_ratio, ratio_columns, is_distinct_count=is_distinct_count,
+    )
 
     rows = result.rows[:max_rows]
     lines = [", ".join(str(c) for c in result.columns)]
@@ -315,16 +324,11 @@ def interpret(
     if result.row_count > max_rows:
         lines.append(f"...（其余 {result.row_count - max_rows} 行略）")
 
-    commentary = llm.complete(
-        SYSTEM,
-        PROMPT.format(
-            question=question,
-            definition=definition,
-            row_count=result.row_count,
-            data="\n".join(lines),
-        ),
-        model=model,
-        max_tokens=800,
-    ).strip()
+    prompt = PROMPT.format(
+        question=question, definition=definition, row_count=result.row_count, data="\n".join(lines),
+    )
+    if is_distinct_count and result.row_count > 1:
+        prompt += "\n- 各组独立去重。只比较各组结果，不能相加或推算整体去重数。"
+    commentary = llm.complete(SYSTEM, prompt, model=model, max_tokens=800).strip()
     logger.info("解读完成 chars=%d", len(commentary))
     return f"{headline}\n\n{commentary}"

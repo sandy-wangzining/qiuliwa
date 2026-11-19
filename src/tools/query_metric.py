@@ -1847,7 +1847,9 @@ def _run_impl(
         # ---- [5][6][7] 生成 → 校验 → 执行（唯一的有界重试循环）----
         allowed = kb.allowed_table_names()
         row_limit = settings.row_limit
+        use_compiler = structured or conditions is not None or kb.mode != "knowledge"
         error_feedback = ""
+        failure_message = f"重试 {settings.max_sql_retry} 次仍未成功，交给人工看一下。"
         sql = ""
         df = None
         written_limit: int | None = None
@@ -1891,7 +1893,7 @@ def _run_impl(
                     note=note,
                     deadline=deadline,
                     is_cancelled=cancelled,
-                    structured=structured or conditions is not None,
+                    structured=use_compiler,
                     previous_plan=(
                         previous.plan
                         if is_followup and previous and previous.metric == intent.metric else None
@@ -1909,7 +1911,9 @@ def _run_impl(
                     intent=intent,
                     steps=steps,
                 )
-            if outcome.df is not None:
+            if outcome.df is None:
+                error_feedback = outcome.error_feedback
+            else:
                 # 分组维度是**义务**，不是建议：模型把 platform 换成 pay_source
                 # 也会跑通、图也画得出来，只是数字回答的是另一个问题。
                 # 归因切片一直有这道检查，普通取数这条路此前漏着。
@@ -1922,18 +1926,21 @@ def _run_impl(
                         "结果里少了分组列：" + "、".join(missing) + "。请按【分组要求】重写。"
                     )
                     note("guard", "分组列缺失，要求重写")
-                    continue
-                df = outcome.df
-                written_limit = outcome.written_limit
+                else:
+                    df = outcome.df
+                    written_limit = outcome.written_limit
+                    break
+            # 参数一旦编译成功就会保存在 intent.plan，下一轮会生成完全相同的 SQL。
+            if use_compiler and intent.plan is not None:
+                failure_message = "按查询条件编译的 SQL 未能完成取数。"
                 break
-            error_feedback = outcome.error_feedback
 
         if df is None:
             return _result(
                 ok=False,
                 question=question,
                 message=(
-                    f"重试 {settings.max_sql_retry} 次仍未成功，交给人工看一下。\n\n"
+                    f"{failure_message}\n\n"
                     f"最后一版 SQL：\n{sql}\n\n最后一次的错误：{error_feedback}"
                 ),
                 sql=sql,
@@ -2153,6 +2160,9 @@ def _interpret_answer(
     数已经查到了，解读写不出来不该把数也丢掉，所以降级链是
     "模型解读 → 代码拼的数字摘要 → 一句如实说明"。
     """
+    is_distinct_count = not ratio[0] and bool(re.search(
+        r"\bcount\s*\(\s*distinct\b", mask_literals(card.compute.expression), re.IGNORECASE,
+    ))
     try:
         text = interpret.interpret(
             question,
@@ -2165,6 +2175,7 @@ def _interpret_answer(
             # 拿不到分子分母列就退成"逐行如下"，总之不能给假数
             is_ratio=ratio[0],
             ratio_columns=ratio[1],
+            is_distinct_count=is_distinct_count,
         )
         note("interpret", "解读完成")
         return text
@@ -2173,7 +2184,8 @@ def _interpret_answer(
         note("interpret", f"解读失败，本次只给数字：{str(e)[:120]}")
     try:
         return interpret.build_headline(
-            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1]
+            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
+            is_distinct_count=is_distinct_count,
         )
     except Exception as fallback_error:  # noqa: BLE001
         # 连"只给数字"都失败了。**数必须交付**：这里是最后一道，
