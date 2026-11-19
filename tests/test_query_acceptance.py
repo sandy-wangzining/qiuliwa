@@ -71,3 +71,15 @@ def test_ossie_replay_compares_the_configured_model(tmp_path, monkeypatch):
     record, = json.loads(report_path.read_text(encoding="utf-8"))["cases"]
     assert record["outcome"] == "failed" and " * 2" in record["sql"]
     assert record["rows"][0][0] == pytest.approx(record["expected_rows"][0]["payment_amount"] * 2)
+
+
+def test_mcs_replay_rejects_an_explicitly_selected_case_for_an_unconfigured_metric(monkeypatch):
+    monkeypatch.setattr(evaluate_queries, "os", SimpleNamespace(environ=dict(os.environ)))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", [
+        "evaluate_queries.py", "--mode", "mcs", "--cases", "unsupported_multitable_dimension",
+    ])
+    monkeypatch.setattr("src.llm.build_llm", PresentationOnly)
+    with pytest.raises(SystemExit) as error:
+        evaluate_queries.main()
+    assert error.value.code == 2

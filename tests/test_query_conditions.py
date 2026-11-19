@@ -216,11 +216,18 @@ def service(tmp_path, monkeypatch):
     return TestClient(web.app, headers={"X-QIULIWA-Token": "alice"}), calls
 
 
-def test_page_endpoint_returns_conditions_and_can_edit_and_restore(service):
+@pytest.mark.parametrize("mode", ["knowledge", "mcs"])
+def test_page_endpoint_returns_conditions_and_can_edit_and_restore(service, mode):
     client, calls = service
+    catalog = client.get("/api/catalog", params={"query_mode": mode}).json()
+    assert catalog["query_mode"] == mode
+    metrics = {item["metric"]: item for item in catalog["metrics"]}
+    if mode == "mcs":
+        assert "refund_rate" not in metrics
+        assert "currency" not in {option["name"] for option in metrics["ug_spend"]["filter_options"]}
 
     def ask(body):
-        response = client.post("/api/query", json=body)
+        response = client.post("/api/query", json={"query_mode": mode, **body})
         assert response.status_code == 200, response.text
         return next(json.loads(line[6:]) for line in response.text.splitlines()
                     if line.startswith("data: ") and json.loads(line[6:]).get("type") == "result")
@@ -228,6 +235,7 @@ def test_page_endpoint_returns_conditions_and_can_edit_and_restore(service):
     first = ask({"question": "昨天支付金额"})
     assert first["ok"] and first["query_conditions"]["plan"] is not None
     assert calls[0]["structured"] is True
+    assert calls[0]["kb"].mode == first["query_mode"] == mode
     conditions = first["query_conditions"]
     conditions["entity"] = {"type": "app", "value": ["haven", "sitin"]}
     conditions["plan"]["filters"] = [{"column": "is_new_user", "op": "=", "value": 1}]
@@ -237,7 +245,12 @@ def test_page_endpoint_returns_conditions_and_can_edit_and_restore(service):
     assert edited["ok"], edited["message"]
     assert "is_new_user = 1" in edited["sql"] and "'haven', 'sitin'" in edited["sql"]
     restored = client.get("/api/conversations/" + first["conversation_id"]).json()
+    assert restored["query_mode"] == mode
     assert restored["messages"][-1]["meta"]["query_conditions"] == edited["query_conditions"]
+    if mode == "mcs":
+        assert client.post("/api/query", json={
+            "question": "近7天呢", "conversation_id": first["conversation_id"], "query_mode": "ossie",
+        }).status_code == 409
     assert client.post("/api/query", json={
         "question": "按条件查询", "conditions": {"metric": "payment_amount", "table": "other"},
     }).status_code == 422

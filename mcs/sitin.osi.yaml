@@ -1,0 +1,570 @@
+semantic_model:
+  - datasets:
+      - ai_context: 社交域用户通话订单明细：由通话订单贴源表清洗而来，把 app_name 从数字码退化成产品名称， 并统一了通话类型 /
+          状态 / 金额的口径。做通话时长、接通率、女方收入类分析应优先用这张表， 而不是直接用 ODS 贴源表。
+        fields:
+          - custom_extensions:
+              - data: '{"physical_type": "BIGINT", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 通话订单 ID，业务主键；唯一
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: id
+            name: id
+          - custom_extensions:
+              - data: '{"physical_type": "BIGINT", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 男方用户 ID，发起或付费方，同时是用户归属关联键；键，非维度
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: male_user_id
+            name: male_user_id
+          - custom_extensions:
+              - data: '{"physical_type": "BIGINT", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 女方用户 ID，被叫或收益方；键，非维度
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: female_user_id
+            name: female_user_id
+          - custom_extensions:
+              - data: '{"physical_type": "BIGINT", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 发起方用户 ID（源值原样保留，不作 App 归属键）；键，非维度
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: create_user_id
+            name: create_user_id
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 男方用户所属产品名称；无匹配为 unknown
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: app_name
+            name: app_name
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 通话类型；VIDEO_CALL / MOCK_VIDEO / VOICE_CALL；非通话值
+              REFERRAL_BONUS/UNRECOGNIZED 会出现在部分分区（未剔除）；AI_PERSONA 代码有、实测 0
+              行。注意： 取通话口径用白名单，接通率只许用 VIDEO_CALL
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: order_type
+            name: order_type
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 注意： 结算状态（不是接通状态）；PAID / INIT / MISS_CALL /
+              CALL_BACK；PAID = 订单已结算关闭，近 7 天 VIDEO_CALL 的 PAID 有 48.2% 是 0 秒空单
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: status
+            name: status
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 结束或未接原因（一列多义：含非通话收益码）；INIT 未接通时为空。 权威 = proto
+              CallOrderFinishReasonType
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: reason_type
+            name: reason_type
+          - custom_extensions:
+              - data: '{"physical_type": "BIGINT", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 总通话时长，单位秒；免费时长不额外叠加；源值为空输出 0；异常值 -1 保留
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: call_duration
+            name: call_duration
+          - custom_extensions:
+              - data: '{"physical_type": "BIGINT", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 免费额度，单位秒；注意： 不是普通「免费额度」：仅当男方是订阅会员时才触发分段计价 —— 这段秒数女方只按
+              subscriber_free_video_price(0.4/分钟) 计（源表文档「结算公式定论」②）
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: free_call_duration
+            name: free_call_duration
+          - custom_extensions:
+              - data: '{"agg": "SUM", "measure": {"agg": "SUM"}, "physical_type":
+                  "DECIMAL(19,4)", "semantic_role": "measure"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 女方收益，单位美元（注意： 不是男方支付金额，代码注释明写存在「男方扣减但女方未加钱 → amount =
+              0」）；注意： 三段计价（release/online finish()，实测 100% 收口）：①
+              女发起（create_user_id = female_user_id）0.2×biz；② 男会员+免费额度 0.4×fbiz +
+              price×pbiz；③ 正常 price×biz → 精确取数直接用本字段，别用 price 复算；近 7 天 0 秒单为
+              0，全表有 187 行例外
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: amount
+            name: amount
+          - custom_extensions:
+              - data: '{"physical_type": "DECIMAL(19,4)", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 每分钟单价，单位美元；注意： 结算时按配置/AB 实验重算的快照，非固定费率表；MOCK_VIDEO 的
+              price 是由客户端总额 ÷ biz 反推的导出值；且并非总是最后用于算 amount
+              的价（女发起/会员免费两档会绕过它）；计费分钟数 = floor(秒/60) + (秒%60>=30?1:0)
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: price
+            name: price
+          - custom_extensions:
+              - data: '{"physical_type": "BIGINT", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 下单时女方视频质量等级快照，取值 0-5；底表可空，业务取不到时通常写 0
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: call_order_rank
+            name: call_order_rank
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 通话发起时间；格式 yyyy-MM-dd HH:mi:ss
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: created_at
+            name: created_at
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 通话记录更新时间；格式 yyyy-MM-dd HH:mi:ss
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: updated_at
+            name: updated_at
+          - custom_extensions:
+              - data: '{"is_partition": true, "physical_type": "STRING", "semantic_role":
+                  "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 业务日期，格式 yyyyMMdd
+            dimension:
+              is_time: true
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: pt
+            name: pt
+        name: sitindw__default__dwd_social_call_di
+        source: sitindw.default.dwd_social_call_di
+      - ai_context: 商业化营收的支付明细事实表：把三条互不相干的支付链路（iOS 内购、Android 内购、 unified
+          三方网关/信用卡）union all 成一张同构明细，统一 pay_source / channel / amount / app_name
+          口径，供 ads_core_index_di（按 App）与 ads_commercialization_di（分渠道含抽成）汇总。
+        fields:
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 源记录 ID，用于溯源：iOS/Android 为源表 id，Unified 为交易流水表 id
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: record_id
+            name: record_id
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 支付订单号：iOS 为 ios_transaction_id，Android 为源表
+              order_id，Unified 为 provider_tx_id
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: order_id
+            name: order_id
+          - custom_extensions:
+              - data: '{"physical_type": "BIGINT", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 支付用户 ID
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: user_id
+            name: user_id
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 产品名称，由 dim_pub_app_df 按 userinfo.app_name 映射；无匹配为
+              unknown
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: app_name
+            name: app_name
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 用户所属平台：ios、android，由 dim_pub_app_df 映射；无匹配为 unknown
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: platform
+            name: platform
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 商品 ID
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: product_id
+            name: product_id
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 商品类型：subscription 订阅，coin 金币；无匹配为 unknown
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: product_type
+            name: product_type
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 支付来源：ios、android 为应用内购，unified 为三方网关/信用卡支付
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: pay_source
+            name: pay_source
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 支付渠道：内购为 apple pay/google pay，unified
+              为网关名：waffo、onerway、payer_max、clink
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: channel
+            name: channel
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 支付方式，仅 Unified 有值：APPLE_PAY、GOOGLE_PAY、CREDIT_CARD 等
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: pay_method
+            name: pay_method
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 交易币种，仅 Unified 有值，如 USD
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: currency
+            name: currency
+          - custom_extensions:
+              - data: '{"agg": "SUM", "measure": {"agg": "SUM"}, "physical_type":
+                  "DECIMAL(19,4)", "semantic_role": "measure"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 支付金额，美元；Unified 为真实金额，IAP 取自商品价目表最新分区（2026-09-29
+              起），未命中为 0
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: amount
+            name: amount
+          - custom_extensions:
+              - data: '{"physical_type": "INT", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 是否新用户：1 是，0 否（支付日与 userinfo.created_at 同天）
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: is_new_user
+            name: is_new_user
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 支付时间，yyyy-MM-dd HH:mi:ss
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: pay_time
+            name: pay_time
+          - custom_extensions:
+              - data: '{"is_partition": true, "physical_type": "STRING", "semantic_role":
+                  "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 支付日期，yyyyMMdd
+            dimension:
+              is_time: true
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: pt
+            name: pt
+        name: sitindw__default__dwd_trade_payment_di
+        source: sitindw.default.dwd_trade_payment_di
+      - ai_context: 投放转化统计
+        fields:
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 广告渠道
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: channel
+            name: channel
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 层级
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: level
+            name: level
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 本层对象官方 ID
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: level_id
+            name: level_id
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 本层对象官方名称
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: level_name
+            name: level_name
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 消耗币种，一般为 USD
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: currency
+            name: currency
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 本层对象状态原值
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: status
+            name: status
+          - custom_extensions:
+              - data: '{"physical_type": "STRING", "semantic_role": "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 本层对象状态含义，按渠道、层级各自枚举映射
+            dimension: {}
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: status_name
+            name: status_name
+          - custom_extensions:
+              - data: '{"agg": "SUM", "measure": {"agg": "SUM"}, "physical_type":
+                  "DOUBLE", "semantic_role": "measure"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 买量花费，账户币种（一般为 USD，未做汇率换算）；对账和 ROI 用这个
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: spend
+            name: spend
+          - custom_extensions:
+              - data: '{"physical_type": "BIGINT", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 展示次数（曝光）
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: impressions
+            name: impressions
+          - custom_extensions:
+              - data: '{"physical_type": "BIGINT", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 点击次数
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: clicks
+            name: clicks
+          - custom_extensions:
+              - data: '{"physical_type": "DOUBLE", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 点击率（%）
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: ctr
+            name: ctr
+          - custom_extensions:
+              - data: '{"physical_type": "DOUBLE", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 单次点击成本
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: cpc
+            name: cpc
+          - custom_extensions:
+              - data: '{"physical_type": "DOUBLE", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 千次展示成本
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: cpm
+            name: cpm
+          - custom_extensions:
+              - data: '{"physical_type": "BIGINT", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 安装数，脚本按渠道挑一个：Facebook 优先 mobile_app_install 否则
+              omni；TikTok 优先 app_install 否则 skan；Google 为 DOWNLOAD 类别转化。insights
+              为 null 时为 0。不要和 conversions 相加
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: installs
+            name: installs
+          - custom_extensions:
+              - data: '{"physical_type": "DOUBLE", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description:
+              平台主转化次数，不一定是安装。TikTok：insights.conversion；Google：insights.conversions（可能带小数）；Facebook
+              无对应字段为空。不要和 installs 相加
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: conversions
+            name: conversions
+          - custom_extensions:
+              - data: '{"physical_type": "BIGINT", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 付费次数，不是金额。Facebook：App 付费
+              fb_mobile_purchase；TikTok：insights.purchase；Google 无单独付费次数为空
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: purchase_cnt
+            name: purchase_cnt
+          - custom_extensions:
+              - data: '{"physical_type": "DOUBLE", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 付费金额
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: purchase_value
+            name: purchase_value
+          - custom_extensions:
+              - data: '{"agg": "SUM", "measure": {"agg": "SUM"}, "physical_type":
+                  "DOUBLE", "semantic_role": "measure"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 基于af付费归因事件关联统计得到的 付费金额
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: revenue
+            name: revenue
+          - custom_extensions:
+              - data: '{"physical_type": "DOUBLE", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: ROAS = revenue/spend
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: roas
+            name: roas
+          - custom_extensions:
+              - data: '{"physical_type": "DOUBLE", "semantic_role": "attribute"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 基于af付费归因事件关联统计得到的 新用户付费金额
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: new_revenue
+            name: new_revenue
+          - custom_extensions:
+              - data: '{"is_partition": true, "physical_type": "STRING", "semantic_role":
+                  "dimension"}'
+                vendor_name: MAXCOMPUTE_SEMANTIC
+            description: 分区日期，yyyyMMdd，北京时间（因为投放账号都是挂在北京时区下）
+            dimension:
+              is_time: true
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: pt
+            name: pt
+        name: sitindw__default__dws_ug_level_stat_di
+        source: sitindw.default.dws_ug_level_stat_di
+    metrics:
+      - description: 已结算通话中女方的收入（美元）
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: SUM(sitindw__default.dwd_social_call_di.amount)
+        name: call_revenue
+      - description: 成功支付明细笔数，不按订单去重
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: COUNT(*)
+        name: pay_count
+      - description: 成功支付的去重用户数
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: COUNT(DISTINCT dwd_trade_payment_di.user_id)
+        name: pay_uv
+      - description: 当日支付金额（美元，支付明细口径）
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: SUM(dwd_trade_payment_di.amount)
+        name: payment_amount
+      - description: 广告计划层的归因付费金额 / 投放花费
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: SUM(revenue) / NULLIF(SUM(spend), 0)
+        name: ug_roas
+      - description: 广告计划层的投放花费，沿用原币种
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: SUM(dws_ug_level_stat_di.spend)
+        name: ug_spend
+    name: sitin
+version: 0.2.0.dev0

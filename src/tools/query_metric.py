@@ -671,7 +671,7 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     """跑一遍 [5][6][7]。**不重试**——重试循环留在调用方（`_run_impl` / 归因各自决定）。"""
     card = spec.card
     note = spec.note
-    structured = spec.kb.mode == "ossie" or getattr(spec, "structured", False)
+    structured = spec.kb.mode != "knowledge" or getattr(spec, "structured", False)
     if card.is_multi_table:
         # 多表指标的 SQL 由代码按卡片的关联规则拼，不给模型插手的机会——
         # 关联键漏一个、左右表调个顺序，数字就虚高几倍而界面看不出来。
@@ -1557,15 +1557,18 @@ def _run_impl(
                     "这条历史使用原账户层，不能按原口径复跑。"
                     if old_scope else "此指标不支持按账户查询。"
                 )
+                account_help = (
+                    "查账户花费请切换到知识库模式，选择「账户级花费」。" if kb.mode == "mcs"
+                    else "查账户花费请新建查询并选择「账户级花费」。"
+                )
                 return _result(
                     ok=False, question=question, card=card, intent=intent, steps=steps,
                     message=(
-                        reason
-                        + "当前投放花费和 ROAS 使用计划层。查账户花费请新建查询并选择「账户级花费」；"
-                        "要查计划层，请新建查询并选择「广告计划名称」。"
+                        reason + "当前投放花费和 ROAS 使用计划层。" + account_help
+                        + "要查计划层，请新建查询并选择「广告计划名称」。"
                     ),
                 )
-        if card.is_multi_table and (structured or kb.mode == "ossie") and not intent.plan and re.search(
+        if card.is_multi_table and (structured or kb.mode != "knowledge") and not intent.plan and re.search(
             r"排名|最高|最低|排序|升序|降序|\btop\s*\d+\b|前\s*[一二两三四五六七八九十百\d]+\s*[名条位]",
             question, re.IGNORECASE,
         ):
@@ -2077,7 +2080,7 @@ def _run_impl(
     except (ModelCallCancelled, ModelDeadlineExceeded) as e:
         return _result(ok=False, question=question, message=str(e), intent=intent, card=card, steps=steps)
     except MetricNotRecorded as e:
-        if kb.mode == "ossie":
+        if kb.mode != "knowledge":
             return _result(ok=False, question=question, message=str(e), intent=intent, steps=steps)
         # 指标没录入：如实说，绝不挑一张表试。顺手推一条给维护者——
         # 知识库里该有哪些指标是用户问出来的，不问不知道

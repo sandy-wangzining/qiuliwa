@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 KB_DIR = ROOT / "knowledge"
 ENTITIES_DIR = ROOT / "entities"
 OSSIE_MODEL_PATH = ROOT / "ossie" / "sitin.yaml"
+MCS_MODEL_PATH = ROOT / "mcs" / "sitin.osi.yaml"
 STATIC_DIR = ROOT / "static"
 OUTPUT_DIR = ROOT / "output"
 
@@ -50,11 +51,17 @@ class Settings(BaseSettings):
     datasource: Literal["fixture", "odps"] = "fixture"
     fixture_dir: str = str(ROOT / "tests" / "fixtures")
     ossie_model_path: Path = OSSIE_MODEL_PATH
+    mcs_model_path: Path = MCS_MODEL_PATH
 
     @field_validator("ossie_model_path", mode="before")
     @classmethod
     def _empty_ossie_model_path_means_default(cls, value: object) -> object:
         return OSSIE_MODEL_PATH if value is None or not str(value).strip() else value
+
+    @field_validator("mcs_model_path", mode="before")
+    @classmethod
+    def _empty_mcs_model_path_means_default(cls, value: object) -> object:
+        return MCS_MODEL_PATH if value is None or not str(value).strip() else value
 
     # ---- 链路参数 ----
     max_sql_retry: int = 3  # 取数内部 generate→guard→execute 的硬上限
