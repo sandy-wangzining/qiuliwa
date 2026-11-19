@@ -59,7 +59,7 @@ MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张�
   │      模型可以再要几个切片，最后自己写报告
   │
   ├─[4] 时间换算   src/partition.py   代码，日期运算 + 分区存在性检查
-  ├─[5] 准备 SQL   src/query_compile.py 网页与 Ossie 单表查询用结构化参数编译
+  ├─[5] 准备 SQL   src/query_compile.py 网页三种模式的单表查询用结构化参数编译
   │               src/generate.py    旧知识库入口由模型写 SQL
   │               src/multitable.py  按声明拼装多表 SQL
   ├─[6] 护栏校验   src/guard.py       代码，结构检查 + 四族义务（分区/口径/粒度/度量）
@@ -796,10 +796,11 @@ partition: {key: pt, format: yyyymmdd, timezone: America/New_York} # 其他表�
 
 ## [5] 查询参数与 SQL
 
-网页的 `/api/query` 和 Ossie 单表取数都先生成受限的查询参数 `QueryPlan`。参数包括明细筛选
+网页 `/api/query` 的三种模式都用受限的查询参数 `QueryPlan` 编译单表 SQL。参数包括明细筛选
 `filters`、汇总筛选 `having`、排序方式和 Top N，服务端从当前模式的定义、业务字典和分区检查取得
 来源表、指标表达式、固定过滤和统计范围。代码编译后的 SQL 仍要通过同一套护栏。
 提交带 `plan` 的已确认条件时直接执行这套编译与检查，省去模型的意图解析和参数生成。
+已编译的 SQL 执行失败时直接返回原因，避免重复提交。
 [查询条件](query-conditions.md)
 
 CLI 和 `/api/ask` 的旧知识库单表路径仍将原始问题、卡片口径和代码算出的约束交给 SQL 模型。
@@ -1151,6 +1152,7 @@ python scripts/evaluate_queries.py --source fixture      # 真模型 + 样例数
 | `test_query_conditions.py` | 结构化参数复跑、会话恢复、参数校验及多表能力边界 |
 | `test_query_acceptance.py` | 双模式按已标注条件执行，逐条与独立参考 SQL 对账 |
 | `test_ossie.py` / `test_ossie_standard.py` | 旧模型兼容、官方 schema 和示例、标准字段解析和聚合筛选的执行结果 |
+| `test_mcs.py` | 本地语义包加载与热更新，六个指标的样例 SQL 对账，去重摘要和执行失败回归 |
 | `test_cardfile.py` | 卡片解析：**写下的内容一条都不能丢**（认不出的标题并进口径而不是丢掉）、参考 SQL 没写死日期 |
 | `test_notify.py` | 未知指标推飞书（卡片内容、节流、计数、两条推送通道、退出前 flush） |
 | `test_agent.py` / `test_cli.py` | **入口边界**：`.env` 没配好、卡片写坏了、知识库读不出来时报一句人话，而不是甩 provider 的栈；dry-run 只打 SQL、失败走 stderr + 非零退出码 |
@@ -1172,7 +1174,7 @@ $env:QIULIWA_DATA_DIR = Join-Path $env:TEMP 'qiuliwa_smoke'
 .\.venv\Scripts\python.exe run.py --port 18052
 ```
 
-打开 `http://127.0.0.1:18052`，分别在「知识库」和「Ossie」中问「2026-09-25 各产品的通话收入」。
+打开 `http://127.0.0.1:18052`，在三种模式中分别问「2026-09-25 各产品的支付金额」。
 展开「修改条件」，改变产品范围或排序后复跑，再从历史重开，核对模式和复跑条件。
 
 ---
@@ -1388,7 +1390,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 | 想做什么 | 怎么做 | 要重启吗 |
 |---|---|---|
 | 加一个知识库指标 | 在 `knowledge/metrics/sitin.md` 补口径和参考 SQL，核对后运行 `python -m pytest tests/test_kb_integrity.py` | 不用 |
-| 同步两种模式的口径 | 改卡片后同步对应的 Ossie 定义，再运行 `python -m src.ossie --validate` 和双模式对账。[Ossie 模型维护](../ossie/README.md) | 不用 |
+| 同步各模式的口径 | 更新启用该指标的模式定义，再分别与参考 SQL 对账。[口径验证](query-conditions.md#问题回放) | 不用 |
 | 导出完整 Ossie 模型 | `python -m src.ossie --dump output/ossie-model-0.3.yaml`，合并主模型与增量 | 不用 |
 | 加一张表 | `python -m src.sync_schema --source odps`（结构）+ `--ddl --etl`（建表语句 / 线上算法） | 不用 |
 | 加多表指标 | 卡片写 `components` + `join`（不写 `source_table`），写法见 `docs/multi-table-cards.md` | 不用 |
@@ -1439,7 +1441,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 - [ ] 多实例部署前把"同会话并发"换成跨进程锁（`lock_for` 只在单进程内有效）
 - [ ] 编排层保证 SIGTERM 后等待 ≥ `timeout_graceful_shutdown`（600 秒），否则在途 SSE 被硬掐
 - [ ] 按机器能力调预算：`MAX_AGENT_SECONDS` / `MAX_DIALOGUE_TOKENS` / `MAX_TOOL_CALLS_PER_TOOL`
-- [ ] 请业务 owner 确认待发布指标的口径，两种模式共用的指标需要复核结果一致
+- [ ] 请业务 owner 确认待发布指标的口径，并复核启用该指标的各模式查询结果
 - [ ] 成本护栏补上"按**字节数**"的事前预估：用 `EXPLAIN` 或 MC 成本接口（现在有执行时的 50GB 硬门控，加上按**分区数**的事前提醒——但分区数不等于字节数）
 
 **已经做完的**（留在这里，好让后来的人知道做到哪了）：

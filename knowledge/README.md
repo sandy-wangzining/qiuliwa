@@ -1,14 +1,14 @@
 # 知识库模式维护
 
 本目录维护知识库模式的指标卡片、业务说明和表结构。业务字典位于共用的 `entities/`。
-Ossie 的模型单独维护。[Ossie 模型维护](../ossie/README.md)
+Ossie 和 MaxCompute 本地模式分别维护自己的模型。[Ossie 模型维护](../ossie/README.md) · [MaxCompute 本地接入](../docs/maxcompute-local.md)
 
 | 目录 | 谁维护 | 怎么更新 |
 |---|---|---|
 | `metrics/` | 手工维护 | 知识库模式读取 Markdown + YAML。修改后运行 `python -m pytest tests/test_kb_integrity.py` |
 | `sitin_指标 wiki.md` | ★ **你手工写** | 人读的口径文档，与 `metrics/` 保持一致 |
 | `boundaries/` | ★ **你手工写** | 直接编辑 Markdown |
-| [业务字典](../entities/README.md) | 脚本同步，两种模式共用 | `python -m src.sync_schema --source odps --entities` |
+| [业务字典](../entities/README.md) | 脚本同步，三种模式共用 | `python -m src.sync_schema --source odps --entities` |
 | `tables/` | 脚本同步 | `python -m src.sync_schema --source odps --ddl --etl` |
 
 一句话：**口径和边界是你的事，表结构、ETL 和枚举值交给脚本。**
@@ -144,4 +144,4 @@ is_recharge int -- 是否充值：1=充值成功, 0=未充值  ← 精确
 python -m src.cli "你的问题" --dry-run   # 只看生成的 SQL，不执行
 ```
 
-若同一指标也维护在 Ossie，请核对两份定义并执行 [双模式对账](../docs/query-conditions.md#问题回放)。
+若同一指标也在其他模式启用，请核对各模式的定义，再用参考 SQL 逐一对账。[问题回放](../docs/query-conditions.md#问题回放)
