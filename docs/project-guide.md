@@ -3,9 +3,9 @@
 自助取数 Agent。**用自然语言提问，核对查询条件，再查看数字、图表、口径和实际执行的 SQL。**
 生产数据来自阿里云 MaxCompute `sitindw`，本地开发使用 SQLite 样例数据。
 
-网页可以在「知识库」和「Ossie」之间切换。两种模式都能修改已识别的条件并直接复跑，历史会保留所用模式和条件。
+网页可以在「知识库」「Ossie」和「MaxCompute 本地」之间切换。各模式都能修改条件并直接复跑，历史会保留所用模式和条件。
 Ossie 模式读取独立语义模型，支持 Apache Ossie `0.3.0.dev0` 规范及已有 `0.2.0.dev0` 文件。
-[查询条件与业务对账](query-conditions.md) · [Apache Ossie 接入](ossie-integration.md)
+[查询条件与业务对账](query-conditions.md) · [Apache Ossie 接入](ossie-integration.md) · [MaxCompute 本地语义包](maxcompute-local.md)
 
 ## 目录
 
@@ -251,7 +251,8 @@ qiuliwa/
 │   └── render.py               服务端出图（Playwright，可选依赖）
 │
 ├── ossie/                      Ossie 主模型和增量
-├── entities/                   两种模式共用的业务字典
+├── mcs/                        MaxCompute 本地语义导出及执行规则
+├── entities/                   各模式共用的业务字典
 ├── knowledge/                  知识库模式的定义
 │   ├── metrics/sitin.md        ★ 手写：知识库模式的指标卡片
 │   ├── metrics/_模板.md        ★ 手写：新卡片照它写
@@ -267,9 +268,9 @@ qiuliwa/
 └── data/                       历史对话 history.db / 缺口台账 gaps.db（gitignore）
 ```
 
-指标维护按查询模式分别进行。知识库模式读取 `knowledge/metrics/`，Ossie 模式读取 `ossie/`。
-每种模式在首次使用时加载自己的定义。一边加载失败时，另一边仍可读取和查询。产品、渠道字典位于 `entities/`。
-两种模式都要支持同一口径时，分别更新定义并对账。[知识库维护](../knowledge/README.md) · [Ossie 模型维护](../ossie/README.md)
+指标维护按查询模式分别进行。「知识库」读取 `knowledge/metrics/`，「Ossie」读取 `ossie/`，
+「MaxCompute 本地」读取 `mcs/` 的本地导出和执行规则。每种模式首次使用时加载自己的定义，产品和渠道字典共用。
+共享指标的口径变更要同步并对账。[知识库维护](../knowledge/README.md) · [Ossie 模型维护](../ossie/README.md)
 
 ## 配置项速查
 
@@ -299,6 +300,7 @@ qiuliwa/
 | `MC_ENDPOINT` | 空 | 公网 `http://service.<region>.maxcompute.aliyun.com/api`，VPC 是 `-vpc` 那个 | 换网络环境 |
 | `QIULIWA_DATASOURCE` | `fixture` | `fixture`（本地样例库，真跑 SQL）或 `odps`（生产） | 生产用 `odps` |
 | `QIULIWA_OSSIE_MODEL_PATH` | `ossie/sitin.yaml` | Ossie 主模型路径。相对路径以仓库根目录为准，`extra.yaml` 与主模型同目录 | 需要切换模型时 |
+| `QIULIWA_MCS_MODEL_PATH` | `mcs/sitin.osi.yaml` | mcs 的 OSI 导出路径。相对路径以仓库根目录为准，`rules.yaml` 与导出同目录 | 需要换本地语义包时 |
 | `QIULIWA_FIXTURE_DIR` | `./tests/fixtures` | fixture 模式的 CSV 目录 | 换样例数据 |
 | `QIULIWA_ODPS_QUERY_TIMEOUT_SECONDS` | `900` | 单次 MC 查询的墙钟上限；超时会 `instance.stop()` 掐掉实例 | 查询普遍快时调小，尽早失败 |
 | `QIULIWA_ODPS_MAX_SCAN_BYTES` | `53687091200`（50GB） | 预估扫描量的硬门控（映射 `odps.sql.metering.value.max`），超了由 MC 直接拒绝执行**且不计费** | 护栏之外**唯一**的成本防线。正常查询有分区裁剪、远在 1GB 内；被挡了会明确报错，调大或设 0 即可 |
@@ -394,7 +396,7 @@ python run.py --port 8080     # 换端口
 ```
 
 首页可以搜索指标、点击指标名填入示例问题，也可以直接输入自然语言。
-在查询框旁选择「知识库」或「Ossie」，切换模式会开始新查询并保留输入草稿。
+在查询框旁选择查询模式，切换模式会开始新查询并保留输入草稿。
 完成查询后，输入框移到结果下方，可以继续追问或展开「修改条件」。
 
 回答卡片里有：
@@ -456,7 +458,7 @@ curl -N -X POST http://127.0.0.1:18050/api/query \
 ```
 
 `/api/query` 使用 SSE 返回进度和结果。继续追问时传回结果里的 `conversation_id`，并沿用原 `query_mode`。
-支持 `knowledge`（默认）和 `ossie`。需要复跑时提交结果返回的 `query_conditions`，请求字段名为 `conditions`。
+支持 `knowledge`（默认）、`ossie` 和 `mcs`。需要复跑时提交结果返回的 `query_conditions`，请求字段名为 `conditions`。
 启用令牌的服务需传 `X-QIULIWA-Token` 请求头。`/api/ask` 保留旧调用方式。`GET /api/health` 是存活探针，
 `GET /api/catalog?query_mode=ossie` 用来读取对应的指标目录。
 [请求字段和复跑示例](query-conditions.md#http-api)
@@ -1088,7 +1090,7 @@ LIMIT 10000
 | `src/config.py` | 配置，敏感项只走环境变量 | 177 |
 | `src/cardfile.py` | 卡片文件解析（yaml 块 + Markdown 散文） | 295 |
 | `src/card_draft.py` | 从参考 SQL 起草卡片字段（命令行工具） | 323 |
-| `src/kb.py` / `src/catalog.py` | 知识库加载与热更新 / 两种模式共用的匹配、表结构、字典 | — |
+| `src/kb.py` / `src/catalog.py` | 知识库加载与热更新 / 各模式共用的匹配、表结构、字典 | — |
 | `src/gaps.py` | 缺口台账（未录入指标的计数与排行） | 211 |
 | `src/notify.py` | 飞书通知（webhook / 应用两条通道） | 384 |
 | `src/sync_schema.py` | 表结构 / ETL / 业务字典同步（含分页） | 982 |
@@ -1113,7 +1115,7 @@ LIMIT 10000
 另外 14692 行在 `tests/`。
 表中行数是历史快照。当前版本新增了以下入口与组件。
 
-- `src/ossie.py` 负责 Ossie 模型加载、校验与导出。`src/query_compile.py` 编译两种模式的受限参数。
+- `src/ossie.py` 加载与导出 Ossie 模型，`src/mcs.py` 加载 mcs 的本地导出。`src/query_compile.py` 编译各模式的受限参数。
 - `src/ossie_format.py` 负责固定版本的官方 schema、逻辑字段解析与表达式转换。
 - `static/conditions.js` 提供查询条件的编辑、复跑与历史恢复。
 - `scripts/evaluate_queries.py` 在 fixture 或 MaxCompute 上用独立 SQL 核对真实模型的查询结果。
@@ -1158,7 +1160,7 @@ python scripts/evaluate_queries.py --source fixture      # 真模型 + 样例数
 
 用真实模型或运行中的服务验证时，可以单独运行以下脚本。
 
-- `scripts/evaluate_queries.py` 回放网页使用的取数编译路径，支持知识库和 Ossie 模式，默认在 fixture 上对账。
+- `scripts/evaluate_queries.py` 默认在 fixture 回放各模式，也可用 `--mode mcs` 指定本地语义包。
   执行真实库查询时显式指定 `--source odps`、数据日期和产品。报告写入 `output/`。[命令与用例](query-conditions.md#问题回放)
 - `tests/acceptance_sql.py` 验证旧 SQL 生成路径，`tests/probe_retrieval.py` 验证口语问法的指标定位。
 

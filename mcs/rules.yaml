@@ -1,0 +1,40 @@
+partitions:
+  sitindw.dwd_trade_payment_di: {key: pt, format: yyyymmdd, timezone: America/New_York}
+  sitindw.dwd_social_call_di: {key: pt, format: yyyymmdd, timezone: America/New_York}
+  sitindw.dws_ug_level_stat_di: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
+
+metrics:
+  payment_amount:
+    source: sitindw.dwd_trade_payment_di
+    aliases: [支付金额, 支付流水, 付费金额, 充值金额, 流水, 总收入]
+    required_filters: []
+  pay_count:
+    source: sitindw.dwd_trade_payment_di
+    aliases: [付费笔数, 支付笔数, 交易笔数]
+    required_filters: []
+  pay_uv:
+    source: sitindw.dwd_trade_payment_di
+    aliases: [付费用户数, 付费人数, 支付用户数, 充值用户数]
+    required_filters: []
+  call_revenue:
+    source: sitindw.dwd_social_call_di
+    aliases: [通话收入, 通话金额, 通话流水, 女方收入, 通话营收]
+    required_filters: ["status = 'PAID'"]
+    dimension_labels: {order_type: 通话订单类型}
+  ug_spend:
+    source: sitindw.dws_ug_level_stat_di
+    aliases: [投放花费, 买量花费, 广告花费, 广告消耗, 投放费用]
+    required_filters: ["level = 'campaign'"]
+    blocked_filters:
+      currency: 广告计划层没有币种字段值，当前不支持按币种筛选。
+      level: 该指标固定使用广告计划层。查账户花费，请切换到知识库并选择「账户级花费」。
+    dimension_labels: {level_name: 广告计划名称, status_name: 广告计划状态}
+  ug_roas:
+    source: sitindw.dws_ug_level_stat_di
+    aliases: [ROAS, 投放ROI, 广告ROI, 投放回报率]
+    is_ratio: true
+    required_filters: ["level = 'campaign'"]
+    blocked_filters:
+      currency: 广告计划层没有币种字段值，当前 ROAS 不支持按币种筛选。
+      level: ROAS 固定使用广告计划层，当前不提供账户层 ROAS。
+    dimension_labels: {level_name: 广告计划名称, status_name: 广告计划状态}

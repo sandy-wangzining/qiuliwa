@@ -1,4 +1,4 @@
-"""将两种模式的受限查询参数编译为 SQL。"""
+"""将各模式的受限查询参数编译为 SQL。"""
 
 from __future__ import annotations
 

@@ -93,8 +93,12 @@
           <div class="composer-heading">
             <label for="q" class="composer-label"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>查询条件</label>
             <div class="query-modes" role="group" aria-label="查询模式">
-              <button type="button" id="modeKnowledge" aria-pressed="true" title="使用指标知识库">知识库</button>
-              <button type="button" id="modeOssie" aria-pressed="false" title="使用 Ossie 语义模型">Ossie</button>
+              <button type="button" id="modeKnowledge" data-mode="knowledge" aria-pressed="true"
+                      title="使用指标知识库">知识库</button>
+              <button type="button" id="modeOssie" data-mode="ossie" aria-pressed="false"
+                      title="使用 Ossie 语义模型">Ossie</button>
+              <button type="button" id="modeMcs" data-mode="mcs" aria-pressed="false"
+                      title="读取本地 mcs 语义包">MaxCompute 本地</button>
             </div>
           </div>
           <p class="service-status" id="serviceStatus" role="status" hidden></p>
@@ -132,7 +136,10 @@
 const $ = (id) => document.getElementById(id);
 const thread = $('thread'), inner = $('threadInner'), hero = $('hero'), composer = $('composer');
 let conversationId = null, busy = false;
-let queryMode = localStorage.getItem('qiuliwa_query_mode') === 'ossie' ? 'ossie' : 'knowledge';
+const MODE_LABELS = Object.freeze({knowledge: '指标知识库', ossie: 'Ossie 语义模型', mcs: 'MaxCompute 本地语义包'});
+const modeButtons = document.querySelectorAll('.query-modes [data-mode]');
+function knownQueryMode(mode) { return Object.hasOwn(MODE_LABELS, mode) ? mode : 'knowledge'; }
+let queryMode = knownQueryMode(localStorage.getItem('qiuliwa_query_mode'));
 let inFlight = null;        // 在飞请求的 AbortController（"新会话"时用它取消）
 let queryReady = false, catalogSeq = 0;
 let confirmedConditions = null, catalogMetrics = [];
@@ -158,8 +165,7 @@ function updateComposer() {
   field.style.height = Math.min(field.scrollHeight, 152) + 'px';
   $('go').disabled = busy || !queryReady || !field.value.trim();
   $('goLabel').textContent = busy ? '查询中' : '运行查询';
-  $('modeKnowledge').disabled = busy;
-  $('modeOssie').disabled = busy;
+  modeButtons.forEach(button => { button.disabled = busy; });
   $('conditionEditor').querySelectorAll('input, select, button').forEach(el => {
     const op = el.dataset.field === 'value' && el.parentElement.querySelector('[data-field="op"]').value;
     el.disabled = busy || !queryReady || ['is null', 'is not null'].includes(op);
@@ -167,10 +173,9 @@ function updateComposer() {
 }
 
 function setQueryMode(mode) {
-  queryMode = mode === 'ossie' ? 'ossie' : 'knowledge';
+  queryMode = knownQueryMode(mode);
   localStorage.setItem('qiuliwa_query_mode', queryMode);
-  $('modeKnowledge').setAttribute('aria-pressed', String(queryMode === 'knowledge'));
-  $('modeOssie').setAttribute('aria-pressed', String(queryMode === 'ossie'));
+  modeButtons.forEach(button => button.setAttribute('aria-pressed', String(queryMode === button.dataset.mode)));
 }
 
 function changeQueryMode(mode) {
@@ -610,7 +615,7 @@ function addAssistant() {
 function renderResult(body, r) {
   const mode = document.createElement('div');
   mode.className = 'result-mode';
-  mode.textContent = r.query_mode === 'ossie' ? 'Ossie 语义模型' : '指标知识库';
+  mode.textContent = MODE_LABELS[knownQueryMode(r.query_mode)];
   body.appendChild(mode);
   const d = r.data || {}, m = r.metric || {};
 
@@ -1200,8 +1205,7 @@ window.addEventListener('storage', (event) => {
   }
 });
 
-$('modeKnowledge').onclick = () => changeQueryMode('knowledge');
-$('modeOssie').onclick = () => changeQueryMode('ossie');
+modeButtons.forEach(button => { button.onclick = () => changeQueryMode(button.dataset.mode); });
 setupConditionEditor();
 setQueryMode(queryMode);
 setEmpty(true);

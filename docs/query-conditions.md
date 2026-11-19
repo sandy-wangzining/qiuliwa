@@ -1,6 +1,6 @@
 # 查询条件与业务对账
 
-网页的自然语言问题和条件编辑统一走 `/api/query`。知识库、Ossie 仍分别读取各自定义，
+网页的自然语言问题和条件编辑统一走 `/api/query`。知识库、Ossie 和 MaxCompute 本地模式分别读取各自定义，
 各自在首次使用时加载，单表查询共用受限参数编译器。来源表、计算表达式、固定口径和分区约束由服务端决定。
 已有 `/api/ask`、CLI 和调用方保持兼容。
 
@@ -31,7 +31,7 @@
 ## HTTP API
 
 向 `POST /api/query` 发送 JSON。自然语言请求传 `question`，`query_mode`
-可选 `knowledge`（默认）或 `ossie`。服务开启认证时使用 `X-QIULIWA-Token` 请求头。
+可选 `knowledge`（默认）、`ossie` 或 `mcs`。服务开启认证时使用 `X-QIULIWA-Token` 请求头。
 响应使用 SSE，`type: "step"` 是过程消息，`type: "result"` 是结果。
 
 下面的请求查样例库中 2026-09-25 的新用户支付金额，按产品汇总并取金额最高的三项。
@@ -60,15 +60,15 @@
 `GET /api/catalog?query_mode=ossie` 返回该模式下的 `dimension_options` 和 `filter_options`，
 可用于构建条件选择器。来源表、指标表达式与实际分区由服务端解析。
 JSON 布尔值用于数值字段时会按列类型写成 `1` / `0`；布尔表达式保留 `TRUE` / `FALSE`。
-所选模式不可用时，该目录返回 503，另一种模式可继续使用。已有会话固定使用首次保存的模式。
+所选模式不可用时，该目录返回 503，其他模式可继续使用。已有会话固定使用首次保存的模式。
 
 ## 问题回放
 
 用例在 `tests/cases/query_acceptance.json`。包含已实测问题、已有验收场景、连续追问和应当
 拒绝的请求，每条成功用例都有独立对照 SQL。它是初始回归集，业务用户的真实问题还需持续补充。
 
-CI 用已标注条件在 fixture 上真执行并对账。共享指标核对计算表达式和固定过滤，两种模式可各自增加独有指标。
-以下命令回放自然语言问题。Ossie 使用与网页相同的 `QIULIWA_OSSIE_MODEL_PATH` 配置。
+CI 用已标注条件在 fixture 上真执行并对账。默认回放全部模式，MaxCompute 本地模式只跑已启用指标的用例。
+可用 `--mode mcs --cases` 单独选择相应用例。各模式使用与网页相同的模型路径配置。
 
 ```powershell
 # 真实模型 + 本地 fixture（不扫描生产数据）
@@ -77,8 +77,9 @@ CI 用已标注条件在 fixture 上真执行并对账。共享指标核对计�
 # 真实模型 + MaxCompute，指定已产出的日期和当天有交易、且字典认识的两个产品
 .venv\Scripts\python.exe scripts\evaluate_queries.py --source odps --date 2026-11-16 --apps waffle_android blush_android
 
-# 只回放指定问题，支持 knowledge、ossie、all（默认）
+# 只回放指定问题
 .venv\Scripts\python.exe scripts\evaluate_queries.py --mode all --cases new_users video_calls products_then_combine
+.venv\Scripts\python.exe scripts\evaluate_queries.py --mode mcs --cases payment_total new_users video_calls
 ```
 
 每条记录包含问题原文、确认条件、实际 SQL、参考 SQL、实际结果、参考结果和耗时。

@@ -4,6 +4,7 @@
 
 - **知识库模式**使用 Markdown 指标卡片和同步的表结构。[知识库维护](knowledge/README.md)
 - **Ossie 模式**使用独立的 Apache Ossie 语义模型，支持计算维度和独立维护的指标。[模型维护](ossie/README.md)
+- **MaxCompute 本地模式**直接读取阿里云 mcs 语义包，无需另起语义服务。[接入说明](docs/maxcompute-local.md)
 
 ## 快速开始
 

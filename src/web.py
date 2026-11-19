@@ -269,6 +269,10 @@ def _query_kb(query_mode: QueryMode) -> MetricCatalog:
         from src.ossie import get_ossie_kb
 
         return get_ossie_kb()
+    if query_mode == "mcs":
+        from src.mcs import get_mcs_catalog
+
+        return get_mcs_catalog()
     global _kb
     with _kb_lock:
         if _kb is None:
@@ -277,7 +281,8 @@ def _query_kb(query_mode: QueryMode) -> MetricCatalog:
 
 
 def _stored_query_mode(meta: dict | None) -> QueryMode:
-    return "ossie" if (meta or {}).get("query_mode") == "ossie" else "knowledge"
+    mode = (meta or {}).get("query_mode")
+    return mode if mode in ("ossie", "mcs") else "knowledge"
 
 
 def _history_query_mode(messages: list[dict]) -> QueryMode:
@@ -377,7 +382,7 @@ async def ask(req: AskRequest, request: Request, owner_id: str = Depends(require
 async def query(
     req: AskRequest, request: Request, owner_id: str = Depends(require_token),
 ) -> StreamingResponse:
-    """页面主入口：两种知识来源共用受限参数编译，旧 /api/ask 保持兼容。"""
+    """页面主入口：各模式共用受限参数编译，旧 /api/ask 保持兼容。"""
     return await _ask(req, request, owner_id=owner_id, structured=True)
 
 

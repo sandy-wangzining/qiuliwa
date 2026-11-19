@@ -74,7 +74,10 @@ def compare_result(result, expected, metric: str, *, ordered: bool = False) -> b
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", choices=("fixture", "odps"), default="fixture")
-    parser.add_argument("--mode", choices=("knowledge", "ossie", "all"), default="all")
+    parser.add_argument(
+        "--mode", choices=("knowledge", "ossie", "mcs", "all"), default="all",
+        help="all 回放全部模式；mcs 只跑已启用指标的用例",
+    )
     parser.add_argument("--date", type=date.fromisoformat, default=date(2026, 9, 25))
     parser.add_argument("--apps", nargs=2, default=["haven", "sitin"])
     parser.add_argument("--cases", nargs="*", help="只运行指定 id，省略时跑全部")
@@ -92,6 +95,7 @@ def main() -> int:
         from src.datasource import build_datasource
         from src.kb import KnowledgeBase
         from src.llm import build_llm, public_error_text
+        from src.mcs import get_mcs_catalog
         from src.ossie import get_ossie_kb
 
         cleanup.callback(default_log().close)
@@ -102,14 +106,27 @@ def main() -> int:
             if missing:
                 parser.error("没有这些用例：" + ", ".join(sorted(missing)))
             cases = [case for case in cases if case["id"] in args.cases]
-        modes = ("knowledge", "ossie") if args.mode == "all" else (args.mode,)
+        modes = ("knowledge", "ossie", "mcs") if args.mode == "all" else (args.mode,)
+        catalogs = {"knowledge": KnowledgeBase, "ossie": get_ossie_kb, "mcs": get_mcs_catalog}
         source, llm = build_datasource(args.source), build_llm()
         report = {"source": args.source, "date": args.date.isoformat(), "cases": []}
         target = args.report or ROOT / "output" / f"evaluation-{args.source}-{int(time.time())}.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         for mode in modes:
-            kb = KnowledgeBase() if mode == "knowledge" else get_ossie_kb()
-            for case in cases:
+            kb = catalogs[mode]()
+            mode_cases = cases
+            if mode == "mcs":
+                metrics = {card.metric for card in kb.cards}
+                mode_cases = [
+                    case for case in cases
+                    if all(sample["metric"] in metrics for sample in [case, *case.get("followups", [])])
+                ]
+                skipped = [case["id"] for case in cases if case not in mode_cases]
+                if args.mode == "mcs" and (not mode_cases or (args.cases and skipped)):
+                    parser.error("mcs 未启用这些用例需要的指标：" + "、".join(skipped))
+                if skipped:
+                    print("mcs 跳过未启用指标的用例：" + "、".join(skipped), flush=True)
+            for case in mode_cases:
                 conversation = Conversation()
                 for turn, sample in enumerate([case, *case.get("followups", [])]):
                     started = time.monotonic()

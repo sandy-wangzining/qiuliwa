@@ -1,4 +1,4 @@
-"""两种模式共用的指标查找、表结构与业务字典。"""
+"""查询模式共用的指标查找、表结构与业务字典。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,10 @@ import yaml
 from src.config import ENTITIES_DIR
 from src.models import EntityEntry, MetricCard, TableSchema
 
-QueryMode = Literal["knowledge", "ossie"]
+QueryMode = Literal["knowledge", "ossie", "mcs"]
+MODE_LABELS: dict[QueryMode, str] = {
+    "knowledge": "知识库", "ossie": "Ossie 模型", "mcs": "MaxCompute 本地语义包",
+}
 
 _WHITESPACE_RE = re.compile(r"\s+", re.UNICODE)
 
@@ -56,7 +59,7 @@ class MetricNotRecorded(KnowledgeBaseError):
     def __init__(self, metric: str, known: list[str], mode: QueryMode = "knowledge") -> None:
         self.metric = metric
         self.known = known
-        label = "Ossie 模型" if mode == "ossie" else "知识库"
+        label = MODE_LABELS[mode]
         known_text = "、".join(known) or f"（{label}为空）"
         super().__init__(
             f"「{metric}」还没有录入{label}。已知指标：{known_text}。"
@@ -246,8 +249,8 @@ class MetricCatalog:
             for table_name, schema in self.schema.items():
                 if table_name == key or table_name.split(".")[-1] == key:
                     return schema
-        if self.mode == "ossie":
-            raise KnowledgeBaseError(f"表 {name} 未在 Ossie 模型中声明")
+        if self.mode != "knowledge":
+            raise KnowledgeBaseError(f"表 {name} 未在 {MODE_LABELS[self.mode]}中声明")
         raise KnowledgeBaseError(f"表 {name} 不在知识库缓存里，先跑 src.sync_schema 同步")
 
     def allowed_table_names(self) -> set[str]:
