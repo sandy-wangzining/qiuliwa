@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -449,6 +449,31 @@ def test_default_timezone_is_us_eastern():
     assert PartitionSpec().key == "pt"
 
 
+def test_同一时刻两套卡片按各自分区时区算昨天(kb, monkeypatch):
+    """服务按指标卡片的 partition.timezone 算分区，不是按服务器本地时区。
+
+    UTC 2026-04-01 02:00：投放卡片（Asia/Shanghai）的「昨天」是 03-31，
+    支付卡片（America/New_York）的「昨天」是 03-30。两套卡片同时问同一个词，
+    查的分区本来就不同——正文和 SQL 必须显示实际分区，不能只写「昨天」。
+    """
+    import src.partition as partition_module
+    from src.models import Intent, TimeSlot
+    from src.tools.query_metric import resolve_time_safe
+
+    fixed = datetime(2026, 4, 1, 2, 0, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz else fixed
+
+    monkeypatch.setattr(partition_module, "datetime", FixedDateTime)
+    ad_intent = Intent(metric="ug_spend", time=TimeSlot(expr="昨天"))
+    pay_intent = Intent(metric="payment_amount", time=TimeSlot(expr="昨天"))
+    assert resolve_time_safe(ad_intent, kb.match_metric("投放花费"), None).resolved == "2026-03-31"
+    assert resolve_time_safe(pay_intent, kb.match_metric("支付金额"), None).resolved == "2026-03-30"
+
+
 # ---------------------------------------------------------------------------
 # 多表指标：SQL 由代码拼，模型不写
 # ---------------------------------------------------------------------------
@@ -482,6 +507,28 @@ def test_多表指标端到端(kb, ds, out):
     assert result.card is not None and result.card.metric == "refund_rate"
     assert result.result is not None and result.result.row_count == 1
     assert "refund_rate" in result.result.columns
+
+
+def test_多表指标的真单日在缺末端时回退到两表共有的前一天(kb, ds, out):
+    """A1 回归：09-27 问「昨天」= 09-26，两张表都只到 09-25。
+
+    真单日要按回退上限逐日点查共同分区；以前多表路径会直接失败，把一次
+    正常的 T-1 查询变成"数据未产出"。
+    """
+    llm = StubLLM(intent=REFUND_RATE_INTENT)
+    result = pipeline.run(
+        "昨天的退款率",
+        llm=llm,
+        kb=kb,
+        datasource=ds,
+        today=date(2026, 9, 27),
+        output_dir=out,
+    )
+
+    assert result.ok, result.message
+    assert result.sql.count("pt = '20260925'") == 2
+    assert "20260926 分区尚未产出" in result.partition_note
+    assert "回退到 20260925" in result.partition_note
 
 
 def test_多表指标的_sql_不让模型写(kb, ds, out):
@@ -552,14 +599,27 @@ def test_分量表分区没产出时报错而不是给数(kb, ds, out, monkeypat
 
     必须明确说"查不到"，不能报一个 0% —— 0% 是个看起来完全合理的值。
     """
-    real = ds.partition_exists
+    real_list = ds.list_partitions
+    real_exists = ds.partition_exists
 
-    def only_payment(table, partition_key, value, *, is_cancelled=None):
-        if table.endswith("dwd_trade_refund_di"):
+    def _is_refund(table):
+        return table.replace("`", "").endswith("dwd_trade_refund_di")
+
+    def refund_missing(table, partition_key, *, is_cancelled=None, deadline=0.0):
+        if _is_refund(table):
+            return []
+        return real_list(
+            table, partition_key, is_cancelled=is_cancelled, deadline=deadline
+        )
+
+    def refund_missing_exists(table, partition_key, value, *, is_cancelled=None):
+        # 真单日走点查；桩必须和清单保持一致，否则模拟不出"这张表一个分区都没有"。
+        if _is_refund(table):
             return False
-        return real(table, partition_key, value, is_cancelled=is_cancelled)
+        return real_exists(table, partition_key, value, is_cancelled=is_cancelled)
 
-    monkeypatch.setattr(ds, "partition_exists", only_payment)
+    monkeypatch.setattr(ds, "list_partitions", refund_missing)
+    monkeypatch.setattr(ds, "partition_exists", refund_missing_exists)
     llm = StubLLM(intent=REFUND_RATE_INTENT)
     result = pipeline.run("昨天的退款率", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
 
@@ -858,7 +918,9 @@ def test_按月汇总能正常取数(kb, ds, out):
     assert result.result.columns[0] == "stat_month"
     assert "GROUP BY substr(pt, 1, 6)" in result.sql
     assert any("硬性约束" in prompt for prompt in llm.prompts), "时间粒度和分区必须传给 SQL 模型"
-    assert "pt >= '20260101'" in result.sql, "年份区间要落到 SQL 里"
+    # 样例数据从 20260912 起：请求「2026年」被裁到历史起点，并如实说明
+    assert "pt >= '20260912'" in result.sql, "实际生效的区间要落到 SQL 里"
+    assert "早于" in result.partition_note and "历史起点" in result.partition_note
 
 
 def test_按月分组漏写会被拦(kb, ds, out):
@@ -1310,3 +1372,231 @@ def test_没有_group_by_的_limit_不算截断():
     assert _written_limit(
         "select a, sum(x) from t group by a limit 99999", 10000
     ) is None
+
+
+# ---------------------------------------------------------------------------
+# R2 图表文件 I/O 失败不能丢掉已查到的数据
+# ---------------------------------------------------------------------------
+
+
+def test_图表文件写入失败时数据和_option_都要保留(kb, ds, out, monkeypatch):
+    from src import chart
+
+    def boom(*args, **kwargs):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(chart, "render_html", boom)
+    result = pipeline.run(
+        "查一下 sitin 昨天的通话收入",
+        llm=StubLLM(), kb=kb, datasource=ds, today=TODAY, output_dir=out,
+    )
+
+    assert result.ok, "数已经查到了，磁盘写不进去不该把整轮判失败"
+    assert result.result is not None and result.result.row_count > 0
+    assert result.option is not None, "有效的图表配置要留着（网页靠它画内联图）"
+    assert result.html_path is None
+    assert "通话收入" in result.message and "统计范围" in result.message
+
+
+# ---------------------------------------------------------------------------
+# R4 驱动原文不能跨过公开边界
+# ---------------------------------------------------------------------------
+
+
+RAW_DRIVER_ERROR = (
+    "ODPS-0420095: Access Denied endpoint=http://service.internal token=secret123"
+)
+
+
+class _LeakyDataSource(FixtureDataSource):
+    def execute(self, sql, *, is_cancelled=None, deadline=0.0):
+        raise RuntimeError(RAW_DRIVER_ERROR)
+
+
+def test_驱动错误原文不能进进度_答复和历史(kb, out):
+    from src.conversation import Conversation
+
+    steps: list[str] = []
+    conversation = Conversation()
+    result = pipeline.run(
+        "查一下 sitin 昨天的通话收入",
+        llm=StubLLM(),
+        kb=kb,
+        datasource=_LeakyDataSource(),
+        today=TODAY,
+        output_dir=out,
+        emit=lambda step, message: steps.append(message),
+        conversation=conversation,
+    )
+
+    public_texts = [result.message, *steps]
+    if conversation.turns:
+        public_texts.append(conversation.turns[0].answer)
+    joined = "\n".join(public_texts)
+    assert "service.internal" not in joined, "内网 endpoint 泄露到公开输出"
+    assert "secret123" not in joined, "凭证泄露到公开输出"
+    # 状态与错误码要留着，否则用户分不清是权限还是语法问题
+    assert "Access Denied" in result.message
+    assert "ODPS-0420095" in result.message
+    assert not result.ok
+
+
+def test_数据源原生超时错误也要净化(kb, out):
+    """`TimeoutError` 走的是独立分支（不重试），同样不能把驱动原文带给用户。
+
+    凭证值故意带 `+ / =`：旧净化只按字符白名单截，整段会漏进终局和历史。
+    """
+    token = "ab+fixture/token=2026"
+
+    class _TimeoutDataSource(FixtureDataSource):
+        def execute(self, sql, *, is_cancelled=None, deadline=0.0):
+            raise TimeoutError(
+                f"查询超过 900 秒仍未完成 {{'token': '{token}', "
+                f"'host': 'fixture-driver.invalid'}}"
+            )
+
+    result = pipeline.run(
+        "查一下 sitin 昨天的通话收入",
+        llm=StubLLM(),
+        kb=kb,
+        datasource=_TimeoutDataSource(),
+        today=TODAY,
+        output_dir=out,
+    )
+
+    assert not result.ok
+    assert "不再重试" in result.message
+    assert token not in result.message, f"超时终局泄露了凭证：{result.message!r}"
+    assert "fixture-driver.invalid" not in result.message, "超时终局泄露了内网 host"
+
+
+def test_分区检查失败的错误也要净化():
+    import threading
+
+    from src import datasource
+
+    class _LeakyTable:
+        def exist_partition(self, spec):
+            raise RuntimeError(
+                "AccessDenied: no permission to list partitions "
+                "endpoint=http://service.internal token=secret123"
+            )
+
+    ds = datasource.OdpsDataSource.__new__(datasource.OdpsDataSource)
+    ds._tables = {"dwd_x": _LeakyTable()}
+    ds._tables_lock = threading.Lock()
+
+    with pytest.raises(datasource.PartitionCheckUnavailable) as excinfo:
+        ds.partition_exists("dwd_x", "pt", "20260925")
+
+    message = str(excinfo.value)
+    assert "service.internal" not in message
+    assert "secret123" not in message
+    assert "查不出分区状态" in message
+
+
+def test_fixture_区间中间缺天时整轮失败且不生成_SQL(tmp_path, kb):
+    """A1 的端到端形状：分区元数据缺一天 → 在生成/执行 SQL 之前失败。"""
+    (tmp_path / "partitions.json").write_text(
+        '{"dwd_social_call_di": ["20260922", "20260924", "20260925"]}',
+        encoding="utf-8",
+    )
+    llm = StubLLM(
+        intent={"metric": "call_revenue", "time": {"expr": "2026-09-23到2026-09-25"}}
+    )
+    result = pipeline.run(
+        "2026-09-23到2026-09-25的通话收入",
+        llm=llm,
+        kb=kb,
+        datasource=FixtureDataSource(tmp_path),
+        today=TODAY,
+        output_dir=tmp_path / "output",
+    )
+
+    assert not result.ok
+    assert "缺少分区 20260923" in result.message
+    assert result.sql == "" and result.result is None
+    assert llm.calls == 0, "分区不完整时不该进入 SQL 生成"
+
+
+def test_开口后缀_以来_端到端按起点到昨天取数(kb, ds, out):
+    """C1：自然语言「9月12日以来」要查 09-12 ~ 09-25，并用独立 SUM 对账。"""
+    sql = (
+        "SELECT sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+        "WHERE pt >= '20260912' AND pt <= '20260925' AND status = 'PAID' "
+        "AND order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')"
+    )
+    result = pipeline.run(
+        "9月12日以来的通话收入",
+        llm=StubLLM(sql=sql, intent={"metric": "call_revenue", "time": {"expr": "9月12日以来"}}),
+        kb=kb,
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+
+    assert result.ok, result.message
+    assert "pt >= '20260912'" in result.sql and "pt <= '20260925'" in result.sql
+    expected = ds.execute(
+        "SELECT sum(amount) AS v FROM dwd_social_call_di "
+        "WHERE pt >= '20260912' AND pt <= '20260925' AND status = 'PAID' "
+        "AND order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')"
+    ).iloc[0, 0]
+    assert result.result.rows[0][0] == pytest.approx(float(expected))
+
+
+def test_过去2月与过去30天在两窗之间确有分区时结果不同(tmp_path, kb):
+    """报告验收项：不能因为样例数据只覆盖 09-12 起，就让两个窗口碰巧同值。
+
+    造一个从 20260730 起的 fixture：07-30 有一笔、09-25 有一笔。
+    「过去2月」被裁到 07-30 后包含两笔；「过去30天」只包含 09-25 那一笔。
+    """
+    from datetime import timedelta
+
+    first = date(2026, 7, 30)
+    last = date(2026, 9, 25)
+    days = [first + timedelta(days=offset) for offset in range((last - first).days + 1)]
+    (tmp_path / "partitions.json").write_text(
+        '{"dwd_social_call_di": ['
+        + ", ".join(f'"{day.strftime("%Y%m%d")}"' for day in days)
+        + "]}",
+        encoding="utf-8",
+    )
+    (tmp_path / "dwd_social_call_di.csv").write_text(
+        "id,male_user_id,female_user_id,create_user_id,app_name,order_type,status,"
+        "reason_type,call_duration,free_call_duration,amount,price,call_order_rank,"
+        "created_at,updated_at,pt\n"
+        "1,1,2,1,sitin,VIDEO_CALL,PAID,,60,0,10,0,1,0,0,20260730\n"
+        "2,1,2,1,sitin,VIDEO_CALL,PAID,,60,0,5,0,1,0,0,20260925\n",
+        encoding="utf-8",
+    )
+    source = FixtureDataSource(tmp_path)
+
+    def _sum(question: str, expr: str, clause: str):
+        sql = (
+            "SELECT sum(amount) AS call_revenue FROM sitindw.dwd_social_call_di "
+            f"WHERE {clause} AND status = 'PAID' "
+            "AND order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')"
+        )
+        result = pipeline.run(
+            question,
+            llm=StubLLM(sql=sql, intent={"metric": "call_revenue", "time": {"expr": expr}}),
+            kb=kb,
+            datasource=source,
+            today=TODAY,
+            output_dir=tmp_path / f"out-{expr}",
+        )
+        assert result.ok, result.message
+        return float(result.result.rows[0][0]), result
+
+    two_months, two_result = _sum(
+        "过去2月的通话收入", "过去2月", "pt >= '20260730' AND pt <= '20260925'"
+    )
+    thirty_days, _ = _sum(
+        "过去30天的通话收入", "过去30天", "pt >= '20260827' AND pt <= '20260925'"
+    )
+
+    assert two_months == pytest.approx(15.0)
+    assert thirty_days == pytest.approx(5.0)
+    assert two_months != thirty_days, "两个窗口必须有可区分的数，否则这条验收没意义"
+    assert "早于" in two_result.partition_note, "历史前缀裁剪要说明"

@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +22,9 @@ from fastapi.testclient import TestClient
 from src import chart, web
 from src.harness.loop import AgentResult
 from src.history import SqliteConversationStore
+
+# 自动 fixture 会把 `web.agent.ask` 换成桩；需要真实入口的用例从这里取原函数。
+_REAL_AGENT_ASK = web.agent.ask
 
 # 需要鉴权保护的接口：(方法, 路径)。POST 的 body 在 _hit 里补。
 PROTECTED = [
@@ -532,3 +537,599 @@ def test_不接受代理转发头改写来源地址(monkeypatch):
     assert captured.get("proxy_headers") is False, (
         "proxy_headers 没关：同机反代下一条 X-Forwarded-For 就能冒充本机来源"
     )
+
+
+# ---------------------------------------------------------------- R1 Web 导出失败
+
+
+def test_web_导出失败也要保留最终记录(monkeypatch, tmp_path):
+    """CSV 写失败是发布步骤的问题，不能把已经查到的回答从历史里丢掉。"""
+    import json
+
+    from src.conversation import Turn
+    from src.models import Intent, QueryResult
+    from src.tools.query_metric import PipelineResult
+
+    def answer(question, *, conversation, **kwargs):
+        conversation.add(
+            Turn(
+                question=question,
+                intent=Intent(metric="payment_amount"),
+                metric="payment_amount",
+                metric_name="sitin.payment_amount",
+                sql="SELECT 1",
+                answer="最终答案：42",
+                ok=True,
+            )
+        )
+        metric = PipelineResult(
+            ok=True,
+            question=question,
+            message="最终答案：42",
+            sql="SELECT 1",
+            result=QueryResult(
+                sql="SELECT 1", table="t", partition="pt = '20260925'",
+                columns=["payment_amount"], rows=[[42]], row_count=1,
+            ),
+        )
+        return AgentResult(ok=True, message="最终答案：42", raw=metric)
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(web.agent, "ask", answer)
+    monkeypatch.setattr(web, "write_csv", boom)
+    client = _client(monkeypatch, host="127.0.0.1")
+
+    response = client.post("/api/ask", json={"question": "昨天支付金额"})
+    assert response.status_code == 200
+
+    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    result_events = [event for event in events if event.get("type") == "result"]
+    assert result_events and result_events[-1].get("export_error")
+    conversation_id = result_events[-1]["conversation_id"]
+
+    messages = web._conversations.messages(conversation_id, owner_id="local")
+    assert len(messages) == 1, "导出失败不能少记一轮"
+    assert messages[0]["message"] == "最终答案：42"
+
+
+# ---------------------------------------------------------------- R1 Web 启动失败
+# ---------------------------------------------------------------- R6 老库模式持久化
+
+
+def _sse_result(response) -> dict:
+    events = [
+        json.loads(line[6:])
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    results = [event for event in events if event.get("type") == "result"]
+    assert results, f"没有 result 事件：{response.text[:400]}"
+    return results[-1]
+
+
+def test_web_启动失败也要留一条与_SSE_一致的最终记录(monkeypatch):
+    """缺 LLM key 时用户已经看到失败终局，历史里不能只有空会话。"""
+    from src import agent
+    from src.llm import LLMError
+
+    def boom():
+        raise LLMError("没有配置 LLM key。复制 .env.example 为 .env 并填 QIULIWA_LLM_API_KEY")
+
+    monkeypatch.setattr(agent, "build_llm", boom)
+    monkeypatch.setattr(web.agent, "ask", _REAL_AGENT_ASK)
+    client = _client(monkeypatch, host="127.0.0.1")
+
+    response = client.post(
+        "/api/query", json={"question": "昨天的支付金额", "query_mode": "knowledge"}
+    )
+    assert response.status_code == 200
+    result = _sse_result(response)
+
+    assert result["ok"] is False
+    assert "启动取数失败" in result["message"]
+    messages = web._conversations.messages(result["conversation_id"], owner_id="local")
+    assert len(messages) == 1, "会话不能只有壳、没有轮次"
+    assert messages[0]["message"] == result["message"], "历史必须就是用户看到的那条"
+    assert messages[0]["ok"] is False
+
+
+def test_web_目录初始化失败也要记一条并可原模式重试(monkeypatch):
+    """R1：MCS 语义包缺失发生在 `agent.ask` 之前，历史不能是 0 条。
+
+    GPT 复验用不存在的本地语义包复现：SSE 有失败终局、会话也有 ID，但 SQLite
+    里没有轮次，重开会话看不到失败原因。这里把目录工厂钉成抛出，验证真实
+    `/api/query` 的终局、历史正文和会话 ID 三者一致，且原模式重试不被 409 挡。
+    """
+    from src.catalog import KnowledgeBaseError
+
+    def broken(_mode):
+        raise KnowledgeBaseError(
+            "MaxCompute 本地语义包 fixture.yaml 无法加载：缺少 fixture.yaml"
+        )
+
+    monkeypatch.setattr(web, "_query_kb", broken)
+    client = _client(monkeypatch, host="127.0.0.1")
+
+    response = client.post(
+        "/api/query", json={"question": "昨天的支付金额", "query_mode": "mcs"}
+    )
+    assert response.status_code == 200
+    result = _sse_result(response)
+    assert result["ok"] is False
+    assert "fixture.yaml" in result["message"]
+    assert result["conversation_id"], "失败终局也要带回会话 ID"
+
+    messages = web._conversations.messages(result["conversation_id"], owner_id="local")
+    assert len(messages) == 1, "目录初始化失败也要恰好记一条"
+    assert messages[0]["message"] == result["message"], "历史必须就是用户看到的那条"
+    assert messages[0]["ok"] is False
+    assert messages[0]["query_mode"] == "mcs", "模式要能从必填 intent 读回"
+
+    # 失败轮不构成模式冲突：同一会话按原模式重试仍然能进查询链路
+    again = client.post(
+        "/api/query",
+        json={
+            "question": "昨天的支付金额",
+            "conversation_id": result["conversation_id"],
+            "query_mode": "mcs",
+        },
+    )
+    assert again.status_code == 200, again.text[:300]
+    assert _sse_result(again)["ok"] is False
+
+
+def test_web_启动错误里带符号的假凭证不进_SSE_和历史(monkeypatch):
+    """R4：带 `+ / =` 的凭证值不能因为字符白名单而整段漏出去。"""
+    from src import agent
+    from src.llm import LLMError
+
+    token = "ab+fixture/token=2026"
+    host = "fixture-driver.invalid"
+
+    def boom():
+        raise LLMError(
+            f"client init failed {{'token': '{token}', 'host': '{host}'}}"
+        )
+
+    monkeypatch.setattr(agent, "build_llm", boom)
+    monkeypatch.setattr(web.agent, "ask", _REAL_AGENT_ASK)
+    client = _client(monkeypatch, host="127.0.0.1")
+
+    response = client.post(
+        "/api/query", json={"question": "昨天的支付金额", "query_mode": "knowledge"}
+    )
+    assert response.status_code == 200
+    result = _sse_result(response)
+    assert result["ok"] is False
+    assert token not in result["message"], f"SSE 终局泄露了凭证：{result['message']!r}"
+    assert host not in result["message"], f"SSE 终局泄露了内网 host：{result['message']!r}"
+    assert "token" in result["message"], "字段名要保留，便于判断是哪一项配置"
+
+    messages = web._conversations.messages(result["conversation_id"], owner_id="local")
+    assert len(messages) == 1
+    assert token not in messages[0]["message"], "历史落盘泄露了凭证"
+    assert host not in messages[0]["message"], "历史落盘泄露了内网 host"
+
+
+def test_web_json转义引号的假凭证不进_SSE_和历史(monkeypatch):
+    """R4：`json.dumps` 生成的 `\\"` 属于值本身，不能当成字符串收尾。
+
+    旧实现按引号收尾，`"fixture\\"-tail-2026"` 只遮住前缀，尾段照旧进 SSE 终局和
+    SQLite 历史。`access_key_secret` 是实际驱动/环境变量使用的键名，也要按字段遮蔽。
+    """
+    from src import agent
+    from src.llm import LLMError
+
+    password = 'fixture"-tail-2026'
+    access_secret = "fixture-ak-secret-2026"
+    payload = json.dumps(
+        {"password": password, "access_key_secret": access_secret}, ensure_ascii=False,
+    )
+
+    def boom():
+        raise LLMError("client init failed " + payload)
+
+    monkeypatch.setattr(agent, "build_llm", boom)
+    monkeypatch.setattr(web.agent, "ask", _REAL_AGENT_ASK)
+    client = _client(monkeypatch, host="127.0.0.1")
+
+    response = client.post(
+        "/api/query", json={"question": "昨天的支付金额", "query_mode": "knowledge"}
+    )
+    assert response.status_code == 200
+    result = _sse_result(response)
+    assert result["ok"] is False
+    for leaked in (password, access_secret, "tail-2026", "ak-secret"):
+        assert leaked not in result["message"], f"SSE 终局泄露了凭证：{result['message']!r}"
+    assert "access_key_secret" in result["message"], "字段名要保留，便于判断是哪一项配置"
+
+    messages = web._conversations.messages(result["conversation_id"], owner_id="local")
+    assert len(messages) == 1
+    for leaked in (password, access_secret, "tail-2026", "ak-secret"):
+        assert leaked not in messages[0]["message"], "历史落盘泄露了凭证"
+
+
+def test_web_认证头与带Bearer的引号值不进_SSE_和历史(monkeypatch):
+    """R4：`Authorization` 整个字段（含 ODPS 方案）与被截断/转义的敏感值都要净化。
+
+    第 4 轮复验确认了两个残留：值末尾是 `Bearer <词>` 时，裸 Bearer 替换会先吞掉
+    外层收尾引号，敏感字段替换因缺配对引号而放过前缀；PyODPS 的
+    `Authorization: ODPS <access_id>:<签名>` 只遮了方案名。这里用本地假值跑真实
+    `/api/query` 启动失败路径，断言 SSE 终局与唯一一条历史都不含任何片段。
+    """
+    from src import agent
+    from src.llm import LLMError
+
+    password = 'fixture"Bearer tail-2026'
+    access_id = "LTAI-FAKEID"
+    signature = "ZmFrZXNpZ25hdHVyZQ=="
+    payload = (
+        "client init failed " + json.dumps({"password": password}, ensure_ascii=False)
+        + f" Authorization: ODPS {access_id}:{signature}"
+    )
+
+    def boom():
+        raise LLMError("ODPS-0420095: Access Denied " + payload)
+
+    monkeypatch.setattr(agent, "build_llm", boom)
+    monkeypatch.setattr(web.agent, "ask", _REAL_AGENT_ASK)
+    client = _client(monkeypatch, host="127.0.0.1")
+
+    response = client.post(
+        "/api/query", json={"question": "昨天的支付金额", "query_mode": "knowledge"}
+    )
+    assert response.status_code == 200
+    result = _sse_result(response)
+    assert result["ok"] is False
+    for leaked in (password, "fixture", "tail-2026", access_id, signature):
+        assert leaked not in result["message"], f"SSE 终局泄露了凭证：{result['message']!r}"
+    assert "ODPS-0420095" in result["message"], "错误码要保留，用户靠它判断失败类型"
+
+    messages = web._conversations.messages(result["conversation_id"], owner_id="local")
+    assert len(messages) == 1, "失败终局也要恰好记一条"
+    for leaked in (password, "fixture", "tail-2026", access_id, signature):
+        assert leaked not in messages[0]["message"], "历史落盘泄露了凭证"
+
+
+def test_web_敏感值内嵌认证头形状时整段遮蔽(monkeypatch):
+    """第 6 轮 R4：`json.dumps` 的密码值里嵌着 `Authorization: Bearer` 形状。
+
+    多趟替换在两种顺序下各有漏洞：先跑认证头会吃掉值里的转义反斜杠，随后密码
+    匹配把值内引号当成收尾，尾段 `fixture-tail` 原样进 SSE 终局和 SQLite 历史。
+    按原文位置从左到右、先开始的外层字段整体胜出后，两个公开出口都要干净。
+    """
+    from src import agent
+    from src.llm import LLMError
+
+    password = 'Authorization: Bearer fixture"-tail'
+    payload = json.dumps({"password": password}, ensure_ascii=False)
+
+    def boom():
+        raise LLMError("ODPS-0420095: Access Denied " + payload)
+
+    monkeypatch.setattr(agent, "build_llm", boom)
+    monkeypatch.setattr(web.agent, "ask", _REAL_AGENT_ASK)
+    client = _client(monkeypatch, host="127.0.0.1")
+
+    response = client.post(
+        "/api/query", json={"question": "昨天的支付金额", "query_mode": "knowledge"}
+    )
+    assert response.status_code == 200
+    result = _sse_result(response)
+    assert result["ok"] is False
+    for leaked in (password, "fixture", "-tail", "Bearer"):
+        assert leaked not in result["message"], f"SSE 终局泄露了凭证：{result['message']!r}"
+    assert "ODPS-0420095" in result["message"], "错误码要保留，用户靠它判断失败类型"
+    assert "password" in result["message"], "字段名要保留，便于判断是哪一项配置"
+
+    messages = web._conversations.messages(result["conversation_id"], owner_id="local")
+    assert len(messages) == 1, "失败终局也要恰好记一条"
+    assert messages[0]["message"] == result["message"], "历史必须就是用户看到的那条"
+    for leaked in (password, "fixture", "-tail", "Bearer"):
+        assert leaked not in messages[0]["message"], "历史落盘泄露了凭证"
+
+
+def _fake_anthropic_client(message: str):
+    """真实 Anthropic SDK + 假 HTTP 401 响应，包成项目客户端（不发网络请求）。"""
+    import anthropic
+    import httpx2
+
+    from src import llm as llm_mod
+
+    body = {"type": "error", "error": {"type": "authentication_error", "message": message}}
+    sdk = anthropic.Anthropic(
+        api_key="sk-ant-fixture",
+        base_url="https://fixture.invalid",
+        http_client=httpx2.Client(
+            transport=httpx2.MockTransport(lambda request: httpx2.Response(401, json=body))
+        ),
+        max_retries=0,
+    )
+    client = llm_mod.AnthropicClient.__new__(llm_mod.AnthropicClient)
+    client._client = sdk
+    client._timeout_seconds = 30.0
+    client._max_retries = 0
+    return client
+
+
+def test_web_SDK类型化401只落受控文案(monkeypatch):
+    """第 7 轮 R4：SDK 把解码后的响应体拼进异常字符串，嵌套转义引号曾漏出尾段。
+
+    公开边界只消费受控类名与合法 HTTP 状态码；这里用真实 Anthropic SDK 的假 401
+    走实际 `/api/query`，断言 SSE 终局与唯一一条 SQLite 历史同文、都只含固定
+    中文说明和 `HTTP 401`，不含响应体里的假密码及其任何尾段。
+    """
+    from src import agent
+
+    password = 'Authorization: Bearer auditfake"-trace-marker'
+    monkeypatch.setattr(
+        agent,
+        "build_llm",
+        lambda: _fake_anthropic_client(json.dumps({"password": password})),
+    )
+    monkeypatch.setattr(web.agent, "ask", _REAL_AGENT_ASK)
+    client = _client(monkeypatch, host="127.0.0.1")
+
+    response = client.post(
+        "/api/query", json={"question": "昨天的支付金额", "query_mode": "knowledge"}
+    )
+    assert response.status_code == 200
+    result = _sse_result(response)
+    assert result["ok"] is False
+    assert "HTTP 401" in result["message"], result["message"]
+    assert "AuthenticationError" in result["message"], "受控错误类型要保留"
+    for leaked in (password, "auditfake", "trace-marker", "password"):
+        assert leaked not in result["message"], f"SSE 终局泄露了响应体内容：{result['message']!r}"
+        # 进度事件（note）也走同一个净化出口，整条 SSE 流都不能带响应体片段。
+        assert leaked not in response.text, f"SSE 流泄露了响应体内容：{leaked!r}"
+
+    messages = web._conversations.messages(result["conversation_id"], owner_id="local")
+    assert len(messages) == 1, "单次失败只存一条"
+    assert messages[0]["message"] == result["message"], "历史必须就是用户看到的那条"
+    for leaked in (password, "auditfake", "trace-marker", "password"):
+        assert leaked not in messages[0]["message"], "历史落盘泄露了响应体内容"
+
+
+def _legacy_turn_table(path) -> None:
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE conversation (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL DEFAULT 'local',
+            title TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL);
+        CREATE TABLE turn (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL, seq INTEGER NOT NULL,
+            question TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
+            sql TEXT NOT NULL DEFAULT '', metric TEXT NOT NULL DEFAULT '',
+            metric_name TEXT NOT NULL DEFAULT '', partition_clause TEXT NOT NULL DEFAULT '',
+            resolved_time TEXT NOT NULL DEFAULT '', chart_json TEXT NOT NULL DEFAULT '',
+            ok INTEGER NOT NULL DEFAULT 0, is_followup INTEGER NOT NULL DEFAULT 0,
+            intent_json TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL,
+            UNIQUE (conversation_id, seq));
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("query_mode", ["mcs", "ossie"])
+def test_web_老库补不上meta时原模式仍能重开复跑(monkeypatch, tmp_path, query_mode):
+    """R6：模式必须能从必填列恢复，重开历史不能再被误判成 knowledge。"""
+    import src.history as history_mod
+    from src.conversation import Turn
+    from src.models import Intent
+
+    path = tmp_path / "old.db"
+    _legacy_turn_table(path)
+
+    def deny_alter_turn(action, arg1, arg2, dbname, trigger):
+        if action == sqlite3.SQLITE_ALTER_TABLE and arg2 == "turn":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connection.set_authorizer(deny_alter_turn)
+        return connection
+
+    monkeypatch.setattr(history_mod.sqlite3, "connect", connect)
+    store = SqliteConversationStore(path)
+    monkeypatch.setattr(web, "_conversations", store)
+
+    def answer(question, *, conversation, **kwargs):
+        conversation.add(
+            Turn(
+                question=question,
+                intent=Intent(metric="payment_amount"),
+                metric="payment_amount",
+                answer="结构化结果：42",
+                ok=True,
+            )
+        )
+        return AgentResult(ok=True, message="结构化结果：42")
+
+    monkeypatch.setattr(web.agent, "ask", answer)
+    client = _client(monkeypatch, host="127.0.0.1")
+
+    first = client.post(
+        "/api/query", json={"question": "按条件查询", "query_mode": query_mode}
+    )
+    assert first.status_code == 200
+    result = _sse_result(first)
+    conversation_id = result["conversation_id"]
+    assert result["query_mode"] == query_mode
+
+    # 重开历史：meta 列不存在，但模式要从 intent 里读回来
+    reopened = store.messages(conversation_id, owner_id="local")
+    assert reopened[-1]["meta"] == {}
+    assert reopened[-1]["query_mode"] == query_mode
+    assert client.get(f"/api/conversations/{conversation_id}").json()["query_mode"] == query_mode
+
+    # 原模式条件复跑：不能 409；换成 knowledge 才 409
+    replay = client.post(
+        "/api/query",
+        json={
+            "question": "按条件查询",
+            "conversation_id": conversation_id,
+            "query_mode": query_mode,
+            "conditions": {"metric": "payment_amount", "time": "昨天"},
+        },
+    )
+    assert replay.status_code == 200, replay.text[:300]
+    wrong = client.post(
+        "/api/query",
+        json={
+            "question": "按条件查询",
+            "conversation_id": conversation_id,
+            "query_mode": "knowledge",
+        },
+    )
+    assert wrong.status_code == 409
+
+    # 权限恢复后重开：可选列补上，模式与复跑照常
+    store._conn.close()
+    monkeypatch.setattr(history_mod.sqlite3, "connect", real_connect)
+    fixed = SqliteConversationStore(path)
+    monkeypatch.setattr(web, "_conversations", fixed)
+    loaded = fixed.load(conversation_id, owner_id="local")
+    assert loaded.last_turn().intent.query_mode == query_mode
+    assert fixed.messages(conversation_id, owner_id="local")[-1]["query_mode"] == query_mode
+    after = client.post(
+        "/api/query",
+        json={
+            "question": "按条件查询",
+            "conversation_id": conversation_id,
+            "query_mode": query_mode,
+        },
+    )
+    assert after.status_code == 200, after.text[:300]
+
+
+def test_web_老库补不上meta时历史仍返回可复跑条件(monkeypatch, tmp_path):
+    """R6：`meta_json` 补列被拒时，已确认条件要从必填 intent 还原。
+
+    GPT 复验用真实 MCS/Ossie 查询复现：重开模式对了、`intent.plan.limit=2` 也在，
+    但历史响应 `meta={}`、没有 `query_conditions`，界面只能把条件清空，用户没法
+    用原条件复跑。这里验证重开接口返回的条件可以直接发起第二次真实查询，
+    过滤、排序、LIMIT 和时间口径都还在。
+    """
+    from src import pipeline
+    from src.conversation import Turn
+    from src.datasource import FixtureDataSource
+    from src.kb import KnowledgeBase
+    from src.models import QueryConditions
+    from tests.test_pipeline import TODAY
+    from tests.test_query_conditions import PresentationOnly
+
+    import src.history as history_mod
+
+    path = tmp_path / "old.db"
+    _legacy_turn_table(path)
+
+    def deny_alter_turn(action, arg1, arg2, dbname, trigger):
+        if action == sqlite3.SQLITE_ALTER_TABLE and arg2 == "turn":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connection.set_authorizer(deny_alter_turn)
+        return connection
+
+    monkeypatch.setattr(history_mod.sqlite3, "connect", connect)
+    store = SqliteConversationStore(path)
+    monkeypatch.setattr(web, "_conversations", store)
+
+    conditions = QueryConditions(
+        metric="payment_amount",
+        time="2026-09-25",
+        dimensions=["产品"],
+        plan={
+            "filters": [{"column": "is_new_user", "op": "=", "value": 1}],
+            "order_by": "metric",
+            "limit": 2,
+        },
+    )
+
+    def answer(question, *, conversation, **kwargs):
+        # 真实链路里落库的 intent 就是已确认条件编译出来的那一份（必填列）。
+        conversation.add(
+            Turn(
+                question=question,
+                intent=conditions.to_intent(),
+                metric="payment_amount",
+                metric_name="payment_amount",
+                answer="结构化结果：42",
+                ok=True,
+            )
+        )
+        return AgentResult(ok=True, message="结构化结果：42")
+
+    monkeypatch.setattr(web.agent, "ask", answer)
+    client = _client(monkeypatch, host="127.0.0.1")
+
+    first = _sse_result(
+        client.post(
+            "/api/query",
+            json={
+                "question": "按条件查询",
+                "query_mode": "knowledge",
+                "conditions": conditions.model_dump(),
+            },
+        )
+    )
+    conversation_id = first["conversation_id"]
+
+    reopened = client.get(f"/api/conversations/{conversation_id}").json()
+    last = reopened["messages"][-1]
+    assert last["meta"] == {}, "这个老库本来就没有 meta_json"
+    assert last["query_conditions"] is not None, "条件必须从必填 intent 还原"
+    assert last["conditions_lost"] is False
+
+    derived = QueryConditions.model_validate(last["query_conditions"])
+    assert derived.metric == "payment_amount"
+    assert derived.time == "2026-09-25"
+    assert derived.plan is not None and derived.plan.limit == 2
+    assert derived.plan.filters[0].column == "is_new_user"
+
+    # 重开界面拿到的条件原样提交，必须被当作已确认条件（而不是重新解析）。
+    seen = {}
+
+    def capture(question, *, conversation, **kwargs):
+        seen["conditions"] = kwargs.get("conditions")
+        return AgentResult(ok=True, message="结构化结果：42")
+
+    monkeypatch.setattr(web.agent, "ask", capture)
+    again = client.post(
+        "/api/query",
+        json={
+            "question": "按条件查询",
+            "conversation_id": conversation_id,
+            "query_mode": "knowledge",
+            "conditions": last["query_conditions"],
+        },
+    )
+    assert again.status_code == 200, again.text[:300]
+    assert _sse_result(again)["ok"] is True
+    assert seen["conditions"] is not None, "重开接口返回的条件没被带到下一轮"
+    assert seen["conditions"].plan.limit == 2
+
+    # **用重开接口返回的条件直接复跑**，不手工补任何字段。
+    replay = pipeline.run(
+        "按条件查询",
+        conditions=derived,
+        kb=KnowledgeBase(),
+        datasource=FixtureDataSource(),
+        llm=PresentationOnly(),
+        today=TODAY,
+        output_dir=tmp_path,
+    )
+    assert replay.ok, replay.message
+    assert "is_new_user = 1" in replay.sql
+    assert "LIMIT 2" in replay.sql
+    assert "pt = '20260925'" in replay.sql

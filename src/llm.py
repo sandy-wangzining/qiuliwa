@@ -194,8 +194,10 @@ class OpenAICompatibleClient:
         self._timeout_seconds = timeout if timeout is not None else get_settings().llm_timeout_seconds
         self._max_retries = max_retries if max_retries is not None else 2
         # 这个端点是否拒绝 `tool_choice="required"`（见 `_rejects_required`）。
-        # 缓存是为了只付一次 400 的往返代价，不是永久能力探测。
-        self._no_required_tool_choice = False
+        # **按模型记，不按客户端记**：同一网关下不同模型的 `tool_choice` 支持不一样，
+        # 一个模型拒绝不代表另一个也拒绝；共用一份布尔会让支持 required 的模型
+        # 被意外放宽成 auto。缓存是为了只付一次 400 的往返代价，不是永久能力探测。
+        self._required_rejected_models: set[str] = set()
 
     def complete(self, system: str, user: str, *, model: str, max_tokens: int = 2000) -> str:
         request: dict[str, Any] = {
@@ -260,7 +262,8 @@ class OpenAICompatibleClient:
             # （TR_TOOL_NOT_CALLED）根本没机会运行——用户看到的是一句 provider
             # 报错，不是"没数字可给"。
             # 读属性用 getattr：测试里有直接用 `__new__` 造客户端、跳过 `__init__` 的写法。
-            rejects_required = getattr(self, "_no_required_tool_choice", False)
+            rejected = getattr(self, "_required_rejected_models", None) or set()
+            rejects_required = model in rejected
             request["tool_choice"] = (
                 "auto" if (tool_choice == "required" and rejects_required) else tool_choice
             )
@@ -273,7 +276,10 @@ class OpenAICompatibleClient:
                 logger.warning(
                     "端点不支持 tool_choice=required，降级为 auto 重试：%s", str(e)[:200]
                 )
-                self._no_required_tool_choice = True
+                rejected = getattr(self, "_required_rejected_models", None)
+                if rejected is None:
+                    rejected = self._required_rejected_models = set()
+                rejected.add(model)
                 request["tool_choice"] = "auto"
                 resp = self._client.chat.completions.create(**request)
             else:
@@ -515,9 +521,10 @@ def complete_json(
     raise LLMError(f"连续 {retries + 1} 次拿不到合法 JSON：{last_error}")
 
 
-# 错误文本里的密钥形态，三段式，顺序执行（理由见 public_error_text 的 docstring）。
+# 错误文本里的密钥形态，按「先完整字段、后宽泛形态」的顺序执行（理由见
+# public_error_text 的 docstring）。
 #
-# [1] 高熵凭证本身：**不依赖上下文关键词**，最先扫。供应商回显时经常不带
+# [1] 高熵凭证本身：**不依赖上下文关键词**。供应商回显时经常不带
 #     `api key:` 这种前缀（典型：`Authorization: Bearer sk-...`），只认关键词必漏。
 #
 # 取舍：最后一条"长 hex（≥32 位、两侧非字母数字）"会连**正当的哈希**（如 32 位
@@ -531,10 +538,25 @@ _HIGH_ENTROPY = re.compile(
     r"|eyJ[A-Za-z0-9_\-\.]{20,}"
     r"|(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])"
 )
-# [2] Authorization 头**整段**（含 `Bearer `/`Basic ` 方案前缀）。整段抹而不是逐个
-#    抹 token：老实现只抹到第一个词，`Authorization: Bearer sk-...` 里真 key 会残留。
+# [2] Authorization 头**整段**（含认证方案前缀）。整段抹而不是逐个抹 token：
+#     老实现只抹到第一个词，`Authorization: Bearer sk-...` 里真 key 会残留；
+#     PyODPS 的 `Authorization: ODPS <access_id>:<signature>` 更糟——方案名后面的
+#     access_id 与签名会原样进 SSE 和历史。
+#     值按引号、转义和字段边界处理：带引号时按同一对引号整段吃掉（`\\.` 先吃掉
+#     转义，避免把值里的 `\"` 当成收尾），裸写时吃到逗号/分号/收尾括号等字段边界；
+#     引号没收尾（错误文本被截断）时保守地把本行剩余内容整段遮掉。
+_AUTH_SCHEMES = r"bearer|basic|odps|digest|negotiate|oauth|token|aws4-hmac-sha256"
 _AUTH_HEADER = re.compile(
-    r"(?i)\b(authorization)\b\s*[:=]?\s*(?:bearer\s+|basic\s+)?\S+"
+    r"(?i)\b(authorization)\b(?P<aq>['\"]?)\s*"
+    r"(?:"
+    r"(?P<asep>[:=])(?P<aws>\s*)(?:"
+    r"(?P<vq>['\"])(?P<qv>(?:\\.|(?!(?P=vq))[^\\])*?)(?P=vq)"
+    r"|(?P<iq>['\"])(?P<iv>[^\n]*)"
+    r"|(?:(?:" + _AUTH_SCHEMES + r")\s+)?(?P<uv>[^\s,;，；'\"）)}\]>]+)"
+    r")"
+    # 没有分隔符、但紧跟已知方案名（`Authorization Bearer xxx`）。
+    r"|(?:(?:" + _AUTH_SCHEMES + r")\s+)(?P<suv>[^\s,;，；'\"）)}\]>]+)"
+    r")"
 )
 # [3] 裸 `Bearer <token>`（没有 Authorization 前缀时）。单列一条是为了不改 [4] 的
 #    分隔符：如果把 bear 并进 [4]、再为了 `Bearer xxx` 放宽分隔符到空格，
@@ -544,16 +566,179 @@ _BEARER_HEADER = re.compile(r"(?i)\b(bearer)\s+(\S+)")
 #    老实现那个 `\s+` 分支会把 `token expired` 的 `expired` 当值抹掉，
 #    `token ***: eyJ...` 既丢了错误类型、又留着真 JWT——"抹过头"比不抹更误导排障。
 #     关键词放宽到允许空格变体：`api key`、`access key id`、`secret key` 都要认。
+#     **允许键和值各带一层引号**：驱动抛的 Python dict / JSON 文本长这样
+#    `{'token': 'sk-...', "endpoint": "internal.host"}`；不认引号的话整段都会漏。
 _SECRET_KV = re.compile(
     r"(?i)\b("
-    r"api[ _-]?key"
+    # 实际驱动/环境变量用的键名：PyODPS 构造参数是 `access_id` + `secret_access_key`，
+    # 阿里云文档与 .env 常用 `access_key_id` / `access_key_secret`。只认 `secret`、
+    # `secret key` 会漏掉这三种：下划线是单词字符，`\bsecret\b` 在 `access_key_secret`
+    # 里根本不成立——整个假值会原样进 SSE 和历史。
+    r"access[ _-]?key[ _-]?secret"
+    r"|secret[ _-]?access[ _-]?key"
     r"|access[ _-]?key(?:[ _-]?id)?"
+    r"|access[ _-]?id"
     r"|secret[ _-]?key"
+    r"|api[ _-]?key"
     r"|token"
     r"|secret"
     r"|password"
-    r")\s*([:=])\s*([A-Za-z0-9_\-\.]{6,})"
+    r")\b(?P<kq>['\"]?)\s*(?P<kvsep>[:=])(?P<ws>\s*)"
+    r"(?:"
+    # 带引号的值按**同一对引号**整段吃掉：驱动回显的 dict / JSON 里，凭证可能带
+    # `+` `/` `=` 这类字符白名单外的符号。旧实现只按 `[A-Za-z0-9_-.]{6,}` 截，
+    # `'ab+fixture/token=2026'` 会一个字符都匹配不上、整段漏出去；`'fixture/secret+2026=='`
+    # 则只遮住前缀 `fixture`，后半段照样可见。
+    # **转义引号不能当收尾**：`json.dumps` / `repr` 生成的 `"fixture\"-tail"` 里，
+    # 值中间的 `\"` 若被当成结束引号，遮蔽只剩前缀、尾段照旧可见。`\\.` 先吃掉
+    # 反斜杠转义，负向断言再确认下一个字符不是同一对引号，才允许继续消费。
+    r"(?P<vq>['\"])(?P<qv>(?:\\.|(?!(?P=vq))[^\\])*?)(?P=vq)"
+    # 引号没收尾（错误文本被截断、嵌套引号让配对失败）：保守起见把本行剩余内容
+    # 整段遮掉。不遮的话前缀凭证会借"缺配对引号"逃过下面按字段的整段替换。
+    r"|(?P<iq>['\"])(?P<iv>[^\n]*)"
+    # 不带引号的值吃到字段分隔符为止（空白、逗号、分号、收尾括号或引号）。
+    r"|(?P<uv>[^\s,;，；'\"）)}\]>]+)"
+    r")"
 )
+
+
+def _mask_secret_kv(match: re.Match[str]) -> str:
+    """保留字段名、引号与分隔符，只把值整段换成 `***`。
+
+    值带引号时**连引号一起按原样保留**，这样 `{'token': '***'}` 仍是一段可读的
+    dict 形状——字段名还在，排障时能看出是哪一项被遮了。引号没收尾时只保留
+    开头那一个（原文本来就没有收尾引号）。
+    """
+    quote = match.group("vq") or match.group("iq")
+    if match.group("vq"):
+        value = f"{quote}***{quote}"
+    elif quote:
+        value = f"{quote}***"
+    else:
+        value = "***"
+    return (
+        f"{match.group(1)}{match.group('kq')}{match.group('kvsep')}"
+        f"{match.group('ws')}{value}"
+    )
+
+
+def _mask_auth_header(match: re.Match[str]) -> str:
+    """保留字段名、引号与分隔符，整个认证值换成 `***`（含方案名与凭据）。"""
+    quote = match.group("vq") or match.group("iq")
+    if match.group("vq"):
+        value = f"{quote}***{quote}"
+    elif quote:
+        value = f"{quote}***"
+    else:
+        value = "***"
+    sep = match.group("asep") or ":"
+    # 有分隔符时保留原来的空白；没有分隔符的方案写法补一个空格。
+    space = match.group("aws") if match.group("asep") else " "
+    return f"{match.group(1)}{match.group('aq')}{sep}{space}{value}"
+
+
+def _mask_fields_left_to_right(text: str) -> str:
+    """认证头与敏感键值在**同一份原文**上按起始位置从左到右遮蔽。
+
+    两类字段可能互相嵌套：`json.dumps` 的敏感字段值里恰好带一段
+    `Authorization: Bearer …` 形状（`{"password": "Authorization: Bearer fixture\\"-tail"}`）。
+    这里没有正确的「先跑哪一趟」：先跑认证头会吃掉值里的转义反斜杠，随后敏感键
+    匹配就把值内引号当成收尾，尾段原样漏出；反过来先跑敏感键，认证头又会从别的
+    上下文里重新匹配。所以改成一次扫描——**先开始匹配的字段整体胜出**（它是最外层、
+    通常带引号），落在它区间内的匹配直接跳过；扫完再交给宽泛的裸 Bearer／高熵路。
+    """
+    matches = [
+        (match.start(), match.end(), match, mask)
+        for pattern, mask in ((_AUTH_HEADER, _mask_auth_header), (_SECRET_KV, _mask_secret_kv))
+        for match in pattern.finditer(text)
+    ]
+    if not matches:
+        return text
+    # 起始位置相同（理论上不会）时让更长的匹配先消费，保证外层字段被完整吞掉。
+    matches.sort(key=lambda item: (item[0], -item[1]))
+    pieces: list[str] = []
+    cursor = 0
+    for start, end, match, mask in matches:
+        if start < cursor:
+            continue
+        pieces.append(text[cursor:start])
+        pieces.append(mask(match))
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+# [5] 内网地址：驱动/网关异常常把 base_url、endpoint、host 原样回显。
+#     这些话会进 SSE、历史、飞书群，而"哪个内网服务在哪个端口"本身就不该外泄。
+_URL = re.compile(r"(?i)\bhttps?://[^\s'\"<>()（）【】]+")
+_ENDPOINT_KV = re.compile(
+    r"(?i)\b(endpoint|host(?:name)?|url|address|server)\b"
+    r"(?P<ekq>['\"]?)\s*(?P<eksep>[:=])\s*(?P<evq>['\"]?)"
+    r"(?P<ev>[^\s,;，；'\"）)]+)"
+)
+_IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+
+# Anthropic / OpenAI SDK 的类型化 API 异常。公开边界只消费**受控字段**：SDK
+# 自己的异常类名（映射成固定中文说明）与合法 HTTP 状态码。异常字符串 / repr /
+# 响应对应体里的供应商自由文本一律不复制——鉴权错误会回显 key，连接错误会带
+# base_url，而 SDK 还会把解码后的 body 再 repr 一层。对这类任意文本做"遮蔽"
+# 只能追着新形状跑（第 6 轮复验又漏了嵌套 JSON 的转义引号），从源头换掉才闭合。
+_SDK_PACKAGES = frozenset({"anthropic", "openai"})
+_SDK_ERROR_LABELS = {
+    "APIError": "调用失败",
+    "APIStatusError": "请求被拒绝",
+    "APIConnectionError": "网络连接失败",
+    "APITimeoutError": "请求超时",
+    "APIResponseValidationError": "返回内容无法解析",
+    "AuthenticationError": "认证失败，请检查 API key 或访问权限",
+    "PermissionDeniedError": "没有访问权限",
+    "NotFoundError": "接口或资源不存在",
+    "RateLimitError": "请求过于频繁",
+    "BadRequestError": "请求参数不被接受",
+    "ConflictError": "请求冲突",
+    "UnprocessableEntityError": "请求参数无法处理",
+    "RequestTooLargeError": "请求内容过大",
+    "OverloadedError": "服务过载",
+    "ServiceUnavailableError": "服务暂不可用",
+    "DeadlineExceededError": "请求超时",
+    "InternalServerError": "服务端内部错误",
+    "CredentialsError": "凭证加载失败",
+    "RetryableError": "可重试的服务端错误",
+}
+
+
+def sdk_api_error_text(error: object) -> str | None:
+    """Anthropic/OpenAI SDK 类型化 API 异常 → 稳定的中文公开说明。
+
+    返回 None 表示不是这两家 SDK 的异常（或只是个普通字符串），调用方继续走
+    原有的文本净化。识别只看异常类的 MRO 与模块名；文案只由受控类名和合法
+    HTTP 状态码拼成——**不读** `str(error)`、`repr(error)`、`body` 或嵌套响应体，
+    那些都是供应商自由文本。`status_code` 不是 100–599 的整数时（`bool` 也算
+    非法：它是 `int` 的子类）只保留类名，不输出状态码。
+    """
+    if not isinstance(error, BaseException):
+        return None
+    is_sdk = False
+    name = ""
+    for cls in type(error).__mro__:
+        module = (getattr(cls, "__module__", "") or "").split(".", 1)[0]
+        if module not in _SDK_PACKAGES:
+            continue
+        is_sdk = True
+        # 找最近的已知基类：SDK 新增的子类（如 `OAuthError`）仍按
+        # `AuthenticationError` 归类，未来版本的陌生类名也不会原样进公开文案。
+        if not name and cls.__name__ in _SDK_ERROR_LABELS:
+            name = cls.__name__
+    if not is_sdk:
+        return None
+    name = name or "APIError"
+    status = getattr(error, "status_code", None)
+    if type(status) is not int or not 100 <= status <= 599:
+        status = None
+    label = _SDK_ERROR_LABELS[name]
+    if status is not None:
+        return f"模型服务返回 HTTP {status}（{name}：{label}）。"
+    return f"模型服务调用失败（{name}：{label}）。"
 
 
 def public_error_text(text: object, limit: int = 200) -> str:
@@ -561,20 +746,38 @@ def public_error_text(text: object, limit: int = 200) -> str:
 
     供应商和驱动的异常经常带内部细节：鉴权错误里会回显 key、连接类错误会带完整的
     base_url（内网地址）。这些话会进 SSE、进会话历史、可能被转发到群里，
-    所以先把密钥形态的片段抹掉——**只抹密钥，错误类型和原因保留**，
+    所以先把密钥形态与内网地址抹掉——**只抹这些，错误类型和原因保留**，
     否则用户拿到的信息不足以判断"是网络问题还是我写错了"。
 
-    四趟，顺序有讲究：
-      1. 高熵凭证（不依赖关键词，先扫最宽的）
-      2. `Authorization:` 头整段
-      3. 裸 `Bearer <token>`
-      4. 关键词 `:`/`=` 值
+    **Anthropic / OpenAI SDK 的类型化 API 异常不走文本净化**：它们在
+    `sdk_api_error_text` 里换成由受控类名与合法 HTTP 状态码拼成的固定中文，
+    因为 SDK 异常字符串里是解码后的响应体，任意文本净化只是追着漏。
 
-    先扫高熵、后扫关键词：高熵这条路连"关键词写错/带空格"的情况也能兜住，
-    而关键词路只认 `:`/`=`，不会去动 `token expired` 里的 `expired`。
+    其余文本六趟，顺序有讲究：
+      1. `Authorization:` 头与关键词 `:`/`=` 值（token / password / secret）：在同一份
+         原文上按起始位置从左到右、只处理非重叠的最外层字段
+         （见 `_mask_fields_left_to_right`）
+      2. 高熵凭证（不依赖关键词）
+      3. 裸 `Bearer <token>`
+      4. 完整 URL（`http(s)://…`）
+      5. `endpoint:` / `host=` / `server=` 这类键值
+      6. 裸 IPv4
+
+    **先处理完整的敏感字段、后扫宽泛形态**：裸 `Bearer <词>` 的匹配会吃到值
+    末尾的收尾引号，若先跑它，随后的字段替换就因缺配对引号而放过值的前缀
+    （`json.dumps` 的转义引号场景）。两个字段扫描合并成一次从左到右的扫描，
+    先开始的外层字段（通常是带引号的值）会吃掉内层的伪认证头与转义，避免
+    「先认证头会吃掉转义反斜杠、先敏感词又会漏掉内层」的两难。高熵路只认
+    token 字符集，不会动引号与括号，放在字段之后仍然兜得住"关键词写错/带空格"
+    的情况；关键词路只认 `:`/`=`，不会去动 `token expired` 里的 `expired`。
     """
-    cleaned = _HIGH_ENTROPY.sub("***", str(text))
-    cleaned = _AUTH_HEADER.sub(r"\1: ***", cleaned)
+    sdk_text = sdk_api_error_text(text)
+    if sdk_text is not None:
+        return sdk_text[:limit]
+    cleaned = _mask_fields_left_to_right(str(text))
+    cleaned = _HIGH_ENTROPY.sub("***", cleaned)
     cleaned = _BEARER_HEADER.sub(r"\1 ***", cleaned)
-    cleaned = _SECRET_KV.sub(r"\1\2***", cleaned)
+    cleaned = _URL.sub("***", cleaned)
+    cleaned = _ENDPOINT_KV.sub(r"\1\g<ekq>\g<eksep>\g<evq>***", cleaned)
+    cleaned = _IPV4.sub("***", cleaned)
     return cleaned[:limit]

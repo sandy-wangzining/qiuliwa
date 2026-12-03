@@ -59,7 +59,27 @@ class BudgetedLLM:
                 client._client = self.client._client.with_options(
                     timeout=min(self.client._timeout_seconds, self._remaining()), max_retries=0
                 )
-            return getattr(client, method)(*args, **kwargs)
+            try:
+                return getattr(client, method)(*args, **kwargs)
+            finally:
+                # **能力探测的结果要写回原客户端**：`copy.copy` 出来的副本在
+                # 第一次撞到 400 后把模型名记进 `_required_rejected_models`。
+                # 能力状态是**按模型**的，并且只能**并集**写回：并发时一个较早
+                # 创建的副本返回，不能把另一个调用刚探明的模型状态撤回。
+                # 超时仍留在副本上（那是**这一次**的剩余预算），只有
+                # "这个模型认不认 required"是端点级、可复用的能力状态。
+                if isinstance(client, OpenAICompatibleClient) and isinstance(
+                    self.client, OpenAICompatibleClient
+                ):
+                    probed = getattr(client, "_required_rejected_models", None)
+                    if probed:
+                        original = getattr(
+                            self.client, "_required_rejected_models", None
+                        )
+                        if original is None:
+                            self.client._required_rejected_models = set(probed)
+                        else:
+                            original.update(probed)
 
         for attempt in range(retries + 1):
             try:

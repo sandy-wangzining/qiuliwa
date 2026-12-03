@@ -280,13 +280,29 @@ def _query_kb(query_mode: QueryMode) -> MetricCatalog:
         return _kb
 
 
-def _stored_query_mode(meta: dict | None) -> QueryMode:
-    mode = (meta or {}).get("query_mode")
+def _stored_query_mode(meta: dict | None, intent_mode: str = "") -> QueryMode:
+    """从历史记录判断会话模式。
+
+    模式优先看 `meta.query_mode`；`meta_json` 是可选的补列，老库补列被拒时
+    整列不存在，模式会丢——所以写入时同时存进必填的 `intent_json`，这里兜底。
+    两边都没有（模式功能之前的旧会话）才是 knowledge。
+    """
+    mode = (meta or {}).get("query_mode") or intent_mode
     return mode if mode in ("ossie", "mcs") else "knowledge"
 
 
+def _turn_query_mode(turn) -> QueryMode:
+    """进程内已加载轮次的模式（`Turn.meta` 或 `Intent.query_mode`）。"""
+    intent_mode = getattr(getattr(turn, "intent", None), "query_mode", "")
+    return _stored_query_mode(getattr(turn, "meta", None), intent_mode)
+
+
 def _history_query_mode(messages: list[dict]) -> QueryMode:
-    return _stored_query_mode(messages[-1].get("meta") if messages else None)
+    """从历史接口的扁平消息里取最后一轮的模式。"""
+    if not messages:
+        return "knowledge"
+    last = messages[-1]
+    return _stored_query_mode(last.get("meta"), last.get("query_mode") or "")
 
 
 _MODE_CONFLICT = "查询模式与历史会话不同，请新建查询后切换模式。"
@@ -443,10 +459,17 @@ def _start_ask(
             queue.put_nowait, {"type": "step", "step": step, "message": message}
         )
 
-    def fail(message: str) -> None:
-        loop.call_soon_threadsafe(queue.put_nowait, {
+    def fail(message: str, conversation_id: str = "", history_error: str = "") -> None:
+        event = {
             "type": "result", "ok": False, "query_mode": req.query_mode, "message": message,
-        })
+        }
+        # 目录初始化失败发生在 `agent.ask` 之前，那条路没有 PipelineResult 可带
+        # conversation_id；补在这里，前端才能把失败终局串回会话、原模式重试。
+        if conversation_id:
+            event["conversation_id"] = conversation_id
+        if history_error:
+            event["history_error"] = history_error
+        loop.call_soon_threadsafe(queue.put_nowait, event)
 
     def work() -> None:
         try:
@@ -454,13 +477,44 @@ def _start_ask(
             with _conversations.lock_for(conversation_id):
                 conversation = _conversations.get_or_create(conversation_id, owner_id=owner_id)
                 last = conversation.last_turn()
-                if last is not None and _stored_query_mode(last.meta) != req.query_mode:
-                    fail(_MODE_CONFLICT)
+                if last is not None and _turn_query_mode(last) != req.query_mode:
+                    fail(_MODE_CONFLICT, conversation_id)
                     return
                 before = len(conversation.turns)
+                try:
+                    kb = _query_kb(req.query_mode)
+                except KnowledgeBaseError as error:
+                    # **目录初始化也属于"用户看到的最终答复"**：MCS/Ossie 的本地
+                    # 语义包缺失时，它在 `agent.ask` 之前就抛，那一层的统一记轮
+                    # 出口根本走不到——会话建了、轮次却是 0，重开历史看不到
+                    # "上次为什么没成"。这里补一条与 SSE 终局完全一致的失败轮次，
+                    # 并把模式写进必填的 intent，原模式重试不会被 409 挡住。
+                    logger.warning("%s 模式无法加载指标：%s", req.query_mode, error)
+                    message = public_error_text(error)
+                    turn = pipeline.record_turn(
+                        conversation,
+                        req.question,
+                        answer=message,
+                        ok=False,
+                        metric=None,
+                        attribution_turn=False,
+                    )
+                    if turn is not None:
+                        turn.intent.query_mode = req.query_mode
+                        turn.meta = {**turn.meta, "query_mode": req.query_mode}
+                    save_error_text = ""
+                    try:
+                        _conversations.save(conversation)
+                    except Exception as save_error:  # noqa: BLE001 - 保存失败不吞掉终局
+                        logger.warning("会话落库失败（不影响本次结果）：%s", save_error)
+                        save_error_text = (
+                            "本次结果没能写入历史（会话库不可写），重开会话看不到这一轮。"
+                        )
+                    fail(message, conversation_id, save_error_text)
+                    return
                 result = agent.ask(
                     req.question,
-                    kb=_query_kb(req.query_mode),
+                    kb=kb,
                     datasource=_datasource,
                     emit=emit,
                     conversation=conversation,
@@ -476,9 +530,12 @@ def _start_ask(
                 )
                 payload["query_mode"] = req.query_mode
                 if len(conversation.turns) > before:
-                    conversation.turns[-1].meta = {
-                        **conversation.turns[-1].meta, "query_mode": req.query_mode,
-                    }
+                    turn = conversation.turns[-1]
+                    turn.meta = {**turn.meta, "query_mode": req.query_mode}
+                    # **同时写进必填的 intent**：`meta_json` 在老库里可能补不上，
+                    # 只写 meta 会让重开的会话被误判成 knowledge，原模式条件复跑
+                    # 直接被 409 挡住。intent_json 建表就有，任何可写库都存得下。
+                    turn.intent.query_mode = req.query_mode
                 metric = result.raw if isinstance(result.raw, pipeline.PipelineResult) else None
                 if metric is not None and metric.result is not None and not metric.attribution:
                     try:
@@ -500,6 +557,11 @@ def _start_ask(
                     _conversations.save(conversation)
                 except Exception as e:  # noqa: BLE001
                     logger.warning("会话落库失败（不影响本次结果）：%s", e)
+                    # **明确降级**：这一轮没进历史，重开会话看不到它。不标记的话
+                    # 用户以为历史里还在，下次追问还会以为接得上。
+                    payload["history_error"] = (
+                        "本次结果没能写入历史（会话库不可写），重开会话看不到这一轮。"
+                    )
             loop.call_soon_threadsafe(
                 queue.put_nowait, payload
             )

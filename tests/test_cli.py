@@ -57,6 +57,26 @@ def test_dry_run_只打_sql_不执行(monkeypatch, capsys):
     assert "SELECT 1" in captured.out
 
 
+def test_数据源初始化失败时错误原文也要净化(monkeypatch, capsys):
+    """驱动初始化异常可能带 endpoint / token，CLI 的 stderr 也是公开边界。"""
+    from src import cli as cli_mod
+
+    def boom():
+        raise RuntimeError(
+            "connect failed endpoint=https://service.internal token=secret123"
+        )
+
+    monkeypatch.setattr(cli_mod, "build_datasource", boom)
+
+    code = cli_mod.main(["昨天的通话收入", "--yes"])
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "跑不起来" in captured.err
+    assert "service.internal" not in captured.err, "CLI stderr 泄露了内网 endpoint"
+    assert "secret123" not in captured.err, "CLI stderr 泄露了凭证"
+
+
 def test_起草工具_key_没配时报_跑不起来(monkeypatch, capsys):
     """维护者用的命令行工具也要给一句人话。
 

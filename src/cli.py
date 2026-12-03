@@ -50,6 +50,7 @@ from src.config import load_settings
 from src.conversation import Conversation
 from src.datasource import build_datasource
 from src.kb import KnowledgeBase
+from src.llm import public_error_text
 
 
 def _make_approver(auto_yes: bool):
@@ -92,6 +93,11 @@ def _report(result, settings, dry_run: bool) -> int:
 
     print(f"\n{result.message}\n")
     if metric_result is not None:
+        if metric_result.card is not None:
+            # 口径与来源跟着数字走：命令行用户拿到的通常只有这段输出，
+            # 没有网页上的口径卡片可看。
+            print(f"口径：{metric_result.card.definition}")
+            print(f"来源表：{' + '.join(metric_result.card.tables)}")
         if metric_result.result:
             print(metric_result.result.sql)
             print(f"\n（{metric_result.result.row_count} 行，数据源 {settings.datasource}）")
@@ -143,7 +149,7 @@ def _interactive(args, settings, approver) -> int:
                 source="cli",
             )
         except Exception as e:  # noqa: BLE001 — 一轮出错不该把整个交互会话带走
-            print(f"\n这一轮出错：{e}", file=sys.stderr)
+            print(f"\n这一轮出错：{public_error_text(e)}", file=sys.stderr)
             continue
         last_code = _report(result, settings, args.dry_run)
         metric = result.raw if isinstance(result.raw, pipeline.PipelineResult) else None
@@ -191,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     # 它们都有可读的原始错误信息，只是以前会被一个栈盖住——用户要的是
     # "哪儿没配对"，不是四十行调用链。
     except Exception as e:  # noqa: BLE001
-        print(f"\n跑不起来：{e}", file=sys.stderr)
+        print(f"\n跑不起来：{public_error_text(e)}", file=sys.stderr)
         return 1
     finally:
         notify.flush()

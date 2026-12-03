@@ -64,7 +64,11 @@ class _SpyTool:
 
 
 class _CountingLLM:
-    """数一数到底问了几次模型——快路径的全部意义就是这个计数。"""
+    """数一数到底问了几次模型——快路径的全部意义就是这个计数。
+
+    首步理解要问一次 `complete`（JSON），这里按问句回一个最小可用的理解结果；
+    它**不算路由往返**——`tool_rounds` 数的仍是带工具的循环调用。
+    """
 
     def __init__(self, script=None):
         self.script = list(script or [LLMReply(text="已完成")])
@@ -73,7 +77,30 @@ class _CountingLLM:
 
     def complete(self, system, user, *, model, max_tokens=2000):
         self.plain_calls += 1
-        return "解读"
+        if "解析器" not in system:
+            return "解读"
+        import json
+
+        # 只按**用户这一句**分流；user 里还有日期提示、指标别名和 contract 文案
+        # （contract 自己就含「字段」两个字，拿整段判会把取数误判成查口径）。
+        if "【用户这一句】" in user:
+            question = user.split("【用户这一句】", 1)[1]
+        else:
+            question = user.split("\n\n", 1)[-1]
+        question = question.split("【已录入的指标】", 1)[0]
+        if "为什么" in question or "怎么回事" in question:
+            return json.dumps(
+                {"request_type": "attribution", "metric": "call_orders", "attribution": True},
+                ensure_ascii=False,
+            )
+        if any(word in question for word in ("有哪些字段", "字段", "有哪些指标", "口径", "表结构")):
+            return json.dumps(
+                {"request_type": "knowledge", "knowledge": {"kind": "metric_list"}},
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            {"request_type": "data", "metric": "call_revenue"}, ensure_ascii=False
+        )
 
     def complete_with_tools(self, system, messages, tools, *, model, max_tokens=2000, tool_choice="auto"):
         self.tool_rounds += 1

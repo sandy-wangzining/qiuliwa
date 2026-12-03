@@ -25,6 +25,7 @@ import pandas as pd
 
 from src.config import get_settings
 from src.execution import run_bounded
+from src.llm import public_error_text
 from src.models import QueryResult
 from src.partition import PartitionCheckUnavailable
 
@@ -40,6 +41,12 @@ _TABLE_REF = re.compile(r"\b(from|join)\s+([`\w.]+)", re.IGNORECASE)
 # 合成一条正则才按"最左优先"判定：分两趟替换的话，`'a--b'`（字面量里含 --）会被后一趟
 # 当注释砍掉，`-- it's fine` 里的引号又会被前一趟当字面量开头。
 _NOISE = re.compile(r"'(?:[^'\\]|\\.)*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
+# 除法改写**额外**要遮蔽双引号与反引号片段：它们不是除法运算符的一部分。
+# `_NOISE` 不能直接加——`_rewrite` 靠反引号匹配表名（`` FROM `proj`.`tbl` ``），
+# 把反引号一并遮掉会让 fixture 认不出表。两份掩码各管各的。
+_DIVISION_NOISE = re.compile(
+    r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`|--[^\n]*|/\*.*?\*/", re.DOTALL
+)
 # CTE 名（`WITH daily AS (...)` / `, daily AS (...)`）。这些是临时名字，不是真表，
 # 不能被当成 FROM 的表去加载样例数据。
 _CTE_NAME = re.compile(r"(?:\bwith\b|,)\s*([`\w]+)\s+as\s*\(", re.IGNORECASE)
@@ -61,6 +68,32 @@ class QueryCancelled(RuntimeError):
     单独一个类型，是为了让上层能把"人走了"和"查询真的失败了"分开：
     前者不该被记成工具失败，也不该重试——重试只会再烧一次扫描量。
     """
+
+
+def _maxcompute_division(sql: str) -> str:
+    """把 SQL 里的 `/` 改写成 `* 1.0 /`，对齐 MaxCompute 的除法语义。
+
+    SQLite 的整数除法是**截断**的：`sum(if(...))/count(1)` 在本地返回 0，
+    而 MaxCompute 返回 0.5。内置示例卡恰好都显式乘过 1.0，所以这个差异一直没暴露；
+    模型或用户直接写普通除法时，本地验收会得到一个看着"合理"的 0。
+
+    只动真正的运算符：字符串字面量与注释先用等长掩码盖掉，再按位置改写原串。
+    **双引号/反引号片段也一并遮蔽**：它们常被当字符串或标识符/别名用
+    （`SELECT "a/b" AS value`、``SELECT 5/2 AS `rate/day` ``），里面的斜杠不是
+    除法运算符——不改的话 SQL 文本和表头都会被静默改成 `a * 1.0 /b`。
+    分母为 0 时 SQLite 返回 NULL（改写前后一致），既有浮点表达式也不受影响。
+    """
+    masked = _DIVISION_NOISE.sub(lambda m: " " * (m.end() - m.start()), sql)
+    pieces: list[str] = []
+    cursor = 0
+    for match in re.finditer(r"/", masked):
+        pieces.append(sql[cursor : match.start()])
+        pieces.append("* 1.0 /")
+        cursor = match.end()
+    if not pieces:
+        return sql
+    pieces.append(sql[cursor:])
+    return "".join(pieces)
 
 
 class DataSource(Protocol):
@@ -127,6 +160,37 @@ class BudgetedDataSource:
             lambda: self.source.partition_exists(table, partition_key, value, is_cancelled=cancelled),
             self.deadline, abandoned,
         )
+
+    def list_partitions(
+        self, table: str, partition_key: str, *, is_cancelled=None, deadline: float = 0.0
+    ) -> list[str] | None:
+        """批量分区元数据。**分页与取消/截止时间一起透传**给底层。
+
+        区间完整性检查用它一次拿全表的分区清单；没有这个能力的数据源
+        （旧桩 / 未声明分区表的 fixture）会抛 `NotImplementedError`，
+        上层据此退回低成本的单点探测。
+        """
+        if not hasattr(self.source, "list_partitions"):
+            raise NotImplementedError
+        finish_by = min(self.deadline, deadline or self.deadline)
+        stop = threading.Event()
+
+        def abandoned():
+            return self.cancelled() or (is_cancelled is not None and is_cancelled())
+
+        def cancelled():
+            return stop.is_set() or time.monotonic() >= finish_by or abandoned()
+
+        try:
+            return run_bounded(
+                lambda: self.source.list_partitions(
+                    table, partition_key, is_cancelled=cancelled, deadline=finish_by
+                ),
+                finish_by,
+                abandoned,
+            )
+        finally:
+            stop.set()
 
 
 # ---------------------------------------------------------------------------
@@ -286,7 +350,9 @@ class FixtureDataSource:
         # fixture 在内存 SQLite 上跑，毫秒级返回——没有"飞行中"可言。参数留着
         # 只是为了和 odps 那条路对齐，调用方不必分数据源写两套。
         with self._lock:
-            return pd.read_sql_query(self._rewrite(sql), self._conn)
+            return pd.read_sql_query(
+                _maxcompute_division(self._rewrite(sql)), self._conn
+            )
 
     def partition_exists(
         self,
@@ -304,6 +370,25 @@ class FixtureDataSource:
             # 没有声明就按"数据都在"处理，避免 fixture 模式处处报未产出
             return True
         return value in declared
+
+    def list_partitions(
+        self,
+        table: str,
+        partition_key: str,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        deadline: float = 0.0,
+    ) -> list[str] | None:
+        """声明过的表返回完整分区清单；没声明的返回 None（= 没有元数据）。
+
+        不能把「没声明」返回成空列表：那会让区间检查把一张有数据的表当成空表，
+        fixture 模式下大量测试和本地开发场景会直接失败。
+        """
+        bare = table.split(".")[-1].strip("`")
+        declared = self._partitions.get(bare)
+        if declared is None:
+            return None
+        return sorted({str(value) for value in declared})
 
 
 class OdpsDataSource:
@@ -344,6 +429,11 @@ class OdpsDataSource:
         # 懒加载的表句柄。网页入口会把取数丢进线程池，两个请求同时第一次
         # 取同一张表时会一起写这个 dict——加锁，代价可以忽略
         self._tables_lock = threading.Lock()
+        # 分区清单缓存：归因一轮会为重叠窗口反复取同一张表的元数据，
+        # 每次都翻页会白花 RPC。TTL 很短（见 `_PARTITION_CACHE_SECONDS`），
+        # 只在同一轮取数内复用，不会把「刚产出的分区」长期挡在外面。
+        self._partition_cache: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
+        self._partition_cache_lock = threading.Lock()
 
     def _table(self, name: str):
         with self._tables_lock:
@@ -450,8 +540,82 @@ class OdpsDataSource:
         if _is_partition_missing(message):
             logger.info("分区不存在 table=%s value=%s", table, value)
             return False
+        # **原始驱动详情只进日志**：这句话会进 SSE、会话历史和飞书群，而驱动的
+        # 异常常带内网 endpoint 与凭证片段。用户需要的是「查不出来 + 该查什么权限」。
+        logger.warning("分区检查失败 table=%s value=%s err=%s", table, value, message)
         raise PartitionCheckUnavailable(
-            f"查不出分区状态（{table} {spec}）：{message[:200]}。"
+            f"查不出分区状态（{table} {spec}）：{public_error_text(message)}。"
+            f"这不是「没有数据」，更像是权限或网络问题——"
+            f"检查 AK 是否有该表的 list-partition 权限、以及网络是否可达"
+        ) from last
+
+    #: 分区清单缓存时长。归因一轮有几秒到几十秒，重叠窗口会反复问同一张表；
+    #: 30 秒足够复用，又不至于让「刚刚产出的分区」长期不可见（不可见只会让末端
+    #: 回退并明确告知，不会静默查错）。
+    _PARTITION_CACHE_SECONDS = 30.0
+
+    def list_partitions(
+        self,
+        table: str,
+        partition_key: str,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        deadline: float = 0.0,
+    ) -> list[str]:
+        """分页枚举一张表的分区值，供区间完整性检查使用。
+
+        **只读元数据，不扫事实表。** pyodps 的 `iterate_partitions` 自带 marker
+        翻页；它的 `PartitionSpecCondition` 只把**前缀等式**下推，日期不等式仍要
+        取回页面后本地判定——所以这里不做「按区间过滤」的假设，直接取全表清单。
+        取消与截止时间在**每页/每个分区之间**检查，用户离开后不会继续翻。
+        """
+        key = (table.replace("`", "").strip().lower(), partition_key)
+        now = time.monotonic()
+        with self._partition_cache_lock:
+            cached = self._partition_cache.get(key)
+            if cached is not None and now - cached[0] < self._PARTITION_CACHE_SECONDS:
+                return list(cached[1])
+
+        cancelled = is_cancelled or (lambda: False)
+        finish_by = float(deadline or 0.0)
+
+        def check() -> None:
+            if cancelled():
+                raise QueryCancelled("这一轮已经取消，不再枚举分区")
+            if finish_by and time.monotonic() >= finish_by:
+                raise TimeoutError("分区元数据枚举超出了本轮预算")
+
+        last: Exception | None = None
+        for attempt in range(2):  # 元数据抖动重试一次，和 partition_exists 一致
+            check()
+            try:
+                values: list[str] = []
+                for partition in self._table(table).partitions.iterate_partitions():
+                    check()
+                    spec = getattr(partition, "partition_spec", None)
+                    if spec is None:
+                        continue
+                    value = str(dict(spec.items()).get(partition_key, "") or "")
+                    if value:
+                        values.append(value)
+                result = sorted(set(values))
+                with self._partition_cache_lock:
+                    self._partition_cache[key] = (time.monotonic(), tuple(result))
+                return result
+            except (QueryCancelled, TimeoutError):
+                raise
+            except Exception as e:  # noqa: BLE001
+                last = e
+                if attempt == 0:
+                    logger.info(
+                        "分区枚举失败，重试一次 table=%s key=%s err=%s",
+                        table, partition_key, str(e)[:200],
+                    )
+        logger.warning(
+            "分区枚举失败 table=%s key=%s err=%s", table, partition_key, str(last)
+        )
+        raise PartitionCheckUnavailable(
+            f"查不出分区列表（{table}）：{public_error_text(last)}。"
             f"这不是「没有数据」，更像是权限或网络问题——"
             f"检查 AK 是否有该表的 list-partition 权限、以及网络是否可达"
         ) from last

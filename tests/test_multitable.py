@@ -327,3 +327,94 @@ def _detail_card(kb: KnowledgeBase) -> MetricCard:
         owner="test",
         caveats=["测试卡片"],
     )
+
+
+# ---------------------------------------------------------------------------
+# A3 明细去重卡的「整体值」不能按天相加
+# ---------------------------------------------------------------------------
+
+
+def test_明细去重卡的比率不给按天相加的假整体值(kb):
+    """同人群样例：连续两天分母是同一组 10 人、分子每天 5 人且不重合。
+
+    按天相加得 0.5（headline 以前就这么写），整段去重真值是 1。
+    两者不一致，而 0.5 看着完全正常——所以明细去重卡只能给逐行值。
+    """
+    from src import interpret
+    from src.datasource import to_query_result
+    from src.tools.query_metric import _ratio_hint
+
+    card = _detail_card(kb)
+    ds = FixtureDataSource()
+    clause = "pt >= '20260912' AND pt <= '20260913'"
+    sql = multitable.build_sql(card, clause, kb)
+    result = to_query_result(
+        ds.execute(sql), sql, "sitindw.dwd_trade_payment_di", "20260912~20260913"
+    )
+
+    is_ratio, columns = _ratio_hint(card, result)
+    assert is_ratio is True
+    assert columns is None, "明细关联拿不到真正的全区间分子/分母，不能给 sum/sum"
+    headline = interpret.build_headline(
+        result, card.definition, card.metric, is_ratio, columns
+    )
+    assert "整体" not in headline, headline
+    assert "逐行如下" in headline
+
+
+def test_预聚合求和卡的合计照常给(kb):
+    """反向：pre_aggregate=True 的求和卡，跨行相加就是对的，不能被这条误伤。"""
+    from src import interpret
+    from src.datasource import to_query_result
+    from src.tools.query_metric import _ratio_hint
+
+    card = copy.deepcopy(kb.match_metric("退款率"))
+    card.join.pre_aggregate = True
+    ds = FixtureDataSource()
+    clause = "pt >= '20260912' AND pt <= '20260914'"
+    sql = multitable.build_sql(card, clause, kb)
+    result = to_query_result(
+        ds.execute(sql), sql, "退款率", "20260912~20260914"
+    )
+    is_ratio, columns = _ratio_hint(card, result)
+    assert is_ratio and columns is not None
+    headline = interpret.build_headline(
+        result, card.definition, card.metric, is_ratio, columns
+    )
+    assert "整体" in headline and "逐行如下" not in headline
+
+
+# ---------------------------------------------------------------------------
+# A6 分量过滤里的日期占位符必须和护栏共用同一份渲染
+# ---------------------------------------------------------------------------
+
+
+def test_分量过滤的日期占位符在拼装时渲染(kb):
+    from src.guard import check_sql
+    from src.tools.query_metric import _date_anchored_card
+
+    card = _detail_card(kb)
+    card.components[0].filters = [
+        "platform = 'ios'",
+        "pay_time >= '{date}'",
+        "pay_time <= '{date_compact}'",
+    ]
+    card.components[1].filters = ["platform = 'android'", "pay_time >= '{date}'"]
+    clause = "pt = '20260925'"
+    sql = multitable.build_sql(card, clause, kb)
+
+    assert "{date" not in sql, "占位符留在 SQL 里，执行时会变成语法/语义错误"
+    assert "2026-09-25" in sql and "20260925" in sql
+
+    verdict = check_sql(
+        sql,
+        kb.allowed_table_names(),
+        partition_key="pt",
+        required_filters=multitable.declared_filters(card, clause),
+        partition_range=("20260925", "20260925"),
+        provenance="assembled",
+    )
+    assert verdict.ok, verdict.reason
+
+    # 跨天时按「日期锚定」拒绝——判据必须覆盖 components[].filters
+    assert _date_anchored_card(card) is True

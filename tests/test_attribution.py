@@ -55,6 +55,16 @@ def _call(question: str) -> LLMReply:
     )
 
 
+def _question_from_prompt(user: str) -> str:
+    """从首步/解析层共用的 user prompt 里取出这一句问话。"""
+    text = (
+        user.split("【用户这一句】", 1)[1]
+        if "【用户这一句】" in user
+        else user.split("\n\n", 1)[-1]
+    )
+    return text.split("【已录入的指标】", 1)[0].strip()
+
+
 class AttrLLM:
     """一个桩同时服务两层：agent 循环（`complete_with_tools`）和工具内部（`complete`）。
 
@@ -74,6 +84,17 @@ class AttrLLM:
         # （第一次"看总趋势"、第二次"按产品拆"）
         self.intents = intent if isinstance(intent, list) else [intent]
         self.intent_calls = 0
+        # **首步理解与工具解析共用同一份 user prompt 形状**，用系统提示里的
+        # 「首步理解」标记区分。按**问句**而不是队列位置返回意图：首步解析的是
+        # 用户原问，工具解析的是模型拆的切片问句，两者谁先谁后因实现而异。
+        self._intents_by_question: dict[str, dict] = {}
+        for reply, item in zip(script, self.intents, strict=False):
+            calls = getattr(reply, "tool_calls", None) or []
+            if calls:
+                asked = str(calls[0].arguments.get("question") or "").strip()
+                if asked:
+                    self._intents_by_question.setdefault(asked, item)
+        self.entry_intent = self.intents[0]
         self.extra_where = extra_where
         self.grain_expr = grain_expr  # 覆盖粒度表达式（测大小写等边界）
         self.tool_choices: list[str] = []
@@ -91,10 +112,14 @@ class AttrLLM:
 
     def complete(self, system: str, user: str, *, model: str, max_tokens: int = 2000) -> str:
         self.prompts.append(user)
-        if "解析器" in system:
-            item = self.intents[min(self.intent_calls, len(self.intents) - 1)]
-            self.intent_calls += 1
-            return json.dumps(item, ensure_ascii=False)
+        if "首步理解" in system or "解析器" in system:
+            asked = _question_from_prompt(user)
+            mapped = self._intents_by_question.get(asked)
+            if mapped is None:
+                mapped = self.intents[min(self.intent_calls, len(self.intents) - 1)]
+                if "首步理解" not in system:
+                    self.intent_calls += 1
+            return json.dumps(mapped, ensure_ascii=False)
         if "可视化专家" in system:
             rows = int(re.search(r"共 (\d+) 行", user).group(1))
             # 图上的点要逐点等于查询结果（chart.validate_option 现在核数值），桩也得照抄
@@ -225,7 +250,11 @@ def test_归因轮给报告留的输出空间更大(kb, ds, out, monkeypatch):
     _ask("订单为什么跌", attr, kb, ds, out)
     assert attr.max_tokens and all(mt >= 4000 for mt in attr.max_tokens), attr.max_tokens
 
-    monkeypatch.setattr(agent, "_needs_loop", lambda *a, **k: True)
+    # 首步理解现在会把普通取数直接分到快路径；要测"循环里的普通取数"就关掉快路径，
+    # 而不是只改 `_needs_loop`（那条判据已不再是入口的分流依据）。
+    from src.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "fast_path", False)
     plain = AttrLLM(
         [_call("2026-09-25 的通话订单数")],
         _intent("2026-09-25", attribution=False),

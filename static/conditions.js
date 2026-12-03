@@ -58,7 +58,10 @@ function setConfirmedConditions(conditions) {
   confirmedConditions = conditions ? JSON.parse(JSON.stringify(conditions)) : null;
   const editor = $('conditionEditor');
   const metric = conditions && catalogMetrics.find(item => item.metric === conditions.metric);
-  editor.hidden = !conditions || (!conditions.plan && !(metric && metric.multi_table));
+  // 目录已就绪却找不到历史指标：当前模式已经没法按原条件复跑，编辑也没有字段可选。
+  // 隐藏编辑器，由 refreshHistoryReplayNote 说明「目录不再提供该指标」。
+  const metricGone = catalogState === 'ready' && conditions && conditions.metric && !metric;
+  editor.hidden = !conditions || metricGone || (!conditions.plan && !(metric && metric.multi_table));
   if (editor.hidden) { editor.open = false; return; }
   $('conditionMetric').innerHTML = catalogMetrics.map(item => '<option value="' + esc(item.metric) + '">' + esc(item.label) + '</option>').join('');
   $('conditionMetric').value = conditions.metric;

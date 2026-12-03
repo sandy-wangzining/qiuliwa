@@ -143,6 +143,11 @@ let queryMode = knownQueryMode(localStorage.getItem('qiuliwa_query_mode'));
 let inFlight = null;        // 在飞请求的 AbortController（"新会话"时用它取消）
 let queryReady = false, catalogSeq = 0;
 let confirmedConditions = null, catalogMetrics = [];
+// 指标目录的加载状态。历史条件能否一键复跑取决于目录里的 multi_table：
+// 目录未知、加载中或加载失败时都判不出来，这时不能断言「条件丢了」。
+// `unknown` 表示还没开始加载（页面初始化时马上会进入 loading）。
+let catalogState = 'unknown';  // unknown | loading | ready | error
+let lastHistoryMessage = null, historyReplayNote = null;
 // 新提问或切换会话后，旧结果不能覆盖当前页面。
 let selectionSeq = 0;
 // 输入框的原提示语。`send()` 在"上一个还在查"时会临时改掉它，发得出去就恢复
@@ -236,6 +241,8 @@ function startNew() {
   setConfirmedConditions(null);
   disposeCharts();
   inner.innerHTML = '';
+  lastHistoryMessage = null;
+  historyReplayNote = null;
   setEmpty(true);
   markActive(null);
   setSidebarOpen(false);
@@ -323,7 +330,9 @@ async function loadCatalog() {
   const status = $('serviceStatus');
   const hint = $('catalogHint');
   queryReady = false;
+  catalogState = 'loading';
   catalogMetrics = [];
+  refreshHistoryReplayNote();
   $('metricCount').textContent = '读取中';
   $('metricCount').removeAttribute('aria-label');
   $('metricTabs').replaceChildren();
@@ -346,9 +355,11 @@ async function loadCatalog() {
     }
   } catch (e) {
     if (seq !== catalogSeq) return;
+    catalogState = 'error';
     $('metricCount').textContent = '加载失败';
     status.textContent = e instanceof TypeError ? '无法连接服务，请重试加载指标目录。' : e.message;
     retry.hidden = false;
+    refreshHistoryReplayNote();
     return;
   }
 
@@ -373,8 +384,13 @@ async function loadCatalog() {
   }
 
   queryReady = data.query_ready === true;
+  catalogState = 'ready';
   catalogMetrics = data.metrics;
   if (confirmedConditions) setConfirmedConditions(confirmedConditions);
+  // 打开历史时若正在切换模式，目录还没到时 multi_table 判不出来，编辑器会先隐藏；
+  // 目录加载完成后按真实的 multi_table 重新判断：多表无 plan 可复跑、提示撤回，
+  // 单表缺 plan 仍然提示不能一键复跑。
+  refreshHistoryReplayNote();
   hint.hidden = !queryReady;
   status.hidden = queryReady;
   status.textContent = queryReady ? '' : '自然语言取数尚未启用，请联系管理员。当前可浏览指标目录和历史。';
@@ -491,6 +507,50 @@ function markActive(id) {
   document.querySelectorAll('.conv').forEach(el => el.classList.toggle('active', el.dataset.id === id));
 }
 
+// 历史条件「是否真的丢了」只有目录加载完成才判得准：无 plan 的单表轮编辑器隐藏
+// 且不能复跑，无 plan 的多表轮编辑器可见、可以复跑，而指标是否多表只能从目录读。
+// 目录未知 / 加载中 / 加载失败时 `catalogMetrics` 为空，不能把「暂时判不出来」
+// 说成「没有保存条件」；这里如实显示目录的加载或重试状态，等目录回来后
+// `loadCatalog` 再调用本函数更新结论。
+function refreshHistoryReplayNote() {
+  let text = '';
+  if (lastHistoryMessage) {
+    const restored = lastHistoryMessage.query_conditions
+      || (lastHistoryMessage.meta || {}).query_conditions;
+    // 目录就绪后先确认历史指标还在不在：当前语义包已经下掉这个指标时，条件本身
+    // 是完整的，只是这个模式没法再按它复跑——不能笼统说成「条件丢了」。
+    const metricGone = catalogState === 'ready' && restored && restored.metric
+      && !catalogMetrics.some(item => item.metric === restored.metric);
+    if (lastHistoryMessage.conditions_lost) {
+      text = '这一轮没有保存完整的查询条件，不能一键复跑；需要调整条件请重新提问。';
+    } else if (metricGone) {
+      text = '当前模式的指标目录里已经没有「' + restored.metric +
+        '」，这一轮不能一键复跑；请重新提问或切换查询模式。';
+    } else if (restored && $('conditionEditor').hidden) {
+      if (catalogState === 'ready') {
+        text = '这一轮没有保存完整的查询条件，不能一键复跑；需要调整条件请重新提问。';
+      } else if (catalogState === 'error') {
+        text = '指标目录加载失败，暂时判断不了这一轮的条件能否继续复用；请重试加载目录。';
+      } else if (catalogState === 'loading') {
+        text = '指标目录正在加载，加载完成后会判断这一轮的条件能否继续复用。';
+      } else {
+        text = '指标目录尚未加载，加载完成后会判断这一轮的条件能否继续复用。';
+      }
+    }
+  }
+  if (!text) {
+    if (historyReplayNote) { historyReplayNote.remove(); historyReplayNote = null; }
+    return;
+  }
+  if (!historyReplayNote) {
+    historyReplayNote = document.createElement('p');
+    historyReplayNote.className = 'hist-note';
+    historyReplayNote.id = 'historyReplayNote';
+    inner.appendChild(historyReplayNote);
+  }
+  historyReplayNote.textContent = text;
+}
+
 async function openConversation(id) {
   const seq = ++selectionSeq;
   // **先把在途的流掐掉**（和 `startNew` 一样）。不掐的话，它的 `result` 事件回来会把
@@ -524,11 +584,18 @@ async function openConversation(id) {
   }
   disposeCharts();
   inner.innerHTML = '';
+  historyReplayNote = null;
   setEmpty(false);
   setSessionTitle(data.title || '历史会话');
   setSidebarOpen(false);
   markActive(id);
-  setConfirmedConditions(data.messages.length ? (data.messages[data.messages.length - 1].meta || {}).query_conditions : null);
+  const lastMessage = data.messages.length ? data.messages[data.messages.length - 1] : null;
+  lastHistoryMessage = lastMessage;
+  // 条件优先用历史接口的 `query_conditions`：老库补不上 meta_json 时，后端会
+  // 从必填的 intent 还原等价条件；`meta` 里的那份继续兼容更早的服务端响应。
+  const restored = lastMessage
+    ? (lastMessage.query_conditions || (lastMessage.meta || {}).query_conditions) : null;
+  setConfirmedConditions(restored);
 
   for (const m of data.messages) {
     addUser(m.question + (m.is_followup ? '（接着上一轮）' : ''));
@@ -547,6 +614,12 @@ async function openConversation(id) {
                  export: (m.meta || {}).export,
                  tools_used: [], query_mode: data.query_mode || 'knowledge', from_history: true});
   }
+  // 这一轮是取数回答，但历史里还原不出可复跑的条件（很老的记录 / intent 损坏）：
+  // 明确说出来，别让用户以为编辑器里的空条件是原来那次查询。
+  // **有可还原的条件、但条件编辑器仍被隐藏** = 缺可回放 plan 的单表轮（功能引入前
+  // 的记录只有筛选原话）。多表指标的分组与关联由卡片决定，无 plan 也能复跑，
+  // 编辑器会显示，不会被误报。目录还没加载完时两者判不出来，见该函数说明。
+  refreshHistoryReplayNote();
   scrollDown();
 }
 
@@ -755,6 +828,14 @@ function renderResult(body, r) {
   }
   if (r.export_error) {
     const error = document.createElement('p'); error.textContent = r.export_error; body.appendChild(error);
+  }
+  // 整轮落库失败的降级提示：结果还在这一屏，但重开会话看不到它。
+  // 后端从上一版起就返回 `history_error`，前端此前没有消费——用户以为历史里有。
+  if (r.history_error) {
+    const note = document.createElement('p');
+    note.className = 'hist-note';
+    note.textContent = r.history_error;
+    body.appendChild(note);
   }
 
   // 归因：每次查询的类型/内容/影响 + SQL 原文。放在数据表之后、脚注之前。
@@ -1132,7 +1213,10 @@ async function send(conditions = null) {
           if (evt.conversation_id) { conversationId = evt.conversation_id; markActive(conversationId); }
           setConfirmedConditions(evt.query_conditions || null);
           card.finishTools();
-          if (!evt.ok) card.fail(evt.message); else card.render(evt);
+          if (!evt.ok) {
+            // 失败终局也要带上落库降级：这一轮本来就不会出现在历史里。
+            card.fail(evt.message + (evt.history_error ? '\n\n' + evt.history_error : ''));
+          } else card.render(evt);
         }
       }
     }

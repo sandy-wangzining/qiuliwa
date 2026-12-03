@@ -192,7 +192,7 @@ def test_零行仍然说查不到数据():
 def test_思考吃满预算时放大重试一次(monkeypatch):
     """正文空 + finish_reason=length → 用两倍预算重试一次，拿到正文。"""
     client = llm_mod.OpenAICompatibleClient.__new__(llm_mod.OpenAICompatibleClient)
-    client._no_required_tool_choice = False
+    client._required_rejected_models = set()
     budgets: list[int] = []
 
     class Flaky:
@@ -218,7 +218,7 @@ def test_无工具路径也会在思考吃满预算时放大重试():
     上层只会看到"解析失败"或干脆没有解读。同一条坑必须一起兜住。
     """
     client = llm_mod.OpenAICompatibleClient.__new__(llm_mod.OpenAICompatibleClient)
-    client._no_required_tool_choice = False
+    client._required_rejected_models = set()
     budgets: list[int] = []
 
     class Flaky:
@@ -242,7 +242,7 @@ def test_有正文的截断不乱重试():
     """正文写了一半被切（finish_reason=length 但 content 非空）不许重试：
     那可能是本来就该更长的问题，重试会把真实的超长掩盖成"再要一次就好"。"""
     client = llm_mod.OpenAICompatibleClient.__new__(llm_mod.OpenAICompatibleClient)
-    client._no_required_tool_choice = False
+    client._required_rejected_models = set()
     calls: list[int] = []
 
     class Truncated:
