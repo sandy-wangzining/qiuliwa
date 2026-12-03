@@ -49,7 +49,7 @@ from src.harness.metrics import (
     seal,
 )
 from src.harness.registry import ToolRegistry, record_tool_call
-from src.llm import LLMClient, normalize_messages, public_error_text
+from src.llm import LLMClient, normalize_messages, public_error_text, sdk_api_error_text
 from src.budgeted_llm import ModelCallCancelled, ModelDeadlineExceeded, with_budget
 # 归因轮只留给取数工具。名字从工具模块取，**不写字面量**——写死的话工具一改名，
 # 收窄就会静默失效，而失效的表现是"模型挑了知识库工具、用户拿到一段指标清单"，
@@ -263,15 +263,22 @@ def run(
     model: str,
     budget: Budget | None = None,
     max_tokens: int = 2000,
+    initial_attribution: bool = False,
 ) -> AgentResult:
-    """跑一轮 agent。"""
+    """跑一轮 agent。
+
+    `initial_attribution` 来自 Web/CLI 的首步理解：它已经判出"这一轮是在问原因"，
+    即使这一句本身没有归因词（追问「那上月呢」）也要从**第一轮**就按归因轮走。
+    以前只能靠关键词判，追问会先走一遍普通取数、拿到数据后再被工具纠正，
+    等于同一轮多扫一次分区；首步标志把这次重扫省掉。
+    """
     budget = budget or Budget()
     specs = registry.build_specs()
     # 归因那一轮的契约**不一样**：工具只回数据，报告由**模型写**（照思语的做法）。
     # 所以两件事要跟着变：①放宽"同一工具最多调几次"——思语把"查哪些切片"交给模型，
     # 它的上限是 50 次，而默认的 4 次连"按每个维度各看一次"都不够；
     # ②最终回答优先用模型写的那段，而不是最后一条工具消息（见本函数末尾）。
-    attribution_turn = _looks_like_attribution(question)
+    attribution_turn = initial_attribution or _looks_like_attribution(question)
     tool_cap = (
         budget.attribution_tool_calls if attribution_turn else budget.max_tool_calls_per_tool
     )
@@ -295,7 +302,12 @@ def run(
     if previous is not None:
         messages[0]["content"] = (
             "【上一轮查询条件，仅供理解追问】\n"
-            + json.dumps(previous.model_dump(), ensure_ascii=False)
+            + json.dumps(
+                # `query_mode` 是网页持久化用的，不是自然语言槽位；喂给模型
+                # 只会多一个它不该照抄的字段。
+                previous.model_dump(exclude={"query_mode"}),
+                ensure_ascii=False,
+            )
             + f"\n\n【本轮用户原话】\n{question}"
         )
     steps: list[str] = []
@@ -332,6 +344,11 @@ def run(
         steps.append(text)
         ctx.note("agent", text)
 
+    if initial_attribution:
+        # 首步已经判成归因：把这件事写进过程，用户/排障能看到"不是工具回材料
+        # 才临时改的判断"，而是入口就直接进了归因契约。
+        note("归因：工具回的是数据，本轮按归因处理（首步理解判定）")
+
     while True:
         # 客户端走人（网页关了、请求断了）就别接着烧钱：LLM 调用和
         # MaxCompute 扫描量都是真金白银，用户已经不在等了。
@@ -360,11 +377,11 @@ def run(
             termination = reason
             break
 
-        # 第一轮且看着像要数据 → 强制调工具。
+        # 第一轮且看着像要数据（或首步已判成归因）→ 强制调工具。
         # 这是把"不许编"从 prompt 约束升级成代码约束：模型连跳过工具的机会都没有。
-        force = not called and _looks_like_data_question(question)
+        force = not called and (_looks_like_data_question(question) or attribution_turn)
         round_specs = specs
-        if not called and _looks_like_attribution(question):
+        if not called and attribution_turn:
             # force 只保证"调了**某个**工具"——模型可能去挑 query_knowledge，
             # 用户得到一段指标清单，而"答非所问"在界面上是看不出来的。
             # 归因类问题只有取数工具能给答案，所以这一轮把可选工具收窄掉：
@@ -403,14 +420,23 @@ def run(
                 "模型调用失败 type=%s err=%s", type(e).__name__, str(e)[:300]
             )
             record_tool_error(ctx.metrics, _provider_error_type(e), "llm")
-            note(f"模型调用失败：{str(e)[:120]}")
+            note(f"模型调用失败：{public_error_text(e, 120)}")
             # 不自己补句号：provider 的文案自带标点，补了会变成"Connection error.。"
             # public_error_text 会抹掉密钥形态的片段：鉴权错误的原文里可能回显 key，
             # 而这句话会进 SSE、进会话历史、可能被转发出去
-            reply_text = (
-                f"模型服务调用失败：{public_error_text(e)}（{type(e).__name__}）"
-                f"请稍后重试；如果一直失败，检查 provider 的 base_url / key / 网络。"
-            )
+            detail = public_error_text(e)
+            if sdk_api_error_text(e):
+                # SDK 类型化异常的公开文案只由受控类名与合法状态码拼成；
+                # 异常字符串里的供应商自由文本没有进这条路，也不再拼类型名。
+                reply_text = (
+                    f"{detail}"
+                    f"请稍后重试；如果一直失败，检查 provider 的 base_url / key / 网络。"
+                )
+            else:
+                reply_text = (
+                    f"模型服务调用失败：{detail}（{type(e).__name__}）"
+                    f"请稍后重试；如果一直失败，检查 provider 的 base_url / key / 网络。"
+                )
             termination = TR_PROVIDER_NO_STOP_EVENT
             break
         budget.count_tokens(count_tokens_approx(reply.text))
@@ -732,8 +758,12 @@ def _safe_run(tool, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         # 用常量而不是 `"tool_failed"` 字面量：值一样，但改了常量之后这一处会**静默漂移**，
         # 治理大盘上同一个失败就被分进两个桶。这种地方测试钉不住（值相同时行为一样），
         # 只能靠不写字面量。
+        # 消息会回灌模型、也可能成为最终答复：驱动原文里的 endpoint / 凭证
+        # 不能跟着跨过公开边界（和取数工具内部的错误同一套净化）。
         return ToolResult(
-            ok=False, message=f"工具执行出错：{e}", error_type=ERR_TOOL_FAILED
+            ok=False,
+            message=f"工具执行出错：{public_error_text(e)}",
+            error_type=ERR_TOOL_FAILED,
         )
 
 

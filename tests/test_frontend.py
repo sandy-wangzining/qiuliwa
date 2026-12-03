@@ -323,6 +323,8 @@ const pending = new Map();
 const app = new Function('apiFetch', [
   'let conversationId = null, queryMode = "knowledge", title = "", selectionSeq = 0, busy = false;',
   'let inFlight = null;',
+  'let catalogState = "ready", lastHistoryMessage = null, historyReplayNote = null;',
+  'const refreshHistoryReplayNote = () => {};',
   'const field = {}, inner = {}, Q_PLACEHOLDER = "", $ = () => field;',
   'field.focus = () => {}; const apiError = async () => "", esc = String;',
   'const disposeCharts = () => {}, markActive = () => {}, setSidebarOpen = () => {}, scrollDown = () => {};',
@@ -364,6 +366,287 @@ def test_较早打开的历史不能覆盖后续操作(tmp_path):
     script = tmp_path / "history.js"
     script.write_text(
         "const source = " + json.dumps(_inline_script()) + ";\n" + _HISTORY_PROBE, encoding="utf-8",
+    )
+    result = subprocess.run(
+        [node, str(script)], capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+CONDITIONS = ROOT / "static" / "conditions.js"
+
+#: R6：打开旧历史时，只有**足够复跑**的条件才显示编辑器。
+#: 功能引入前的单表轮只有筛选原话、没有 plan，必须提示「不能一键复跑」；
+#: 多表轮的分组与关联由卡片定义，无 plan 也能复跑，不能误报。
+#: 目录加载中 / 加载失败时还不能判断多表与否，必须显示目录的真实状态，
+#: 不能把「暂时判不出来」说成「条件丢了」；重试成功后按真实结果更新。
+_CONDITIONS_HISTORY_PROBE = r"""
+const assert = require('node:assert/strict');
+function grab(source, name) {
+  const pattern = new RegExp('(?:^|\\n)(?:async )?function ' + name + '\\([\\s\\S]*?\\n\\}', 'm');
+  const match = source.match(pattern);
+  if (!match) throw new Error('missing function ' + name);
+  return match[0];
+}
+
+const children = [];
+const fields = new Map();
+function element(tag) {
+  return {
+    tagName: tag, className: '', id: '', textContent: '', innerHTML: '', hidden: false,
+    value: '', open: false, dataset: {}, style: {}, onclick: null, oninput: null,
+    classList: {toggle() {}},
+    appendChild() {}, replaceChildren() {}, removeAttribute() {}, setAttribute() {},
+    querySelectorAll() { return []; },
+    querySelector() { return element('button'); },
+    remove() { const index = children.indexOf(this); if (index >= 0) children.splice(index, 1); },
+  };
+}
+function field(id) {
+  if (!fields.has(id)) fields.set(id, element('div'));
+  return fields.get(id);
+}
+const inner = {
+  _html: '',
+  get innerHTML() { return this._html; },
+  set innerHTML(value) { this._html = value; children.length = 0; },
+  appendChild(node) { children.push(node); },
+};
+const document = {
+  createElement(tag) { return element(tag); },
+  querySelector() { return null; },
+  body: {insertBefore() {}, firstChild: null},
+};
+const $ = id => field(id);
+
+const build = new Function(
+  'sourceIndex', 'sourceConditions', 'field', 'children', 'inner', 'document', '$', `
+  let conversationId = null, queryMode = 'knowledge', selectionSeq = 0, inFlight = null;
+  let confirmedConditions = null, catalogMetrics = [], queryReady = false;
+  let catalogSeq = 0, catalogState = 'unknown';
+  let lastHistoryMessage = null, historyReplayNote = null;
+  const esc = String;
+  const metricCategory = () => '其他指标';
+  const apiError = async () => '';
+  const updateComposer = () => {};
+  const fillQuestion = () => {};
+  const disposeCharts = () => {}, markActive = () => {}, setSidebarOpen = () => {},
+        scrollDown = () => {}, setEmpty = () => {}, setSessionTitle = () => {};
+  const setQueryMode = mode => { queryMode = mode; };
+  const loadHistory = () => {};
+  const addUser = () => {}, addAssistant = () => ({render() {}});
+  const responses = {};
+  let catalogRequest = null;
+  const apiFetch = url => {
+    if (url.startsWith('/api/catalog')) {
+      return new Promise((resolve, reject) => { catalogRequest = {resolve, reject}; });
+    }
+    return Promise.resolve({json: async () => responses[url.split('/').pop()]});
+  };
+  ${grab(conditionsSource, 'conditionMetric')}
+  ${grab(conditionsSource, 'fillConditionDimensions')}
+  ${grab(conditionsSource, 'setConfirmedConditions')}
+  ${grab(indexSource, 'refreshHistoryReplayNote')}
+  ${grab(indexSource, 'openConversation')}
+  ${grab(indexSource, 'loadCatalog')}
+  return {
+    openConversation, loadCatalog,
+    respond(id, data) { responses[id] = data; },
+    setCatalog(metrics) { catalogMetrics = metrics; },
+    resolveCatalog(data) { catalogRequest.resolve({json: async () => data}); catalogRequest = null; },
+    rejectCatalog(error) { catalogRequest.reject(error); catalogRequest = null; },
+    editorHidden() { return field('conditionEditor').hidden; },
+    notes() { return children.filter(node => node.id === 'historyReplayNote'); },
+    noteText() {
+      const note = children.find(node => node.id === 'historyReplayNote');
+      return note ? note.textContent : '';
+    },
+  };
+`);
+
+function message(extra) {
+  return Object.assign({question: '旧问题', ok: true, message: '结果', sql: '', chart: null,
+    queries: [], meta: {}, is_followup: false}, extra);
+}
+function history(id, messages, mode = 'knowledge') {
+  return {found: true, id, title: id, query_mode: mode, messages};
+}
+function catalog(metrics, mode = 'knowledge') {
+  return {query_mode: mode, query_ready: true, datasource: 'fixture', metrics};
+}
+const SINGLE = {metric: 'payment_amount', label: '支付金额', definition: '', multi_table: false};
+const MULTI = {metric: 'refund_rate', label: '退款率', definition: '', multi_table: true};
+
+const app = build(indexSource, conditionsSource, field, children, inner, document, $);
+
+async function check() {
+  // -1) 目录还没开始加载（unknown）：显示未加载状态，不能误报条件丢失。
+  app.respond('old-multi-unknown', history('old-multi-unknown', [message({
+    query_conditions: {metric: 'refund_rate', time: '2026-09-25', filters: [], plan: null},
+  })]));
+  await app.openConversation('old-multi-unknown');
+  assert.equal(app.editorHidden(), true);
+  assert.ok(app.noteText().includes('尚未加载'), '未知状态要如实显示：' + app.noteText());
+  assert.ok(!app.noteText().includes('没有保存完整的查询条件'),
+    '目录未知时不能误报条件丢失：' + app.noteText());
+
+  // 0) 目录先正常加载一次，进入 ready 状态。
+  const initial = app.loadCatalog();
+  app.resolveCatalog(catalog([SINGLE, MULTI]));
+  await initial;
+
+  // 1) 旧单表轮：intent 还原出条件但没有 plan（功能引入前的有效记录）→ 不能一键复跑。
+  app.respond('old-single', history('old-single', [message({
+    query_conditions: {metric: 'payment_amount', time: '2026-09-25',
+      filters: ['产品=haven'], plan: null},
+  })]));
+  await app.openConversation('old-single');
+  assert.equal(app.editorHidden(), true, '缺 plan 的单表条件不该显示编辑器');
+  assert.equal(app.notes().length, 1, '缺 plan 的旧单表轮要提示不能一键复跑');
+
+  // 2) 多表轮：没有 plan 是合法语义（分组与关联由卡片定义）→ 可编辑、不提示。
+  app.setCatalog([MULTI]);
+  app.respond('old-multi', history('old-multi', [message({
+    query_conditions: {metric: 'refund_rate', time: '2026-09-25', filters: [], plan: null},
+  })]));
+  await app.openConversation('old-multi');
+  assert.equal(app.editorHidden(), false, '多表轮无 plan 也要能按条件复跑');
+  assert.equal(app.notes().length, 0, '多表轮不能误报不可复跑');
+
+  // 3) 现代单表结构化条件（有 plan）→ 可编辑、不提示。
+  app.setCatalog([SINGLE]);
+  app.respond('new-single', history('new-single', [message({
+    query_conditions: {metric: 'payment_amount', time: '2026-09-25', filters: [],
+      plan: {filters: [], having: [], order_by: 'metric', descending: null, limit: null}},
+  })]));
+  await app.openConversation('new-single');
+  assert.equal(app.editorHidden(), false, '有 plan 的单表条件应可编辑');
+  assert.equal(app.notes().length, 0, '可复跑的轮次不该提示');
+
+  // 4) 完全恢复不出条件（conditions_lost）→ 仍要提示。
+  app.respond('lost', history('lost', [message({query_conditions: null, conditions_lost: true})]));
+  await app.openConversation('lost');
+  assert.equal(app.editorHidden(), true);
+  assert.equal(app.notes().length, 1, 'conditions_lost 的提示不能丢');
+
+  // 5) 目录加载中打开「无 plan 的多表轮」：判不出多表，不能断言条件丢了。
+  const loading = app.loadCatalog();
+  app.respond('old-multi-wait', history('old-multi-wait', [message({
+    query_conditions: {metric: 'refund_rate', time: '2026-09-25', filters: [], plan: null},
+  })]));
+  await app.openConversation('old-multi-wait');
+  assert.equal(app.editorHidden(), true, '目录未就绪时编辑器先隐藏');
+  assert.ok(app.noteText().includes('目录'), '目录加载中要显示真实状态：' + app.noteText());
+  assert.ok(!app.noteText().includes('没有保存完整的查询条件'),
+    '目录没加载完不能误报条件丢失：' + app.noteText());
+  app.resolveCatalog(catalog([MULTI]));
+  await loading;
+  assert.equal(app.editorHidden(), false, '目录回来后多表条件应恢复可编辑');
+  assert.equal(app.notes().length, 0, '目录回来后要撤回临时提示');
+
+  // 6) 目录加载失败：显示失败/重试状态，同样不能误报条件丢失。
+  const failing = app.loadCatalog();
+  app.respond('old-multi-fail', history('old-multi-fail', [message({
+    query_conditions: {metric: 'refund_rate', time: '2026-09-25', filters: [], plan: null},
+  })]));
+  await app.openConversation('old-multi-fail');
+  app.rejectCatalog(new TypeError('offline'));
+  await failing;
+  assert.equal(app.editorHidden(), true);
+  assert.ok(app.noteText().includes('加载失败'), '目录失败要显示重试状态：' + app.noteText());
+  assert.ok(!app.noteText().includes('没有保存完整的查询条件'),
+    '目录失败不能误报条件丢失：' + app.noteText());
+
+  // 7) 重试成功：按真实 multi_table 恢复编辑并撤回提示。
+  const retry = app.loadCatalog();
+  app.resolveCatalog(catalog([MULTI]));
+  await retry;
+  assert.equal(app.editorHidden(), false, '重试成功后多表条件可编辑');
+  assert.equal(app.notes().length, 0, '重试成功后临时提示要撤回');
+
+  // 8) 真正恢复不出条件的历史，目录加载中也要提示条件丢失。
+  const loadingLost = app.loadCatalog();
+  app.respond('lost-wait', history('lost-wait', [message({
+    query_conditions: null, conditions_lost: true,
+  })]));
+  await app.openConversation('lost-wait');
+  assert.ok(app.noteText().includes('没有保存完整的查询条件'),
+    'conditions_lost 不能被目录状态盖掉：' + app.noteText());
+  app.resolveCatalog(catalog([SINGLE]));
+  await loadingLost;
+  assert.ok(app.noteText().includes('没有保存完整的查询条件'), '目录就绪后仍应提示丢失');
+
+  // 9) 跨模式打开历史：目录请求由 openConversation 自己发起，等待期间不误报。
+  app.respond('old-multi-cross', history('old-multi-cross', [message({
+    query_conditions: {metric: 'refund_rate', time: '2026-09-25', filters: [], plan: null},
+  })], 'ossie'));
+  await app.openConversation('old-multi-cross');
+  assert.equal(app.editorHidden(), true, '跨模式目录未到时编辑器先隐藏');
+  assert.ok(app.noteText().includes('正在加载'), '跨模式加载中要显示真实状态：' + app.noteText());
+  assert.ok(!app.noteText().includes('没有保存完整的查询条件'),
+    '跨模式目录等待时不能误报条件丢失：' + app.noteText());
+  app.resolveCatalog(catalog([MULTI], 'ossie'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(app.editorHidden(), false, '跨模式目录回来后多表条件可编辑');
+  assert.equal(app.notes().length, 0, '跨模式目录回来后临时提示要撤回');
+
+  // 10) 目录就绪、但当前语义包已不再提供历史指标：条件本身是完整的，
+  //     要说「目录不再提供该指标」，不能笼统说成「没有保存完整的查询条件」。
+  app.respond('old-multi-gone', history('old-multi-gone', [message({
+    query_conditions: {metric: 'refund_rate', time: '2026-09-25', filters: [], plan: null},
+  })]));
+  await app.openConversation('old-multi-gone');   // query_mode 回到 knowledge，触发目录请求
+  app.resolveCatalog(catalog([SINGLE], 'knowledge'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(app.editorHidden(), true, '目录缺历史指标时编辑器不该显示');
+  assert.ok(app.noteText().includes('已经没有'), '要说明目录不再提供该指标：' + app.noteText());
+  assert.ok(!app.noteText().includes('没有保存完整的查询条件'),
+    '条件并未丢失，不能误报：' + app.noteText());
+
+  // 11) 目录重试/切换后指标回来：条件恢复可编辑，提示撤回。
+  const restore = app.loadCatalog();
+  app.resolveCatalog(catalog([MULTI]));
+  await restore;
+  assert.equal(app.editorHidden(), false, '指标回来后多表条件恢复可编辑');
+  assert.equal(app.notes().length, 0, '指标回来后提示要撤回');
+
+  // 12) 同一轮历史在目录 ready 且含该指标时可编辑；重新加载成缺该指标的目录后
+  //     必须转为「目录不再提供」，不能把完整条件说成「没有保存完整」。
+  app.respond('old-multi-reload', history('old-multi-reload', [message({
+    query_conditions: {metric: 'refund_rate', time: '2026-09-25', filters: [], plan: null},
+  })]));
+  await app.openConversation('old-multi-reload');
+  assert.equal(app.editorHidden(), false, '目录含该指标时先恢复编辑');
+  const gone = app.loadCatalog();
+  app.resolveCatalog(catalog([SINGLE]));
+  await gone;
+  assert.equal(app.editorHidden(), true, '重新加载后目录缺指标，编辑器要隐藏');
+  assert.ok(app.noteText().includes('已经没有'), '要说明目录不再提供该指标：' + app.noteText());
+  assert.ok(!app.noteText().includes('没有保存完整的查询条件'),
+    '条件并未丢失，不能误报：' + app.noteText());
+}
+check().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+
+
+def test_旧单表历史缺plan时提示不能一键复跑(tmp_path):
+    """R6：历史条件能还原但没有结构化 plan 时，编辑器是隐藏的——必须说明原因。
+
+    第 3 轮只对 `conditions_lost=true` 显示提示；功能引入前的单表轮由 intent 还原出
+    `plan=null` 的条件，接口返回 `conditions_lost=false`，于是页面上编辑器悄悄消失，
+    用户不知道这一轮为什么不能改条件复跑。多表轮没有 plan 是合法语义，不能误报。
+    """
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("这台机器没装 node")
+    script = tmp_path / "conditions_history.js"
+    script.write_text(
+        "const indexSource = " + json.dumps(_inline_script()) + ";\n"
+        + "const conditionsSource = " + json.dumps(CONDITIONS.read_text(encoding="utf-8")) + ";\n"
+        + _CONDITIONS_HISTORY_PROBE,
+        encoding="utf-8",
     )
     result = subprocess.run(
         [node, str(script)], capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False,

@@ -817,15 +817,19 @@ class _AttrStub:
 
     def __init__(self) -> None:
         self.intent_calls = 0
+        self.tool_rounds = 0
 
     def complete_with_tools(self, system, messages, tools, *, model, max_tokens=2000,
                             tool_choice="auto"):
         from src.llm import LLMReply, ToolCall
 
-        if self.intent_calls == 0:
-            self.intent_calls += 1
+        # 首步理解现在会消费一次 `complete("解析器")`；循环轮次必须单独计数，
+        # 否则第一轮会直接当成"已经查过"而写出报告、一次工具都不调。
+        if self.tool_rounds == 0:
+            self.tool_rounds += 1
             return LLMReply(tool_calls=[ToolCall(id="c1", name="query_metric",
                                                  arguments={"question": "订单为什么跌"})])
+        self.tool_rounds += 1
         return LLMReply(text="## 📊 报告\n\n正文")
 
     def complete(self, system: str, user: str, *, model: str, max_tokens: int = 2000) -> str:

@@ -373,6 +373,12 @@ class TimeSlot(BaseModel):
     is_range: bool = False
     range_start: str = ""
     range_end: str = ""
+    # 首步理解的时间状态：explicit（本轮显式）/ inherited（继承上一轮）/
+    # absent（确实没提）/ clarify（需要澄清，不执行 SQL）。空串表示旧数据/旧路径。
+    # 单独存状态与**原话片段**，是为了让"模型把 9 月读成一段"这类问题能在
+    # 服务端复核时被看见，而不是只留一个看起来合理的规范化表达式。
+    status: str = ""
+    fragment: str = ""
     # **这一段时间被代码替换过**时的说明（空 = 没替换过）。
     #
     # 用户问「今年」，而今天才 1 月 1 日——已产出的分区只到去年，代码会**退到上一个
@@ -405,6 +411,11 @@ class Intent(BaseModel):
     #   prompt 里那条"explain 填 true 当用户问口径"于是纯属空转，已删。）
     attribution: bool = False
     missing: list[str] = Field(default_factory=list)
+    # 网页的查询模式（knowledge / ossie / mcs）。**放在 intent 里**是为了落库：
+    # `turn.meta_json` 是可选的补列，老库补列被拒时整列不存在，模式会丢；
+    # `intent_json` 是建表时就有的必填列，模式跟它一起走才能保证"重开历史
+    # 仍按原模式复跑"。它不参与自然语言解析，喂给模型的上一轮槽位也会排除。
+    query_mode: str = ""
 
     @field_validator("dimensions", "filters", mode="before")
     @classmethod

@@ -11,19 +11,20 @@
 
 from __future__ import annotations
 
+import json
 import time
 
 from datetime import date
 from pathlib import Path
 
 from src.catalog import MetricCatalog
-from src.conversation import Conversation
+from src.conversation import Conversation, Turn
 from src.config import get_settings
 from src.datasource import DataSource
 from src import audit
 from src.harness.base import ToolContext
 from src.llm import LLMClient
-from src.models import QueryConditions
+from src.models import Intent, QueryConditions
 from src.tools.query_metric import (
     NAME as TOOL_NAME,
 )
@@ -33,9 +34,65 @@ from src.tools.query_metric import (
     resolve_time_safe,
 )
 
-__all__ = ["TOOL_NAME", "PipelineResult", "resolve_time_safe", "run"]
+__all__ = ["TOOL_NAME", "PipelineResult", "record_turn", "resolve_time_safe", "run"]
 
 _TOOL = QueryMetricTool()
+
+
+def record_turn(
+    conversation: Conversation | None,
+    question: str,
+    *,
+    answer: str,
+    ok: bool,
+    metric: PipelineResult | None,
+    attribution_turn: bool,
+) -> Turn | None:
+    """在**最终答复边界**记一轮历史。agent 与飞书直连共用这一份。
+
+    为什么不能由取数工具记：一轮里工具可能被调用多次（归因切片、模型换口径
+    再查一次），中间产物不是用户看到的最终回答。在工具里记会留下多条半成品，
+    且下一轮的 `last_intent()` 会继承一条不该存在的伪上下文。
+
+    `attribution_turn=True` 时（模型在循环末尾写报告的那一轮），SQL / 分区 /
+    图表属于**某一片**查询、不是整份报告的依据，所以留空；那几条查询在
+    `queries` 对账区里逐条保留。
+    """
+    if conversation is None:
+        return None
+    source = metric.intent if metric is not None and metric.intent is not None else Intent()
+    intent = source.model_copy()
+    if attribution_turn:
+        intent.attribution = True
+    card = metric.card if metric is not None else None
+    turn = Turn(
+        question=question,
+        intent=intent,
+        metric=card.metric if card else "",
+        metric_name=card.qualified if card else "",
+        partition_clause=(
+            "" if attribution_turn else (metric.result.partition if metric and metric.result else "")
+        ),
+        resolved_time=metric.resolved_time if metric else "",
+        sql="" if attribution_turn else (metric.sql if metric else ""),
+        # 图也要带上：归因轮那条「卡片没有可拆维度 → 改给趋势」的回答是走
+        # 兜底记进来的，丢了它重开会话就没图了
+        chart_json=(
+            json.dumps(metric.option, ensure_ascii=False) if metric and metric.option else ""
+        ),
+        queries=[query.model_dump() for query in metric.queries] if metric else [],
+        answer=answer,
+        ok=ok,
+        is_followup=metric.is_followup if metric else False,
+        # 口径 / 注意事项 / 来源表也要留档：重开会话时它们和数字一样重要
+        meta={
+            **(card.archive if card else {}),
+            **({"query_conditions": metric.conditions.model_dump()}
+               if metric and metric.conditions else {}),
+        },
+    )
+    conversation.add(turn)
+    return turn
 
 
 def run(
@@ -74,6 +131,20 @@ def run(
         deadline=started + get_settings().max_agent_seconds,
     )
     result = _TOOL.run({"question": question}, ctx)
+    metric = result.raw if isinstance(result.raw, PipelineResult) else None
+    # **最终答复边界单点记轮次**：飞书直连没有 agent 循环，此前这条路要么由工具
+    # 记（归因降级后轮次为 0、会话为空）、要么根本没人记。放在这里，一问一行，
+    # 且记录的就是用户最终拿到的回答。
+    record_turn(
+        conversation,
+        question,
+        answer=result.message,
+        ok=bool(result.ok),
+        metric=metric,
+        # 直连通道不做归因报告（`loop_driven=False`），数据 + 说明就是最终答案，
+        # 所以 SQL / 分区 / 图表照常留档。
+        attribution_turn=False,
+    )
     # 旁路记账：`record_turn` 内部吞异常，绝不会把这一轮带崩
     audit.record_turn(
         question=question,
@@ -88,5 +159,10 @@ def run(
     # `AttributeError: 'NoneType' object has no attribute …`——而真因只是"问题为空"，
     # 一句话能说清。这里补一个带原话的结果，让所有调用方拿到同一个形状。
     if result.raw is None:
-        return PipelineResult(ok=False, question=question, message=result.message)
+        return PipelineResult(
+            ok=False,
+            question=question,
+            message=result.message,
+            conversation_id=conversation.id if conversation is not None else "",
+        )
     return result.raw

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -235,6 +236,70 @@ def test_fixture_数据源的分区声明照旧():
     assert ds.partition_exists("不存在的表", "pt", "20260925") is True
 
 
+# ---------------------------------------------------------------------------
+# A2 fixture 的除法语义要对齐 MaxCompute（int/int 不是截断除法）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        ("SELECT 3/5 AS v", 0.6),
+        ("SELECT 7/2 AS v", 3.5),
+        ("SELECT CAST(3 AS INT)/CAST(5 AS INT) AS v", 0.6),
+        ("SELECT 3.0/5 AS v", 0.6),
+        # 运算优先级/结合性不能被改写破坏
+        ("SELECT 1 + 3/5 AS v", 1.6),
+        ("SELECT 3/5*2 AS v", 1.2),
+        ("SELECT (1+2)/(1+3) AS v", 0.75),
+    ],
+)
+def test_fixture_普通除法按_maxcompute_语义(sql, expected):
+    ds = datasource.FixtureDataSource()
+    value = ds.execute(sql).iloc[0, 0]
+    assert value == pytest.approx(expected)
+
+
+def test_fixture_除法改写不碰字符串字面量和注释():
+    ds = datasource.FixtureDataSource()
+    assert ds.execute("SELECT 'a/b' AS v").iloc[0, 0] == "a/b"
+    assert ds.execute("SELECT 6/3 AS v -- 1/0 是注释").iloc[0, 0] == 2.0
+    assert ds.execute("SELECT 6 /* 1/0 */ / 3 AS v").iloc[0, 0] == 2.0
+
+
+def test_fixture_除法改写不碰双引号文本和反引号表头():
+    """双引号字符串与反引号别名里的斜杠不是运算符。
+
+    以前整条 SQL 只遮单引号和注释：`SELECT "a/b"` 被改成 `a * 1.0 /b`，
+    ``SELECT 5/2 AS `rate/day` `` 的结果表头也被改成 `rate * 1.0 /day`——
+    文本和表头都被静默改了，而数字看起来仍然正常。
+    """
+    ds = datasource.FixtureDataSource()
+    quoted = ds.execute('SELECT "a/b" AS value')
+    assert list(quoted.columns) == ["value"]
+    assert quoted.iloc[0, 0] == "a/b"
+
+    aliased = ds.execute("SELECT 5/2 AS `rate/day`")
+    assert list(aliased.columns) == ["rate/day"], "反引号别名不能被改写"
+    assert aliased.iloc[0, 0] == pytest.approx(2.5), "真正的除法仍按 MaxCompute 语义"
+
+
+def test_fixture_分母为_0_仍是_null_而不是异常():
+    ds = datasource.FixtureDataSource()
+    assert ds.execute("SELECT 1/0 AS v").iloc[0, 0] is None
+
+
+def test_fixture_真实样例表上的_int_int_比率不再是_0():
+    """内置示例卡恰好显式乘过 1.0，所以这个差异一直没暴露；
+    模型直接写 `sum(...)/count(1)` 时，本地验收曾经得到 0。"""
+    ds = datasource.FixtureDataSource()
+    rate = ds.execute(
+        "SELECT sum(if(status='PAID',1,0))/count(1) AS rate "
+        "FROM dwd_social_call_di WHERE pt = '20260925'"
+    ).iloc[0, 0]
+    assert rate == pytest.approx(0.5392670157, rel=1e-6)
+
+
 @pytest.mark.parametrize(
     "message",
     [
@@ -423,3 +488,71 @@ def test_没有_deadline_时按配置超时(monkeypatch):
     ds, _ = _ds_with_instance(_FakeInstance())
 
     assert len(ds.execute("SELECT 1")) == 1, "不传 deadline 时照常执行"
+
+
+# ---------------------------------------------------------------------------
+# A1 分区清单：一次分页枚举、去重、缓存与取消
+# ---------------------------------------------------------------------------
+
+
+class _FakePartitions:
+    def __init__(self, values, error=None):
+        self.values = list(values)
+        self.error = error
+        self.iterations = 0
+
+    def iterate_partitions(self):
+        self.iterations += 1
+        if self.error is not None:
+            raise self.error
+        for value in self.values:
+            # pyodps 的 PartitionSpec 支持 items()；这里用 dict 模拟同样的形状
+            yield SimpleNamespace(partition_spec={"pt": value})
+
+
+class _PartitionTable:
+    def __init__(self, values, error=None):
+        self.partitions = _FakePartitions(values, error=error)
+
+
+def _ds_with_partition_table(values, error=None):
+    ds = datasource.OdpsDataSource.__new__(datasource.OdpsDataSource)
+    table = _PartitionTable(values, error=error)
+    ds._tables = {"dwd_x": table}
+    ds._tables_lock = threading.Lock()
+    ds._partition_cache = {}
+    ds._partition_cache_lock = threading.Lock()
+    return ds, table
+
+
+def test_分区清单一次枚举并去重排序():
+    ds, table = _ds_with_partition_table(["20260912", "20260910", "20260912"])
+    assert ds.list_partitions("dwd_x", "pt") == ["20260910", "20260912"]
+    assert table.partitions.iterations == 1
+
+    # 短 TTL 内重复调用复用元数据（归因的多个切片不必反复翻页）
+    ds.list_partitions("dwd_x", "pt")
+    assert table.partitions.iterations == 1
+
+
+def test_分区清单失败按查不出来报且原文净化():
+    ds, table = _ds_with_partition_table(
+        [],
+        error=RuntimeError(
+            "AccessDenied endpoint=http://service.internal token=secret123"
+        ),
+    )
+    with pytest.raises(PartitionCheckUnavailable) as excinfo:
+        ds.list_partitions("dwd_x", "pt")
+
+    assert table.partitions.iterations == 2, "元数据抖动重试一次"
+    message = str(excinfo.value)
+    assert "查不出分区列表" in message
+    assert "service.internal" not in message and "secret123" not in message
+
+
+def test_分区清单要认取消():
+    ds, table = _ds_with_partition_table(["20260925"])
+    with pytest.raises(datasource.QueryCancelled):
+        ds.list_partitions("dwd_x", "pt", is_cancelled=lambda: True)
+    assert table.partitions.iterations == 0, "取消要排在网络请求之前"

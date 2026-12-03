@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from src.conversation import Conversation, Turn
-from src.models import Intent
+from src.models import Intent, QueryConditions
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +118,74 @@ def _loads_dict(text: str, what: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _row_value(row: sqlite3.Row, name: str, default: Any) -> Any:
+    """读一行里**可能不存在**的列。
+
+    老库补列失败（只读、被拒）时 `SELECT *` 的行里没有 `queries_json` /
+    `meta_json`，直接 `row["…"]` 会抛 IndexError，整个会话打不开。可选列缺了
+    就按空列表 / 空对象读——历史正文还能看，比整页 500 好。
+    """
+    try:
+        return row[name]
+    except (IndexError, KeyError):
+        return default
+
+
+def _row_query_mode(row: sqlite3.Row) -> str:
+    """这一轮属于哪种查询模式（knowledge / ossie / mcs）。
+
+    `meta_json` 是可选的补列，老库补列被拒时不存在；模式因此在写入时也放进了
+    必填的 `intent_json`（见 `Intent.query_mode`）。读的时候两边都认：
+    `meta` 是新一代写法，`intent` 是补列失败时的兜底。老库（模式功能之前）
+    两边都没有 → 空串，调用方按 knowledge 处理。
+    """
+    meta = _loads_dict(_row_value(row, "meta_json", "{}"), "卡片元信息")
+    mode = meta.get("query_mode")
+    if mode:
+        return str(mode)
+    try:
+        intent = json.loads(row["intent_json"] or "{}")
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(intent, dict):
+        return ""
+    return str(intent.get("query_mode") or "")
+
+
+def _row_conditions(row: sqlite3.Row) -> tuple[dict[str, Any] | None, bool]:
+    """这一轮的已确认查询条件，以及"取数回答却恢复不了条件"的标记。
+
+    条件优先取 `meta_json.query_conditions`（首轮 SSE 返回的就是它）。老库补列
+    被拒时那一列整列不存在，条件会丢——但 `intent_json` 是建表就有的必填列，
+    而首轮 SSE 里的条件本身就是 `QueryConditions.from_intent(intent)` 的产物，
+    所以从持久化的 intent 还原的是**同一份条件**：过滤、排序、LIMIT、时间口径
+    都能照原样复跑，滚动时间还会按执行日重算。
+
+    这一轮明明是取数回答（`turn.metric` 非空）、又不是归因轮，却两边都还原不出
+    条件时返回 `lost=True`，让前端明确提示"不能一键复跑"，而不是把用户送进
+    一个空条件编辑器。
+    """
+    meta = _loads_dict(_row_value(row, "meta_json", "{}"), "卡片元信息")
+    conditions = meta.get("query_conditions")
+    if isinstance(conditions, dict) and conditions.get("metric"):
+        return conditions, False
+    if not (row["metric"] or row["metric_name"]):
+        return None, False
+    try:
+        intent = Intent.model_validate(json.loads(row["intent_json"] or "{}"))
+    except Exception:  # noqa: BLE001 — 坏 intent 不该让会话打不开，按"条件丢失"处理
+        return None, True
+    if intent.attribution:
+        # 归因轮的凭据是 queries 对账区，本来就没有单一可复跑条件。
+        return None, False
+    if not intent.metric:
+        return None, True
+    try:
+        return QueryConditions.from_intent(intent).model_dump(), False
+    except Exception:  # noqa: BLE001 — 校验不过就明确降级，不猜
+        return None, True
+
+
 class _ConversationLock:
     """会话锁的**租约**：`with` 出去时还掉，租期内不允许被淘汰。
 
@@ -183,41 +251,88 @@ class SqliteConversationStore:
         对**已经存在**的 turn 表一点作用都没有。用户的库里已经有历史问答，
         不能要求删库重来。
 
+        **每一步都独立兜底**，不能一处失败就跳过后面的迁移：
+        `turn` 的可选列补不上（只读、被 authorizer 拒绝）时，`conversation.owner_id`
+        仍然必须补——否则后面所有按归属过滤的读写都会报 `no such column`。
+
+        归属迁移是**可重试**的：`owner_id` 列可能在上一次启动时已经加上，但
+        `UPDATE ... owner_id` 被拒，旧飞书行停在默认的 `'local'`。每次启动都重跑
+        这条幂等回填（权限恢复后即可自愈），并在读出时把「id 是 `lark:*`、
+        归属却还是 `local`」的行当作**归属未确认**，对网页账号一律隐藏。
+
         **补列失败不能拦住服务启动**。这个 store 是模块级构造的
         （`web.py` 的 `_conversations`），异常会一路穿出 import——历史读不了事小，
-        整个服务起不来事大。两种真实会遇到的失败：
-
-        - 两个实例同时首开一个老库：两边都看到缺列、都去 ALTER，后到的
-          `duplicate column name`——那说明列已经补上了，正是想要的结果，吞掉；
-        - 库文件只读：补不了列，但读历史照样能用。降级成警告。
+        整个服务起不来事大。
         """
+        self._owner_ready = False
+        self._owner_backfill_ok = False
+        self._turn_columns: set[str] = set()
+
         try:
-            have = {row["name"] for row in self._conn.execute("PRAGMA table_info(turn)")}
-            for name, ddl in _ADDED_COLUMNS:
-                if name in have:
-                    continue
-                try:
-                    self._conn.execute(ddl)
-                    logger.info("会话库补列：turn.%s", name)
-                except sqlite3.OperationalError as e:
-                    # `duplicate column name` = 别人抢先补好了，不是错
-                    if "duplicate column" not in str(e).lower():
-                        raise
-            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(conversation)")}
-            if "owner_id" not in columns:
-                try:
-                    self._conn.execute(
-                        "ALTER TABLE conversation ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local'"
+            self._turn_columns = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(turn)")
+            }
+        except sqlite3.Error as e:
+            logger.warning("会话库读取 turn 表结构失败：%s", e)
+
+        for name, ddl in _ADDED_COLUMNS:
+            if name in self._turn_columns:
+                continue
+            try:
+                self._conn.execute(ddl)
+                self._turn_columns.add(name)
+                logger.info("会话库补列：turn.%s", name)
+            except sqlite3.Error as e:
+                # `duplicate column name` = 别人抢先补好了，不是错
+                if "duplicate column" in str(e).lower():
+                    self._turn_columns.add(name)
+                else:
+                    logger.warning("会话库补列失败 turn.%s（该列按空值读）：%s", name, e)
+
+        columns: set[str] = set()
+        try:
+            columns = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(conversation)")
+            }
+        except sqlite3.Error as e:
+            logger.warning("会话库读取 conversation 表结构失败：%s", e)
+        if "owner_id" not in columns:
+            try:
+                self._conn.execute(
+                    "ALTER TABLE conversation ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local'"
+                )
+                columns.add("owner_id")
+            except sqlite3.Error as e:
+                if "duplicate column" in str(e).lower():
+                    columns.add("owner_id")
+                else:
+                    logger.warning(
+                        "会话库补列失败 conversation.owner_id（归属未确认，"
+                        "历史读写按拒绝处理）：%s",
+                        e,
                     )
-                    self._conn.execute("UPDATE conversation SET owner_id = id WHERE id GLOB 'lark:*'")
-                except sqlite3.OperationalError as e:
-                    if "duplicate column" not in str(e).lower():
-                        raise
+        if "owner_id" in columns:
+            self._owner_ready = True
+            # **每次启动都回填**，不只在新加列时：上一次 UPDATE 可能被权限拒绝，
+            # 旧飞书行的 owner_id 停在默认 'local'。幂等，且只碰**仍是默认归属**的
+            # `lark:*` 行——已经显式确认过的 owner 不能被这次回填改写。
+            try:
+                self._conn.execute(
+                    "UPDATE conversation SET owner_id = id "
+                    "WHERE id GLOB 'lark:*' AND owner_id = 'local'"
+                )
+                self._owner_backfill_ok = True
+            except sqlite3.Error as e:
+                logger.warning(
+                    "飞书会话归属回填失败（旧飞书历史暂不可访问）：%s", e
+                )
+        try:
             self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_conversation_owner ON conversation(owner_id, updated_at DESC)"
+                "CREATE INDEX IF NOT EXISTS idx_conversation_owner "
+                "ON conversation(owner_id, updated_at DESC)"
             )
         except sqlite3.Error as e:
-            logger.warning("会话库补列失败（不影响读写已有历史）：%s", e)
+            logger.warning("会话库创建归属索引失败（不影响读写）：%s", e)
 
     @contextlib.contextmanager
     def _write(self) -> Iterator[None]:
@@ -293,6 +408,10 @@ class SqliteConversationStore:
         return Conversation(id=conversation_id or Conversation().id, owner_id=owner_id)
 
     def load(self, conversation_id: str, *, owner_id: str = "local") -> Conversation | None:
+        if not self._owner_ready:
+            # 归属列补不上 = 归属未确认。**拒绝访问**，不能退回"谁都能读"——
+            # 那正好会把旧飞书历史暴露给网页默认账号。
+            raise ConversationAccessDenied("会话归属未确认，暂不能读取历史")
         with self._lock:
             row = self._conn.execute(
                 "SELECT id, owner_id, created_at, updated_at FROM conversation WHERE id = ?",
@@ -302,6 +421,10 @@ class SqliteConversationStore:
                 return None
             if row["owner_id"] != owner_id:
                 raise ConversationAccessDenied("会话不存在或无访问权限")
+            if row["owner_id"] == "local" and row["id"].startswith("lark:"):
+                # 归属回填没跑完（例如上一次启动时 UPDATE 被拒）：
+                # 这行的真实归属还没确认，网页默认账号不能读、更不能接着问。
+                raise ConversationAccessDenied("会话归属未确认，暂不能读取历史")
             turns = self._conn.execute(
                 "SELECT * FROM turn WHERE conversation_id = ? ORDER BY seq",
                 (conversation_id,),
@@ -340,7 +463,7 @@ class SqliteConversationStore:
             resolved_time=row["resolved_time"],
             sql=row["sql"],
             chart_json=row["chart_json"],
-            queries=_loads_list(row["queries_json"], "归因查询记录"),
+            queries=_loads_list(_row_value(row, "queries_json", "[]"), "归因查询记录"),
             answer=row["message"],
             ok=bool(row["ok"]),
             is_followup=bool(row["is_followup"]),
@@ -350,10 +473,12 @@ class SqliteConversationStore:
             # 覆盖成 `{}`——不可逆，而且没有任何日志。
             # 前端拿它渲染口径卡片，丢了之后用户重开会话看到一条既没有口径、
             # 也没有任何解释的旧回答。
-            meta=_loads_dict(row["meta_json"], "卡片元信息"),
+            meta=_loads_dict(_row_value(row, "meta_json", "{}"), "卡片元信息"),
         )
 
     def list_recent(self, limit: int = 50, *, owner_id: str = "local") -> list[ConversationMeta]:
+        if not self._owner_ready:
+            return []
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -361,6 +486,9 @@ class SqliteConversationStore:
                        (SELECT COUNT(1) FROM turn t WHERE t.conversation_id = c.id) AS turn_count
                 FROM conversation c
                 WHERE c.owner_id = ?
+                  -- 归属回填没跑完的飞书行（owner 还是默认 local）对网页账号隐藏；
+                  -- 正确回填后 owner_id = id，只有飞书自己按 id 查得到。
+                  AND NOT (c.owner_id = 'local' AND c.id GLOB 'lark:*')
                 -- `rowid` 是**并列时的兜底**：`updated_at` 存的是 `time.time()`，而
                 -- Windows 上它的粒度约 15.6ms——连着写两次完全可能取到同一个值，
                 -- 那时"谁更新"没有信息可依，返回顺序就成了随机（实测把同一条用例循环
@@ -388,6 +516,8 @@ class SqliteConversationStore:
         会话会被判成"没有这个会话"，而它的数据还在库里——前端点了旧会话什么都不发生，
         用户以为数据丢了。
         """
+        if not self._owner_ready:
+            return None
         with self._lock:
             row = self._conn.execute(
                 """
@@ -395,6 +525,7 @@ class SqliteConversationStore:
                        (SELECT COUNT(1) FROM turn t WHERE t.conversation_id = c.id) AS turn_count
                 FROM conversation c
                 WHERE c.id = ? AND c.owner_id = ?
+                  AND NOT (c.owner_id = 'local' AND c.id GLOB 'lark:*')
                 """,
                 (conversation_id, owner_id),
             ).fetchone()
@@ -419,40 +550,63 @@ class SqliteConversationStore:
         500 轮远超任何真实会话（它主要防的是极端值），真到那个量级该做的是分页 UI，
         不是把整份历史塞进一次响应。
         """
+        if not self._owner_ready:
+            return []
         with self._lock:
             rows = self._conn.execute(
                 "SELECT t.* FROM turn t JOIN conversation c ON c.id = t.conversation_id "
-                "WHERE c.id = ? AND c.owner_id = ? ORDER BY t.seq DESC LIMIT ?",
+                "WHERE c.id = ? AND c.owner_id = ? "
+                "AND NOT (c.owner_id = 'local' AND c.id GLOB 'lark:*') "
+                "ORDER BY t.seq DESC LIMIT ?",
                 (conversation_id, owner_id, max(1, int(limit))),
             ).fetchall()
         rows.reverse()  # 上面为了取"最近 N 轮"倒着查，这里转回升序——前端按下标渲染
-        return [
-            {
-                "seq": r["seq"],
-                "question": r["question"],
-                "message": r["message"],
-                "sql": r["sql"],
-                # 归因那一轮每次查了什么、口径有没有被改窄——重开会话也要看得到，
-                # 那是用户唯一的对账凭据
-                "queries": _loads_list(r["queries_json"], "归因查询记录"),
-                # 一行坏数据（写了一半、手工改过）不该让整个会话打不开
-                "chart": _loads_or_none(r["chart_json"]),
-                "metric": r["metric_name"] or r["metric"],
-                # 卡片的口径 / 注意事项 / 来源表：重开会话时它们和数字一样重要
-                # （没有它，同一个回答"实时看"和"事后看"内容不一样）
-                "meta": _loads_dict(r["meta_json"], "卡片元信息"),
-                "ok": bool(r["ok"]),
-                "is_followup": bool(r["is_followup"]),
-                "created_at": r["created_at"],
-            }
-            for r in rows
-        ]
+        messages = []
+        for r in rows:
+            conditions, conditions_lost = _row_conditions(r)
+            messages.append(
+                {
+                    "seq": r["seq"],
+                    "question": r["question"],
+                    "message": r["message"],
+                    "sql": r["sql"],
+                    # 归因那一轮每次查了什么、口径有没有被改窄——重开会话也要看得到，
+                    # 那是用户唯一的对账凭据
+                    "queries": _loads_list(_row_value(r, "queries_json", "[]"), "归因查询记录"),
+                    # 一行坏数据（写了一半、手工改过）不该让整个会话打不开
+                    "chart": _loads_or_none(r["chart_json"]),
+                    "metric": r["metric_name"] or r["metric"],
+                    # 卡片的口径 / 注意事项 / 来源表：重开会话时它们和数字一样重要
+                    # （没有它，同一个回答"实时看"和"事后看"内容不一样）
+                    "meta": _loads_dict(_row_value(r, "meta_json", "{}"), "卡片元信息"),
+                    # 可复跑的已确认条件：meta 丢了也要从 intent 还原等价条件，
+                    # 否则老库重开只能按默认模式继续，过滤 / 排序 / LIMIT 全丢。
+                    "query_conditions": conditions,
+                    "conditions_lost": conditions_lost,
+                    # 模式：meta 丢失（老库补列被拒）时从 intent 兜底，重开历史
+                    # 不能把 MCS/Ossie 会话误判成 knowledge。
+                    "query_mode": _row_query_mode(r),
+                    "ok": bool(r["ok"]),
+                    "is_followup": bool(r["is_followup"]),
+                    "created_at": r["created_at"],
+                }
+            )
+        return messages
 
     # ---- 写 ----
 
     def save(self, conversation: Conversation) -> None:
         """整轮 upsert。按 `turn.seq` 写，所以重复保存同一轮是幂等的，
-        也不会因为列表下标变了而把某一轮的正文写到别的行上。"""
+        也不会因为列表下标变了而把某一轮的正文写到别的行上。
+
+        老库补列失败时，**可选列从 INSERT 里省略**（按数据库默认值），正文照样
+        能落库；归属未确认时整条写入拒绝——不能让一个未确认归属的会话先写进去、
+        之后再被默认账号读到。
+        """
+        if not self._owner_ready:
+            raise ConversationAccessDenied("会话归属未确认，暂不能写入历史")
+        if conversation.owner_id == "local" and conversation.id.startswith("lark:"):
+            raise ConversationAccessDenied("会话归属未确认，暂不能写入历史")
         now = time.time()
         dirty = conversation.dirty_seqs()   # 只写这些轮次，别把整个会话重写一遍
         with self._write():
@@ -474,51 +628,66 @@ class SqliteConversationStore:
                 seq = turn.seq if turn.seq >= 0 else index
                 if seq not in dirty:
                     continue        # 没变过的轮次跳过——见 `Conversation._dirty`
+                row_optional = [
+                    (name, value)
+                    for name, value in (
+                        ("queries_json", json.dumps(turn.queries, ensure_ascii=False)),
+                        ("meta_json", json.dumps(turn.meta, ensure_ascii=False)),
+                    )
+                    if name in self._turn_columns
+                ]
+                columns = [
+                    "conversation_id", "seq", "question", "message", "sql", "metric",
+                    "metric_name", "partition_clause", "resolved_time", "chart_json",
+                    "ok", "is_followup", "intent_json", "created_at",
+                    *(name for name, _ in row_optional),
+                ]
+                values = [
+                    conversation.id,
+                    seq,
+                    turn.question,
+                    turn.answer,
+                    turn.sql,
+                    turn.metric,
+                    turn.metric_name or turn.metric,
+                    turn.partition_clause,
+                    turn.resolved_time,
+                    turn.chart_json,
+                    int(turn.ok),
+                    int(turn.is_followup),
+                    turn.intent.model_dump_json(),
+                    now,
+                    *(value for _, value in row_optional),
+                ]
+                updates = [
+                    "question = excluded.question", "message = excluded.message",
+                    "sql = excluded.sql", "metric = excluded.metric",
+                    "metric_name = excluded.metric_name",
+                    "partition_clause = excluded.partition_clause",
+                    "resolved_time = excluded.resolved_time",
+                    "chart_json = excluded.chart_json",
+                    "ok = excluded.ok", "is_followup = excluded.is_followup",
+                    "intent_json = excluded.intent_json",
+                    *(f"{name} = excluded.{name}" for name, _ in row_optional),
+                ]
                 self._conn.execute(
-                    """
-                    INSERT INTO turn (conversation_id, seq, question, message, sql, metric,
-                                      metric_name, partition_clause, resolved_time, chart_json,
-                                      ok, is_followup, intent_json, queries_json, meta_json,
-                                      created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(conversation_id, seq) DO UPDATE SET
-                        question = excluded.question, message = excluded.message, sql = excluded.sql,
-                        metric = excluded.metric, metric_name = excluded.metric_name,
-                        partition_clause = excluded.partition_clause,
-                        resolved_time = excluded.resolved_time,
-                        chart_json = excluded.chart_json,
-                        ok = excluded.ok, is_followup = excluded.is_followup,
-                        intent_json = excluded.intent_json,
-                        queries_json = excluded.queries_json,
-                        meta_json = excluded.meta_json
-                    """,
-                    (
-                        conversation.id,
-                        seq,
-                        turn.question,
-                        turn.answer,
-                        turn.sql,
-                        turn.metric,
-                        turn.metric_name or turn.metric,
-                        turn.partition_clause,
-                        turn.resolved_time,
-                        turn.chart_json,
-                        int(turn.ok),
-                        int(turn.is_followup),
-                        turn.intent.model_dump_json(),
-                        json.dumps(turn.queries, ensure_ascii=False),
-                        json.dumps(turn.meta, ensure_ascii=False),
-                        now,
-                    ),
+                    f"INSERT INTO turn ({', '.join(columns)}) "
+                    f"VALUES ({', '.join('?' * len(columns))}) "
+                    f"ON CONFLICT(conversation_id, seq) DO UPDATE SET {', '.join(updates)}",
+                    tuple(values),
                 )
         # **写完才清脏**：写失败时保持脏，下一次 save 还会带上它（配合 `_write` 的
         # 回滚，不会出现"以为写了其实没写"）
         conversation.mark_saved()
 
     def delete(self, conversation_id: str, *, owner_id: str = "local") -> bool:
+        if not self._owner_ready:
+            return False
         with self.lock_for(conversation_id), self._write():
             cursor = self._conn.execute(
-                "DELETE FROM conversation WHERE id = ? AND owner_id = ?", (conversation_id, owner_id)
+                "DELETE FROM conversation WHERE id = ? AND owner_id = ? "
+                "AND NOT (owner_id = 'local' AND id GLOB 'lark:*')",
+                (conversation_id, owner_id),
             )
             if cursor.rowcount:
                 self._conn.execute("DELETE FROM turn WHERE conversation_id = ?", (conversation_id,))

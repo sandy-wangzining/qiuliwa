@@ -25,7 +25,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import re
 import secrets
@@ -42,7 +41,7 @@ from src import chart as chart_mod
 from src.budgeted_llm import ModelCallCancelled, ModelDeadlineExceeded, with_budget
 from src.catalog import KnowledgeBaseError, MetricCatalog, MetricNotRecorded, name_boundary_re
 from src.config import OUTPUT_DIR, get_settings
-from src.conversation import Conversation, Turn
+from src.conversation import Conversation
 from src.datasource import BudgetedDataSource, DataSource, QueryCancelled, build_datasource, to_query_result
 from src.entity import filter_fragments as entity_filter_fragments
 from src.entity import resolve_entity
@@ -309,6 +308,14 @@ class QueryMetricTool:
                 is_cancelled=ctx.cancelled,
                 conditions=ctx.conditions,
                 structured=ctx.structured,
+                # Web/CLI 的首步理解已经解析过这一句：只在本轮问句（去掉首尾空白后）
+                # 相同时复用。归因轮里模型拆的切片问句、模型改写过的问句都不能吃这份槽位。
+                pre_intent=(
+                    ctx.parsed_intent
+                    if (ctx.parsed_question or "").strip() == question
+                    else None
+                ),
+                pre_is_followup=ctx.parsed_is_followup,
             )
         except KnowledgeBaseError as error:
             result = PipelineResult(ok=False, question=question, message=str(error))
@@ -411,6 +418,8 @@ class QueryMetricTool:
         deadline: float = 0.0,
         conditions: QueryConditions | None = None,
         structured: bool = False,
+        pre_intent: Intent | None = None,
+        pre_is_followup: bool = False,
     ) -> PipelineResult:
         """跑一轮取数，并把这一轮记进会话。
 
@@ -434,6 +443,8 @@ class QueryMetricTool:
             deadline=deadline,
             conditions=conditions,
             structured=structured,
+            pre_intent=pre_intent,
+            pre_is_followup=pre_is_followup,
         )
         if result.intent and result.card and not result.attribution:
             result.conditions = QueryConditions.from_intent(result.intent)
@@ -451,44 +462,11 @@ class QueryMetricTool:
         )
         if conversation is not None:
             result.conversation_id = conversation.id
-            # **归因轮一次都不在这里记轮次**：这条路上 `result.message` 要么是给模型看的
-            # 材料（模板占位符、维度菜单、内部 SQL），要么是某一次切片的失败话术——
-            # 都不是这一轮的最终回答（报告由模型在循环末尾写）。在这里记的话：
-            # ①模型每查一个切片就记一条，查 N 次写 N 条；②`agent.ask` 的兜底是
-            # "工具没记过我才记"，于是那句真报告**永远进不了历史**，用户重开会话
-            # 看到的是材料被当报告渲染（截图里那一坨）。
-            #
-            # 判据是 `result.attribution`（= 这一轮**实际**走了归因分支）而不是
-            # `data_only`：失败的切片不设 `data_only`（date 锚定、分区没产出、
-            # 维度没声明被拒、护栏拦下、重试耗尽…），只跳 `data_only` 的话，
-            # 一次"问了没声明的维度被拒"照样写一条把兜底顶掉——同一个 bug 换个形状
-            # 再来一次。也不能用轮次标志 `attribution_mode`：快路径上它是 False，
-            # 而工具可能正走在归因分支里。
-            if not result.attribution:
-                conversation.add(
-                    Turn(
-                        question=question,
-                        intent=result.intent or Intent(),
-                        metric=result.card.metric if result.card else "",
-                        metric_name=result.card.qualified if result.card else "",
-                        partition_clause=result.result.partition if result.result else "",
-                        resolved_time=result.resolved_time,
-                        sql=result.sql,
-                        chart_json=(
-                            json.dumps(result.option, ensure_ascii=False) if result.option else ""
-                        ),
-                        queries=[q.model_dump() for q in result.queries],
-                        answer=result.message,
-                        ok=result.ok,
-                        is_followup=result.is_followup,
-                        # 口径 / 注意事项 / 来源表也要留档：重开会话时它们和数字一样重要
-                        meta={
-                            **(result.card.archive if result.card else {}),
-                            **({"query_conditions": result.conditions.model_dump()}
-                               if result.conditions else {}),
-                        },
-                    )
-                )
+            # **工具不再写会话轮次。** 工具在一轮里可能被调用多次（归因切片、
+            # 模型先查一次又换个口径再查），中间步骤不是用户看到的最终回答；
+            # 在这里写会留下多条半成品，下一轮的 `last_intent()` 也会读到
+            # 一条不该继承的伪上下文。轮次统一由最终答复边界生成：
+            # `agent.ask`（网页 / CLI）与 `pipeline.run`（飞书直连）。
         return result
 
 
@@ -855,15 +833,18 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         return _Outcome(
             sql=sql,
             fatal=(
-                f"{e}。本次查询不再重试，已通知执行层取消。"
+                f"{public_error_text(e)}。本次查询不再重试，已通知执行层取消。"
                 f"把时间范围缩小一点，或者换一个更窄的拆解维度再试"
             ),
         )
-    # 数据源会抛各种驱动异常，这里全接住——错误信息原样喂回去，不做摘要，
-    # 行号、字段名、类型不一致都是修复线索
+    # 数据源会抛各种驱动异常，这里全接住——**对外与回灌模型都用净化后的文本**。
+    # 原始驱动的 endpoint / token 只进服务端日志；错误类型、错误码和原因保留，
+    # 它们才是修复线索。重试循环拿到的也是这段已处理文本，不会把内部地址带进
+    # SSE、历史或飞书群。
     except Exception as e:  # noqa: BLE001
-        feedback = f"执行报错：{str(e)[:500]}"
-        note("execute", f"执行失败：{str(e)[:120]}")
+        detail = public_error_text(e, 500)
+        feedback = f"执行报错：{detail}"
+        note("execute", f"执行失败：{public_error_text(e, 120)}")
         logger.warning("SQL 执行失败（第 %d 次）：%s", spec.attempt, str(e)[:300])
         if card.is_multi_table:
             # 多表 SQL 是代码按卡片拼的，重试只会得到同一条——烧三次扫描量
@@ -925,8 +906,15 @@ _GRAIN_DAYS = {"day": 1, "week": 7, "month": 28, "quarter": 91, "year": 365}
 
 
 def _date_anchored_card(card) -> bool:
-    """卡片的固定过滤里有 `{date}`：口径按**某一天**锚定，跨天没有意义。"""
-    return any("{date" in f for f in card.required_filters)
+    """卡片的固定过滤里有 `{date}`：口径按**某一天**锚定，跨天没有意义。
+
+    多表卡片的过滤写在**每个分量**上（`components[].filters`），只查
+    `required_filters` 会漏掉它们——跨天查询照样会执行，每一期却都拿同一个
+    锚定日期去算，序列是同一个数的 N 份拷贝。
+    """
+    filters = list(card.required_filters)
+    filters.extend(item for component in card.components for item in component.filters)
+    return any("{date" in str(item) for item in filters)
 
 
 def _date_anchored_message(card, *, attribution: bool) -> str:
@@ -1193,6 +1181,7 @@ def _run_attribution(
             # `datasource.partition_exists` 里专门写了"取消检查放在每次网络往返之前"，
             # 用户在归因轮关掉页面之后，这一串往返仍会跑完。
             is_cancelled=cancelled,
+            deadline=deadline,
         )
     except (PartitionNotReady, PartitionCheckUnavailable, QueryCancelled) as e:
         return PipelineResult(
@@ -1428,6 +1417,8 @@ def _run_impl(
     deadline: float = 0.0,
     conditions: QueryConditions | None = None,
     structured: bool = False,
+    pre_intent: Intent | None = None,
+    pre_is_followup: bool = False,
 ) -> PipelineResult:
     settings = get_settings()
     emit = emit or _noop
@@ -1489,6 +1480,18 @@ def _run_impl(
             intent = conditions.to_intent()
             is_followup = previous is not None
             note("parse", "使用已确认的查询条件，跳过自然语言解析")
+        elif pre_intent is not None:
+            # **首步理解已经解析过这一句**：同一轮同一句不再问模型第二次。
+            # 复制一份，避免工具后续纠正指标/维度时改到会话或调用方的对象。
+            intent = pre_intent.model_copy(deep=True)
+            is_followup = bool(pre_is_followup)
+            if is_followup:
+                note(
+                    "parse",
+                    f"接着上一轮（{previous.metric if previous else ''}）问：{_slot_summary(intent)}",
+                )
+            else:
+                note("parse", f"使用首步理解结果：{_slot_summary(intent)}")
         elif previous is not None:
             intent, is_followup = parse.parse_followup(
                 question, previous, llm, settings.model_parse or settings.model_sql, kb.cards, today=today
@@ -1777,6 +1780,7 @@ def _run_impl(
                     partition_key=partition_key,
                     fallback_days=settings.partition_fallback_days,
                     is_cancelled=cancelled,
+                    deadline=deadline,
                 )
             else:
                 p_start, p_end, partition_note = resolve_partition_or_raise(
@@ -1786,6 +1790,7 @@ def _run_impl(
                     partition_key=partition_key,
                     fallback_days=settings.partition_fallback_days,
                     is_cancelled=cancelled,
+                    deadline=deadline,
                 )
         except (PartitionNotReady, PartitionCheckUnavailable, QueryCancelled) as e:
             # 「没产出」和「查不出来」都对用户如实说，但**不能混成一句**：
@@ -2065,10 +2070,18 @@ def _run_impl(
                 if not dimensions
                 else f"{card.definition}（按 {'、'.join(dimensions)}）"
             )
-            meta = chart_mod.render_meta(card, result, partition_note, card.refresh)
-            html_path = chart_mod.render_html(
-                title, option, answer, meta, output_dir / _artifact_name(question)
-            )
+            # **图表文件 I/O 只是发布步骤**：磁盘满、权限、路径过长都可能让
+            # `render_html` 抛 OSError。数已经查到、option 也有效，不能因此
+            # 把整轮变成失败——网页仍有内联图和数据表，飞书仍能回数字卡片。
+            try:
+                meta = chart_mod.render_meta(card, result, partition_note, card.refresh)
+                html_path = chart_mod.render_html(
+                    title, option, answer, meta, output_dir / _artifact_name(question)
+                )
+            except Exception as e:  # noqa: BLE001 — 产物文件失败不影响已查到的数据
+                logger.warning("图表文件写入失败（本次只给数据和图配置）：%s", e)
+                note("chart", "图表文件写入失败，本次只给数据和图配置")
+                html_path = None
 
         return _result(
             ok=True,
@@ -2146,6 +2159,22 @@ def _entity_filter_error(filters: dict[str, str | list[str]], card: MetricCard, 
     )
 
 
+def _is_distinct_count_card(card: MetricCard) -> bool:
+    """这个指标的每组值是**独立去重**的吗（跨组求和会重复计数）？
+
+    单表看 `compute.expression`；多表的去重计数写在**分量**里
+    （`count(distinct t1.uid)`），而 `compute.expression` 只是 `分子 / 分母`——
+    只看后者会把明细去重卡当成普通比率，摘要里给出一个「按天相加的比率」。
+    """
+    pattern = r"\bcount\s*\(\s*distinct\b"
+    if card.is_multi_table:
+        return not card.join.pre_aggregate and any(
+            re.search(pattern, mask_literals(component.value), re.IGNORECASE)
+            for component in card.components
+        )
+    return bool(re.search(pattern, mask_literals(card.compute.expression), re.IGNORECASE))
+
+
 def _interpret_answer(
     question: str,
     result: QueryResult,
@@ -2160,9 +2189,7 @@ def _interpret_answer(
     数已经查到了，解读写不出来不该把数也丢掉，所以降级链是
     "模型解读 → 代码拼的数字摘要 → 一句如实说明"。
     """
-    is_distinct_count = not ratio[0] and bool(re.search(
-        r"\bcount\s*\(\s*distinct\b", mask_literals(card.compute.expression), re.IGNORECASE,
-    ))
+    is_distinct_count = _is_distinct_count_card(card)
     try:
         text = interpret.interpret(
             question,
@@ -2181,7 +2208,7 @@ def _interpret_answer(
         return text
     except Exception as e:  # noqa: BLE001
         logger.warning("解读失败，降级为只给数字：%s", e)
-        note("interpret", f"解读失败，本次只给数字：{str(e)[:120]}")
+        note("interpret", f"解读失败，本次只给数字：{public_error_text(e, 120)}")
     try:
         return interpret.build_headline(
             result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
@@ -2220,7 +2247,7 @@ def _chart_option(
         return option
     except Exception as e:  # noqa: BLE001
         logger.warning("图表生成失败，降级为只给数据：%s", e)
-        note("chart", f"图表生成失败，本次只给数据：{str(e)[:120]}")
+        note("chart", f"图表生成失败，本次只给数据：{public_error_text(e, 120)}")
         return None
 
 
@@ -2239,6 +2266,13 @@ def _ratio_hint(card: MetricCard, result: QueryResult) -> tuple[bool, tuple[str,
         is_ratio = "/" in expression
     if not is_ratio:
         return False, None
+    if card.is_multi_table and not card.join.pre_aggregate:
+        # **明细关联的去重计数不能跨天相加。** 分量值形如
+        # `count(distinct t1.uid)`，把每天的去重人数加总再相除，
+        # 得到的是「按天相加的比率」，而整段真值要重新按全区间去重。
+        # 两者会不一致（同一个人两天都活跃时尤其明显），而那个数看着完全正常。
+        # 拿不到真正的全区间分子分母，就退成「逐行如下」，不给假整体值。
+        return True, None
     numerator, _, denominator = (part.strip() for part in expression.partition("/"))
     if card.is_multi_table:
         # 多表卡片的分子/分母是分量 key，结果里一定有这两列；表达式可能套了

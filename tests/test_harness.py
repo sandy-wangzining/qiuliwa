@@ -247,6 +247,35 @@ def test_loop_survives_tool_exception():
     assert "工具炸了" in result.message, "真实错因要保留，不能被模型转述掉"
 
 
+def test_模型调用错误原文不进进度也不进终局():
+    """R4：供应商错误里的 endpoint / token 不能进 SSE 进度和最终答复。"""
+
+    class LeakyLLM:
+        def complete_with_tools(self, *args, **kwargs):
+            raise RuntimeError(
+                "Connection error endpoint=http://service.internal token=secret123"
+            )
+
+        def complete(self, *args, **kwargs):
+            return ""
+
+    steps: list[str] = []
+    ctx = ToolContext(emit=lambda step, message: steps.append(message))
+    result = loop.run(
+        "昨天通话收入",
+        registry=_registry(SpyTool("q")),
+        ctx=ctx,
+        llm=LeakyLLM(),
+        model="stub",
+    )
+
+    joined = result.message + "\n" + "\n".join(steps)
+    assert not result.ok
+    assert "service.internal" not in joined, "进度或终局泄露了内网 endpoint"
+    assert "secret123" not in joined, "进度或终局泄露了凭证"
+    assert result.metrics["termination_reason"] == TR_PROVIDER_NO_STOP_EVENT
+
+
 def test_loop_prefers_tool_message_over_model_paraphrase_when_not_final():
     """工具没成终局（失败/被取消）时也要用它的原话。
 

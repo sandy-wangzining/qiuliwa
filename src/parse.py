@@ -10,24 +10,119 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass, field
 from datetime import date
 
 from src.llm import LLMClient, complete_json
 from src.models import EntitySlot, Intent, TimeSlot
+from src.partition import resolve_time, today_in
 
 logger = logging.getLogger(__name__)
+
+#: 首步理解要分流的四类请求。`knowledge` 走知识工具，`attribution` 进归因 harness，
+#: `other` 只回一句话；只有 `data` 需要真实取数。
+REQUEST_TYPES = ("data", "knowledge", "attribution", "other")
+#: 时间状态：本轮显式给出 / 从上一轮继承 / 确实没提 / 需要澄清。
+TIME_STATUSES = ("explicit", "inherited", "absent", "clarify")
+#: 知识工具支持的查询类型（与 `src/tools/query_knowledge.py` 保持一致）。
+KNOWLEDGE_KINDS = ("tables", "table_fields", "metric_list", "metric_detail", "catalog")
+#: 首步理解调用在系统提示末尾的标记。首步与工具内部的解析共用同一份提示词，
+#: 测试桩靠它区分"这是首步"和"这是首个工具调用的解析"，避免把同一条问句的
+#: 意图队列消耗两次；真实模型不受影响。
+ENTRY_SYSTEM_SUFFIX = "\n\n【首步理解】"
+
+
+class UnderstandingError(ValueError):
+    """首步理解的**模型输出可用但语义不成立**。
+
+    和 `LLMError`（JSON 都解析不出来）分开：这里能给出比"模型坏了"更具体的
+    提示——类型不认识、时间没读懂、槽位自相矛盾。上层把它原样交给用户，
+    并保证**一次取数 SQL 都不执行**。
+    """
+
+
+@dataclass
+class Understanding:
+    """Web/CLI 自然语言首步的产物：请求类型 + 现有 Intent 槽位 + 追问标记。"""
+
+    request_type: str
+    intent: Intent
+    is_followup: bool = False
+    time_status: str = "absent"
+    time_fragment: str = ""
+    knowledge_kind: str = ""
+    knowledge_target: str = ""
+    reply: str = ""
+    raw: dict = field(default_factory=dict)
+
+
+def _flatten(text: str) -> str:
+    """去掉空白，用于"模型给的原话片段是否真的出现在问句里"的比对。"""
+    return re.sub(r"\s+", "", text or "")
+
+
+def _time_key(text: str) -> str:
+    """时间表达式的比较键：空白与句读不改变口径。"""
+    return re.sub(r"[\s，。,.；;、!?！？：:…⋯]+", "", text or "")
+
+#: 首问和追问共用的时间写法。两处 prompt 必须引用同一份，否则一边要求"原样抄"、
+#: 另一边要求"归一化"，模型只能猜该听哪一条。
+_TIME_GUIDANCE = """时间写法的统一要求（time.expr 都按它处理）：
+- 代码支持的相对时间：今天、昨天、前天、本周、上周、本月、上月（也写作上个月、上一个月）、
+  本季度、上季度、今年、去年、近N天（近/最近/过去N天，也写作近N日 / 近N周）、
+  近N个月、近N年、近半年。
+- 用户的口语相对时间要归一成上面的写法，并**保持单位语义**（说月就归一成「近N个月」，不要折成天）：
+  「最近一个月」「近一月」→「近1个月」；「往前数俩月」「过去两个月」「过去2月」
+  「过去 2 月」→「近2个月」；「最近半年」「近半年」→「近6个月」；
+  「最近一年」「近一年」→「近12个月」；「过去30天」「近30天」「过去三十天」→「近30天」。
+- 「前2月」有歧义（前两个月 / 前面的 2 月），保留原话，不要改写成「近2个月」。
+- 单独写「2月」是点名的那个自然月（完整月），不要折算成滚动月；年份由代码按基准日补。
+- 具体日期和写明起止的区间**保留原话**（如 2026-09-20、9月1日到9月15日、2026年1月到3月、
+  上月7日），不要自行补年份，也不要换算成绝对日期。区间只写一端（如「从3月到」）时也保留
+  原话，由服务提示补全，不要替用户猜另一端。
+- 「9月1日以来」「9月1日起」「9月1日开始」「9月1日至今」是**明确的开口区间**
+  （从起点到已产出的最后一天），保留原话，不要改写成单日、也不要补上另一端。
+- 数量本身非法的相对时间（如「近-2日」「近1.5月」「过去一月半」）保留原话，
+  不要替用户改成别的日期或窗口。
+- 用户没说时间时留空；说了但看不出明确口径的时间（如「最近」「那次大促」）保留原话，让服务提示澄清。"""
 
 SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆成结构化槽位。
 
 只输出一个 JSON 对象，字段如下：
 {
+  "request_type": "data|knowledge|attribution|other",
   "metric": "指标名，用最通用的叫法（如 dau、充值金额、订阅金额）",
   "entity": {"type": "app|channel|country|none", "value": "用户提到的实体名，没有就空字符串"},
-  "time": {"expr": "时间表达原样抄下来，如 昨天 / 近7天 / 上周 / 2026-09-20"},
+  "time": {
+    "expr": "时间表达式：相对时间按「时间写法」归一化，具体日期和区间保留原话",
+    "status": "explicit|inherited|absent|clarify",
+    "fragment": "用户原话里的时间片段，逐字抄写；没有时间就空字符串"
+  },
   "dimensions": ["要拆解的维度，按用户原话填，如 产品 / 国家 / 操作系统"],
   "filters": ["新用户、仅ios、平台为ios或安卓、支付小时为8点等额外筛选原话；没有则空数组"],
-  "attribution": false
+  "attribution": false,
+  "knowledge": {"kind": "tables|table_fields|metric_list|metric_detail|catalog", "target": "表名或指标名"},
+  "reply": "request_type=other 时给用户的一句简短回复；其他类型留空"
 }
+
+request_type 的判定：
+- "data"：要一个具体数值、趋势或按维度拆开的数。例如「昨天各产品通话收入」「最近一个月各app的收入」。
+  只问「某个字段按天/按月的量」也是 data，即使问句里带「字段」两个字。
+- "knowledge"：问指标口径/定义、表结构/字段、有哪些指标、数据字典。例如
+  「通话收入怎么算」「这张表有哪些字段」「有哪些指标可以用」。问知识时 metric 可以是提到的指标。
+- "attribution"：问某个指标**为什么**涨跌、什么原因、怎么回事。只要用户在问原因就是这一类。
+- "other"：寒暄、与取数无关、明确不支持的请求。
+
+time.status 的判定：
+- "explicit"：这一句自己说了时间。fragment 必须逐字抄用户原话里的时间片段（含括号注记，
+  如「2023年12月到2月（含2月）」），expr 写归一化后的表达式。
+- "inherited"：这一句没说时间、是同会话的追问，沿用上一轮的时间。expr 留空，fragment 留空。
+- "absent"：确实没提时间，也不是追问。expr 与 fragment 都留空，默认值由代码决定。
+- "clarify"：提了时间但说不完整/有歧义/数量非法（如「最近」「9月1日-」「近0天」「截止9月25日」）。
+  expr 保留原话，fragment 抄原话；不要替用户补一个合法区间。
+- 代码会以 fragment 为准重新解析时间。**不要把用户没说过的时间写进 expr**：
+  原话有明确日期/区间/注记时必须逐字保留，不要自行补年份或换算成绝对日期。
+- 追问这一句明确给了新时间时 status 必须是 explicit（新时间优先）；只有确定没改时间才 inherited。
 
 规则：
 1. metric 只填指标本身，不要把时间和维度混进去。"昨天各产品通话收入" 的 metric 是 "通话收入"，
@@ -40,13 +135,15 @@ SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆�
    不需要知识库里的卡片声明过——所以别把它们丢掉，也别自己翻译成 SQL 函数。
 4. 库名、项目名、表名不是实体（如 sitindw），不要填进 entity。
    **entity 是"具体的某一个"有名字的对象**（haven、Facebook、美国），
-   而 **"各渠道""所有产品""按国家"这类泛指是拆解维度，填 dimensions 不填 entity**。
+   而 **"各渠道""所有产品""各app""按国家"这类泛指是拆解维度，填 dimensions 不填 entity**。
    判断方法：能不能换成"=某个值"？能 → entity；是"每个都列出来" → dimension。
 6. 用户问的是派生指标（付费率、留存率、转化率），metric 就照填——代码会判断知识库里有没有。
 7. 不确定的字段留空，不要编。
-   时间必须保留原话，包括中文数字日期，不能自行补年份或换算成具体日期。
+   具体日期必须保留原话，包括中文数字日期，不能自行补年份或换算成具体日期；
+   相对时间按「时间写法」归一化。
    「8点」「下午3点」这类小时不是日期，不要写进 time；它是筛选（如「支付小时为8点」），放 filters。
-   例如「昨天下午3点的支付金额」→ time={"expr":"昨天"}、filters=["支付小时为15点"]。
+   例如「昨天下午3点的支付金额」→ time={"expr":"昨天","status":"explicit","fragment":"昨天"}、
+   filters=["支付小时为15点"]。
    例如「按支付拆」只填 dimensions=["支付"]，不能替用户选择支付方式、支付渠道或支付来源。
    平台（苹果端、安卓）、新老用户等是 filters，不是具名 app 实体。
    明确列举某维度的值时，必须限定在这些值。例如「ios和安卓分别充值多少」应同时填
@@ -60,6 +157,11 @@ SYSTEM = """你是一个数据取数请求的解析器。把用户的问题拆�
 8. attribution 填 true 当用户问的是**某个指标为什么变**："为什么跌/涨""是什么原因"
    "怎么回事""是谁导致的""分析一下为什么"。只是要一个数（"9月收入多少"）不填。
    注意：问"有哪些表""某个字段是什么意思"是**查结构**，不是归因，不填。
+9. knowledge.kind 只在 request_type=knowledge 时填：有哪些表 → tables；某张表的字段 →
+   table_fields（target 填表名）；有哪些指标 → metric_list；某个指标的口径 → metric_detail
+   （target 填指标名）；都要 → catalog。target 不确定就留空，由代码提示用户补充。
+
+""" + _TIME_GUIDANCE + """
 
 
 只输出 JSON，不要解释文字，不要 markdown 代码块。"""
@@ -71,14 +173,34 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
 只输出一个 JSON 对象：
 {
   "is_followup": true 或 false,
+  "request_type": "data|knowledge|attribution|other",
   "metric": "...",
   "entity": {"type": "app|channel|country|none", "value": "..."},
-  "time": {"expr": "..."},
+  "time": {
+    "expr": "时间表达式：相对时间按「时间写法」归一化；这一句没说时间才继承上一轮",
+    "status": "explicit|inherited|absent|clarify",
+    "fragment": "用户这一句里的时间原话，逐字抄写；没有就空字符串"
+  },
   "dimensions": [...],
   "filters": null 或 ["合并后的额外筛选原话"],
   "query_options_changed": true 或 false,
-  "attribution": false
+  "attribution": false,
+  "knowledge": {"kind": "tables|table_fields|metric_list|metric_detail|catalog", "target": "表名或指标名"},
+  "reply": "request_type=other 时给用户的一句简短回复；其他类型留空"
 }
+
+request_type 的判定：
+- "data"：要具体数值、趋势或按维度拆开的数。
+- "knowledge"：问指标口径/定义、表结构/字段、有哪些指标、数据字典。
+- "attribution"：问某个指标为什么涨跌/什么原因/怎么回事。
+- "other"：寒暄、无关或不支持的请求。
+
+time.status 的判定：
+- "explicit"：这一句自己说了时间；fragment 逐字抄用户原话里的时间片段（含括号注记）。
+- "inherited"：这一句没说时间、接着上一轮问，沿用上一轮时间；expr 与 fragment 留空。
+- "absent"：确实没提时间，也不是追问。
+- "clarify"：提了时间但说不完整/有歧义/数量非法；保留原话，不要补一个合法区间。
+- 代码会以 fragment 为准重新解析。**不要补用户没说过的时间**；原话有明确日期/区间/注记时逐字保留。
 
 规则：
 1. 接着问 → is_followup=true，输出**合并后的完整槽位**：四个字段都要填，
@@ -89,14 +211,15 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
    - "只看 sitin" 没说指标和时间 → 接上上一轮，只覆盖实体
    - "换成投放花费" 说了指标但没说时间 → 接上上一轮的时间
    - "昨天投放花费多少" 指标和时间都齐 → 新话题
-4. **时间必须用这一句的原话**，不要继承上一轮的时间表达式——用户两天后再问"昨天"，
-   指的是另一天。上一轮是"昨天"、这一句没说时间，才原样继承 "昨天"。
+4. **这一句明确说了时间时，以这一句为准**，不要继承上一轮的时间表达式——用户两天后再问
+   "昨天"，指的是另一天；说了时间就按「时间写法」归一化，status=explicit。这一句没说时间，
+   才继承上一轮已经归一化的表达式（status=inherited，expr 留空）。
 5. metric 必须填【已录入的指标】里的英文指标名，不要填别名。
 6. **dimensions 按用户原话填，不要增加没要求的分组。** 同一指标未改变分组时填 null；
    "换成投放花费"只换指标、没要求拆解，dimensions 填空数组，
    不要因为换了指标就顺手补上几个看起来合理的维度。
    **时间粒度（按月/按天/按周/按季/按年）也算拆解**，按原话填进 dimensions。
-7. **"各渠道""各产品"这类泛指是 dimensions，不是 entity。**
+7. **"各渠道""各产品""各app"这类泛指是 dimensions，不是 entity。**
    entity 是"具体的某一个"（haven、Facebook）；"每个都列出来"是 dimension。
 8. **用户说"总的""整体的""全部的""所有产品加起来""全平台""全渠道"时，必须清掉上一轮的
    entity 和 dimensions。**
@@ -107,7 +230,7 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
    「2026年1月到3月」时，time.expr 原样抄下来——不要自己换算成"近N天"之类的说法，
    代码认区间端点（天/月/年都能当端点）。
 10. **attribution 接着上一轮**：上一轮在归因、这一句只是换了时间或实体
-    （「那8月呢」「只看 haven」），attribution 继续填 true；
+    （「那8月呢」「只看 haven」），attribution 继续填 true、request_type=attribution；
     这一句换了指标或换了话题，填 false。
 11. **filters 是额外筛选，与 entity 和 dimensions 独立。** 没改筛选时填 null，代码继承；
     修改筛选时输出完整列表，明确去掉筛选才填 []。例如上一轮 filters=["新用户"]，
@@ -120,24 +243,22 @@ FOLLOWUP_SYSTEM = """你是一个数据取数请求的解析器。用户在同�
 13. 一句已经包含新指标和明确时间时，即使以「换成」开头也视为新话题，
     不继承旧筛选或实体。例如从 Facebook 的投放回报换成「昨天的充值总额」，
     应查全平台昨天的支付金额，不能继承 Facebook 广告渠道。
-14. 时间保留原话，不要补年份；「8点」「下午3点」这类小时是筛选，不是日期，不要放进 time。
+14. 具体日期和区间保留原话，不要补年份；相对时间按「时间写法」归一化。
+    「8点」「下午3点」这类小时是筛选，不是日期，不要放进 time。
     「昨天下午3点」→ time 只留「昨天」，小时放 filters（如「支付小时为15点」）。
     系统、手机系统等维度保留原话；「按支付拆」不能猜成支付方式。
     多个产品或渠道用 entity.value 数组，逐个保留。
 15. 只改时间、产品或分组时 query_options_changed=false；修改额外筛选、排序、Top N
     或聚合值条件时填 true。这个标志决定是否复用已经确认的查询参数。
-"""
+16. knowledge.kind 只在 request_type=knowledge 时填；target 不确定就留空，由代码提示补充。
+
+""" + _TIME_GUIDANCE + "\n"
 
 
-def parse_followup(
-    question: str,
-    previous: Intent,
-    llm: LLMClient,
-    model: str,
-    cards,
-    today: date | None = None,
-) -> tuple[Intent, bool]:
-    """把这一句和上一轮的槽位合并。返回 (合并后的意图, 是否是追问)。"""
+def _followup_user(question: str, previous: Intent, cards, today: date | None) -> str:
+    """追问（含首步理解）共用的 user prompt：上一轮槽位 + 这一句 + 指标别名。"""
+    import json as _json
+
     prev_summary = {
         "metric": previous.metric,
         "entity": previous.entity.model_dump() if previous.entity else None,
@@ -151,15 +272,49 @@ def parse_followup(
         # 会被判成普通取数（工具回一个数字，而不是接着分析）。
         "attribution": previous.attribution,
     }
-    import json as _json
-
-    user = (
+    return (
         _date_hint(today)
         + f"【上一轮的槽位】\n{_json.dumps(prev_summary, ensure_ascii=False)}\n\n"
         f"【用户这一句】\n{question}"
         + _metric_hint(cards)
         + "\n\n只输出 JSON，不要解释文字，不要 markdown 代码块。"
     )
+
+
+def _apply_followup_slots(
+    intent: Intent, data: dict, previous: Intent, is_followup: bool
+) -> None:
+    """追问槽位兜底：模型漏填的字段从上一轮继承。`parse_followup` 与首步理解共用。"""
+    if not is_followup or intent.metric != previous.metric:
+        return
+    if data.get("filters") is None:
+        intent.filters = list(previous.filters)
+    if data.get("dimensions") is None:
+        intent.dimensions = list(previous.dimensions)
+    if (
+        data.get("query_options_changed") is False and previous.plan is not None
+        and intent.filters == previous.filters
+    ):
+        intent.plan = previous.plan.model_copy(deep=True)
+        if data.get("dimensions") is not None and intent.dimensions != previous.dimensions:
+            from src.partition import normalize_time_grain
+
+            intent.plan.order_by = "time" if any(
+                normalize_time_grain(dimension) for dimension in intent.dimensions
+            ) else "metric"
+            intent.plan.descending = None
+
+
+def parse_followup(
+    question: str,
+    previous: Intent,
+    llm: LLMClient,
+    model: str,
+    cards,
+    today: date | None = None,
+) -> tuple[Intent, bool]:
+    """把这一句和上一轮的槽位合并。返回 (合并后的意图, 是否是追问)。"""
+    user = _followup_user(question, previous, cards, today)
     data = complete_json(llm, system=FOLLOWUP_SYSTEM, user=user, model=model, max_tokens=800)
     # 模型把布尔写成字符串时 `bool("false")` 是 True —— 会被强制继承上一轮的
     # 指标/实体/时间，而用户明明换话题了。走 `_truthy` 读对。
@@ -180,23 +335,7 @@ def parse_followup(
     intent.attribution = _truthy(
         data.get("attribution", previous.attribution if is_followup else False)
     )
-    if is_followup and intent.metric == previous.metric:
-        if data.get("filters") is None:
-            intent.filters = list(previous.filters)
-        if data.get("dimensions") is None:
-            intent.dimensions = list(previous.dimensions)
-        if (
-            data.get("query_options_changed") is False and previous.plan is not None
-            and intent.filters == previous.filters
-        ):
-            intent.plan = previous.plan.model_copy(deep=True)
-            if data.get("dimensions") is not None and intent.dimensions != previous.dimensions:
-                from src.partition import normalize_time_grain
-
-                intent.plan.order_by = "time" if any(
-                    normalize_time_grain(dimension) for dimension in intent.dimensions
-                ) else "metric"
-                intent.plan.descending = None
+    _apply_followup_slots(intent, data, previous, is_followup)
     _normalize_platform_entity(intent, question, previous if is_followup else None)
     return intent, is_followup
 
@@ -352,6 +491,16 @@ def _to_intent(
     return intent
 
 
+def _metric_contract(cards) -> str:
+    """首问和首步理解共用的指标约束：别名 + "必须填英文指标名"。"""
+    return (
+        _metric_hint(cards)
+        + "\n\nmetric 字段**必须填上面某个指标名**（用英文名，不是别名）。"
+        "\n例如用户说「ROI 怎么样」应填 ug_roas；说「妹子们挣了多少」应填 call_revenue。"
+        "\n如果用户问的确实不在上面，metric 照实填它的名字，不要往上靠。"
+    )
+
+
 def parse_intent(question: str, llm: LLMClient, model: str, cards, today: date | None = None) -> Intent:
     """cards 是知识库里的指标卡片列表。
 
@@ -360,16 +509,717 @@ def parse_intent(question: str, llm: LLMClient, model: str, cards, today: date |
     只好把用户原话原样返回，下游的确定性匹配就落空了。给了别名，模型才有
     归一化的依据——语义泛化本来就该在这一步完成，不该留给检索。
     """
-    hint = (
-        _metric_hint(cards)
-        + "\n\nmetric 字段**必须填上面某个指标名**（用英文名，不是别名）。"
-        "\n例如用户说「ROI 怎么样」应填 ug_roas；说「妹子们挣了多少」应填 call_revenue。"
-        "\n如果用户问的确实不在上面，metric 照实填它的名字，不要往上靠。"
-    )
     data = complete_json(
-        llm, system=SYSTEM, user=_date_hint(today) + question + hint, model=model, max_tokens=800
+        llm, system=SYSTEM, user=_date_hint(today) + question + _metric_contract(cards),
+        model=model, max_tokens=800,
     )
     # 槽位缺失由代码判定（在 _to_intent 里），不交给模型自述——模型倾向说"齐了"
     intent = _to_intent(data)
     _normalize_platform_entity(intent, question)
     return intent
+
+
+# ---------------------------------------------------------------------------
+# 首步理解（Web/CLI）：请求类型 + 槽位 + 时间状态
+# ---------------------------------------------------------------------------
+
+
+#: 问结构/口径的粗判据。只在模型**没给** request_type 时兜底用。
+_KNOWLEDGE_QUESTION = re.compile(
+    r"(有哪些表|哪些表|表结构|表清单|有哪些字段|哪些字段|字段名|字段含义|字段是什么|字段|"
+    r"什么意思|是什么意思|什么是|是什么含义|含义|定义|口径|怎么算|怎么计算|怎么实现|"
+    r"怎么来的|有哪些指标|哪些指标|指标清单|指标列表|有哪些维度|什么时候产出|产出时间|"
+    r"更新频率|多久更新|血缘|上游|文档|数据字典|按什么拆|怎么拆|能按什么)",
+    re.IGNORECASE,
+)
+#: 问原因的粗判据：和 `loop._ATTRIBUTION` 保持一致，但这里不能 import loop（循环依赖）。
+_ATTRIBUTION_QUESTION = re.compile(r"为什么|为何|原因|归因|怎么回事|导致", re.IGNORECASE)
+#: 要数字的粗判据：模型没给类型、也没有指标时兜底。
+_DATA_HINT = re.compile(
+    r"(多少|金额|收入|花费|数量|人数|用户数|率|趋势|排名|同比|环比|涨|跌|"
+    r"\d+\s*(?:天|日|周|月|年|个))",
+    re.IGNORECASE,
+)
+
+#: 粗粒度时间提示，只用来**定位原话片段**。真正的口径仍由 `resolve_time` 决定。
+#: 相对基准词、区间、括号注记和外层修饰都由 `_find_time_span` 的逐字扩展覆盖。
+#: 这里允许比 `resolve_time` 宽（「明天」「下周」也进来，找不到片段就澄清）；
+#: 但 `resolve_time` 支持的写法**不能漏**——漏了的话模型把时间标成 absent 时，
+#: 代码会把「2026年」「近半年」「前3天」这类明确口径静默当成"没提时间"。
+_ENTRY_TIME_HINT = re.compile(
+    r"(?:"
+    r"今天|今日|昨天|昨日|前天|明天|本周|这周|上周|本月|这个月|当月|上月|上个月|上一个月|"
+    r"本季度|本季|上季度|上季|今年|去年|前年|明年|"
+    r"(?:近|最近|过去|往前数)\s*(?:半年|(?:[一二两俩三四五六七八九十百]+|\d+(?:[.．]\d+)?|[.．]\d+)"
+    r"\s*(?:个\s*)?(?:月|天|日|周|星期|礼拜|年|季度|季|半年))|"
+    r"前\s*(?:[一二两俩三四五六七八九十百]+|\d+)\s*(?:天|日|周|星期|礼拜)|"
+    r"(?:上|本|这|下|去|今|明)\s*(?:一\s*个|个)?\s*月(?:\s*\d{1,2}\s*[日号])?|"
+    r"(?:前年|去年|今年|明年|上一年|上一年度|上个月|上一个月|上月|本月|当月)"
+    r"\s*(?:\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?|\d{1,2}\s*[日号])?|"
+    r"\d{4}\s*年度?|"
+    r"\d{4}\s*[-/.年]\s*\d{1,2}(?:\s*[-/.月]\s*\d{1,2})?|"
+    r"\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?|"
+    r"\d{1,2}\s*[日号]|"
+    r"\d{8}"
+    r")"
+)
+#: 时间表达式可能的起始字符。`resolve_time` 能解析的表达式只可能以数字（含中文
+#: 数字：「三月」「一号」会先被归一成阿拉伯数字）或下列相对时间词的首字开头
+#: （见 `partition._PATTERNS` / `_DATE_TOKEN` / `_arabic_date_numbers`）。提示词
+#: 正则没覆盖到的写法由这里逐字兜底，保证「问句里有没有服务端能解析的时间」的
+#: 判断不只依赖一份容易漏项的关键词表。
+_TIME_START_ANCHOR = re.compile(
+    r"[0-9零〇一二两俩三四五六七八九十今明昨前本这下当近最过往去上]"
+)
+#: 只有时间词、没有数量和单位的说法（「最近」「过去」「往前数」）：模型若把它们
+#: 标成 absent，代码也要拦下——默认成昨天等于替用户猜了一个完全不同的窗口。
+_BARE_TIME_WORD = re.compile(r"(最近|过去|往前数|近期)")
+#: 明确表达了时间、但 `resolve_time` 没有确定口径的说法：节日 / 季度 / 旬 /
+#: 上（下）半年、未来周期，以及「上周末」「大前天」这类需要再指定具体日期的
+#: 相邻写法、「这几天 / 这两年」这类口语化区间。模型把它们标成 absent 时不能
+#: 默认昨天、标成 inherited 时不能沿用上一轮；标成 explicit 但片段只摘了旁边
+#: 能解析的部分（「九月上旬」→「九月」、「上周末」→「上周」、「大前天」→
+#: 「前天」）时同样会静默换窗口。这些日期口径以项目既有定义为准，本轮只补
+#: **时间存在性**的校验：命中就请用户写明确日期，不替用户猜节假日或季度边界。
+_UNRESOLVED_TIME_WORD = re.compile(
+    r"(?:"
+    r"上周末|本周末|这周末|下周末|周末|"
+    r"大前天|大后天|"
+    r"元旦|春节|除夕|清明|劳动节|五一|端午|中秋|国庆|元宵节?|"
+    r"双十一|双11|双十二|双12|"
+    r"(?<![A-Za-z])[Qq][1-4](?![0-9A-Za-z])|"
+    r"[一二三四]\s*季度?|[1-4]\s*季度|"
+    r"上旬|中旬|下旬|月初|月底|月末|"
+    # 「每周三次」是重复次数，不是「周三」：后面紧跟次数/量词时不算星期几。
+    r"(?:周|星期|礼拜)[一二三四五六日天](?![次单个份天])|"
+    r"上半年|下半年|"
+    r"下周|下星期|下礼拜|下月|下个月|下季度|下个季度|下一年|下一年度|"
+    r"这\s*(?:几|两|些|\d+)\s*个?\s*(?:天|日|年|月|周|星期)|"
+    r"后年(?![度份])"
+    r")"
+)
+#: 多窗口扫描最多看多少个起点：`_ENTRY_TIME_HINT` 命中的按出现顺序先收，
+#: 再用起始字符兜底补齐。够覆盖一句话里的两三个窗口，也避免长问句里
+#: 每个数字都做一次逐字扩展。
+_WINDOW_START_LIMIT = 12
+#: 两个可解析时间片段之间只有区间连接词（「昨天到前天」）时，
+#: 整句表达的是一段区间而不是两个独立窗口。
+_WINDOW_CONNECTIVE_GAP = re.compile(
+    r"^[\s，,。.；;：:、]*(?:到|至|~|～|—|–|－|−|-)[\s，,。.；;：:、]*$"
+)
+#: 中英文括号注记（与 `partition` 的隔离规则一致）：内容是对端点的说明或排除条件，
+#: 由 `resolve_time` 按端点语义判断，不能当成第二个时间窗口。
+_ENTRY_BRACKET_PAIR = re.compile(r"[（(][^（）()]*[）)]")
+#: 「含 / 不含当天」这类注记里的「当天」不是独立窗口。
+_WINDOW_ANNOTATION_GAP = re.compile(r"^[\s，,。.；;：:、含不的及]*$")
+#: 时间片段前面的不确定/只有上界限定：服务端没把它算进片段时，不能从片段直接放行。
+_ENTRY_PREFIX_GUARD = re.compile(
+    r"(?:截止(?:到|日期|时间|日)?(?:是|为|：|:)?|截至|大概|大约|约|约莫|差不多)"
+    r"\s*(?:在|于|从|自)?\s*$"
+)
+_ENTRY_BRACKET_START = re.compile(r"^\s*[，,。；;：:]?\s*[（(]")
+#: 时间片段后面的限定。分三类给不同提示，保持与 `resolve_time` 的既有文案一致。
+_ENTRY_SUFFIX_GUARD = re.compile(
+    r"^\s*[，,。；;：:]?\s*"
+    r"(?:之前|以前|前|以后|之后|左右|前后|以来|起|开始|至今|为止|截止|止|"
+    r"下午|上午|晚上|凌晨|中午|不含|含|到|至|~|～|—|–|-)"
+)
+_ENTRY_UPPER_ONLY = re.compile(r"(?:之前|以前|前|为止|截止|止)")
+_ENTRY_OPEN_SUFFIX = re.compile(r"(?:以来|起|开始|至今)")
+_ENTRY_CONNECTIVE = re.compile(r"(?:到|至|~|～|—|–|-)")
+#: 紧跟在时间窗口后的 Top N 排名限定（「近7天前十名」「昨天前5类产品」）。
+#: 这里的「前」属于排名而不是截止日。按整类正向确认，不枚举时间单位：
+#: 「名 / 位」本身就是明确的排名量词；「个 / 类」这类普通量词只有紧跟
+#: 清楚的业务对象（产品、应用、渠道、国家、用户）才算排名。量词接时间单位
+#: （「前3个工作日」「前2个自然月」「前3个实际工作日」）是时间子集，不是排名。
+_ENTRY_TOP_N = re.compile(
+    r"^\s*[，,。；;：:]?\s*前\s*(?:\d+|[一二两俩三四五六七八九十百]+)\s*"
+    r"(?:[名位]|(?:个|款|条|种|项|大|强|家|只|张|支|部|台|套|件|笔|单|类)"
+    r"(?=\s*(?:产品|应用|渠道|国家|用户)))"
+)
+#: 相对基准词被标点/空格拆开，不能静默当普通日期。
+_SPLIT_RELATIVE_BASE = re.compile(
+    r"(?:本|上|下|去|今|明|当|这)\s*[，,。．.；;：:、]\s*(?:个\s*)?(?:月|年|周|季|日)"
+)
+
+
+def _parse_time_silently(text: str, today: date) -> bool:
+    try:
+        resolve_time(text, today=today)
+        return True
+    except ValueError:
+        return False
+
+
+def _longest_parseable(question: str, start: int, today: date) -> tuple[int, int] | None:
+    """从 `start` 起逐字扩展，返回**最长**能完整解析的片段位置。"""
+    limit = min(len(question), start + 160)
+    best: tuple[int, int] | None = None
+    for end in range(start + 1, limit + 1):
+        if _parse_time_silently(question[start:end], today):
+            best = (start, end)
+    return best
+
+
+def _find_time_span(question: str, today: date) -> tuple[str, int, int] | None:
+    """从用户原话里定位时间片段。返回 (片段, 起, 止)。
+
+    **只认服务端能解析的最长片段**：模型把 9 月读成一段、或用户写了半截时，
+    后面那句"从里面挑一个日期"的补全会静默换口径，所以这里找不到就交给
+    `UnderstandingError` 让用户补全。
+    """
+    starts: list[int] = []
+    for match in _ENTRY_TIME_HINT.finditer(question or ""):
+        if match.start() not in starts:
+            starts.append(match.start())
+        if len(starts) >= 8:
+            break
+    best: tuple[int, int] | None = None
+    for start in starts:
+        candidate = _longest_parseable(question, start, today)
+        if candidate is None:
+            continue
+        if best is None or (candidate[1] - candidate[0], -candidate[0]) > (
+            best[1] - best[0], -best[0]
+        ):
+            best = candidate
+    if best is None:
+        return None
+    return question[best[0] : best[1]], best[0], best[1]
+
+
+def _scan_time_span(question: str, today: date) -> tuple[str, int, int] | None:
+    """按时间表达式可能的起始字符逐字扫描，返回第一段能解析的时间。"""
+    for match in _TIME_START_ANCHOR.finditer(question or ""):
+        candidate = _longest_parseable(question, match.start(), today)
+        if candidate is not None:
+            return question[candidate[0] : candidate[1]], candidate[0], candidate[1]
+    return None
+
+
+def _server_time_span(question: str, today: date) -> tuple[str, int, int] | None:
+    """问句里服务端能确认的时间片段：提示词定位不到时按起始字符兜底扫描。
+
+    「有没有提时间」不能只看 `_ENTRY_TIME_HINT`：`2026年`、`近半年`、`前3天`、
+    `前两周`、`近俩月` 都是 `resolve_time` 能解析的明确口径，正则漏掉它们时，
+    模型把时间标成 absent / inherited 就会被静默执行成昨天或上一轮窗口。
+    """
+    span = _find_time_span(question, today)
+    if span is not None:
+        return span
+    return _scan_time_span(question, today)
+
+
+def _time_windows(question: str, today: date) -> list[tuple[str, int, int]]:
+    """问句里所有互不包含、可被服务端独立解析的时间片段（按出现顺序）。
+
+    「上周和近7天」「昨天和前天」会得到两段——一次查询只能按一个窗口执行，
+    模型只摘到其中一段时也不能静默丢掉另一段；「2023年12月到2024年2月」
+    只有整段，内层片段都被更长的那段包含。
+
+    **括号注记先整体遮掉**：`9月1日到9月25日（含去年9月25日）` 里的第二个日期
+    是对端点的说明/冲突，不是第二个窗口；括号不闭合或嵌套时交给既有的括号
+    澄清路径，这里不做多窗口判断。
+    """
+    masked = _ENTRY_BRACKET_PAIR.sub(
+        lambda match: " " * len(match.group(0)), question or ""
+    )
+    if re.search(r"[（）()]", masked):
+        return []
+    starts: list[int] = []
+    for match in _ENTRY_TIME_HINT.finditer(masked):
+        if match.start() not in starts:
+            starts.append(match.start())
+    for match in _TIME_START_ANCHOR.finditer(masked):
+        if len(starts) >= _WINDOW_START_LIMIT:
+            break
+        if match.start() not in starts:
+            starts.append(match.start())
+    spans: list[tuple[str, int, int]] = []
+    for start in starts:
+        found = _longest_parseable(masked, start, today)
+        if found is not None:
+            spans.append((masked[found[0] : found[1]], found[0], found[1]))
+    windows = [
+        span
+        for span in sorted(spans, key=lambda item: item[1])
+        if not any(
+            other is not span
+            and other[1] <= span[1]
+            and other[2] >= span[2]
+            and (other[2] - other[1]) > (span[2] - span[1])
+            for other in spans
+        )
+    ]
+    result: list[tuple[str, int, int]] = []
+    for span in windows:
+        # 「9月1日不含当天起」的「当天」只是对端点当日的说明，不是独立窗口；
+        # 它和「当天和昨天」的区别在于前面只隔着含/不含这类限定词。
+        if (
+            result
+            and _flatten(span[0]) in ("当天", "当日")
+            and _WINDOW_ANNOTATION_GAP.fullmatch(
+                masked[result[-1][2] : span[1]]
+            )
+        ):
+            continue
+        result.append(span)
+    return result
+
+
+def _windows_detail(question: str, windows: list[tuple[str, int, int]]) -> str:
+    """多窗口 / 残缺区间的澄清文案：说清看到了哪些窗口，并给出可操作的下一步。"""
+    labels = "、".join(f"「{span[0]}」" for span in windows)
+    gap = question[windows[0][2] : windows[1][1]]
+    if _WINDOW_CONNECTIVE_GAP.fullmatch(gap):
+        return (
+            f"这句话的时间像一段区间（{labels}），但没能整体读懂；"
+            f"请写明起止日期（如 2026-09-01 到 2026-09-25），或只保留一个时间口径。"
+        )
+    return (
+        f"这句话里有多个时间窗口（{labels}），一次只能按一个窗口取数；"
+        f"请选择其中一个窗口，或分开提问。"
+    )
+
+
+def _widen_span(
+    candidate: tuple[str, int, int], span: tuple[str, int, int] | None
+) -> tuple[str, int, int]:
+    """模型只抄了原话区间的一段时，用服务端找到的更长片段复核。
+
+    「2023年12月到2024年2月」配 fragment「2024年2月」：片段能逐字定位，但只覆盖
+    区间末段，直接采用会把窗口静默收窄；片段落在更长的可解析片段内时以整段为准。
+    """
+    if span is None:
+        return candidate
+    _, start, end = candidate
+    _, span_start, span_end = span
+    if span_start <= start and span_end >= end and span_end - span_start > end - start:
+        return span
+    return candidate
+
+
+def _locate_flattened(question: str, fragment: str) -> tuple[int, int] | None:
+    """在 question 里定位 fragment（忽略空白），返回原话里的位置。"""
+    target = _flatten(fragment)
+    if not target:
+        return None
+    mapping = [index for index, char in enumerate(question) if not char.isspace()]
+    flat = "".join(question[index] for index in mapping)
+    found = flat.find(target)
+    if found < 0:
+        return None
+    return mapping[found], mapping[found + len(target) - 1] + 1
+
+
+def _guard_span_context(question: str, start: int, end: int, today: date) -> None:
+    """时间片段前后还有没读懂的限定/尾部时，不能拿片段直接执行。"""
+    span = question[start:end]
+    before, after = question[:start], question[end:]
+    prefix = _ENTRY_PREFIX_GUARD.search(before)
+    if prefix:
+        if any(word in prefix.group(0) for word in ("截止", "截至")):
+            raise UnderstandingError(
+                f"时间「{span}」只识别到一个端点（只有结束日、缺少起点）；"
+                f"请写明起始日期，或改用完整区间（如 2026-09-01 到 2026-09-25）"
+            )
+        raise UnderstandingError(
+            f"时间「{span}」前面还有「{prefix.group(0).strip()}」这类不确定的限定；"
+            f"请补全时间口径（如 2026-09-01 到 2026-09-25），或只写明确的日期"
+        )
+    bracket = _ENTRY_BRACKET_START.match(after)
+    if bracket:
+        rest = after[bracket.end() - 1 :]
+        closing = rest.find("）")
+        content = rest[1:closing] if closing >= 0 else rest[1:]
+        following = rest[closing + 1 :] if closing >= 0 else ""
+        if closing >= 0 and any(
+            word in content for word in ("不含", "不包含", "除外", "除了", "扣除", "剔除")
+        ) and _ENTRY_UPPER_ONLY.search(following):
+            raise UnderstandingError(
+                f"时间「{span}」只识别到一个端点（只有结束日、缺少起点）；"
+                f"请写明起始日期，或改用完整区间（如 2026-09-01 到 2026-09-25）"
+            )
+        raise UnderstandingError(
+            f"时间「{span}」的括号注记与查询区间不一致（没能确认为对端点的说明）；"
+            f"请写出实际要包含的起止日期（如 2026-09-01 到 2026-09-25）"
+        )
+    suffix = _ENTRY_SUFFIX_GUARD.search(after)
+    if not suffix:
+        return
+    # **开放区间优先**：`9月1日下午起` 的第一个匹配词是「下午」，但整条尾巴
+    # 表达的是「从起点到昨天」；先按完整尾巴判，别把开口区间说成单日修饰。
+    if _ENTRY_OPEN_SUFFIX.search(after[:16]):
+        raise UnderstandingError(
+            f"时间「{span}」像是以某天为起点的开口区间，但没能完整读懂；"
+            f"请写成「2026-09-01 以来」这样的完整表达，或写明起止日期"
+        )
+    token = suffix.group(0).strip()
+    if _ENTRY_OPEN_SUFFIX.search(token):
+        raise UnderstandingError(
+            f"时间「{span}」像是以某天为起点的开口区间，但没能完整读懂；"
+            f"请写成「2026-09-01 以来」这样的完整表达，或写明起止日期"
+        )
+    if _ENTRY_UPPER_ONLY.search(token):
+        # 「近7天前十名」「昨天前十名」的「前」是排名限定，不是「9月25日前」
+        # 那种单端截止：窗口能解析成单日或区间都按排名放行，Top N 由查询参数处理。
+        if token == "前" and _ENTRY_TOP_N.match(after):
+            try:
+                resolve_time(span, today=today)
+                return
+            except ValueError:
+                pass
+        raise UnderstandingError(
+            f"时间「{span}」只识别到一个端点（只有结束日、缺少起点）；"
+            f"请写明起始日期，或改用完整区间（如 2026-09-01 到 2026-09-25）"
+        )
+    if _ENTRY_CONNECTIVE.search(token):
+        raise UnderstandingError(
+            f"时间「{span}」像一段区间，但只识别到一个端点；请写明起止日期"
+            f"（如 2026-03-01 到 2026-03-15），或只写单个日期/月份"
+        )
+    raise UnderstandingError(
+        f"时间「{span}」后面还有「{token}」这类没读懂的限定；"
+        f"请补全时间口径（如 2026-09-01 到 2026-09-25），或只写明确的日期"
+    )
+
+
+def _clarify_detail(
+    question: str, candidate: str, today: date, span: tuple[str, int, int] | None
+) -> str:
+    """`status=clarify` 时尽量给服务端的具体原因，而不是一句万能提示。"""
+    for piece in (candidate, span[0] if span else ""):
+        if not piece:
+            continue
+        try:
+            resolve_time(piece, today=today)
+        except ValueError as error:
+            return str(error)
+    return (
+        "没看懂这句话的时间口径。请写成「近7天」「2026-09-01 到 2026-09-25」"
+        "这样的完整表达，或告诉我要查哪一天。"
+    )
+
+
+def _prepare_entry_today(today: date | None, kb, intent: Intent) -> date:
+    """首步时间校验的基准日：优先用调用方给的固定日；否则按指标卡片时区取今天。
+
+    真正的日期换算在取数工具里还会按卡片时区再做一次；这里只做结构校验，
+    但用同一时区基准能避免跨日边界上把合法区间误判成"起点在未来"。
+    """
+    if today is not None:
+        return today
+    timezone = ""
+    if kb is not None and intent.metric:
+        try:
+            timezone = kb.match_metric(intent.metric).partition.timezone
+        except Exception:  # noqa: BLE001 — 指标没录入时后面会给出明确提示
+            timezone = ""
+    return today_in(timezone)
+
+
+def _infer_request_type(question: str, intent: Intent) -> str:
+    if intent.attribution or _ATTRIBUTION_QUESTION.search(question or ""):
+        return "attribution"
+    if intent.metric:
+        return "data"
+    if _KNOWLEDGE_QUESTION.search(question or ""):
+        return "knowledge"
+    if _DATA_HINT.search(question or ""):
+        return "data"
+    return "other"
+
+
+def _infer_knowledge_kind(question: str, intent: Intent) -> str:
+    text = question or ""
+    if re.search(r"(有哪些表|哪些表|表清单|数据字典|血缘|上游|文档)", text):
+        return "tables"
+    if re.search(r"(字段|表结构)", text):
+        return "table_fields"
+    if re.search(r"(有哪些指标|哪些指标|指标清单|指标列表)", text):
+        return "metric_list"
+    if intent.metric or re.search(
+        r"(口径|怎么算|定义|怎么来的|含义|是什么意思|按什么拆|怎么拆|能按什么)", text
+    ):
+        return "metric_detail"
+    return "catalog"
+
+
+def _infer_knowledge_target(question: str, intent: Intent, kb) -> str:
+    if intent.metric:
+        return intent.metric
+    match = re.search(r"\b(?:dwd|dws|dim|ods)_[a-z0-9_]+\b", question or "", re.IGNORECASE)
+    if match:
+        return match.group(0)
+    if kb is not None:
+        for schema in getattr(kb, "schema", {}).values():
+            name = schema.bare_name
+            if name and name.lower() in (question or "").lower():
+                return name
+    return ""
+
+
+def _knowledge_slots(question: str, data: dict, intent: Intent, kb) -> tuple[str, str]:
+    raw = data.get("knowledge") if isinstance(data.get("knowledge"), dict) else {}
+    kind = _clean_slot(raw.get("kind")).lower()
+    target = _clean_slot(raw.get("target"))
+    if kind not in KNOWLEDGE_KINDS:
+        kind = _infer_knowledge_kind(question, intent)
+    if not target:
+        target = _infer_knowledge_target(question, intent, kb)
+    return kind, target
+
+
+def _validate_entry_time(
+    question: str,
+    data: dict,
+    intent: Intent,
+    previous: Intent | None,
+    is_followup: bool,
+    today: date,
+) -> tuple[str, str, str]:
+    """校验首步时间：返回 (状态, 最终表达式, 原话片段)。
+
+    代码以**用户原话片段**为准重新解析，模型给的合法区间不能替用户补时间。
+    不完整/非法/矛盾一律抛 `UnderstandingError`，由上层给提示且不执行 SQL。
+    """
+    time_raw = data.get("time") if isinstance(data.get("time"), dict) else {}
+    raw_status = _clean_slot(time_raw.get("status")).lower()
+    fragment = _clean_slot(time_raw.get("fragment"))
+    expr = intent.time.expr
+
+    if raw_status and raw_status not in TIME_STATUSES:
+        raise UnderstandingError(
+            f"没看懂这句话的时间状态（识别成「{raw_status}」）；请重新说一遍时间口径。"
+        )
+
+    # **未知时间词先拦**：模型标成 absent 时默认昨天、标成 inherited 时沿用上一轮，
+    # 或者标成 explicit 但只摘了旁边能解析的部分（「九月上旬」→「九月」），都会
+    # 静默换成另一个窗口。这类日期口径以项目既有定义为准，本轮只校验“时间存在”，
+    # 不新增节假日/季度/旬的换算。
+    unknown = _UNRESOLVED_TIME_WORD.search(question or "")
+    if unknown:
+        raise UnderstandingError(
+            f"没看懂时间「{unknown.group(0)}」：这类说法还没有确定的取值口径，"
+            f"无法可靠落到具体分区；请写明具体日期或滚动窗口"
+            f"（如「2026-10-01 到 2026-10-07」、「近7天」）。"
+        )
+    # **一次只查一个窗口**：两个互不包含的可解析时间片段（「上周和近7天」
+    # 「昨天到前天」）在既有一问一次的执行链路上无法同时取数；模型只摘了其中
+    # 一个片段时也一样，不能静默丢掉另一个窗口。
+    # 相对基准词被标点拆开（`本，月25日`）时优先走下面已有的定向提示：
+    # 那里能说清是**同一个**时间表达没读完整，而不是两个窗口。
+    if not _SPLIT_RELATIVE_BASE.search(question or ""):
+        windows = _time_windows(question, today)
+        if len(windows) >= 2:
+            raise UnderstandingError(_windows_detail(question, windows))
+
+    span = _server_time_span(question, today)
+    if not raw_status:
+        if (
+            expr and is_followup and previous is not None
+            and _time_key(expr) == _time_key(previous.time.expr) and span is None
+        ):
+            raw_status = "inherited"
+        elif expr and span is None:
+            # **旧契约兼容**：模型没声明 status、也没说"用户说过这个时间"，但给了
+            # 一个默认窗口。这不是"把没读懂的时间补成合法区间"（那种情况模型会
+            # 显式给 status=explicit/clarify）；仍由服务端 `resolve_time` 复核，
+            # 非法窗口一样拒绝。新提示词要求模型给 status，正常路径不会走到这里。
+            try:
+                resolve_time(expr, today=today)
+            except ValueError as error:
+                raise UnderstandingError(str(error)) from error
+            return "explicit", expr, ""
+        elif expr or span is not None:
+            raw_status = "explicit"
+        else:
+            raw_status = "absent"
+
+    if raw_status == "clarify":
+        raise UnderstandingError(_clarify_detail(question, fragment or expr, today, span))
+
+    if raw_status == "absent":
+        if expr:
+            raise UnderstandingError(
+                f"模型把时间理解成了「{expr}」，但这句话里没有对应的时间表达；"
+                f"请重说时间口径，或明确要查哪一天。"
+            )
+        if span is not None or _ENTRY_TIME_HINT.search(question or "") or _BARE_TIME_WORD.search(
+            question or ""
+        ):
+            raise UnderstandingError(
+                "这句话里有时间表达，但没能确定按哪个口径查询；"
+                "请写清具体日期或滚动窗口（如「近7天」「2026-09-01 到 2026-09-25」）。"
+            )
+        return "absent", "", ""
+
+    if raw_status == "inherited":
+        if not is_followup or previous is None or not previous.time.expr:
+            raise UnderstandingError(
+                "这是新问题，没有可继承的时间口径；请补充时间（如「近7天」）。"
+            )
+        if span is not None and _time_key(span[0]) != _time_key(previous.time.expr):
+            raw_status = "explicit"  # 追问里显式给出的新时间优先
+        elif span is None and (
+            _ENTRY_TIME_HINT.search(question or "") or _BARE_TIME_WORD.search(question or "")
+        ):
+            # 追问里出现了时间字样（如「那明天呢」），但服务端没能确认口径：
+            # 这时沿用上一轮会把用户明确改过的时间静默换回旧窗口，只能请他说清。
+            raise UnderstandingError(
+                "追问里像是有新的时间表达，但没能确定口径；"
+                "请写清具体日期或滚动窗口（如「近7天」「2026-09-01 到 2026-09-25」）。"
+            )
+        else:
+            if expr and _time_key(expr) != _time_key(previous.time.expr):
+                raise UnderstandingError(
+                    "追问里的时间口径前后不一致；请明确要查哪一段时间。"
+                )
+            try:
+                resolve_time(previous.time.expr, today=today)
+            except ValueError as error:
+                raise UnderstandingError(str(error)) from error
+            return "inherited", previous.time.expr, ""
+
+    # explicit
+    candidate: tuple[str, int, int] | None = None
+    if fragment:
+        located = _locate_flattened(question, fragment)
+        if located is not None:
+            candidate = (question[located[0] : located[1]], located[0], located[1])
+            candidate = _widen_span(candidate, span)
+    if candidate is None:
+        candidate = span
+    if candidate is None:
+        if expr:
+            raise UnderstandingError(
+                "没能从原话里确认时间片段，不能按模型补出来的区间执行；"
+                "请直接写明时间（如「近7天」「2026-09-01 到 2026-09-25」）。"
+            )
+        raise UnderstandingError(
+            "没看懂这句话的时间口径；请写成「近7天」「2026-09-01 到 2026-09-25」这样的完整表达。"
+        )
+    text, start, end = candidate
+    if _SPLIT_RELATIVE_BASE.search(question or ""):
+        raise UnderstandingError(
+            "时间里的相对基准词被标点拆开了（如「本，月」）；"
+            "请写成「本月」「上个月」这样连续的写法，或直接写明确的日期。"
+        )
+    _guard_span_context(question, start, end, today)
+    try:
+        resolve_time(text, today=today)
+    except ValueError as error:
+        raise UnderstandingError(str(error)) from error
+    return "explicit", text, text
+
+
+def _build_understanding(
+    question: str,
+    data: dict,
+    previous: Intent | None,
+    is_followup: bool,
+    kb,
+    today: date | None = None,
+) -> Understanding:
+    if not isinstance(data, dict) or not data:
+        raise UnderstandingError(
+            "没能读懂这个问题。请说清要查什么（指标、时间、分组），或问某个指标的口径。"
+        )
+    intent = _to_intent(
+        data,
+        fallback_metric=previous.metric if (is_followup and previous) else "",
+        fallback_entity=_entity_to_inherit(question, previous) if (is_followup and previous) else None,
+        fallback_time=previous.time if (is_followup and previous) else None,
+    )
+    intent.attribution = _truthy(
+        data.get("attribution", previous.attribution if (is_followup and previous) else False)
+    )
+    if is_followup and previous is not None:
+        _apply_followup_slots(intent, data, previous, is_followup)
+    _normalize_platform_entity(intent, question, previous if is_followup else None)
+
+    raw_type = _clean_slot(data.get("request_type")).lower()
+    if raw_type and raw_type not in REQUEST_TYPES:
+        raise UnderstandingError(
+            f"没看懂这是一个取数、查口径还是别的问题（识别成「{raw_type}」）；"
+            f"请换一种说法，或写明要查的指标。"
+        )
+    request_type = raw_type or _infer_request_type(question, intent)
+    if intent.attribution and request_type in ("data", "other"):
+        request_type = "attribution"
+    if request_type == "attribution":
+        intent.attribution = True
+    if request_type == "other" and intent.metric:
+        # 模型给了明确指标，就不按闲聊处理——否则用户会拿到一句寒暄而不是数。
+        request_type = "data"
+
+    # 时间状态只对取数/归因有意义；查口径和闲聊不参与日期换算。
+    time_status, final_expr, time_fragment = "absent", "", ""
+    if request_type in ("data", "attribution"):
+        anchor = _prepare_entry_today(today, kb, intent)
+        time_status, final_expr, time_fragment = _validate_entry_time(
+            question, data, intent, previous, is_followup, anchor
+        )
+        intent.time = TimeSlot(
+            expr=final_expr, status=time_status, fragment=time_fragment
+        )
+
+    knowledge_kind, knowledge_target = "", ""
+    if request_type == "knowledge":
+        knowledge_kind, knowledge_target = _knowledge_slots(question, data, intent, kb)
+
+    reply = _clean_slot(data.get("reply"))
+    if request_type == "other" and not reply and not _ENTRY_TIME_HINT.search(question or ""):
+        # 纯空响应/没有可回答的内容：给用户一个能照着说的下一步。
+        reply = ""
+
+    return Understanding(
+        request_type=request_type,
+        intent=intent,
+        is_followup=is_followup,
+        time_status=time_status,
+        time_fragment=time_fragment,
+        knowledge_kind=knowledge_kind,
+        knowledge_target=knowledge_target,
+        reply=reply,
+        raw=data,
+    )
+
+
+def understand(
+    question: str,
+    *,
+    llm: LLMClient,
+    model: str,
+    kb,
+    previous: Intent | None = None,
+    today: date | None = None,
+) -> Understanding:
+    """Web/CLI 自然语言首步：一次模型调用完成请求分流与槽位解析。
+
+    `kb` 是当前模式的 `MetricCatalog`：卡片摘要进 prompt，目录/时区用于校验。
+    `previous` 必须是**同模式**最近一轮可用槽位（不同模式不继承）。
+    模型输出不合法、类型未知或时间口径不完整时抛 `UnderstandingError`；
+    调用方据此给提示且不执行任何取数 SQL。JSON 解析失败仍由 `LLMError` 表达，
+    与"语义不成立"分开，便于上层决定是否回落到旧路由。
+    """
+    cards = getattr(kb, "cards", []) if kb is not None else []
+    if previous is not None:
+        user = _followup_user(question, previous, cards, today)
+        data = complete_json(
+            llm, system=FOLLOWUP_SYSTEM + ENTRY_SYSTEM_SUFFIX, user=user,
+            model=model, max_tokens=800,
+        )
+        is_followup = _truthy(data.get("is_followup", True))
+    else:
+        user = _date_hint(today) + question + _metric_contract(cards)
+        data = complete_json(
+            llm, system=SYSTEM + ENTRY_SYSTEM_SUFFIX, user=user,
+            model=model, max_tokens=800,
+        )
+        is_followup = False
+    # 固定基准日通过参数传进来；模型输出里没有这个字段。
+    understanding = _build_understanding(
+        question, data, previous, is_followup, kb, today=today
+    )
+    return understanding

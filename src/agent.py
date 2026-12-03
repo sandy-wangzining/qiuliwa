@@ -27,16 +27,15 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 from datetime import date
 from pathlib import Path
 
-from src import audit, pipeline
+from src import audit, parse, pipeline
 from src.budgeted_llm import with_budget
 from src.config import OUTPUT_DIR, get_settings
-from src.conversation import Conversation, Turn
+from src.conversation import Conversation
 from src.datasource import DataSource
 from src.harness import loop
 from src.harness.base import ToolContext
@@ -51,8 +50,9 @@ from src.harness.metrics import (
 from src.harness.registry import ToolRegistry, default_registry, record_tool_call
 from src.catalog import KnowledgeBaseError, MetricCatalog
 from src.kb import KnowledgeBase
-from src.llm import LLMClient, build_llm
+from src.llm import LLMClient, LLMError, build_llm, public_error_text
 from src.models import Intent, QueryConditions
+from src.tools.query_knowledge import NAME as QUERY_KNOWLEDGE_TOOL
 from src.tools.query_metric import NAME as QUERY_METRIC_TOOL
 
 logger = logging.getLogger(__name__)
@@ -144,6 +144,37 @@ def ask(
         max_seconds=settings.max_agent_seconds,
         max_dialogue_tokens=settings.max_dialogue_tokens,
     )
+
+    def finish(result: loop.AgentResult) -> loop.AgentResult:
+        """**最终答复边界**：审计与历史各记一条，早退路径也必须走这里。
+
+        启动失败（没配 LLM key、知识库读不出来）也是用户看到的最终答复——
+        以前它直接 return，网页那边会话建了、轮次却是 0，重开历史看不到
+        "上次为什么没成"。这里统一补上，且仍然一轮只记一条。
+        """
+        metric = (
+            result.raw
+            if isinstance(getattr(result, "raw", None), pipeline.PipelineResult)
+            else None
+        )
+        audit.record_turn(
+            question=question,
+            result_metrics=result.metrics,
+            ok=result.ok,
+            source=source,
+            conversation_id=conversation.id if conversation is not None else "",
+            elapsed_ms=int(turn_budget.elapsed_seconds * 1000),
+        )
+        pipeline.record_turn(
+            conversation,
+            question,
+            answer=result.message,
+            ok=result.ok,
+            metric=metric,
+            attribution_turn=bool(metric and metric.attribution),
+        )
+        return result
+
     try:
         client = llm or build_llm()
     except Exception as e:  # noqa: BLE001 — 配置缺失是最常见的第一次失败
@@ -151,11 +182,15 @@ def ask(
         # 网页那边有外层兜底显示"系统出错：…"，**命令行没有**，用户看到的是栈。
         # 而这句话的真意是"你的 .env 还没配好"——正是新人第一步会踩的地方。
         logger.warning("构建 LLM 客户端失败：%s", e)
-        return loop.AgentResult(ok=False, message=f"启动取数失败：{e}", metrics={})
+        return finish(
+            loop.AgentResult(
+                ok=False, message=f"启动取数失败：{public_error_text(e)}", metrics={}
+            )
+        )
     try:
         knowledge = (kb if kb is not None else KnowledgeBase()).snapshot()
     except KnowledgeBaseError as error:
-        return loop.AgentResult(ok=False, message=str(error), metrics={})
+        return finish(loop.AgentResult(ok=False, message=str(error), metrics={}))
     tools = registry or default_registry()
     ctx = ToolContext(
         kb=knowledge,
@@ -177,12 +212,51 @@ def ask(
         # 而用户明明就在能做的通道里。快路径因此改成"先试，发现是归因就交给循环"。
         loop_driven=True,
     )
-    before = len(conversation.turns) if conversation is not None else 0
     loop._sync_deadline(ctx, turn_budget)
     client = with_budget(client, ctx.deadline, ctx.cancelled)
     ctx.llm = client
     result = None
-    if conditions is not None or (settings.fast_path and not _needs_loop(question, conversation)):
+    understanding: parse.Understanding | None = None
+    # **LLM 首步**：Web/CLI 的自然语言先做一次统一理解，再按请求类型一次分流。
+    # 已确认条件走确定性编译，不经过这一步（计划里的第 5 条）；关闭快路径时也
+    # 维持旧的"每问都进循环"行为，方便对照与回退。
+    if conditions is None and settings.fast_path:
+        ctx.note("parse", "正在理解你的问题…")
+        try:
+            understanding = parse.understand(
+                question,
+                llm=client,
+                model=settings.model_parse or settings.model_sql,
+                kb=knowledge,
+                previous=_previous_intent(conversation, knowledge),
+                today=today,
+            )
+        except parse.UnderstandingError as error:
+            # 模型给了可解析的结果，但类型/槽位/时间口径不成立：给提示且**不执行 SQL**。
+            logger.info("首步理解需要澄清：%s", error)
+            return finish(_understanding_result(question, str(error), ctx, turn_budget))
+        except LLMError as error:
+            # JSON 都解析不出来（空响应、网关截断、模型没按格式输出）。不再让下游
+            # 用同一个模型重试取数——那只会再失败一次并多花钱，用户还看不到原因。
+            logger.warning("首步理解没有返回可解析的 JSON：%s", error)
+            return finish(
+                _understanding_result(
+                    question,
+                    "没能理解这个问题（模型没有返回可解析的结果）。请重试，"
+                    "或换成「近7天各产品的支付金额」这样的说法。",
+                    ctx,
+                    turn_budget,
+                )
+            )
+        except Exception as error:  # noqa: BLE001 — 桩客户端/取消/预算等：回落旧路由
+            logger.info("首步理解不可用，回落到关键词路由：%s", error)
+            understanding = None
+
+    if understanding is not None:
+        result = _route_understanding(question, understanding, tools, ctx, turn_budget)
+    if result is None and understanding is None and (
+        conditions is not None or (settings.fast_path and not _needs_loop(question, conversation))
+    ):
         # **快路径也要设墙钟截止时刻。** `loop.run` 会自己设（`_sync_deadline`），
         # 但快路径不跑循环——不设的话 `ctx.deadline` 停在默认的 0.0，于是
         # `datasource.execute` 拿不到剩余预算、直接按 `odps_query_timeout_seconds`
@@ -200,11 +274,21 @@ def ask(
             llm=client,
             model=settings.model_sql,
             budget=turn_budget,
+            # 首步已判成归因（含继承上一轮的归因意图）时，从第一轮就按归因轮走，
+            # 不让快路径先扫一次、再交给 harness 重扫。
+            initial_attribution=bool(
+                understanding is not None
+                and (
+                    understanding.request_type == "attribution"
+                    or understanding.intent.attribution
+                )
+            ),
         )
 
-    # 取数工具会自己记轮次（它带着意图槽位和时间基准，最完整）。
-    # 走别的工具（查知识库）时没人记——历史里就会多一条"空对话"，
-    # 所以这里兜一下：**一轮问答应恰好记一次**。
+    # **最终答复边界单点记轮次。** 工具内部不再写历史：一轮里它可能被调用多次
+    # （归因切片、模型换口径再查一次），那些中间产物不是用户看到的最终回答。
+    # 这里按 `result`（循环选出的终局）记且**只记一条**；查知识库、失败、取消
+    # 也都如实落一条，重开会话才能看到"上次为什么没成"。
     metric = result.raw if isinstance(getattr(result, "raw", None), pipeline.PipelineResult) else None
     # 归因的对账区是**整轮**的：每条切片自己带的那份快照会停在它完成的那一刻，
     # 而 `raw` 可能落在某条更早的产物上（最后一片被拒时 `best_raw` 就是上一片成功的那条）
@@ -212,70 +296,126 @@ def ask(
     records = ctx.metrics.get(M_ATTRIBUTION_RECORDS)
     if metric is not None and records:
         metric.queries = list(records)
+    return finish(result)
 
-    # 审计是**旁路**：`record_turn` 内部吞掉所有异常，磁盘满 / 库锁住都只留告警，
-    # 绝不能让"记一笔账"把这一轮取数带崩（`web.work` 里存历史也是同样的处置）。
-    audit.record_turn(
-        question=question,
-        result_metrics=result.metrics,
-        ok=result.ok,
-        source=source,
-        conversation_id=conversation.id if conversation is not None else "",
-        elapsed_ms=int(turn_budget.elapsed_seconds * 1000),
+
+def _previous_intent(conversation: Conversation | None, kb: MetricCatalog) -> Intent | None:
+    """首步理解可继承的上一轮槽位：**只继承同一查询模式**的。
+
+    不同模式的卡片目录/字段不同，把 MCS 的槽位喂给 knowledge 既没有依据，
+    也会让模型把某个模式才有的维度带过去。`Intent.query_mode` 是落库时写的，
+    旧记录没有（空串）时保持原来的兼容行为。
+    """
+    if conversation is None:
+        return None
+    previous = conversation.last_intent()
+    if previous is None:
+        return None
+    current = getattr(kb, "mode", "")
+    if previous.query_mode and current and previous.query_mode != current:
+        return None
+    return previous
+
+
+def _understanding_result(
+    question: str, message: str, ctx: ToolContext, budget: Budget, *, ok: bool = False
+) -> loop.AgentResult:
+    """首步理解自身结束的一轮（澄清/无效输出/闲聊）：**零取数 SQL**，仍记一轮。"""
+    metrics = ctx.metrics
+    metrics.update(loop.budget_metrics(budget))
+    seal(metrics, TR_FINAL_ANSWER)
+    log_summary(metrics, question=question, elapsed_ms=int(budget.elapsed_seconds * 1000))
+    return loop.AgentResult(
+        ok=ok, message=message, rounds=budget.steps, metrics=metrics, steps=["首步理解"]
     )
 
-    if conversation is not None and len(conversation.turns) == before:
-        # 归因轮次没有"这一条回答的那条 SQL"——那几条都在 `queries` 对账区里。
-        # 留最后一条切片的 SQL 会被读成"整份报告的依据就是它"（现在它只是模型
-        # 最后随手问的那一片），所以宁可空着。口径链路同理。
-        # 判据用 `attribution`（"这一条出自归因分支"）而**不是 `data_only`**：
-        # 后者只在**成功**的切片上为真，而失败的切片同样是归因轮的一部分——
-        # 拿它判的话，一条**被拒的试探 SQL** 会被当成"实际执行的 SQL"写进历史
-        # （而对账区里另有准确的一条，同一件事出现两个说法）。
-        attribution_turn = bool(metric and metric.attribution)
-        # **落库的意图要按"这一轮是怎么走的"写，不能照抄最后一条切片的解析结果。**
-        # `metric` 是 `best_raw`——归因轮里那是模型**自己写的切片问句**（「9月各产品的
-        # 通话订单数」）的产物，它的 `intent.attribution` 来自切片问句、通常是 False。
-        # 而下一轮要不要走循环，判据之一正是 `previous.attribution`
-        # （`_needs_loop` 第三条）：落错的话，「那9月12到9月20呢」这种追问不再被判成
-        # "上一轮是归因"，于是走快路径、工具在 `attribution_mode=False` 下回一个
-        # **普通数字**而不是分析报告，界面上完全看不出判错。
-        turn_intent = (metric.intent if metric and metric.intent else Intent()).model_copy()
-        if attribution_turn:
-            turn_intent.attribution = True
-        conversation.add(
-            Turn(
-                question=question,
-                intent=turn_intent,
-                metric=metric.card.metric if metric and metric.card else "",
-                metric_name=metric.card.qualified if metric and metric.card else "",
-                partition_clause=(
-                    ""
-                    if attribution_turn
-                    else (metric.result.partition if metric and metric.result else "")
-                ),
-                resolved_time=metric.resolved_time if metric else "",
-                sql="" if attribution_turn else (metric.sql if metric else ""),
-                # 图也要带上：归因轮那条「卡片没有可拆维度 → 改给趋势」的回答是走
-                # 兜底记进来的，丢了它重开会话就没图了
-                chart_json=(
-                    json.dumps(metric.option, ensure_ascii=False)
-                    if metric and metric.option
-                    else ""
-                ),
-                queries=[q.model_dump() for q in metric.queries] if metric else [],
-                answer=result.message,
-                ok=result.ok,
-                is_followup=metric.is_followup if metric else False,
-                # 口径 / 注意事项 / 来源表也要留档：重开会话时它们和数字一样重要
-                meta={
-                    **(metric.card.archive if metric and metric.card else {}),
-                    **({"query_conditions": metric.conditions.model_dump()}
-                       if metric and metric.conditions else {}),
-                },
-            )
-        )
-    return result
+
+_OTHER_REPLY = (
+    "我是取数助手：可以帮你查某个指标的数（如「近7天各产品的支付金额」），"
+    "也可以解释指标口径、表结构和字段含义。"
+)
+
+
+def _route_understanding(
+    question: str,
+    understanding: parse.Understanding,
+    tools: ToolRegistry,
+    ctx: ToolContext,
+    budget: Budget,
+) -> loop.AgentResult | None:
+    """按首步理解**一次分流**。返回 None 表示这条路没法单独完成，交给调用方兜底。"""
+    labels = {
+        "data": "取数",
+        "attribution": "归因分析",
+        "knowledge": "查口径/结构",
+        "other": "其他请求",
+    }
+    ctx.note("route", f"首步分流：{labels.get(understanding.request_type, '其他')}")
+    if understanding.request_type == "data":
+        # 已解析的意图只对**本轮原问题**有效；工具按 `parsed_question` 严格比对复用。
+        ctx.parsed_question = question
+        ctx.parsed_intent = understanding.intent
+        ctx.parsed_is_followup = understanding.is_followup
+        loop._sync_deadline(ctx, budget)
+        result = _direct_query(question, tools, ctx, budget)
+        if result is not None:
+            return result
+        # 工具让路（判成归因 / 没定位到卡片）：保留首步槽位，从第一轮就按归因走。
+        logger.info("首步判为取数但工具让路，交给循环 keyword=entry_handover")
+        return None
+
+    if understanding.request_type == "attribution":
+        # 归因由 harness 写报告：直接把首步槽位交给首个切片，省掉一次重复解析。
+        ctx.parsed_question = question
+        ctx.parsed_intent = understanding.intent
+        ctx.parsed_is_followup = understanding.is_followup
+        return None
+
+    if understanding.request_type == "knowledge":
+        result = _direct_knowledge(understanding, tools, ctx, budget)
+        return result
+
+    # other：寒暄/不支持的请求只回一句，不调用任何取数工具。
+    message = understanding.reply.strip() or _OTHER_REPLY
+    return _understanding_result(question, message, ctx, budget, ok=True)
+
+
+def _direct_knowledge(
+    understanding: parse.Understanding,
+    tools: ToolRegistry,
+    ctx: ToolContext,
+    budget: Budget,
+) -> loop.AgentResult | None:
+    """首步判为查口径/结构：直接走知识工具，**零 SQL**。
+
+    工具不在注册表里时返回 None，由外层交回循环（模型仍有机会挑别的能力）。
+    """
+    entry = tools.get(QUERY_KNOWLEDGE_TOOL)
+    if entry is None:
+        return None
+    kind = understanding.knowledge_kind or "catalog"
+    if kind not in parse.KNOWLEDGE_KINDS:
+        kind = "catalog"
+    target = understanding.knowledge_target
+    budget.count_step()
+    result = entry.tool.run({"kind": kind, "target": target}, ctx)
+    record_tool_call(budget, ctx.metrics, entry)
+    metrics = ctx.metrics
+    metrics.update(loop.budget_metrics(budget))
+    seal(metrics, TR_FINAL_ANSWER if result.ok else TR_TOOL_FAILED)
+    log_summary(
+        metrics,
+        question=understanding.intent.metric or kind,
+        elapsed_ms=int(budget.elapsed_seconds * 1000),
+    )
+    return loop.AgentResult(
+        ok=result.ok,
+        message=result.message,
+        rounds=1,
+        tool_calls=[QUERY_KNOWLEDGE_TOOL],
+        metrics=metrics,
+        steps=[f"首步分流：查知识库（{kind}）"],
+    )
 
 
 def _direct_query(

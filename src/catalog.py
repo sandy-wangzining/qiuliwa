@@ -156,6 +156,22 @@ def name_boundary_re(name: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![a-z0-9_-]){re.escape((name or '').lower())}(?![a-z0-9_-])")
 
 
+def _with_entity_column(entry: EntityEntry, header_column: str) -> EntityEntry:
+    """把字典文件头声明的列名回填到条目上，**但保留显式的 pkg_name 语义**。
+
+    以前一律回填 `column = entry.column or 文件头`：条目只填了 `pkg_name`
+    （表头是 `app_name`）时，`EntityEntry.as_filter` 会走 `column='app_name'`，
+    把包名当成 app 名去查——`app_name = 'org.demo'` 查不到数，而错误信息
+    指向的是"没有数据"，不是"过滤列选错了"。
+
+    条目自己带 `column` 时用它；只带 `pkg_name` 时**不回填**，让 `as_filter`
+    按包名选 `pkg_name`；两者都没有才用文件头的列名。
+    """
+    if entry.column or entry.pkg_name:
+        return entry
+    return entry.model_copy(update={"column": header_column})
+
+
 class MetricCatalog:
     def __init__(
         self, cards: list[MetricCard], schema: dict[str, TableSchema], *, mode: QueryMode = "knowledge",
@@ -272,7 +288,7 @@ class MetricCatalog:
 
         for entry in entries:
             if entry.key.lower() == needle:
-                return entry.model_copy(update={"column": entry.column or column})
+                return _with_entity_column(entry, column)
 
         # 包含方向要按**词边界**，不能是裸子串：字典里的 `af` 是 "afterpay" 的子串，
         # 裸子串会让"afterpay"静默查成 af 那个 app 的数据——而界面上完全看不出来。
@@ -288,10 +304,10 @@ class MetricCatalog:
             if len(winners) > 1:
                 names = "、".join(e.key for e in winners)
                 raise KnowledgeBaseError(f"「{value}」同时匹配到 {names}，请说明是哪一个")
-            return winners[0].model_copy(update={"column": winners[0].column or column})
+            return _with_entity_column(winners[0], column)
         if len(contained) == 1:
             # 文件头声明的列名回填到条目上，实体解析才知道该过滤哪一列
-            return contained[0].model_copy(update={"column": contained[0].column or column})
+            return _with_entity_column(contained[0], column)
 
         raise KnowledgeBaseError(
             f"业务字典里没有「{value}」（{kind}）。请确认名称，"

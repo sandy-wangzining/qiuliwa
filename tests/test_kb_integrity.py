@@ -583,3 +583,42 @@ def test_渠道过滤按小写比较_否则换张表就查不到():
         required_filters=fragment,
     )
     assert verdict.ok, verdict.reason
+
+
+# ---------------------------------------------------------------------------
+# A4 实体条目只填 pkg_name 时不能被文件头的 app_name 覆盖
+# ---------------------------------------------------------------------------
+
+
+def test_只填_pkg_name_的实体条目按包名过滤(monkeypatch):
+    """表头是 app_name、条目只写 pkg_name 时，以前会生成 `app_name = 包名`：
+    查不到数，而错误信息只会说"没有数据"，不说过滤列选错了。
+    """
+    from src import catalog
+    from src.models import EntityEntry
+
+    entry = EntityEntry(key="probe", pkg_name="org.demo")
+    monkeypatch.setattr(
+        catalog, "load_entities", lambda kind: ("app_name", [entry])
+    )
+    kb = catalog.MetricCatalog([], {})
+    resolved = kb.resolve_entity("app", "probe")
+    assert resolved.as_filter(default_column="app") == {"pkg_name": "org.demo"}
+
+
+def test_显式列和普通表头列仍然各按各的(monkeypatch):
+    from src import catalog
+    from src.models import EntityEntry
+
+    explicit = EntityEntry(key="probe", column="package", value="org.demo")
+    plain = EntityEntry(key="haven")
+    monkeypatch.setattr(
+        catalog, "load_entities", lambda kind: ("app_name", [explicit, plain])
+    )
+    kb = catalog.MetricCatalog([], {})
+    assert kb.resolve_entity("app", "probe").as_filter("app_name") == {
+        "package": "org.demo"
+    }
+    assert kb.resolve_entity("app", "haven").as_filter("app_name") == {
+        "app_name": "haven"
+    }

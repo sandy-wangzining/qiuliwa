@@ -76,6 +76,12 @@ class ToolContext:
     loop_driven: bool = False
     structured: bool = False
     conditions: Any = None
+    # **首步理解交下来的、只对本轮原问题有效的意图。** 取数工具只在
+    # `parsed_question` 与本轮问句（去掉首尾空白后）相同时复用它，否则照常自己解析——
+    # 归因轮里模型拆的切片问句、模型改写过的问句都不能吃这份槽位。
+    parsed_question: str = ""
+    parsed_intent: Any = None
+    parsed_is_followup: bool = False
 
     def note(self, step: str, message: str) -> None:
         (self.emit or _noop)(step, message)

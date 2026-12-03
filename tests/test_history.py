@@ -10,9 +10,9 @@ import sqlite3
 
 import pytest
 
-from src.conversation import Turn
+from src.conversation import Conversation, Turn
 from src.gaps import GapLedger
-from src.history import SqliteConversationStore, make_title
+from src.history import ConversationAccessDenied, SqliteConversationStore, make_title
 from src.models import Intent
 
 
@@ -522,3 +522,229 @@ def test_租出的会话锁不会被淘汰(store):
             pass
     store.lock_for("c-another")
     assert len(store._conv_locks) <= 4, "租约还掉之后应当恢复淘汰"
+
+
+# ---------------------------------------------------------------------------
+# R6 老库迁移：可选列补不上、归属回填失败都要能读能自愈
+# ---------------------------------------------------------------------------
+
+
+def _legacy_db(path, *, with_owner: bool) -> None:
+    """造一份修复前的库：turn 没有 queries/meta 列；conversation 可选 owner。"""
+    conn = sqlite3.connect(path)
+    owner_ddl = ", owner_id TEXT NOT NULL DEFAULT 'local'" if with_owner else ""
+    conn.executescript(
+        f"""
+        CREATE TABLE conversation (id TEXT PRIMARY KEY{owner_ddl}, title TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL, updated_at REAL NOT NULL);
+        CREATE TABLE turn (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL, seq INTEGER NOT NULL,
+            question TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
+            sql TEXT NOT NULL DEFAULT '', metric TEXT NOT NULL DEFAULT '',
+            metric_name TEXT NOT NULL DEFAULT '', partition_clause TEXT NOT NULL DEFAULT '',
+            resolved_time TEXT NOT NULL DEFAULT '', chart_json TEXT NOT NULL DEFAULT '',
+            ok INTEGER NOT NULL DEFAULT 0, is_followup INTEGER NOT NULL DEFAULT 0,
+            intent_json TEXT NOT NULL DEFAULT '{{}}', created_at REAL NOT NULL,
+            UNIQUE (conversation_id, seq));
+        """
+    )
+    owner_columns = ", owner_id" if with_owner else ""
+    owner_values = ", 'local'" if with_owner else ""
+    conn.execute(
+        f"INSERT INTO conversation (id{owner_columns}, title, created_at, updated_at) "
+        f"VALUES ('web1'{owner_values}, '网页会话', 0, 0)"
+    )
+    conn.execute(
+        f"INSERT INTO conversation (id{owner_columns}, title, created_at, updated_at) "
+        f"VALUES ('lark:oc_fixture'{owner_values}, '飞书会话', 0, 0)"
+    )
+    conn.execute(
+        "INSERT INTO turn (conversation_id, seq, question, message, created_at)"
+        " VALUES ('web1', 0, '网页问题', '网页回答', 0)"
+    )
+    conn.execute(
+        "INSERT INTO turn (conversation_id, seq, question, message, created_at)"
+        " VALUES ('lark:oc_fixture', 0, '飞书问题', '4233.85', 0)"
+    )
+    conn.commit()
+    conn.close()
+
+
+def _connect_with_authorizer(monkeypatch, deny):
+    """把 history 模块的 sqlite3.connect 换成带 authorizer 的版本。"""
+    import src.history as history_mod
+
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_authorizer(deny)
+        return conn
+
+    monkeypatch.setattr(history_mod.sqlite3, "connect", connect)
+    return real_connect
+
+
+def test_拒绝补turn可选列时正文仍可读_归属迁移不被连累(tmp_path, monkeypatch):
+    """一条 ALTER 被拒不能让后面的 owner_id 迁移一起跳过，更不能让列表报错。"""
+    path = tmp_path / "old.db"
+    _legacy_db(path, with_owner=False)
+
+    def deny(action, arg1, arg2, dbname, trigger):
+        if action == sqlite3.SQLITE_ALTER_TABLE and arg2 == "turn":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    _connect_with_authorizer(monkeypatch, deny)
+    store = SqliteConversationStore(path)
+
+    # 正文照常可读；缺失的可选列按空列表 / 空对象读，而不是 IndexError
+    messages = store.messages("lark:oc_fixture", owner_id="lark:oc_fixture")
+    assert messages[0]["message"] == "4233.85"
+    assert messages[0]["queries"] == [] and messages[0]["meta"] == {}
+
+    # 网页默认账号看不到飞书行（归属迁移真的跑了）
+    assert [item.id for item in store.list_recent(owner_id="local")] == ["web1"]
+    with pytest.raises(ConversationAccessDenied):
+        store.load("lark:oc_fixture", owner_id="local")
+
+    # 可选列补不上时，新轮次仍要能写进去（INSERT 里省略这两列）
+    conversation = store.get_or_create(None, owner_id="local")
+    conversation.add(_turn("可选列缺失时的新问题"))
+    store.save(conversation)
+    assert store.messages(conversation.id, owner_id="local")[0]["question"] == (
+        "可选列缺失时的新问题"
+    )
+
+
+def test_归属回填被拒时旧飞书行对网页隐藏_权限恢复后自愈(tmp_path, monkeypatch):
+    path = tmp_path / "old.db"
+    _legacy_db(path, with_owner=True)
+
+    def deny_update(action, arg1, arg2, dbname, trigger):
+        if action == sqlite3.SQLITE_UPDATE and arg1 == "conversation" and arg2 == "owner_id":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    real_connect = _connect_with_authorizer(monkeypatch, deny_update)
+    store = SqliteConversationStore(path)
+
+    # 回填没跑成：owner_id 还是默认 local，但网页账号**不能**因此读到飞书行
+    assert [item.id for item in store.list_recent(owner_id="local")] == ["web1"]
+    with pytest.raises(ConversationAccessDenied):
+        store.load("lark:oc_fixture", owner_id="local")
+    with pytest.raises(ConversationAccessDenied):
+        store.load("lark:oc_fixture", owner_id="lark:oc_fixture")
+    # 网页自己的历史不受影响
+    assert store.messages("web1", owner_id="local")[0]["question"] == "网页问题"
+    store._conn.close()
+
+    # 权限恢复后重开：即使列已经存在，回填也要重跑（不然错误归属会一直留着）
+    import src.history as history_mod
+
+    monkeypatch.setattr(history_mod.sqlite3, "connect", real_connect)
+    reopened = SqliteConversationStore(path)
+    assert [item.id for item in reopened.list_recent(owner_id="local")] == ["web1"]
+    assert reopened.messages("lark:oc_fixture", owner_id="lark:oc_fixture")[0]["message"] == (
+        "4233.85"
+    )
+    with pytest.raises(ConversationAccessDenied):
+        reopened.load("lark:oc_fixture", owner_id="local")
+
+
+def test_归属回填不改写已确认的显式归属(tmp_path):
+    """M1：启动回填只碰仍是默认 local 的旧行，已确认的非默认 owner 必须原样保留。"""
+    path = tmp_path / "old.db"
+    _legacy_db(path, with_owner=True)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "UPDATE conversation SET owner_id = 'lark:oc_explicit' WHERE id = 'lark:oc_fixture'"
+    )
+    conn.commit()
+    conn.close()
+
+    store = SqliteConversationStore(path)
+    assert store.load("lark:oc_fixture", owner_id="lark:oc_explicit") is not None
+    assert store.messages("lark:oc_fixture", owner_id="lark:oc_explicit")[0]["message"] == (
+        "4233.85"
+    )
+    with pytest.raises(ConversationAccessDenied):
+        store.load("lark:oc_fixture", owner_id="lark:oc_fixture")
+    # 网页默认账号仍只能看到自己的会话
+    assert [item.id for item in store.list_recent(owner_id="local")] == ["web1"]
+    store._conn.close()
+
+    # 每次启动都会重跑回填：已确认的归属在第二次启动后仍不能被改写
+    reopened = SqliteConversationStore(path)
+    assert reopened.load("lark:oc_fixture", owner_id="lark:oc_explicit") is not None
+    with pytest.raises(ConversationAccessDenied):
+        reopened.load("lark:oc_fixture", owner_id="lark:oc_fixture")
+
+
+def test_拒绝补meta列时查询模式仍能落库并重开(tmp_path, monkeypatch):
+    """R6：老库补不上 `meta_json` 时，模式必须从必填的 `intent_json` 里活下来。
+
+    以前模式只写 `meta`，补列被拒的老库重开后 meta={} 被当成 knowledge，
+    原 MCS/Ossie 条件复跑直接被 409 挡住。
+    """
+    path = tmp_path / "old.db"
+    _legacy_db(path, with_owner=True)
+
+    def deny_alter_turn(action, arg1, arg2, dbname, trigger):
+        if action == sqlite3.SQLITE_ALTER_TABLE and arg2 == "turn":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    real_connect = _connect_with_authorizer(monkeypatch, deny_alter_turn)
+    store = SqliteConversationStore(path)
+
+    conversation = Conversation(id="mcs1", owner_id="local")
+    conversation.add(
+        Turn(
+            question="按条件查 MCS",
+            intent=Intent(query_mode="mcs"),
+            answer="42",
+            ok=True,
+        )
+    )
+    store.save(conversation)
+
+    messages = store.messages("mcs1", owner_id="local")
+    assert messages[-1]["meta"] == {}, "这个老库确实没有 meta 列"
+    assert messages[-1]["query_mode"] == "mcs", "模式要从必填列里读回来"
+    store._conn.close()
+
+    # 解除限制重开：可选列补上后，模式仍然一致（两种写法不打架）
+    import src.history as history_mod
+
+    monkeypatch.setattr(history_mod.sqlite3, "connect", real_connect)
+    reopened = SqliteConversationStore(path)
+    assert reopened.messages("mcs1", owner_id="local")[-1]["query_mode"] == "mcs"
+    loaded = reopened.load("mcs1", owner_id="local")
+    assert loaded.last_turn().intent.query_mode == "mcs"
+
+
+def test_归属列补不上时读写都按拒绝处理(tmp_path, monkeypatch):
+    """无法确认归属时 fail-closed：不列、不读、不写、不删。"""
+    path = tmp_path / "old.db"
+    _legacy_db(path, with_owner=False)
+
+    def deny_alter(action, arg1, arg2, dbname, trigger):
+        if action == sqlite3.SQLITE_ALTER_TABLE and arg2 == "conversation":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    _connect_with_authorizer(monkeypatch, deny_alter)
+    store = SqliteConversationStore(path)
+
+    assert store.list_recent(owner_id="local") == []
+    assert store.messages("web1", owner_id="local") == []
+    assert store.meta("web1", owner_id="local") is None
+    assert store.delete("web1", owner_id="local") is False
+    with pytest.raises(ConversationAccessDenied):
+        store.load("web1", owner_id="local")
+
+    conversation = Conversation(id="new", owner_id="local")
+    conversation.add(_turn("写不进去"))
+    with pytest.raises(ConversationAccessDenied):
+        store.save(conversation)

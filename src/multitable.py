@@ -265,7 +265,11 @@ def _build_core(card: MetricCard, partition_clause: str, kb: MetricCatalog) -> s
         # 先各自聚合，再按产出维度关联。求和类走这条路。
         subqueries = []
         for component in card.components:
-            where = " AND ".join([partition_clause, *component.filters])
+            # **和护栏共用同一份渲染结果**：`{date}` / `{date_compact}` 在这里
+            # 没换掉的话，SQL 里会留一个 `{date}` 字面量，而护栏拿渲染后的片段
+            # 去核对必然对不上——一次本来正确的卡片配置会被判成"缺口径过滤"。
+            filters = render_card_filters(component.filters, partition_clause)
+            where = " AND ".join([partition_clause, *filters])
             group = ", ".join(dimensions)
             subqueries.append(
                 f"(SELECT {group}, {component.value} AS {component.key}\n"
@@ -282,7 +286,8 @@ def _build_core(card: MetricCard, partition_clause: str, kb: MetricCatalog) -> s
     columns_sql = ", ".join(select_columns)
     subqueries = []
     for component in card.components:
-        where = " AND ".join([partition_clause, *component.filters])
+        filters = render_card_filters(component.filters, partition_clause)
+        where = " AND ".join([partition_clause, *filters])
         subqueries.append(f"(SELECT {columns_sql}\n   FROM {component.table} WHERE {where})")
 
     selects = [f"{_key_ref(card, aliases, key)} AS {key}" for key in dimensions]

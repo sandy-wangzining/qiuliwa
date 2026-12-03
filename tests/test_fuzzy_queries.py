@@ -114,6 +114,23 @@ def test_new_topic_does_not_inherit_filters_or_entity(kb):
     assert not followup and intent.filters == [] and intent.entity is None
 
 
+def test_首问和追问共用同一套相对时间归一化规则():
+    """口语相对时间先由模型归一成代码支持的写法，两个解析 prompt 必须一致。
+
+    首问 prompt 以前只说"原样抄"，于是「最近一个月」原封不动落到
+    `resolve_time`，用户看到"没看懂时间"。现在两处 prompt 都引用同一份
+    `_TIME_GUIDANCE`，模型把等价说法归一成「近1个月」「近2个月」这类代码认识的表达式。
+    """
+    from src.parse import FOLLOWUP_SYSTEM, SYSTEM
+
+    for prompt in (SYSTEM, FOLLOWUP_SYSTEM):
+        assert "近N个月" in prompt
+        assert "最近一个月" in prompt and "近1个月" in prompt
+        assert "往前数俩月" in prompt and "近2个月" in prompt
+        assert "最近半年" in prompt and "近6个月" in prompt
+        assert "具体日期和写明起止的区间" in prompt and "保留原话" in prompt
+
+
 def test_parser_receives_actual_date_and_preserves_all_named_entities(kb):
     llm = ParseReply({
         "metric": "payment_amount", "entity": {"type": "app", "value": ["HAVEN", "sitin"]},
@@ -190,6 +207,54 @@ def test_elliptical_data_followups_keep_the_existing_context(question):
 )
 def test_colloquial_dates_are_resolved_by_code(text, start, end):
     assert to_partition_literals(resolve_time(text, today=TODAY)) == (start, end)
+
+
+def test_追问没改时间时继承上一轮已归一化的表达式(kb):
+    """上一轮是「近1个月」，这一句只换分组——代码继承的必须是归一化后的表达式。"""
+    previous = Intent(
+        metric="payment_amount", time=TimeSlot(expr="近1个月"), dimensions=["产品"],
+    )
+    llm = ParseReply({"is_followup": True, "dimensions": None, "filters": None})
+    intent, followup = parse_followup("那按渠道拆呢", previous, llm, "stub", kb.cards, today=TODAY)
+    assert followup and intent.time.expr == "近1个月"
+
+
+def test_截图原句按归一化后的滚动月窗口查产品收入(kb, tmp_path):
+    """「最近一个月各app的收入情况」：模型归一化 → 结构化编译 → fixture 真执行。
+
+    「各app」是产品维度，「收入」命中 payment_amount 的别名。分区必须是
+    20260826 ~ 20260925（基准日 2026-09-26 的滚动月窗口），结果按 app_name 分组。
+    """
+    from tests.test_ossie import SemanticStub
+
+    source = FixtureDataSource()
+    result = pipeline.run(
+        "最近一个月各app的收入情况",
+        structured=True,
+        llm=SemanticStub({
+            "metric": "payment_amount",
+            "time": {"expr": "近1个月"},
+            "dimensions": ["各app"],
+        }),
+        kb=kb,
+        datasource=source,
+        today=TODAY,
+        output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert result.intent.dimensions == ["各app"]
+    # 样例数据从 20260912 起，请求的滚动月窗口被裁到历史起点并说明；
+    # 独立对账仍按请求窗口算——样例里没有更早的分区，两者结果必须一致。
+    assert "pt >= '20260912'" in result.sql and "pt <= '20260925'" in result.sql
+    assert "早于" in result.partition_note and "历史起点" in result.partition_note
+    assert "GROUP BY app_name" in result.sql
+    expected = source.execute(
+        "SELECT app_name, sum(amount) AS payment_amount FROM dwd_trade_payment_di "
+        "WHERE pt >= '20260826' AND pt <= '20260925' GROUP BY app_name"
+    )
+    assert {str(row[0]): float(row[1]) for row in result.result.rows} == {
+        str(row[0]): float(row[1]) for row in expected.itertuples(index=False, name=None)
+    }
 
 
 def test_unsupported_dimension_keeps_metric_for_next_followup(kb, tmp_path):
