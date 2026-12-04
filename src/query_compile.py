@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from src.entity import filter_fragments
 from src.guard import required_filter_fragments
 from src.llm import complete_json
-from src.models import ColumnSchema, MetricCard, QueryPlan, TableSchema
+from src.models import ColumnSchema, MetricCard, QueryFilter, QueryPlan, TableSchema
 from src.partition import render_card_filters, time_grain_sql
 from src.sql_expression import bare_measure, parse_expression
 
@@ -85,11 +85,67 @@ def filter_columns(card: MetricCard, table: TableSchema) -> dict[str, ColumnSche
     return {name: column for name, column in columns.items() if name not in blocked}
 
 
+def _enforce_platform(plan: QueryPlan, column: str, values: list[str]) -> None:
+    """把原话里「只看 iOS」这类**明确的平台条件**写进受限参数。
+
+    只处理等值 / IN：模型自己写了平台条件时，集合不一致就替换成用户明确要求的集合
+    （用户说「只看 iOS」时不能返回 iOS+unknown）；完全不相交则说明模型理解成了
+    另一个平台，属于矛盾，直接拒绝，不执行 SQL。
+    """
+    required = {str(value).strip().lower() for value in values if str(value).strip()}
+    if not required:
+        return
+    equality = [
+        predicate for predicate in plan.filters
+        if predicate.column == column and predicate.op in ("=", "in")
+    ]
+    existing: set[str] = set()
+    for predicate in equality:
+        raw = predicate.value if isinstance(predicate.value, list) else [predicate.value]
+        existing |= {str(value).strip().lower() for value in raw if value is not None}
+    if existing and not (existing & required):
+        raise ValueError(
+            f"原话明确要求只看平台「{'、'.join(values)}」，但查询参数里的平台条件是"
+            f"「{'、'.join(sorted(existing))}」，两者矛盾；请修正平台条件后再执行"
+        )
+    # 去掉模型的平台等值条件，统一换成用户原话要求的精确集合
+    plan.filters = [
+        predicate for predicate in plan.filters
+        if not (predicate.column == column and predicate.op in ("=", "in"))
+    ]
+    for predicate in plan.filters:
+        if predicate.column != column or predicate.op not in ("!=", "not in"):
+            continue
+        raw = predicate.value if isinstance(predicate.value, list) else [predicate.value]
+        excluded = {str(value).strip().lower() for value in raw if value is not None}
+        if required & excluded:
+            raise ValueError(
+                f"原话明确要求只看平台「{'、'.join(values)}」，但查询参数里又排除了其中"
+                f"的取值；两者矛盾，请修正后再执行"
+            )
+    plan.filters.append(
+        QueryFilter(
+            column=column,
+            op="in" if len(values) > 1 else "=",
+            value=list(values) if len(values) > 1 else values[0],
+        )
+    )
+
+
 def compile_sql(
     question, ctx, intent, partition_clause, entity_filters, row_limit, llm, model, error_feedback="",
     *, table: TableSchema, previous_plan: QueryPlan | None = None,
+    required_platform: tuple[str, list[str]] | None = None,
+    required_rank: int | None = None,
+    required_rank_descending: bool | None = None,
+    clear_rank: bool = False,
 ):
-    """模型返回受限参数；表、字段、聚合、分区和 SQL 结构均取自已验证的语义声明。"""
+    """模型返回受限参数；表、字段、聚合、分区和 SQL 结构均取自已验证的语义声明。
+
+    `required_platform` / `required_rank` 是**原话里明确的条件**，在模型参数之后
+    确定性地补齐：模型漏掉平台筛选时不能静默查所有平台，漏掉/写错前 N 名时也不能
+    把全量或错误排名当成用户答案。
+    """
     dimension_expressions = {
         column.name: column.expression
         for column in ctx.card.entity_columns if column.expression
@@ -174,6 +230,18 @@ def compile_sql(
         raise ValueError("查询参数不符合受限查询结构，请明确筛选条件后重试") from error
     if plan.unsupported:
         raise ValueError("需要明确查询条件：" + plan.unsupported)
+    # **原话里明确的条件按代码补**：模型漏掉平台筛选 / 前 N 名时，它的参数照样
+    # 能编译出语法正确的 SQL，只是数字回答的是另一个问题。补在最前面，
+    # 后面所有一致性检查看到的都是**最终要执行的那份参数**。
+    if required_platform is not None:
+        _enforce_platform(plan, required_platform[0], required_platform[1])
+    if required_rank is not None:
+        plan.limit = required_rank
+        plan.order_by = "metric"
+        # 用户明确说「升序 / 最低」时不能强制降序；没有方向词才沿用普通 Top N 的降序。
+        plan.descending = True if required_rank_descending is None else required_rank_descending
+    elif clear_rank:
+        plan.limit = None
     # 首轮解析可能漏掉单笔条件；仅在原话明确且计划只含度量比较时补回声明。
     if (
         row_level and not any(_ROW_LEVEL_HINT.search(item) for item in intent.filters) and plan.filters

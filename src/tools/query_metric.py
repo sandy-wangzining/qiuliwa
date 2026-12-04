@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import logging
 import re
 import secrets
@@ -39,7 +40,7 @@ from typing import Any
 from src import attribution, generate, interpret, multitable, notify, parse, retrieve
 from src import chart as chart_mod
 from src.budgeted_llm import ModelCallCancelled, ModelDeadlineExceeded, with_budget
-from src.catalog import KnowledgeBaseError, MetricCatalog, MetricNotRecorded, name_boundary_re
+from src.catalog import KnowledgeBaseError, MetricCatalog, MetricNotRecorded, name_boundary_re, normalize_name
 from src.config import OUTPUT_DIR, get_settings
 from src.conversation import Conversation
 from src.datasource import BudgetedDataSource, DataSource, QueryCancelled, build_datasource, to_query_result
@@ -78,6 +79,267 @@ logger = logging.getLogger(__name__)
 # 问句里出现这些字，说明用户要的**就是减法口径**（净营收、扣掉退款）——
 # 这时模型选"净"类卡片是对的，不要再去纠正它
 _SUBTRACTION_MARKERS = ("净", "扣", "减", "去掉", "剔除", "刨", "不含", "排除", "除去")
+
+#: 并列枚举的连接词。只有两个**独立指标**之间出现它，才说明用户一次要多个指标。
+_PARALLEL_WORDS = re.compile(r"(?:和|与|及|以及|、|跟|同|还有|并且|同时)")
+
+#: 「只看 / 仅 iOS」这类**明确的平台限定**。普通「按平台看」只是分组，不在这里。
+_PLATFORM_FOCUS = re.compile(
+    r"只看|仅看|只要|只统计|仅统计|只查|仅查|只留|仅留|只限|仅限|限定(?:为|在|于)?|"
+    r"(?<!不)仅(?=\s*(?:平台\s*(?:为|是)?\s*)?(?:ios|android|苹果|安卓))",
+    re.IGNORECASE,
+)
+_PLATFORM_TOKEN = re.compile(r"ios|android|苹果(?:端)?|安卓(?:端)?", re.IGNORECASE)
+_PLATFORM_VALUE = {
+    "ios": "ios", "android": "android",
+    "苹果": "ios", "苹果端": "ios", "安卓": "android", "安卓端": "android",
+}
+_PLATFORM_FILLER = ("限定为", "限定在", "平台", "为", "是", "在", "于", "端", "的")
+_PLATFORM_CONNECTORS = ("以及", "和", "与", "及", "或", "、", "/", ",", "，")
+
+
+def _metrics_in_text(question: str, kb: MetricCatalog) -> tuple[str, list[tuple[int, int, MetricCard]]]:
+    """原话里命中的指标卡，**按最长别名优先且互不重叠**。
+
+    「净营收」「通话收入」这类长别名会先占住位置，短别名（「营收」「收入」）不再
+    重复命中——否则一句单指标问题会被误判成两个指标。返回 (归一化文本, 命中列表)。
+    """
+    haystack = normalize_name(question)
+    matches: list[tuple[int, int, int, MetricCard]] = []
+    for card in kb.cards:
+        for alias in [card.metric, *card.aliases]:
+            needle = normalize_name(alias)
+            if not needle:
+                continue
+            for found in name_boundary_re(needle).finditer(haystack):
+                matches.append((found.end() - found.start(), found.start(), found.end(), card))
+    matches.sort(key=lambda item: (-item[0], item[1]))
+    occupied: list[tuple[int, int]] = []
+    chosen: list[tuple[int, int, MetricCard]] = []
+    for _length, start, end, card in matches:
+        if any(start < other_end and end > other_start for other_start, other_end in occupied):
+            continue
+        occupied.append((start, end))
+        chosen.append((start, end, card))
+    chosen.sort(key=lambda item: item[0])
+    hits: list[tuple[int, int, MetricCard]] = []
+    seen: set[str] = set()
+    for start, end, card in chosen:
+        if card.metric in seen:
+            continue
+        seen.add(card.metric)
+        hits.append((start, end, card))
+    return haystack, hits
+
+
+def _parallel_metrics(question: str, kb: MetricCatalog) -> list[MetricCard]:
+    """明确并列要求多个**独立指标**时，返回识别到的卡片；否则空列表。
+
+    只看原话 + 当前模式的卡片/别名：用户说「支付金额和退款金额分别是多少」时，
+    执行链路一次只能交付一个指标，必须在执行前说清并列出识别到的指标。
+    """
+    haystack, hits = _metrics_in_text(question, kb)
+    if len(hits) < 2:
+        return []
+    involved: list[MetricCard] = []
+    for (_start, end, card), (next_start, _next_end, next_card) in itertools.pairwise(hits):
+        gap = haystack[end:next_start]
+        if len(gap) > 24 or re.search(r"[。；;！!？?]", gap):
+            continue
+        if not _PARALLEL_WORDS.search(gap):
+            continue
+        for item in (card, next_card):
+            if item not in involved:
+                involved.append(item)
+    return involved
+
+
+def _platform_values_after(text: str) -> list[str]:
+    """从「只看」之后读平台取值（`平台为ios和安卓` / `iOS的支付金额`）。"""
+    values: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char.isspace() or char in "：:":
+            index += 1
+            continue
+        if char in "。.；;！!？?":
+            break
+        moved = False
+        for word in _PLATFORM_FILLER:
+            if text.startswith(word, index):
+                index += len(word)
+                moved = True
+                break
+        if moved:
+            continue
+        token = _PLATFORM_TOKEN.match(text, index)
+        if token is not None:
+            values.append(_PLATFORM_VALUE[token.group(0).lower()])
+            index = token.end()
+            continue
+        for word in _PLATFORM_CONNECTORS:
+            if text.startswith(word, index):
+                index += len(word)
+                moved = True
+                break
+        if moved:
+            continue
+        break
+    return values
+
+
+def _platform_field(card: MetricCard, kb: MetricCatalog) -> tuple[str, set[str]] | None:
+    """当前卡片/表声明的平台字段及取值。没有平台字段返回 None。"""
+    for column in card.entity_columns:
+        text = f"{column.name} {column.desc} {' '.join(map(str, column.values))}".lower()
+        if column.name.lower() in ("platform", "os") or "平台" in text:
+            allowed = {str(value).strip().lower() for value in column.values}
+            if not allowed:
+                allowed = {token for token in ("ios", "android") if token in text}
+            return column.name, allowed
+    if card.is_multi_table:
+        return None
+    try:
+        schema = kb.table(card.source_table)
+    except KnowledgeBaseError:
+        return None
+    for column in schema.columns:
+        text = f"{column.name} {column.comment}".lower()
+        if column.name.lower() in ("platform", "os") or "平台" in text:
+            allowed = {token for token in ("ios", "android") if token in text}
+            return column.name, allowed
+    return None
+
+
+def _platform_requirement(
+    question: str, card: MetricCard, kb: MetricCatalog
+) -> tuple[tuple[str, list[str]] | None, str]:
+    """原话明确「只看 iOS / 仅安卓」时，返回 (平台字段, 取值)；无法确认时返回原因。
+
+    普通「按平台看」不触发（那只是分组）；模型既没写进筛选、计划又为空时，
+    代码不能静默查所有平台。
+    """
+    values: list[str] = []
+    for match in _PLATFORM_FOCUS.finditer(question or ""):
+        values.extend(_platform_values_after((question or "")[match.end() :]))
+    if not values:
+        return None, ""
+    values = list(dict.fromkeys(values))
+    field = _platform_field(card, kb)
+    if field is None:
+        return None, (
+            f"你明确要求只看「{'、'.join(values)}」，但指标「{card.metric}」没有声明可用的"
+            f"平台字段，无法确认这个筛选；请去掉平台限定，或换一个带平台维度的指标。"
+        )
+    column, allowed = field
+    if not allowed:
+        return None, (
+            f"指标「{card.metric}」的平台字段没有声明取值，无法确认"
+            f"「只看{'、'.join(values)}」是否成立；请先让口径 owner 补全平台取值。"
+        )
+    unsupported = [value for value in values if value not in allowed]
+    if unsupported:
+        return None, (
+            f"指标「{card.metric}」的平台字段只声明了「{'、'.join(sorted(allowed))}」，"
+            f"无法按「只看{'、'.join(unsupported)}」筛选；请确认平台取值后重试。"
+        )
+    return (column, values), ""
+
+
+def _dimension_mentioned(question: str, hint: str, card: MetricCard) -> bool:
+    """这个分组维度在原话/卡片声明里有没有依据（排名对象与分组一致性核对用）。
+
+    模型会把与排名对象无关的分组也填进 `dimensions`（「前2名产品」却给「渠道」）。
+    先按用户原话找；模型若填的是字段名，再用卡片声明的字段名 / 同义词 / 描述首段
+    复核。返回 False 表示原话没有任何依据，可以按误填处理。
+    """
+    text = (question or "").lower()
+    if not text:
+        return False
+    candidates = [hint]
+    column = next(
+        (c for c in card.entity_columns if c.name.lower() == (hint or "").strip().lower()),
+        None,
+    )
+    if column is not None:
+        candidates.extend([column.name, *column.synonyms])
+        if column.desc:
+            candidates.append(column.desc.split("：", 1)[0])
+    for term in candidates:
+        term = (term or "").strip().lower()
+        if not term:
+            continue
+        if re.fullmatch(r"[a-z0-9_]+", term):
+            if name_boundary_re(term).search(text):
+                return True
+        elif term in text:
+            return True
+    return False
+
+
+def _rank_sql_problem(sql: str, required: int, measure_name: str, descending: bool) -> str:
+    """旧入口的 SQL 是否兑现了「前 N 名」：LIMIT N + 按**指标**指定方向排序。"""
+    masked = mask_literals(sql)
+    limit = re.search(r"\blimit\s+(\d+)", masked, re.IGNORECASE)
+    if limit is None:
+        return (
+            f"原话要求「前 {required} 名」，SQL 里没有 LIMIT {required}；"
+            f"请按指标{'降序' if descending else '升序'}排列并限制 {required} 行"
+        )
+    if int(limit.group(1)) != required:
+        return (
+            f"原话要求「前 {required} 名」，SQL 的 LIMIT 却是 {limit.group(1)}；"
+            f"请把 LIMIT 改成 {required}"
+        )
+    order = re.search(
+        r"\border\s+by\b(.*?)(?:\blimit\b|;|$)", masked, re.IGNORECASE | re.DOTALL
+    )
+    direction = "desc" if descending else "asc"
+    label = "降序" if descending else "升序"
+    if order is None or not re.search(rf"\b{direction}\b", order.group(1), re.IGNORECASE):
+        return (
+            f"原话要求「前 {required} 名」，SQL 必须按指标{label}"
+            f"（ORDER BY … {direction.upper()}）；请补上排序"
+        )
+    if measure_name and not name_boundary_re(measure_name).search(order.group(1).lower()):
+        return (
+            f"原话要求「前 {required} 名」，SQL 的 ORDER BY 必须按指标列 "
+            f"「{measure_name}」{label}，不能按维度或时间排序"
+        )
+    return ""
+
+
+def _rank_group_problem(sql: str, rank_column: str, card: MetricCard) -> str:
+    """旧入口的 SQL 分组是否与**单一排名对象**一致。
+
+    「前2名产品」只能按产品分组。SQL 里多出一个业务分组（模型的误填，例如渠道）时，
+    `GROUP BY channel, app_name` 取到的是组合排名的前 2 行——数字看着正常，却不是
+    用户要的产品前 2 名。这是 O5 在旧入口上的同一种错数，必须在执行前拦下。
+    """
+    masked = mask_literals(sql)
+    group = re.search(
+        r"\bgroup\s+by\b(.*?)(?:\bhaving\b|\border\s+by\b|\blimit\b|;|$)",
+        masked, re.IGNORECASE | re.DOTALL,
+    )
+    if group is None or not name_boundary_re(rank_column).search(group.group(1).lower()):
+        return (
+            f"原话的排名对象是「{rank_column}」，SQL 必须按这一列分组排名；"
+            f"请补上 GROUP BY {rank_column}"
+        )
+    others = [
+        column.name for column in card.entity_columns
+        if column.name != rank_column
+        and name_boundary_re(column.name).search(group.group(1).lower())
+    ]
+    if others:
+        return (
+            f"原话的排名对象只有一个（{rank_column}），SQL 却还按 "
+            f"{'、'.join(others)} 分组；组合分组取到的「前 N 名」不是该对象的排名，"
+            f"请只按 {rank_column} 分组"
+        )
+    return ""
+
 
 Emitter = Callable[[str, str], None]
 Approver = Callable[[str], bool]  # (sql) -> 是否执行。给命令行"先看 SQL 再执行"用
@@ -238,6 +500,10 @@ class PipelineResult:
     # 查询记录照样要进对账区。
     attribution: bool = False
     conditions: QueryConditions | None = None
+    #: 这条产物就是给用户的**最终答复**，快路径不要把它交回循环。
+    #: 用于"执行前就拒绝"的澄清（并列指标 / 平台条件矛盾 / 排名无法兑现）：
+    #: 它们没有卡片、没有 SQL，但也不该被当成"没定位到卡片"再让循环重问一遍。
+    final_answer: bool = False
 
 
 def _noop(step: str, message: str) -> None:
@@ -511,6 +777,15 @@ class _QuerySpec:
     deadline: float = 0.0
     structured: bool = False
     previous_plan: QueryPlan | None = None
+    # 原话里明确的平台限定（列名, 取值）与排名 N。模型漏掉时要由代码补进
+    # 受限参数或核对旧入口的 SQL（见 `_platform_requirement` / `_rank_sql_problem`）。
+    required_platform: tuple[str, list[str]] | None = None
+    required_rank: int | None = None
+    # None = 未明确方向，沿用普通 Top N 的降序；False = 用户明确升序/最低。
+    required_rank_descending: bool | None = None
+    # 原话点名的排名对象解析出的列；旧入口用它核对 SQL 的分组是否与排名对象一致。
+    required_rank_column: str = ""
+    clear_rank: bool = False
 
 
 @dataclass
@@ -677,6 +952,10 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
                 spec.row_limit, spec.llm, get_settings().model_sql, error_feedback=spec.error_feedback,
                 table=spec.kb.table(spec.ctx.table),
                 previous_plan=spec.previous_plan,
+                required_platform=spec.required_platform,
+                required_rank=spec.required_rank,
+                required_rank_descending=spec.required_rank_descending,
+                clear_rank=spec.clear_rank,
             )
         except ValueError as error:
             if spec.intent.plan is not None:
@@ -713,6 +992,22 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         )
         note("guard", reason)
         return _Outcome(sql=sql, error_feedback=reason)
+    # **原话里的排名必须在真正执行的 SQL 上兑现**：代码编译的那条已经由受限参数
+    # 保证；旧入口由模型直接写 SQL，漏写 LIMIT 或写成另一个 N 时不能把全量/错误
+    # 排名当成用户答案。返回给模型重写，重试仍失败就如实报错（不执行全量）。
+    if spec.required_rank is not None:
+        rank_problem = _rank_sql_problem(
+            sql, spec.required_rank, card.metric,
+            True if spec.required_rank_descending is None else spec.required_rank_descending,
+        )
+        if rank_problem:
+            note("guard", f"排名条件未兑现：{rank_problem}")
+            return _Outcome(sql=sql, error_feedback=rank_problem)
+        if spec.required_rank_column:
+            group_problem = _rank_group_problem(sql, spec.required_rank_column, card)
+            if group_problem:
+                note("guard", f"排名分组与排名对象不一致：{group_problem}")
+                return _Outcome(sql=sql, error_feedback=group_problem)
     # 模型**自己写的** LIMIT 要在补兜底之前取出来（见 `_Outcome.written_limit` 的说明）
     written_limit = _written_limit(sql, spec.row_limit)
     # LIMIT 兜底放在**校验之前**：护栏必须校验"真正要执行的那一条"。
@@ -734,6 +1029,14 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         required_filters=[
             *multitable.declared_filters(card, spec.partition_clause),
             *entity_filter_fragments(spec.entity_filters),
+            # 「只看 iOS」是用户明确条件，不是卡片口径：模型/编译结果都必须真的
+            # 落到 WHERE 里，不能静默改回全平台。
+            *(
+                entity_filter_fragments(
+                    {spec.required_platform[0]: spec.required_platform[1]}
+                )
+                if spec.required_platform else []
+            ),
         ],
         # 度量表达式也必须对上：`sum(amount)` 被写成 `sum(amount)*100`、`sum(distinct amount)`、
         # `count(amount)`、换个字段，别名却还叫 payment_amount——**这是此前完全没有的一层**，
@@ -1508,6 +1811,33 @@ def _run_impl(
                 question, llm, settings.model_parse or settings.model_sql, kb.cards, today=today
             )
 
+        # **多个独立指标不能在一条查询里悄悄只答一个。** 原话用「和/与/、」并列
+        # 点名了两张卡片（「支付金额和退款金额分别是多少」）时，模型往往只给一个
+        # metric（甚至一个都不给）；执行链路一次只交付一个指标，必须说清并列出
+        # 识别到的指标，执行 0 次 SQL（见 `_parallel_metrics` 的最长别名匹配）。
+        if conditions is None:
+            parallel = _parallel_metrics(question, kb)
+            if parallel:
+                labels = "、".join(
+                    f"「{card.aliases[0] if card.aliases else card.metric}」"
+                    f"（{card.metric}）"
+                    for card in parallel
+                )
+                note("parse", "识别到多个独立指标，本轮不执行取数")
+                return _result(
+                    ok=False,
+                    question=question,
+                    message=(
+                        f"这句话同时要查 {len(parallel)} 个独立指标：{labels}。"
+                        f"一次查询只能交付一个指标，所以这次没有执行取数。"
+                        f"请分开提问，例如每次只问其中一个指标；"
+                        f"也可以用条件编辑器选择指标后分别查询。"
+                    ),
+                    intent=intent,
+                    steps=steps,
+                    final_answer=True,
+                    conversation_id=conversation.id if conversation else "",
+                )
         if "metric" in intent.missing:
             # 归因类问题（"分析下什么原因"）压根没说指标时，给一句**能照着说的话**。
             # 以前这里只有取数版的引导，而归因的上下文完全不同——用户上一轮刚看过
@@ -1543,6 +1873,162 @@ def _run_impl(
         # 用户看到的是一句"这次没做归因"。
         if card.metric and card.metric != intent.metric:
             intent.metric = card.metric
+
+        # ---- [2.5] 原话里**明确的**平台限定 / 排名 ----
+        # 模型漏掉这些条件时，编译出来的 SQL 照样语法正确、数字看着正常，只是覆盖面
+        # 完全不同（全平台 / 全量）。这里在执行之前用原话与卡片声明核对：
+        #   - 平台：能确定就补进筛选和受限参数；无法确定就提示，不补任何未确认条件。
+        #   - 排名：确定 N 后强制 limit/排序；旧入口则核对生成的 SQL 真的兑现了。
+        # 已确认的 conditions 是用户选定的存量参数，跳过这一段。
+        required_platform: tuple[str, list[str]] | None = None
+        required_rank: int | None = None
+        required_rank_descending: bool | None = None
+        required_rank_column = ""
+        clear_rank = False
+        if conditions is None:
+            clear_rank = parse.clears_rank(question)
+            rank_n = parse.explicit_rank(question)
+            if rank_n is not None:
+                direction = parse.rank_direction(question)
+                if direction == "conflict":
+                    return _result(
+                        ok=False, question=question, card=card, intent=intent, steps=steps,
+                        final_answer=True,
+                        message=(
+                            f"这句话的排名方向同时出现了升序和降序，无法确认要取"
+                            f"「前 {rank_n} 名」里的哪一端；请只保留一个方向"
+                            f"（如「升序前{rank_n}名」或「前{rank_n}名」）。"
+                        ),
+                    )
+                # 用户明确说「升序 / 最低 / 从低到高」时按指标升序；没给方向或
+                # 「最高/最多」才沿用普通 Top N 的降序。
+                required_rank_descending = direction != "asc"
+                if rank_n > settings.row_limit:
+                    return _result(
+                        ok=False, question=question, card=card, intent=intent, steps=steps,
+                        final_answer=True,
+                        message=(
+                            f"原话要求的「前 {rank_n} 名」超过了默认安全行数上限 "
+                            f"{settings.row_limit}，无法确认能完整给出这个排名；"
+                            f"请把 N 调小，或先加筛选缩小范围。"
+                        ),
+                    )
+                if intent.attribution or attribution_mode:
+                    return _result(
+                        ok=False, question=question, card=card, intent=intent, steps=steps,
+                        final_answer=True,
+                        message=(
+                            f"归因分析暂不支持「前 {rank_n} 名」这类排名限定；"
+                            f"请先按排名查一次数，再对这一期问原因。"
+                        ),
+                    )
+                if not card.is_multi_table:
+                    word = parse.rank_dimension_word(question)
+                    if word:
+                        try:
+                            resolved = retrieve.resolve_dimensions(card, [word], kb)
+                        except KnowledgeBaseError as error:
+                            return _result(
+                                ok=False, question=question, card=card, intent=intent,
+                                steps=steps, final_answer=True,
+                                message=f"排名条件无法确认：{error}",
+                            )
+                        try:
+                            existing_dimensions = retrieve.resolve_dimensions(
+                                card, intent.dimensions, kb
+                            ).columns
+                        except KnowledgeBaseError:
+                            existing_dimensions = []
+                        rank_columns = resolved.columns
+                        required_rank_column = rank_columns[0] if rank_columns else ""
+                        business_hints = [
+                            dimension for dimension in intent.dimensions
+                            if not retrieve.normalize_time_grain(dimension)
+                        ]
+                        # **单一明确排名对象必须就是最终分组**：模型偶尔会误填一个
+                        # 与排名对象无关的分组（「前2名产品」却给「渠道」）。直接追加
+                        # 会让 SQL 按 (渠道, 产品) 组合排名——「前2名」看到的不是
+                        # 产品前 2 名，数字看着正常却不是用户要的答案。
+                        extras = [
+                            column for column in existing_dimensions
+                            if column not in rank_columns
+                        ]
+                        if rank_columns and extras:
+                            extra_hints = [
+                                hint
+                                for hint, column in zip(
+                                    business_hints, existing_dimensions, strict=False
+                                )
+                                if column in extras
+                            ]
+                            if any(
+                                _dimension_mentioned(question, hint, card)
+                                for hint in extra_hints
+                            ):
+                                return _result(
+                                    ok=False, question=question, card=card, intent=intent,
+                                    steps=steps, final_answer=True,
+                                    message=(
+                                        f"这句话同时要求按「{'、'.join(extra_hints)}」分组、"
+                                        f"又按「{word}」取前 {rank_n} 名；一条 SQL 只能按"
+                                        f"一组维度排名，无法确认是「{word}」整体前 {rank_n} 名"
+                                        f"还是每个分组内各取前 {rank_n} 名。"
+                                        f"请只保留一个分组或排名对象。"
+                                    ),
+                                )
+                            # 原话没提这些分组：按模型误填处理，丢掉它们，只保留
+                            # 排名对象（时间粒度照旧保留），保证分组与排名对象一致。
+                            intent.dimensions = [
+                                dimension for dimension in intent.dimensions
+                                if retrieve.normalize_time_grain(dimension)
+                            ]
+                            existing_dimensions = [
+                                column for column in existing_dimensions
+                                if column in rank_columns
+                            ]
+                        # 已经是同一个物理列（用户说「产品」，意图里也是「产品」）时
+                        # 不能再追加一次，否则 GROUP BY app_name, app_name 会重复分组。
+                        if rank_columns and rank_columns[0] not in existing_dimensions:
+                            intent.dimensions.append(word)
+                    business = [
+                        dimension for dimension in intent.dimensions
+                        if not retrieve.normalize_time_grain(dimension)
+                    ]
+                    if word and not business:
+                        return _result(
+                            ok=False, question=question, card=card, intent=intent,
+                            steps=steps, final_answer=True,
+                            message=(
+                                f"要按「前 {rank_n} 名」排名，需要先说明按哪个业务维度"
+                                f"（如产品、平台、渠道）；当前指标无法把「{word}」当成可拆维度。"
+                            ),
+                        )
+                    if not word and not intent.dimensions:
+                        return _result(
+                            ok=False, question=question, card=card, intent=intent,
+                            steps=steps, final_answer=True,
+                            message=(
+                                f"要按「前 {rank_n} 名」排名，需要先说明按哪个维度"
+                                f"（如「前{rank_n}名产品」或「按天前{rank_n}名」）。"
+                            ),
+                        )
+                required_rank = rank_n
+            platform_requirement, platform_error = _platform_requirement(question, card, kb)
+            if platform_error:
+                return _result(
+                    ok=False, question=question, card=card, intent=intent, steps=steps,
+                    final_answer=True, message=platform_error,
+                )
+            required_platform = platform_requirement
+            if required_platform is not None:
+                column, values = required_platform
+                phrase = f"平台为{'或'.join(values)}"
+                if phrase not in intent.filters:
+                    intent.filters.append(phrase)
+                note(
+                    "parse",
+                    f"原话明确限定平台：{column} = {'、'.join(values)}（已写入查询条件）",
+                )
         if (
             card.metric in {"ug_spend", "ug_roas"}
             and card.source_table.split(".")[-1] == "dws_ug_level_stat_di"
@@ -1903,6 +2389,11 @@ def _run_impl(
                         previous.plan
                         if is_followup and previous and previous.metric == intent.metric else None
                     ),
+                    required_platform=required_platform,
+                    required_rank=required_rank,
+                    required_rank_descending=required_rank_descending,
+                    required_rank_column=required_rank_column,
+                    clear_rank=clear_rank,
                 )
             )
             sql = outcome.sql

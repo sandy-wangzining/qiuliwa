@@ -447,10 +447,12 @@ const build = new Function(
   ${grab(conditionsSource, 'fillConditionDimensions')}
   ${grab(conditionsSource, 'setConfirmedConditions')}
   ${grab(indexSource, 'refreshHistoryReplayNote')}
+  ${grab(indexSource, 'acceptTerminalConditions')}
   ${grab(indexSource, 'openConversation')}
   ${grab(indexSource, 'loadCatalog')}
   return {
-    openConversation, loadCatalog,
+    openConversation, loadCatalog, setConfirmedConditions, acceptTerminalConditions,
+    seq() { return selectionSeq; },
     respond(id, data) { responses[id] = data; },
     setCatalog(metrics) { catalogMetrics = metrics; },
     resolveCatalog(data) { catalogRequest.resolve({json: async () => data}); catalogRequest = null; },
@@ -626,6 +628,48 @@ async function check() {
   assert.ok(app.noteText().includes('已经没有'), '要说明目录不再提供该指标：' + app.noteText());
   assert.ok(!app.noteText().includes('没有保存完整的查询条件'),
     '条件并未丢失，不能误报：' + app.noteText());
+
+  // 13) 从旧历史进入新查询：同一会话收到新的有效终局并写入 query_conditions 后，
+  //     旧历史那轮「不能一键复跑」的提示必须同步撤掉（编辑器已可用）。
+  app.setCatalog([SINGLE]);
+  app.respond('old-then-new', history('old-then-new', [message({
+    query_conditions: {metric: 'payment_amount', time: '2026-09-25',
+      filters: ['产品=haven'], plan: null},
+  })]));
+  await app.openConversation('old-then-new');
+  assert.equal(app.notes().length, 1, '缺 plan 的旧单表轮先提示不能复跑');
+  app.setConfirmedConditions({metric: 'payment_amount', time: '2026-09-25',
+    dimensions: [], filters: [], plan: {filters: [], having: [], order_by: 'metric',
+      descending: null, limit: null}});
+  app.acceptTerminalConditions({metric: 'payment_amount', time: '2026-09-25',
+    filters: [], plan: {filters: [], having: [], order_by: 'metric', descending: null, limit: null}},
+    app.seq());
+  assert.equal(app.notes().length, 0, '新终局带回条件后要撤掉旧提示');
+  assert.equal(app.editorHidden(), false, '新终局的条件应让编辑器可用');
+
+  // 14) 重新打开旧历史：旧提示应当重新出现（不是被永久清掉）。
+  await app.openConversation('old-then-new');
+  assert.equal(app.notes().length, 1, '重新打开旧历史要恢复不能复跑的提示');
+
+  // 15) 切换会话后，旧 SSE 终局不能清掉当前会话的提示。
+  const staleSeq = app.seq();
+  app.respond('switched-old', history('switched-old', [message({
+    query_conditions: {metric: 'payment_amount', time: '2026-09-25',
+      filters: ['产品=haven'], plan: null},
+  })]));
+  await app.openConversation('switched-old');
+  assert.equal(app.notes().length, 1);
+  app.acceptTerminalConditions({metric: 'payment_amount', time: '2026-09-25',
+    filters: [], plan: {filters: [], having: [], order_by: 'metric', descending: null, limit: null}},
+    staleSeq);
+  assert.equal(app.notes().length, 1, '旧 SSE 终局不能清掉所选另一会话的提示');
+
+  // 16) 没有条件的终局（失败/知识回答）不能清掉旧提示。
+  const currentSeq = app.seq();
+  app.setConfirmedConditions(null);
+  await app.openConversation('switched-old');
+  app.acceptTerminalConditions(null, currentSeq);
+  assert.equal(app.notes().length, 1, '没有 query_conditions 的终局不该清提示');
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });
 """

@@ -368,8 +368,12 @@ def _normalize_platform_entity(intent: Intent, question: str, previous: Intent |
 #: 只在模型**没给出**实体时才查这串词，所以误伤面很小。
 #: 「全平台」「全渠道」这类也要收：它们和「总的」是同一件事的另一种说法，
 #: 漏掉的话用户要全平台、拿到的还是上一轮那个 app 的数。
+#:
+#: **「不分」「不拆」不属于这里**：它们说的是"不要分组"，不是"不要实体"。
+#: 「那不分产品了」只该清掉 dimensions，上一轮的 haven 必须保留——否则用户从
+#: "haven 各产品"退到"haven 合计"，拿到的却是全平台合计，而界面看不出区别。
 _NO_ENTITY_MARKERS = (
-    "总的", "整体", "全部", "所有", "不分", "不拆", "都算", "总共", "一共",
+    "总的", "整体", "全部", "所有", "都算", "总共", "一共",
     "全平台", "全渠道", "全量", "全网", "全地区",
 )
 
@@ -525,8 +529,14 @@ def parse_intent(question: str, llm: LLMClient, model: str, cards, today: date |
 
 
 #: 问结构/口径的粗判据。只在模型**没给** request_type 时兜底用。
+#: 列/列数/表数量也是目录问题（「支付金额有几列」「这张表有多少列」「有多少张表」），
+#: 不能因为缺了「字段」两个字就被「多少 / 几」判成取数执行 SUM（Pi B1-R）。
+#: 只收明确的计数/清单写法，不收裸「列」——「列出」「列一下」是取数动作。
 _KNOWLEDGE_QUESTION = re.compile(
-    r"(有哪些表|哪些表|表结构|表清单|有哪些字段|哪些字段|字段名|字段含义|字段是什么|字段|"
+    r"(有哪些表|哪些表|表结构|表清单|有多少张表|多少张表|几张表|表数量|表的数量|表总数|"
+    r"有哪些字段|哪些字段|字段名|字段含义|字段是什么|字段|"
+    r"列数|列名|列的?数量|列有多少|列有几个|多少\s*(?:个)?\s*列|几\s*(?:个)?\s*列|"
+    r"哪些列|哪几列|列清单|"
     r"什么意思|是什么意思|什么是|是什么含义|含义|定义|口径|怎么算|怎么计算|怎么实现|"
     r"怎么来的|有哪些指标|哪些指标|指标清单|指标列表|有哪些维度|什么时候产出|产出时间|"
     r"更新频率|多久更新|血缘|上游|文档|数据字典|按什么拆|怎么拆|能按什么)",
@@ -539,6 +549,36 @@ _DATA_HINT = re.compile(
     r"(多少|金额|收入|花费|数量|人数|用户数|率|趋势|排名|同比|环比|涨|跌|"
     r"\d+\s*(?:天|日|周|月|年|个))",
     re.IGNORECASE,
+)
+#: 明确在要一个**数值**的说法。用来和"结构性短语"分优先级：模型漏报 request_type 时，
+#: 「支付金额怎么算」是口径问题，而「这个字段按天的金额是多少」仍然是取数。
+#:
+#: 这里只收**强数值诉求**：数量词（多少 / 几笔 …）和明确的取数动作（查一下 / 给我 …）。
+#: 「分别是」「按天/按日/按月/按周/按年」「趋势」「排名」只是结构性/分布性说法，
+#: 和「字段」「口径」这类知识短语连用时并不代表要取数：
+#: 「支付金额的字段分别是什么」「支付金额按天的口径是什么」都是口径/字段问题，
+#: 不能被它们改判成 data。真正带数量词的混合问法仍由「是多少」等托住。
+_VALUE_ASK = re.compile(
+    r"(是多少|有多少|多少|几[个条笔人]?|量是多少|查一下|查下|看下|看看|给我|"
+    r"告诉我|给我看|先看|看一下|看一眼|先说|先给我|报一下|"
+    r"列出|显示|合计|总计|总和|分组|拆开|同比|环比|\d{4}\s*[-/年])"
+)
+#: 明确在问**知识对象本身的数量**（有多少个字段 / 几列 / 几张表 / 字段数量）。
+#: 这类问法里也有「多少 / 几」，但问的是目录，不是业务指标的数值，不能按取数执行。
+_KNOWLEDGE_COUNT = re.compile(
+    r"(?:多少|几)\s*(?:个|列|张|条)?\s*(?:字段|列|表)|"
+    r"(?:字段|列|表)(?:的)?\s*(?:数量|个数|数目|数|清单|有多少|有几个)"
+)
+#: 纯寒暄/收尾。这类句子即使继承了上一轮的指标也不能取数。
+_PLEASANTRY = re.compile(
+    r"^(?:(?:好的?|好|谢谢|多谢|感谢|嗯+|ok|okay|收到|明白了?|知道了?|辛苦了?|"
+    r"不错|棒|厉害|再见|拜拜|晚安|早安?|哈+|呵+|🙏|😀)[\s，。.！!？?~～、…]*)+$",
+    re.IGNORECASE,
+)
+#: 省略式追问里的取数信号（「那按渠道拆一下」「近7天呢」）。用于模型漏报
+#: request_type 时，把「继承了指标的真实追问」和「好的谢谢」区分开。
+_FOLLOWUP_DATA_SIGNAL = re.compile(
+    r"(按|看|查|拆|分|换|呢|每个|各|汇总|趋势|排名|对比|多少|数|量|率|金额|收入|花费)"
 )
 
 #: 粗粒度时间提示，只用来**定位原话片段**。真正的口径仍由 `resolve_time` 决定。
@@ -635,8 +675,123 @@ _ENTRY_CONNECTIVE = re.compile(r"(?:到|至|~|～|—|–|-)")
 _ENTRY_TOP_N = re.compile(
     r"^\s*[，,。；;：:]?\s*前\s*(?:\d+|[一二两俩三四五六七八九十百]+)\s*"
     r"(?:[名位]|(?:个|款|条|种|项|大|强|家|只|张|支|部|台|套|件|笔|单|类)"
-    r"(?=\s*(?:产品|应用|渠道|国家|用户)))"
+    r"(?=\s*(?:产品|应用|渠道|国家|平台|系统|地区|用户|app)))"
 )
+
+#: 明确的名次说法（`前2名`、`Top 2`、`前两名`、`前2个产品/平台/渠道`）。
+#: 数量词后面必须是**名/位**或紧跟清楚的业务对象，这样「前2个工作日」「前2个自然月」
+#: 这类时间子集不会被当成排名。`(?<![目之以当])` 挡掉「目前/之前/当前」里的「前」。
+#: 量词和排名对象之间允许「的」或空白（「前2名的产品」「前2名 产品」
+#: 「前2款的产品」「Top 2的产品」）：不允许时 `rank_dimension_word` 只拿到空串，
+#: [2.5] 的排名对象一致性核对整段跳过，模型误填的「渠道」会变成组合分组，
+#: 或者整句干脆认不出排名、退回全量行数（Pi O5-R / O5-R2）。
+_RANK_NUMBER_TEXT = r"\d+|[零〇一二两俩三四五六七八九十百千]+"
+_RANK_OBJECT_TEXT = (
+    r"产品名称|产品|app名称|app|应用|渠道|国家|地区|平台|系统|用户"
+)
+_EXPLICIT_RANK = re.compile(
+    rf"(?<![目之以当])(?:排名)?前\s*(?P<pre>{_RANK_NUMBER_TEXT})\s*"
+    rf"(?:(?:名|位)(?:\s*(?:的)?\s*(?P<post_name>{_RANK_OBJECT_TEXT}))?"
+    rf"|(?:个|款|条|种|项|大|强|家|只|张|支|部|台|套|件|笔|单|类)"
+    rf"\s*(?:的)?\s*(?P<post_unit>{_RANK_OBJECT_TEXT}))"
+    rf"|(?<![a-z])top\s*(?P<top>\d+)"
+    rf"(?:\s*(?:的)?\s*(?P<post_top>{_RANK_OBJECT_TEXT}))?",
+    re.IGNORECASE,
+)
+#: 用户明确表达"不要排名/去掉前N"的说法。用于清掉追问继承来的 limit。
+_RANK_CLEAR = re.compile(
+    r"(?:不要|去掉|取消|不用|清除|清掉|删除|去除|别用|不再?要|不必|别|不)(?:再)?(?:要|用)?"
+    r"\s*(?:排名|排序|前\s*(?:\d+|[一二两俩三四五六七八九十百千]+)\s*[名位]|top\s*\d+)",
+    re.IGNORECASE,
+)
+_CN_DIGITS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "俩": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+
+
+def _chinese_number(text: str) -> int | None:
+    """把 `前两名` 里的中文数字读成整数。读不出来返回 None。"""
+    if text.isdigit():
+        return int(text)
+    total = 0
+    current: int | None = None
+    for char in text:
+        if char in _CN_DIGITS:
+            current = _CN_DIGITS[char]
+        elif char in _CN_UNITS:
+            total += (1 if current is None else current) * _CN_UNITS[char]
+            current = None
+        else:
+            return None
+    return total + (0 if current is None else current)
+
+
+def explicit_rank(question: str) -> int | None:
+    """问题里明确要求的前 N 名（`前2名` / `Top 2` / `前两名` / `前2个平台`）。
+
+    只认**明确的排名**：没有「名/位」时，数量词后面必须紧跟业务对象（产品、平台、
+    渠道…）。时间子集（`前2个工作日`、`前2个自然月`）返回 None，仍交给时间澄清。
+    """
+    match = _EXPLICIT_RANK.search(question or "")
+    if not match:
+        return None
+    number = _chinese_number(match.group("pre") or match.group("top") or "")
+    if number is None or number < 1:
+        return None
+    return number
+
+
+def rank_dimension_word(question: str) -> str:
+    """排名限定里点名的业务对象（「前2名**产品**」「前2个**平台**」），没点名返回空串。"""
+    match = _EXPLICIT_RANK.search(question or "")
+    if not match:
+        return ""
+    word = match.group("post_name") or match.group("post_unit") or match.group("post_top") or ""
+    if word.lower() in ("产品名称", "app名称", "app", "应用"):
+        return "产品"
+    return word
+
+
+#: 明确的排序方向。升序/降序这类词可以在同一句的任何位置；「最低/最高」这类弱词
+#: 只在排名短语**紧前面**才算（「昨天支付金额最低的前两名」），避免把「最低充值档位
+#: 的前2名产品」误读成按金额升序。
+_RANK_ASC_STRONG = re.compile(r"(升序|从低到高|由低到高)")
+_RANK_DESC_STRONG = re.compile(r"(降序|从高到低|由高到低)")
+_RANK_ASC_WEAK = ("最低", "最小", "最少", "倒数")
+_RANK_DESC_WEAK = ("最高", "最大", "最多")
+
+
+def rank_direction(question: str) -> str:
+    """排名的排序方向：``asc`` / ``desc`` / ``conflict`` / ``""``（未明确，沿用默认降序）。
+
+    「昨天各产品支付金额升序排名前2名」和「昨天支付金额最低的前两名产品」都
+    必须按指标升序；普通「前2名」没有方向词，沿用既有的按指标降序。
+    """
+    text = question or ""
+    match = _EXPLICIT_RANK.search(text)
+    if match is None:
+        return ""
+    directions: set[str] = set()
+    if _RANK_ASC_STRONG.search(text):
+        directions.add("asc")
+    if _RANK_DESC_STRONG.search(text):
+        directions.add("desc")
+    before = text[: match.start()]
+    window = re.sub(r"[\s，,。；;：:、的按排名是为靠]+$", "", before)
+    if window.endswith(_RANK_ASC_WEAK):
+        directions.add("asc")
+    if window.endswith(_RANK_DESC_WEAK):
+        directions.add("desc")
+    if len(directions) > 1:
+        return "conflict"
+    return directions.pop() if directions else ""
+
+
+def clears_rank(question: str) -> bool:
+    """这句话是否明确要求去掉排名（「不要排名了」「取消前2名」）。"""
+    return bool(_RANK_CLEAR.search(question or ""))
 #: 相对基准词被标点/空格拆开，不能静默当普通日期。
 _SPLIT_RELATIVE_BASE = re.compile(
     r"(?:本|上|下|去|今|明|当|这)\s*[，,。．.；;：:、]\s*(?:个\s*)?(?:月|年|周|季|日)"
@@ -918,13 +1073,29 @@ def _prepare_entry_today(today: date | None, kb, intent: Intent) -> date:
     return today_in(timezone)
 
 
-def _infer_request_type(question: str, intent: Intent) -> str:
-    if intent.attribution or _ATTRIBUTION_QUESTION.search(question or ""):
+def _infer_request_type(question: str, intent: Intent, *, metric_explicit: bool = True) -> str:
+    """模型漏报 request_type 时的结构兜底。
+
+    **只在原话有结构性短语时才判 knowledge**：模型只给 metric 时，「支付金额怎么算」
+    是口径问题，不能按取数执行 SUM；但「这个字段按天的金额是多少」仍是取数，
+    所以带明确数值诉求的混合问法优先按 data。寒暄即使继承了上一轮指标也只回一句，
+    零取数。「有多少个字段 / 几列 / 几张表」问的是目录数量，仍算 knowledge。
+    """
+    if _ATTRIBUTION_QUESTION.search(question or ""):
         return "attribution"
-    if intent.metric:
-        return "data"
-    if _KNOWLEDGE_QUESTION.search(question or ""):
+    if _KNOWLEDGE_QUESTION.search(question or "") and (
+        not _VALUE_ASK.search(question or "")
+        or _KNOWLEDGE_COUNT.search(question or "")
+    ):
         return "knowledge"
+    if intent.attribution:
+        return "attribution"
+    if _PLEASANTRY.fullmatch((question or "").strip()):
+        return "other"
+    if metric_explicit and intent.metric:
+        return "data"
+    if intent.metric and _FOLLOWUP_DATA_SIGNAL.search(question or ""):
+        return "data"
     if _DATA_HINT.search(question or ""):
         return "data"
     return "other"
@@ -932,9 +1103,17 @@ def _infer_request_type(question: str, intent: Intent) -> str:
 
 def _infer_knowledge_kind(question: str, intent: Intent) -> str:
     text = question or ""
-    if re.search(r"(有哪些表|哪些表|表清单|数据字典|血缘|上游|文档)", text):
+    if re.search(
+        r"(有哪些表|哪些表|表清单|数据字典|血缘|上游|文档|"
+        r"多少\s*(?:张|个)?\s*表|几\s*(?:张|个)?\s*表|表数量|表的数量|表总数)",
+        text,
+    ):
         return "tables"
-    if re.search(r"(字段|表结构)", text):
+    if re.search(
+        r"(字段|表结构|列数|列名|列的?数量|多少\s*(?:个)?\s*列|几\s*(?:个)?\s*列|"
+        r"哪些列|哪几列|列清单)",
+        text,
+    ):
         return "table_fields"
     if re.search(r"(有哪些指标|哪些指标|指标清单|指标列表)", text):
         return "metric_list"
@@ -945,18 +1124,107 @@ def _infer_knowledge_kind(question: str, intent: Intent) -> str:
     return "catalog"
 
 
-def _infer_knowledge_target(question: str, intent: Intent, kb) -> str:
+#: 原话里的物理表名。**不能用 `\b`**：中文是 `\w`，`查dwd_trade_refund_di有哪些字段`
+#: 里汉字和 `d` 之间没有词边界，带 `\b` 的正则会静默漏掉这种最常见的写法。
+#: 前后边界在 `_table_name_matches` 里手工判，避免再写一份名字边界正则
+#: （`tests/test_invariants.py` 钉住边界判据只有 `catalog.name_boundary_re` 一份）。
+_TABLE_NAME_IN_TEXT = re.compile(r"(?:dwd|dws|dim|ods)_[a-z0-9_]+", re.IGNORECASE)
+_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
+
+
+def _table_name_matches(text: str):
+    """原话里的表名候选（前后不能紧挨 ASCII 名字字符，中文紧邻是允许的）。"""
+    for match in _TABLE_NAME_IN_TEXT.finditer(text or ""):
+        before = text[match.start() - 1].lower() if match.start() > 0 else ""
+        after = text[match.end()].lower() if match.end() < len(text) else ""
+        if before in _NAME_CHARS or after in _NAME_CHARS:
+            continue
+        yield match
+
+
+def _table_target_in_question(question: str, kb) -> str:
+    """原话点名的表，且在当前目录里能**唯一**确定时返回表名。
+
+    按目录里的裸表名做包含匹配，这样 `查dwd_trade_refund_di有哪些字段`（中文紧挨表名）
+    也能找到；原话里出现多个表名时不猜，返回空串交给知识工具做定向澄清。
+    """
+    text = (question or "").lower()
+    if not text:
+        return ""
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for schema in getattr(kb, "schema", {}).values():
+        name = schema.bare_name
+        if name and name.lower() in text and name.lower() not in seen:
+            seen.add(name.lower())
+            candidates.append(name)
+    for match in _table_name_matches(question or ""):
+        name = match.group(0)
+        if name.lower() not in seen:
+            seen.add(name.lower())
+            candidates.append(name)
+    if len(candidates) == 1:
+        return candidates[0]
+    catalog_hits = {
+        schema.bare_name.lower()
+        for schema in getattr(kb, "schema", {}).values()
+        if schema.bare_name.lower() in seen
+    }
+    if len(catalog_hits) == 1:
+        return next(name for name in candidates if name.lower() in catalog_hits)
+    return ""
+
+
+def _table_target_from_model(target: str, kb) -> str:
+    """模型给的 target 只有在目录里确实是一张表时才采用（防止把指标名当表名）。"""
+    value = (target or "").strip()
+    if not value:
+        return ""
+    names = {
+        schema.bare_name.lower() for schema in getattr(kb, "schema", {}).values()
+    }
+    lowered = value.lower()
+    if lowered in names:
+        return value
+    hits = [name for name in names if lowered.endswith(name) or name.endswith(lowered)]
+    return value if len(hits) == 1 else ""
+
+
+def _infer_knowledge_target(
+    question: str,
+    intent: Intent,
+    kb,
+    *,
+    kind: str = "",
+    model_target: str = "",
+) -> str:
+    """按 kind 从**原话**里确定知识工具的目标，再退回模型/上一轮。
+
+    表目标和指标目标都用当前模式的目录核对，不猜物理表、也不把上一轮的指标
+    当成表名。`table_fields` 尤其要这样：「dwd_trade_refund_di有哪些字段」在
+    从支付金额追问过来时，旧实现会先把继承来的 payment_amount 当表名。
+    """
+    if kind in ("tables", "metric_list", "catalog"):
+        return model_target if kind == "catalog" else ""
+    if kind == "table_fields":
+        table = _table_target_in_question(question, kb)
+        if table:
+            return table
+        return _table_target_from_model(model_target, kb)
+    # metric_detail：原话点名的指标优先；没有才沿用模型给的/上一轮的指标
+    if kb is not None:
+        try:
+            hit = kb.match_by_alias_in_text(question)
+        except Exception:  # noqa: BLE001 — 别名匹配失败不阻断这条路径
+            hit = None
+        if hit is not None:
+            return hit.metric
+    if model_target:
+        return model_target
     if intent.metric:
         return intent.metric
-    match = re.search(r"\b(?:dwd|dws|dim|ods)_[a-z0-9_]+\b", question or "", re.IGNORECASE)
-    if match:
-        return match.group(0)
-    if kb is not None:
-        for schema in getattr(kb, "schema", {}).values():
-            name = schema.bare_name
-            if name and name.lower() in (question or "").lower():
-                return name
-    return ""
+    matches = list(_table_name_matches(question or ""))
+    return matches[0].group(0) if matches else ""
 
 
 def _knowledge_slots(question: str, data: dict, intent: Intent, kb) -> tuple[str, str]:
@@ -965,8 +1233,11 @@ def _knowledge_slots(question: str, data: dict, intent: Intent, kb) -> tuple[str
     target = _clean_slot(raw.get("target"))
     if kind not in KNOWLEDGE_KINDS:
         kind = _infer_knowledge_kind(question, intent)
-    if not target:
-        target = _infer_knowledge_target(question, intent, kb)
+    # 原话里点名的表和指标优先于模型给的 target；只有原话没点名时才用模型给的。
+    # table_fields 绝不把模型给的指标名当表名（见 `_table_target_from_model`）。
+    target = _infer_knowledge_target(
+        question, intent, kb, kind=kind, model_target=target
+    )
     return kind, target
 
 
@@ -1125,6 +1396,9 @@ def _build_understanding(
         raise UnderstandingError(
             "没能读懂这个问题。请说清要查什么（指标、时间、分组），或问某个指标的口径。"
         )
+    # 模型这一句**自己给出的**指标。和 followup 的上一轮兜底分开：「好的谢谢」的
+    # 兜底指标是模型从上一轮抄来的，不能拿它把闲聊升级成取数。
+    model_metric = _clean_slot(data.get("metric"))
     intent = _to_intent(
         data,
         fallback_metric=previous.metric if (is_followup and previous) else "",
@@ -1144,14 +1418,16 @@ def _build_understanding(
             f"没看懂这是一个取数、查口径还是别的问题（识别成「{raw_type}」）；"
             f"请换一种说法，或写明要查的指标。"
         )
-    request_type = raw_type or _infer_request_type(question, intent)
-    if intent.attribution and request_type in ("data", "other"):
+    request_type = raw_type or _infer_request_type(
+        question, intent, metric_explicit=bool(model_metric)
+    )
+    if raw_type != "other" and intent.attribution and request_type == "data":
         request_type = "attribution"
     if request_type == "attribution":
         intent.attribution = True
-    if request_type == "other" and intent.metric:
-        # 模型给了明确指标，就不按闲聊处理——否则用户会拿到一句寒暄而不是数。
-        request_type = "data"
+    # **显式 other 不升级成 data**：模型已经说这是寒暄/不支持的请求时，即使它顺手
+    # 带上了上一轮的指标，也只能回一句轻量答复——「好的谢谢」执行一条 SQL 是最坏的
+    # 那种"看起来正常"的错误。
 
     # 时间状态只对取数/归因有意义；查口径和闲聊不参与日期换算。
     time_status, final_expr, time_fragment = "absent", "", ""

@@ -61,6 +61,17 @@ WHERE pt >= '20260919' AND pt <= '20260925' AND app_name = 'haven'
 GROUP BY channel
 ORDER BY payment_amount DESC
 """
+PAYMENT_PRODUCT_SQL = """
+SELECT app_name, sum(amount) AS payment_amount
+FROM sitindw.dwd_trade_payment_di
+WHERE pt >= '20260919' AND pt <= '20260925' AND app_name = 'haven'
+GROUP BY app_name
+"""
+PAYMENT_HAVEN_TOTAL_SQL = """
+SELECT sum(amount) AS payment_amount
+FROM sitindw.dwd_trade_payment_di
+WHERE pt >= '20260919' AND pt <= '20260925' AND app_name = 'haven'
+"""
 # 问「近 7 天」的桩必须给区间：给单天会被护栏按"区间写窄"拦下——
 # 写窄不会多花钱，但数字会小 7 倍而界面看不出来，拦得对
 SPEND_RANGE_SQL = """
@@ -422,6 +433,54 @@ def test_追问里漏填的槽位在_sql_上真的兜住了(kb, ds, tmp_path):
         "时间应继承上一轮的近7天，而不是默认到昨天"
     )
     assert "channel" in second.sql, "这一句要的维度不能丢"
+
+
+def test_仅清分组时保留上一轮实体并查对合计(kb, ds, tmp_path):
+    """「那不分产品了」只该清掉分组，不能把上一轮的 haven 实体一起丢掉。
+
+    丢实体是静默错数：用户从「haven 各产品」退到「haven 合计」，拿到的却是
+    全平台合计，而消息里看不出区别。这里用实际 SQL 和独立聚合核对。
+    """
+    llm = FollowupStubLLM(
+        first_intent={
+            "metric": "payment_amount",
+            "entity": {"type": "app", "value": "haven"},
+            "time": {"expr": "近7天"},
+            "dimensions": ["产品"],
+        },
+        followups=[
+            {
+                "is_followup": True,
+                "metric": "payment_amount",
+                "entity": None,
+                "time": {"expr": ""},
+                "dimensions": [],
+            }
+        ],
+        sqls=[PAYMENT_PRODUCT_SQL, PAYMENT_HAVEN_TOTAL_SQL],
+    )
+    conversation = Conversation()
+    first = _run("haven 近7天的各产品支付金额", llm, kb, ds, tmp_path, conversation)
+    assert first.ok, first.message
+
+    second = _run("那不分产品了", llm, kb, ds, tmp_path, conversation)
+    assert second.ok, second.message
+    assert second.intent.entity is not None, "只清分组不能丢实体"
+    assert second.intent.entity.value == "haven"
+    assert second.intent.dimensions == []
+    assert "app_name = 'haven'" in second.sql, "实体必须真的落进 SQL"
+    assert "GROUP BY" not in second.sql, "分组应已清掉"
+
+    haven = ds.execute(
+        "SELECT sum(amount) FROM dwd_trade_payment_di "
+        "WHERE pt >= '20260919' AND pt <= '20260925' AND app_name = 'haven'"
+    )
+    all_platforms = ds.execute(
+        "SELECT sum(amount) FROM dwd_trade_payment_di "
+        "WHERE pt >= '20260919' AND pt <= '20260925'"
+    )
+    assert float(second.result.rows[0][0]) == pytest.approx(float(haven.iloc[0, 0]))
+    assert float(second.result.rows[0][0]) != pytest.approx(float(all_platforms.iloc[0, 0]))
 
 
 def test_继承的实体在新卡片上落不下时明确报错(kb, ds, tmp_path):

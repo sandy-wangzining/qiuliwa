@@ -339,6 +339,353 @@ def test_寒暄与不支持请求只回一句():
     assert stub.tool_rounds == 0
 
 
+def _conversation_with_payment_turn() -> Conversation:
+    conversation = Conversation()
+    conversation.add(
+        Turn(
+            question="昨天的支付金额",
+            metric="payment_amount",
+            intent=Intent(metric="payment_amount", time=TimeSlot(expr="昨天")),
+            answer="昨天支付金额是 1。",
+            ok=True,
+        )
+    )
+    return conversation
+
+
+def test_显式other不因继承指标而执行取数():
+    """「好的谢谢」即使模型把上一轮指标抄进槽位，也只能回一句、零取数。"""
+    question = "好的谢谢"
+    stub = EntryStub(
+        {
+            question: {
+                "request_type": "other",
+                "is_followup": True,
+                "metric": "payment_amount",
+                "reply": "不客气",
+            }
+        }
+    )
+    metric_tool = SpyTool("query_metric")
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        registry=_registry(metric_tool),
+        today=date(2026, 3, 31),
+        conversation=_conversation_with_payment_turn(),
+    )
+
+    assert result.ok
+    assert result.message == "不客气"
+    assert not metric_tool.calls, "显式 other 不能因为继承了旧指标就执行 SQL"
+    assert stub.tool_rounds == 0
+
+
+def test_上一轮归因时显式other仍只回一句():
+    """上一轮在归因，这一句「谢谢」不能继承成归因轮再跑查询。"""
+    conversation = Conversation()
+    conversation.add(
+        Turn(
+            question="昨天支付金额为什么跌",
+            metric="payment_amount",
+            intent=Intent(
+                metric="payment_amount", time=TimeSlot(expr="昨天"), attribution=True
+            ),
+            answer="报告",
+            ok=True,
+        )
+    )
+    question = "谢谢"
+    stub = EntryStub(
+        {
+            question: {
+                "request_type": "other",
+                "is_followup": True,
+                "metric": "payment_amount",
+                "reply": "不客气",
+            }
+        }
+    )
+    metric_tool = SpyTool("query_metric")
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        registry=_registry(metric_tool),
+        today=date(2026, 3, 31),
+        conversation=conversation,
+    )
+
+    assert result.ok
+    assert result.message == "不客气"
+    assert not metric_tool.calls
+
+
+def test_上一轮归因时口径追问仍走知识工具():
+    """上一轮归因只影响数据追问；「支付金额怎么算」仍是口径问题，零取数。"""
+    conversation = Conversation()
+    conversation.add(
+        Turn(
+            question="昨天支付金额为什么跌",
+            metric="payment_amount",
+            intent=Intent(
+                metric="payment_amount", time=TimeSlot(expr="昨天"), attribution=True
+            ),
+            answer="报告",
+            ok=True,
+        )
+    )
+    question = "支付金额怎么算"
+    stub = EntryStub(
+        {
+            question: {
+                "is_followup": True,
+                "metric": "payment_amount",
+                "knowledge": {"kind": "metric_detail", "target": ""},
+            }
+        }
+    )
+    metric_tool = SpyTool("query_metric")
+    knowledge_tool = SpyTool("query_knowledge", message="口径")
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        registry=_registry(metric_tool, knowledge_tool),
+        today=date(2026, 3, 31),
+        conversation=conversation,
+    )
+
+    assert result.ok, result.message
+    assert knowledge_tool.calls == [
+        {"kind": "metric_detail", "target": "payment_amount"}
+    ]
+    assert not metric_tool.calls
+
+
+def test_漏报类型时口径问题走知识工具且零取数():
+    """模型只给 metric、漏报 request_type：「支付金额怎么算」是知识问题。"""
+    question = "支付金额怎么算"
+    stub = EntryStub({question: {"metric": "payment_amount"}})
+    metric_tool = SpyTool("query_metric")
+    knowledge_tool = SpyTool("query_knowledge", message="支付金额口径")
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        registry=_registry(metric_tool, knowledge_tool),
+        today=date(2026, 3, 31),
+    )
+
+    assert result.ok, result.message
+    assert knowledge_tool.calls == [
+        {"kind": "metric_detail", "target": "payment_amount"}
+    ]
+    assert not metric_tool.calls
+
+
+def test_漏报类型时带数值诉求的字段问法仍按取数():
+    """「某个字段按天的金额是多少」是取数，不能因为带「字段」就判成知识问题。"""
+    question = "某个字段按天的支付金额是多少"
+    stub = EntryStub({question: {"metric": "payment_amount"}})
+    metric_tool = SpyTool(
+        "query_metric", raw=SimpleNamespace(data_only=False, card=object())
+    )
+    knowledge_tool = SpyTool("query_knowledge")
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        registry=_registry(metric_tool, knowledge_tool),
+        today=date(2026, 3, 31),
+    )
+
+    assert result.ok, result.message
+    assert metric_tool.calls == [{"question": question}]
+    assert not knowledge_tool.calls
+
+
+@pytest.mark.parametrize(
+    ("question", "kind", "target"),
+    [
+        ("支付金额的字段分别是什么", "table_fields", ""),
+        ("支付金额按天的口径是什么", "metric_detail", "payment_amount"),
+        ("退款率的口径和分子分母分别是什么", "metric_detail", "refund_rate"),
+    ],
+)
+def test_漏报类型时结构性词不把字段或口径问题改成取数(question, kind, target):
+    """「分别是」「按天」只是结构词，不能压过「字段」「口径」这类知识短语。
+
+    Pi 回归 B1：模型漏报 request_type、只给 metric 时，这三个问法必须走知识工具，
+    零 SQL；「某个字段按天的支付金额是多少」这类带数量词的反例仍按取数。
+    """
+    stub = EntryStub({question: {"metric": target or "payment_amount"}})
+    metric_tool = SpyTool("query_metric")
+    knowledge_tool = SpyTool("query_knowledge", message="知识")
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        registry=_registry(metric_tool, knowledge_tool),
+        today=date(2026, 3, 31),
+    )
+
+    assert result.ok, result.message
+    assert knowledge_tool.calls == [{"kind": kind, "target": target}]
+    assert not metric_tool.calls
+
+
+@pytest.mark.parametrize(
+    ("question", "metric", "kind", "target"),
+    [
+        ("支付金额的字段有多少个", "payment_amount", "table_fields", ""),
+        ("dwd_trade_refund_di 有几个字段", None, "table_fields", "dwd_trade_refund_di"),
+        ("支付金额的字段数量是多少", "payment_amount", "table_fields", ""),
+    ],
+)
+def test_漏报类型时字段数量问题仍走知识工具(question, metric, kind, target):
+    """「字段数量 / 有几个字段」问的是目录，不能被「多少 / 几」改判成取数。"""
+    stub = EntryStub({question: {"metric": metric}})
+    metric_tool = SpyTool("query_metric")
+    knowledge_tool = SpyTool("query_knowledge", message="知识")
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        registry=_registry(metric_tool, knowledge_tool),
+        today=date(2026, 3, 31),
+    )
+
+    assert result.ok, result.message
+    assert knowledge_tool.calls == [{"kind": kind, "target": target}]
+    assert not metric_tool.calls
+
+
+@pytest.mark.parametrize(
+    ("question", "metric", "kind", "target"),
+    [
+        ("支付金额有几列", "payment_amount", "table_fields", ""),
+        ("支付金额的列数是多少", "payment_amount", "table_fields", ""),
+        (
+            "dwd_trade_payment_di 这张表有多少列",
+            None,
+            "table_fields",
+            "dwd_trade_payment_di",
+        ),
+        ("dwd_trade_payment_di 有几列", None, "table_fields", "dwd_trade_payment_di"),
+    ],
+)
+def test_漏报类型时列数问题仍走知识工具(question, metric, kind, target):
+    """Pi B1-R：问「有几列 / 列数」是目录问题，不能被「几 / 多少」判成取数。
+
+    「列」单独出现（「列出…」）仍是取数动作；这里只覆盖明确的计数写法。
+    """
+    stub = EntryStub({question: {"metric": metric}})
+    metric_tool = SpyTool("query_metric")
+    knowledge_tool = SpyTool("query_knowledge", message="知识")
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        registry=_registry(metric_tool, knowledge_tool),
+        today=date(2026, 3, 31),
+    )
+
+    assert result.ok or "哪张表" in result.message, result.message
+    assert knowledge_tool.calls == [{"kind": kind, "target": target}]
+    assert not metric_tool.calls
+
+
+def test_漏报类型时带分别是的表字段问题仍按原话表名():
+    """「…有哪些字段，分别是什么含义」是字段问题，不能被「分别是」判成取数。
+
+    上一轮是支付金额时，表目标仍取原话里的表和目录，不把继承来的指标当表名。
+    """
+    question = "dwd_trade_refund_di 有哪些字段，分别是什么含义"
+    stub = EntryStub({question: {"metric": None}})
+    metric_tool = SpyTool("query_metric")
+    knowledge_tool = SpyTool("query_knowledge", message="字段清单")
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        registry=_registry(metric_tool, knowledge_tool),
+        today=date(2026, 3, 31),
+        conversation=_conversation_with_payment_turn(),
+    )
+
+    assert result.ok, result.message
+    assert knowledge_tool.calls == [
+        {"kind": "table_fields", "target": "dwd_trade_refund_di"}
+    ]
+    assert not metric_tool.calls
+
+
+@pytest.mark.parametrize(
+    "question", ["dwd_trade_refund_di有哪些字段", "查dwd_trade_refund_di有哪些字段"]
+)
+def test_表字段追问按原话表名而不把旧指标当表名(question):
+    """从支付金额追问「dwd_trade_refund_di有哪些字段」时，target 必须是表名。
+
+    中文紧挨表名（「查dwd_trade_refund_di」）也要能定位——用 `\b` 会把它漏掉。
+    """
+    stub = EntryStub(
+        {
+            question: {
+                "request_type": "knowledge",
+                "is_followup": True,
+                "knowledge": {"kind": "table_fields", "target": ""},
+            }
+        }
+    )
+    metric_tool = SpyTool("query_metric")
+    knowledge_tool = SpyTool("query_knowledge", message="字段清单")
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        registry=_registry(metric_tool, knowledge_tool),
+        today=date(2026, 3, 31),
+        conversation=_conversation_with_payment_turn(),
+    )
+
+    assert result.ok, result.message
+    assert knowledge_tool.calls == [
+        {"kind": "table_fields", "target": "dwd_trade_refund_di"}
+    ]
+    assert not metric_tool.calls
+
+
+def test_追问口径问题可沿用上一轮指标():
+    question = "这个指标怎么算"
+    stub = EntryStub(
+        {
+            question: {
+                "request_type": "knowledge",
+                "is_followup": True,
+                "knowledge": {"kind": "metric_detail", "target": ""},
+            }
+        }
+    )
+    metric_tool = SpyTool("query_metric")
+    knowledge_tool = SpyTool("query_knowledge", message="口径")
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        registry=_registry(metric_tool, knowledge_tool),
+        today=date(2026, 3, 31),
+        conversation=_conversation_with_payment_turn(),
+    )
+
+    assert result.ok, result.message
+    assert knowledge_tool.calls == [
+        {"kind": "metric_detail", "target": "payment_amount"}
+    ]
+    assert not metric_tool.calls
+
+
 def test_归因从第一轮就进harness且首步槽位交给首个切片():
     question = "订单为什么跌"
     stub = EntryStub(
@@ -1218,6 +1565,7 @@ def test_时间子集量词不当作排名(phrase):
     assert "时间" in result.message
     assert not tool.calls, "澄清时必须零查询"
     assert stub.entry_calls == 1
+    assert parse.explicit_rank(question) is None, "时间子集不能当成排名"
 
 
 @pytest.mark.parametrize(
@@ -1679,6 +2027,944 @@ def test_页面入口首尾空白只解析一次(march_env):
     conditions = result["query_conditions"]
     assert conditions["time"] == "近7天"
     assert conditions["dimensions"] == ["产品"]
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+def test_页面入口明确只看iOS补上平台条件并查对数值(march_env, mode):
+    """模型/计划漏掉 platform 时，原话「只看 iOS」必须真的落进 SQL。"""
+    question = "昨天只看iOS的支付金额"
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", status="explicit", fragment="昨天"
+            )
+        }
+    )
+    before = march_env.source.execute_calls
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert result["ok"], (mode, result["message"])
+    assert march_env.source.execute_calls - before == 1
+    sql = result["sql"]
+    assert "platform" in sql and "'ios'" in sql, (mode, sql)
+    assert "pt = '20260330'" in sql, (mode, sql)
+    mask = (march_env.frame["pt"] == "20260330") & (
+        march_env.frame["platform"] == "ios"
+    )
+    expected = float(march_env.frame.loc[mask, "amount"].sum())
+    assert result["data"]["rows"][0][0] == pytest.approx(expected)
+    assert stub.entry_calls == 1 and stub.tool_parse_calls == 0
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+def test_页面入口平台条件与计划矛盾时不执行(march_env, mode):
+    """原话只看 iOS，计划却是 android：执行前拒绝，零次 SQL。"""
+    question = "昨天只看iOS的支付金额"
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", status="explicit", fragment="昨天"
+            )
+        }
+    )
+    stub.plans = {
+        question: {"filters": [{"column": "platform", "op": "=", "value": "android"}]}
+    }
+    before = march_env.source.execute_calls
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert not result["ok"], (mode, result["message"])
+    assert march_env.source.execute_calls == before, "矛盾条件不能被执行"
+    assert "矛盾" in result["message"], result["message"]
+    assert "ios" in result["message"].lower()
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+def test_页面入口按平台只是分组不补筛选(march_env, mode):
+    """普通「按平台看」是分组，不能擅自加上任何平台取值筛选。"""
+    question = "昨天按平台的支付金额"
+    march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", ["平台"], status="explicit", fragment="昨天"
+            )
+        }
+    )
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert result["ok"], (mode, result["message"])
+    sql = result["sql"]
+    assert "GROUP BY platform" in sql, (mode, sql)
+    assert "platform =" not in sql and "platform IN" not in sql, (mode, sql)
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+@pytest.mark.parametrize(
+    "question,plan",
+    [
+        # 模型计划漏掉 limit
+        ("昨天前2名产品的支付金额", {}),
+        # 中文数字
+        ("昨天前两名产品的支付金额", {}),
+        # 错误的 N 与排序方向：用户明确说前 2 名，必须按指标降序取 2
+        ("昨天前2名产品的支付金额", {"order_by": "metric", "descending": True, "limit": 5}),
+        ("昨天前两名产品的支付金额", {"order_by": "time", "descending": False, "limit": 5}),
+        # 明确「最高」时也按指标降序（与无方向的默认一致）
+        ("昨天支付金额最高的前两名产品", {"order_by": "metric", "descending": True, "limit": 2}),
+    ],
+)
+def test_页面入口明确前N名保证LIMIT与排序(march_env, mode, question, plan):
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", ["产品"], status="explicit", fragment="昨天"
+            )
+        }
+    )
+    stub.plans = {question: plan}
+    before = march_env.source.execute_calls
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert result["ok"], (mode, question, result["message"])
+    assert march_env.source.execute_calls - before == 1
+    sql = result["sql"]
+    assert "LIMIT 2" in sql, (mode, question, sql)
+    assert "ORDER BY payment_amount DESC" in sql, (mode, question, sql)
+    mask = march_env.frame["pt"] == "20260330"
+    expected = (
+        march_env.frame.loc[mask]
+        .groupby("app_name")["amount"]
+        .sum()
+        .nlargest(2)
+        .round(6)
+        .to_dict()
+    )
+    assert _rows(result["data"]["rows"]) == expected
+
+
+def test_页面入口前N名模型漏分组时按排名对象补维度(march_env):
+    """模型连分组都没给时，「前2名产品」仍要按产品分组排名，而不是给一个总计行。"""
+    question = "昨天前2名产品的支付金额"
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", status="explicit", fragment="昨天"
+            )
+        }
+    )
+    stub.plans = {question: {}}
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": "knowledge"}
+        )
+    )
+
+    assert result["ok"], result["message"]
+    sql = result["sql"]
+    assert "GROUP BY app_name" in sql, sql
+    assert "LIMIT 2" in sql, sql
+    mask = march_env.frame["pt"] == "20260330"
+    expected = (
+        march_env.frame.loc[mask]
+        .groupby("app_name")["amount"]
+        .sum()
+        .nlargest(2)
+        .round(6)
+        .to_dict()
+    )
+    assert _rows(result["data"]["rows"]) == expected
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+def test_页面入口单一排名对象不追加模型误填的分组(march_env, mode):
+    """O5：「前2名产品」的排名对象只有一个，模型误填的「渠道」不能变成组合分组。
+
+    按 (渠道, 产品) 排名会得到另一组数字（每个渠道各算一遍），看起来正常却不是
+    用户要的产品前 2 名。原话没提「渠道」时按误填丢掉，只按产品分组。
+    """
+    question = "昨天前2名产品的支付金额"
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", ["渠道"], status="explicit", fragment="昨天"
+            )
+        }
+    )
+    stub.plans = {question: {}}
+    before = march_env.source.execute_calls
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert result["ok"], (mode, result["message"])
+    assert march_env.source.execute_calls - before == 1
+    sql = result["sql"]
+    assert "GROUP BY app_name" in sql, (mode, sql)
+    assert "channel" not in sql.lower(), (mode, sql)
+    assert "LIMIT 2" in sql, (mode, sql)
+    mask = march_env.frame["pt"] == "20260330"
+    expected = (
+        march_env.frame.loc[mask]
+        .groupby("app_name")["amount"]
+        .sum()
+        .nlargest(2)
+        .round(6)
+        .to_dict()
+    )
+    assert _rows(result["data"]["rows"]) == expected, (mode, sql)
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+def test_页面入口排名对象带的后仍不追加模型误填分组(march_env, mode):
+    """Pi O5-R：「前2名的产品」同样要认出排名对象，模型误填的渠道不能变成组合分组。
+
+    「的」或空白隔开时旧正则只截到「前2名」，`rank_dimension_word` 返回空串，
+    [2.5] 的排名对象一致性核对整段跳过，出来的却是渠道前 2 名。
+    """
+    question = "昨天支付金额前2名的产品"
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", ["渠道"], status="explicit", fragment="昨天"
+            )
+        }
+    )
+    stub.plans = {question: {}}
+    before = march_env.source.execute_calls
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert result["ok"], (mode, result["message"])
+    assert march_env.source.execute_calls - before == 1
+    sql = result["sql"]
+    assert "GROUP BY app_name" in sql, (mode, sql)
+    assert "channel" not in sql.lower(), (mode, sql)
+    assert "LIMIT 2" in sql, (mode, sql)
+    mask = march_env.frame["pt"] == "20260330"
+    expected = (
+        march_env.frame.loc[mask]
+        .groupby("app_name")["amount"]
+        .sum()
+        .nlargest(2)
+        .round(6)
+        .to_dict()
+    )
+    assert _rows(result["data"]["rows"]) == expected, (mode, sql)
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+def test_页面入口Top排名对象带的后仍不追加模型误填分组(march_env, mode):
+    """Pi O5-R2：「Top 2的产品」同样要认出排名对象，模型误填的渠道不能变成组合分组。
+
+    旧正则的 top 分支不允许「的」，`rank_dimension_word` 拿到空串，[2.5] 的
+    排名对象一致性核对整段跳过，最终按 (渠道, 产品) 组合分组取前 2 行。
+    """
+    question = "昨天支付金额Top 2的产品"
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", ["渠道"], status="explicit", fragment="昨天"
+            )
+        }
+    )
+    stub.plans = {question: {}}
+    before = march_env.source.execute_calls
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert result["ok"], (mode, result["message"])
+    assert march_env.source.execute_calls - before == 1
+    sql = result["sql"]
+    assert "GROUP BY app_name" in sql, (mode, sql)
+    assert "channel" not in sql.lower(), (mode, sql)
+    assert "LIMIT 2" in sql, (mode, sql)
+    mask = march_env.frame["pt"] == "20260330"
+    expected = (
+        march_env.frame.loc[mask]
+        .groupby("app_name")["amount"]
+        .sum()
+        .nlargest(2)
+        .round(6)
+        .to_dict()
+    )
+    assert _rows(result["data"]["rows"]) == expected, (mode, sql)
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+def test_页面入口前N款带的后仍保证LIMIT(march_env, mode):
+    """Pi O5-R2：「前2款的产品」是排名，不是全量；必须 LIMIT 2 且只回两组。"""
+    question = "昨天各产品支付金额前2款的产品"
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", ["产品"], status="explicit", fragment="昨天"
+            )
+        }
+    )
+    stub.plans = {question: {}}
+    before = march_env.source.execute_calls
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert result["ok"], (mode, result["message"])
+    assert march_env.source.execute_calls - before == 1
+    sql = result["sql"]
+    assert "LIMIT 2" in sql, (mode, sql)
+    assert "LIMIT 10000" not in sql, (mode, sql)
+    mask = march_env.frame["pt"] == "20260330"
+    expected = (
+        march_env.frame.loc[mask]
+        .groupby("app_name")["amount"]
+        .sum()
+        .nlargest(2)
+        .round(6)
+        .to_dict()
+    )
+    assert _rows(result["data"]["rows"]) == expected, (mode, sql)
+    assert len(result["data"]["rows"]) == 2, (mode, sql)
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+def test_页面入口排名对象后置分组仍澄清且零执行(march_env, mode):
+    """Pi O5-R 相邻反例：「前2名的产品，按渠道看」确实另说了分组，不能组合分组执行。"""
+    question = "昨天前2名的产品，按渠道看"
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", ["渠道"], status="explicit", fragment="昨天"
+            )
+        }
+    )
+    stub.plans = {question: {}}
+    before = march_env.source.execute_calls
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert not result["ok"], (mode, result)
+    assert march_env.source.execute_calls == before, "排名口径不确定时不能执行"
+    assert "渠道" in result["message"] and "排名" in result["message"], result["message"]
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+def test_页面入口排名对象与明确分组并存时澄清且零执行(march_env, mode):
+    """原话确实另说了分组（「各渠道前2名产品」）时，无法确定排名口径，执行前澄清。"""
+    question = "昨天各渠道前2名产品的支付金额"
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", ["渠道"], status="explicit", fragment="昨天"
+            )
+        }
+    )
+    stub.plans = {question: {}}
+    before = march_env.source.execute_calls
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert not result["ok"], (mode, result)
+    assert march_env.source.execute_calls == before, "排名口径不确定时不能执行"
+    assert "渠道" in result["message"] and "排名" in result["message"], result["message"]
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+def test_页面入口普通按渠道分组不受排名核对影响(march_env, mode):
+    """相邻正向反例：普通「按渠道」只是分组，不触发排名对象的替换或澄清。"""
+    question = "昨天按渠道的支付金额"
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", ["渠道"], status="explicit", fragment="昨天"
+            )
+        }
+    )
+    stub.plans = {question: {}}
+    before = march_env.source.execute_calls
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert result["ok"], (mode, result["message"])
+    assert march_env.source.execute_calls - before == 1
+    sql = result["sql"]
+    assert "GROUP BY channel" in sql, (mode, sql)
+    mask = march_env.frame["pt"] == "20260330"
+    expected = (
+        march_env.frame.loc[mask].groupby("channel")["amount"].sum().round(6).to_dict()
+    )
+    assert _rows(result["data"]["rows"]) == expected, (mode, sql)
+
+
+def test_排名对象允许名位后的或空白():
+    """量词后接「的」或空格时，排名对象仍要能读出来（Pi O5-R / O5-R2）。"""
+    assert parse.explicit_rank("昨天支付金额前2名的产品") == 2
+    assert parse.rank_dimension_word("昨天支付金额前2名的产品") == "产品"
+    assert parse.rank_dimension_word("昨天支付金额前2名 产品") == "产品"
+    assert parse.rank_dimension_word("昨天前2名的渠道") == "渠道"
+    assert parse.rank_dimension_word("昨天前2名的支付金额") == ""
+    # O5-R2：Top N 与「个/款」量词分支同样允许「的」
+    assert parse.explicit_rank("昨天支付金额Top 2的产品") == 2
+    assert parse.rank_dimension_word("昨天支付金额Top 2的产品") == "产品"
+    assert parse.explicit_rank("昨天各产品支付金额前2款的产品") == 2
+    assert parse.rank_dimension_word("昨天各产品支付金额前2款的产品") == "产品"
+
+
+def test_排名方向识别():
+    assert parse.rank_direction("昨天各产品支付金额升序排名前2名") == "asc"
+    assert parse.rank_direction("昨天支付金额最低的前两名产品") == "asc"
+    assert parse.rank_direction("昨天支付金额从低到高排名前2名") == "asc"
+    assert parse.rank_direction("昨天支付金额最高的前两名产品") == "desc"
+    assert parse.rank_direction("昨天前2名产品的支付金额") == ""
+    assert parse.rank_direction(
+        "昨天支付金额升序和降序排名前2名产品"
+    ) == "conflict"
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+@pytest.mark.parametrize(
+    "question,plan",
+    [
+        (
+            "昨天各产品支付金额升序排名前2名",
+            {"order_by": "metric", "descending": False, "limit": 2},
+        ),
+        (
+            "昨天支付金额最低的前两名产品",
+            {"order_by": "metric", "descending": False, "limit": 2},
+        ),
+        # 计划方向/数量写反时，用户明确的升序仍然优先
+        (
+            "昨天各产品支付金额升序排名前2名",
+            {"order_by": "time", "descending": True, "limit": 5},
+        ),
+    ],
+)
+def test_页面入口明确升序排名保留ASC并取最小两组(march_env, mode, question, plan):
+    """用户明确「升序 / 最低」时，不能被普通 Top N 的默认降序静默反转。"""
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "昨天", ["产品"], status="explicit", fragment="昨天"
+            )
+        }
+    )
+    stub.plans = {question: plan}
+    before = march_env.source.execute_calls
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert result["ok"], (mode, question, result["message"])
+    assert march_env.source.execute_calls - before == 1
+    sql = result["sql"]
+    assert "ORDER BY payment_amount ASC" in sql, (mode, question, sql)
+    assert "LIMIT 2" in sql, (mode, question, sql)
+    mask = march_env.frame["pt"] == "20260330"
+    expected = (
+        march_env.frame.loc[mask]
+        .groupby("app_name")["amount"]
+        .sum()
+        .nsmallest(2)
+        .round(6)
+        .to_dict()
+    )
+    assert _rows(result["data"]["rows"]) == expected
+
+
+def test_页面入口排名方向冲突时执行前澄清(tmp_path):
+    from tests.test_ossie import SemanticStub
+
+    source = FixtureDataSource()
+    source.execute = lambda *args, **kwargs: pytest.fail("方向冲突不能执行 SQL")
+    result = pipeline.run(
+        "昨天支付金额升序和降序排名前2名产品的支付金额",
+        structured=True,
+        llm=SemanticStub(
+            {"metric": "payment_amount", "time": {"expr": "昨天"}, "dimensions": ["产品"]},
+            {"order_by": "metric", "descending": False, "limit": 2},
+        ),
+        kb=KnowledgeBase(),
+        datasource=source,
+        today=date(2026, 3, 31),
+        output_dir=tmp_path,
+    )
+
+    assert not result.ok
+    assert "方向" in result.message
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])
+def test_页面入口前2个平台排名保留窗口与分组(march_env, mode):
+    """「近7天前2个平台」：时间窗口、平台分组和 LIMIT 2 必须同时成立。"""
+    question = "近7天前2个平台的支付金额"
+    stub = march_env.use_stub(
+        {
+            question: _data(
+                "payment_amount", "近7天", ["平台"], status="explicit", fragment="近7天"
+            )
+        }
+    )
+    stub.plans = {question: {}}
+    result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": question, "query_mode": mode}
+        )
+    )
+
+    assert result["ok"], (mode, result["message"])
+    sql = result["sql"]
+    assert "pt >= '20260324'" in sql and "pt <= '20260330'" in sql, (mode, sql)
+    assert "GROUP BY platform" in sql, (mode, sql)
+    assert "LIMIT 2" in sql, (mode, sql)
+    mask = (march_env.frame["pt"] >= "20260324") & (
+        march_env.frame["pt"] <= "20260330"
+    )
+    expected = (
+        march_env.frame.loc[mask]
+        .groupby("platform")["amount"]
+        .sum()
+        .nlargest(2)
+        .round(6)
+        .to_dict()
+    )
+    assert _rows(result["data"]["rows"]) == expected
+
+
+def test_并列指标在真实工具上零执行并列出指标(tmp_path):
+    """模型只给 payment_amount 时，「支付金额和退款金额」也不能悄悄只查一个。"""
+    root = tmp_path / "parallel"
+    _write_payment_fixture(root, date(2026, 3, 1), date(2026, 4, 5))
+    source = CountingFixture(root)
+    question = "昨天支付金额和退款金额分别是多少"
+    stub = EntryStub(
+        {
+            question: _data(
+                "payment_amount", "昨天", status="explicit", fragment="昨天"
+            )
+        }
+    )
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        datasource=source,
+        registry=ToolRegistry(
+            [ToolEntry(name="query_metric", tool=QueryMetricTool())]
+        ),
+        today=date(2026, 3, 31),
+        output_dir=tmp_path,
+    )
+
+    assert not result.ok
+    assert source.execute_calls == 0, "并列指标必须在执行前停下"
+    assert "payment_amount" in result.message
+    assert "refund_amount" in result.message
+
+
+def test_并列指标按最长别名匹配避免重叠误判():
+    from src.tools.query_metric import _parallel_metrics
+
+    kb = KnowledgeBase()
+    assert not _parallel_metrics("昨天净营收是多少", kb)
+    assert not _parallel_metrics("昨天通话收入是多少", kb)
+    assert not _parallel_metrics("昨天支付金额和充值金额分别是多少", kb)
+    assert [card.metric for card in _parallel_metrics("昨天支付金额和退款金额分别是多少", kb)] == [
+        "payment_amount",
+        "refund_amount",
+    ]
+
+
+def test_页面入口首页理解只清分组保留实体(march_env):
+    """首步理解路径同样共用 `_entity_to_inherit`：「那不分产品了」保留 haven。"""
+    first = "昨天各产品的支付金额"
+    second = "那不分产品了"
+    first_answer = _data(
+        "payment_amount", "昨天", ["产品"], status="explicit", fragment="昨天"
+    )
+    first_answer["entity"] = {"type": "app", "value": "haven"}
+    march_env.use_stub(
+        {
+            first: first_answer,
+            second: {
+                "is_followup": True,
+                "request_type": "data",
+                "metric": "payment_amount",
+                "entity": None,
+                "time": {"status": "inherited"},
+                "dimensions": [],
+            },
+        }
+    )
+    first_result = _sse_result(
+        march_env.client.post(
+            "/api/query", json={"question": first, "query_mode": "knowledge"}
+        )
+    )
+    assert first_result["ok"], first_result["message"]
+    assert "GROUP BY app_name" in first_result["sql"]
+
+    before = march_env.source.execute_calls
+    second_result = _sse_result(
+        march_env.client.post(
+            "/api/query",
+            json={
+                "question": second,
+                "query_mode": "knowledge",
+                "conversation_id": first_result["conversation_id"],
+            },
+        )
+    )
+
+    assert second_result["ok"], second_result["message"]
+    assert march_env.source.execute_calls - before == 1
+    sql = second_result["sql"]
+    assert "app_name = 'haven'" in sql, sql
+    assert "GROUP BY" not in sql, sql
+    expected = march_env.frame[
+        (march_env.frame["pt"] == "20260330")
+        & (march_env.frame["app_name"] == "haven")
+    ]["amount"].sum()
+    assert second_result["data"]["rows"][0][0] == pytest.approx(float(expected))
+
+
+def test_旧入口排名未兑现时零执行(tmp_path):
+    from tests.test_pipeline import StubLLM
+
+    root = tmp_path / "legacy-rank"
+    _write_payment_fixture(root, date(2026, 3, 1), date(2026, 4, 5))
+    source = CountingFixture(root)
+    sql = """
+SELECT app_name, sum(amount) AS payment_amount
+FROM sitindw.dwd_trade_payment_di
+WHERE pt = '20260330'
+GROUP BY app_name
+ORDER BY payment_amount DESC
+"""
+    result = pipeline.run(
+        "昨天前2名产品的支付金额",
+        llm=StubLLM(
+            sql=sql,
+            intent={
+                "metric": "payment_amount",
+                "entity": None,
+                "time": {"expr": "昨天"},
+                "dimensions": ["产品"],
+            },
+        ),
+        kb=KnowledgeBase(),
+        datasource=source,
+        today=date(2026, 3, 31),
+        output_dir=tmp_path,
+    )
+
+    assert not result.ok
+    assert source.execute_calls == 0, "没写出 LIMIT 2 的排名 SQL 不能执行"
+    assert "前 2 名" in result.message
+
+
+def test_旧入口升序排名按ASC执行并取最小两组(tmp_path):
+    from tests.test_pipeline import StubLLM
+
+    root = tmp_path / "legacy-asc"
+    frame = _write_payment_fixture(root, date(2026, 3, 1), date(2026, 4, 5))
+    source = CountingFixture(root)
+    sql = """
+SELECT app_name, sum(amount) AS payment_amount
+FROM sitindw.dwd_trade_payment_di
+WHERE pt = '20260330'
+GROUP BY app_name
+ORDER BY payment_amount ASC
+LIMIT 2
+"""
+    result = pipeline.run(
+        "昨天支付金额最低的前两名产品",
+        llm=StubLLM(
+            sql=sql,
+            intent={
+                "metric": "payment_amount",
+                "entity": None,
+                "time": {"expr": "昨天"},
+                "dimensions": ["产品"],
+            },
+        ),
+        kb=KnowledgeBase(),
+        datasource=source,
+        today=date(2026, 3, 31),
+        output_dir=tmp_path,
+    )
+
+    assert result.ok, result.message
+    assert source.execute_calls == 1
+    expected = (
+        frame.loc[frame["pt"] == "20260330"]
+        .groupby("app_name")["amount"]
+        .sum()
+        .nsmallest(2)
+        .round(6)
+        .to_dict()
+    )
+    assert _rows(result.result.rows) == expected
+
+
+def test_旧入口升序问题写成降序时零执行(tmp_path):
+    from tests.test_pipeline import StubLLM
+
+    root = tmp_path / "legacy-asc-wrong"
+    _write_payment_fixture(root, date(2026, 3, 1), date(2026, 4, 5))
+    source = CountingFixture(root)
+    sql = """
+SELECT app_name, sum(amount) AS payment_amount
+FROM sitindw.dwd_trade_payment_di
+WHERE pt = '20260330'
+GROUP BY app_name
+ORDER BY payment_amount DESC
+LIMIT 2
+"""
+    result = pipeline.run(
+        "昨天支付金额最低的前两名产品",
+        llm=StubLLM(
+            sql=sql,
+            intent={
+                "metric": "payment_amount",
+                "entity": None,
+                "time": {"expr": "昨天"},
+                "dimensions": ["产品"],
+            },
+        ),
+        kb=KnowledgeBase(),
+        datasource=source,
+        today=date(2026, 3, 31),
+        output_dir=tmp_path,
+    )
+
+    assert not result.ok
+    assert source.execute_calls == 0, "用户要升序时不能执行降序排名"
+    assert "升序" in result.message
+
+
+def test_旧入口排名对象不允许附加误填分组(tmp_path):
+    """O5 旧入口：模型多按一个维度分组时，「前2名产品」不能执行成组合排名。"""
+    from tests.test_pipeline import StubLLM
+
+    root = tmp_path / "legacy-rank-group"
+    _write_payment_fixture(root, date(2026, 3, 1), date(2026, 4, 5))
+    source = CountingFixture(root)
+    sql = """
+SELECT channel, app_name, sum(amount) AS payment_amount
+FROM sitindw.dwd_trade_payment_di
+WHERE pt = '20260330'
+GROUP BY channel, app_name
+ORDER BY payment_amount DESC
+LIMIT 2
+"""
+    result = pipeline.run(
+        "昨天前2名产品的支付金额",
+        llm=StubLLM(
+            sql=sql,
+            intent={
+                "metric": "payment_amount",
+                "entity": None,
+                "time": {"expr": "昨天"},
+                "dimensions": ["渠道"],
+            },
+        ),
+        kb=KnowledgeBase(),
+        datasource=source,
+        today=date(2026, 3, 31),
+        output_dir=tmp_path,
+    )
+
+    assert not result.ok
+    assert source.execute_calls == 0, "组合分组的前2名不是产品前2名，不能执行"
+    assert "app_name" in result.message and "channel" in result.message, result.message
+
+
+def test_旧入口排名对象带的后组合分组零执行(tmp_path):
+    """Pi O5-R 旧入口：排名对象写成「前2名的产品」时，组合分组 SQL 也必须拦下。"""
+    from tests.test_pipeline import StubLLM
+
+    root = tmp_path / "legacy-rank-group-de"
+    _write_payment_fixture(root, date(2026, 3, 1), date(2026, 4, 5))
+    source = CountingFixture(root)
+    sql = """
+SELECT channel, app_name, sum(amount) AS payment_amount
+FROM sitindw.dwd_trade_payment_di
+WHERE pt = '20260330'
+GROUP BY channel, app_name
+ORDER BY payment_amount DESC
+LIMIT 2
+"""
+    result = pipeline.run(
+        "昨天支付金额前2名的产品",
+        llm=StubLLM(
+            sql=sql,
+            intent={
+                "metric": "payment_amount",
+                "entity": None,
+                "time": {"expr": "昨天"},
+                "dimensions": ["渠道"],
+            },
+        ),
+        kb=KnowledgeBase(),
+        datasource=source,
+        today=date(2026, 3, 31),
+        output_dir=tmp_path,
+    )
+
+    assert not result.ok
+    assert source.execute_calls == 0, "组合分组的前2名不是产品前2名，不能执行"
+    assert "app_name" in result.message and "channel" in result.message, result.message
+
+
+def test_旧入口Top排名对象带的后组合分组零执行(tmp_path):
+    """Pi O5-R2 旧入口：排名对象写成「Top 2的产品」时，组合分组 SQL 也必须拦下。"""
+    from tests.test_pipeline import StubLLM
+
+    root = tmp_path / "legacy-rank-group-top"
+    _write_payment_fixture(root, date(2026, 3, 1), date(2026, 4, 5))
+    source = CountingFixture(root)
+    sql = """
+SELECT channel, app_name, sum(amount) AS payment_amount
+FROM sitindw.dwd_trade_payment_di
+WHERE pt = '20260330'
+GROUP BY channel, app_name
+ORDER BY payment_amount DESC
+LIMIT 2
+"""
+    result = pipeline.run(
+        "昨天支付金额Top 2的产品",
+        llm=StubLLM(
+            sql=sql,
+            intent={
+                "metric": "payment_amount",
+                "entity": None,
+                "time": {"expr": "昨天"},
+                "dimensions": ["渠道"],
+            },
+        ),
+        kb=KnowledgeBase(),
+        datasource=source,
+        today=date(2026, 3, 31),
+        output_dir=tmp_path,
+    )
+
+    assert not result.ok
+    assert source.execute_calls == 0, "组合分组的前2名不是产品前2名，不能执行"
+    assert "app_name" in result.message and "channel" in result.message, result.message
+
+
+def test_旧入口单一排名对象按自身分组执行并取最大两组(tmp_path):
+    """相邻正向反例：只按排名对象分组的旧入口 SQL 仍正常执行。"""
+    from tests.test_pipeline import StubLLM
+
+    root = tmp_path / "legacy-rank-object"
+    frame = _write_payment_fixture(root, date(2026, 3, 1), date(2026, 4, 5))
+    source = CountingFixture(root)
+    sql = """
+SELECT app_name, sum(amount) AS payment_amount
+FROM sitindw.dwd_trade_payment_di
+WHERE pt = '20260330'
+GROUP BY app_name
+ORDER BY payment_amount DESC
+LIMIT 2
+"""
+    result = pipeline.run(
+        "昨天前2名产品的支付金额",
+        llm=StubLLM(
+            sql=sql,
+            intent={
+                "metric": "payment_amount",
+                "entity": None,
+                "time": {"expr": "昨天"},
+                "dimensions": ["渠道"],
+            },
+        ),
+        kb=KnowledgeBase(),
+        datasource=source,
+        today=date(2026, 3, 31),
+        output_dir=tmp_path,
+    )
+
+    assert result.ok, result.message
+    assert source.execute_calls == 1
+    expected = (
+        frame.loc[frame["pt"] == "20260330"]
+        .groupby("app_name")["amount"]
+        .sum()
+        .nlargest(2)
+        .round(6)
+        .to_dict()
+    )
+    assert _rows(result.result.rows) == expected
+
+
+def test_旧入口平台筛选未兑现时零执行(tmp_path):
+    from tests.test_pipeline import StubLLM
+
+    root = tmp_path / "legacy-platform"
+    _write_payment_fixture(root, date(2026, 3, 1), date(2026, 4, 5))
+    source = CountingFixture(root)
+    sql = """
+SELECT sum(amount) AS payment_amount
+FROM sitindw.dwd_trade_payment_di
+WHERE pt = '20260330'
+"""
+    result = pipeline.run(
+        "昨天只看iOS的支付金额",
+        llm=StubLLM(
+            sql=sql,
+            intent={
+                "metric": "payment_amount",
+                "entity": None,
+                "time": {"expr": "昨天"},
+                "dimensions": [],
+            },
+        ),
+        kb=KnowledgeBase(),
+        datasource=source,
+        today=date(2026, 3, 31),
+        output_dir=tmp_path,
+    )
+
+    assert not result.ok
+    assert source.execute_calls == 0, "漏掉用户明确平台筛选的 SQL 不能执行"
+    assert "platform" in result.message
 
 
 @pytest.mark.parametrize("mode", ["knowledge", "ossie", "mcs"])

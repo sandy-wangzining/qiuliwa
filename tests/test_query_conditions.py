@@ -193,6 +193,36 @@ def test_platform_misclassified_as_app_is_corrected_from_explicit_question(kind,
     assert "platform = 'ios'" in result.sql
 
 
+def test_明确不要排名时清掉模型继续保留的LIMIT(tmp_path):
+    """追问说「不要排名了」时，模型即使仍给出 limit，也不能继续只给前 N 行。"""
+    conversation = Conversation()
+    first = pipeline.run(
+        "昨天各产品支付金额", structured=True,
+        llm=SemanticStub(
+            {"metric": "payment_amount", "time": {"expr": "昨天"}, "dimensions": ["产品"]},
+            {"limit": 2},
+        ),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY,
+        output_dir=tmp_path, conversation=conversation,
+    )
+    assert first.ok and "LIMIT 2" in first.sql, first.message
+
+    followup = pipeline.run(
+        "不要排名了，按产品看", structured=True,
+        llm=SemanticStub(
+            {
+                "is_followup": True, "time": {"expr": ""}, "dimensions": ["产品"],
+                "filters": None, "query_options_changed": True,
+            },
+            {"limit": 2},
+        ),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY,
+        output_dir=tmp_path, conversation=conversation,
+    )
+    assert followup.ok, followup.message
+    assert "LIMIT 2" not in followup.sql, followup.sql
+
+
 def test_time_followup_reuses_confirmed_filters_and_top_n(tmp_path):
     conversation = Conversation()
     conditions = QueryConditions(
