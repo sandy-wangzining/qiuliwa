@@ -193,6 +193,11 @@ class JoinSpec(BaseModel):
     pre_aggregate: bool = True
     keys: list[str] = Field(default_factory=lambda: ["pt"])  # 关联键；pre_aggregate=True 时即产出维度
     extra_keys: list[str] = Field(default_factory=list)  # 仅明细关联：只用于对齐、不出现在结果里
+    #: 空键口径声明（全外关联 + 预聚合）：`"unattributed"` = 两侧同时为 NULL 的
+    #: 产出维度键归入同一「未归属」组，用同一种键编码合并成一行（外侧还原 NULL）。
+    #: None 保留旧行为（等号不匹配 NULL，两侧各成一行）。只作用于**分组维度**——
+    #: `extra_keys` 这类用于匹配订单的空业务键保持未匹配状态，不参与合并。
+    null_key: Literal["unattributed"] | None = None
 
 
 class MetricCard(BaseModel):
@@ -252,6 +257,32 @@ class MetricCard(BaseModel):
     @property
     def is_multi_table(self) -> bool:
         return bool(self.components)
+
+    @property
+    def caliber(self) -> str:
+        """口径版本：口径定义内容的短哈希。
+
+        历史轮次按它核对「当时的数」是按哪个口径算的——定义文本、聚合式、
+        固定过滤、关联规则（类型 / 键 / 空键口径）与来源表任何一处改动
+        都会产生新版本。`resolved_time`（实际统计日期）+ `caliber`
+        （口径版本）共同回答「这一轮的数字是什么时候、按什么口径算的」。
+        """
+        import hashlib
+
+        parts = [
+            self.definition, self.compute.expression, self.source_table,
+            *self.required_filters,
+        ]
+        for component in self.components:
+            parts += [component.table, component.value, *component.filters]
+        if self.join:
+            parts += [
+                self.join.type, *self.join.keys, *self.join.extra_keys,
+                self.join.null_key or "",
+            ]
+        for column in self.entity_columns:
+            parts += [column.name, column.expression or ""]
+        return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:12]
 
     @property
     def tables(self) -> list[str]:

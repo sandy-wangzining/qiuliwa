@@ -89,6 +89,9 @@ def record_turn(
             **(card.archive if card else {}),
             **({"query_conditions": metric.conditions.model_dump()}
                if metric and metric.conditions else {}),
+            # 口径版本：与 resolved_time（实际统计日期）一起回答
+            # 「这一轮的数字是什么时候、按什么口径算的」。
+            **({"caliber": card.caliber} if card else {}),
         },
     )
     conversation.add(turn)

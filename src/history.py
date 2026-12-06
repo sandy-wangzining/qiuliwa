@@ -587,6 +587,9 @@ class SqliteConversationStore:
                     # 否则老库重开只能按默认模式继续，过滤 / 排序 / LIMIT 全丢。
                     "query_conditions": conditions,
                     "conditions_lost": conditions_lost,
+                    # 实际统计日期（「昨天」被解析成的具体日期）：前端「按原日期
+                    # 重查」动作用它把滚动时间词钉回原来的日子。
+                    "resolved_time": r["resolved_time"],
                     # 模式：meta 丢失（老库补列被拒）时从 intent 兜底，重开历史
                     # 不能把 MCS/Ossie 会话误判成 knowledge。
                     "query_mode": _row_query_mode(r),

@@ -352,7 +352,17 @@ def _result_payload(
         # 多带一个 `table`：飞书的分享卡片读的是它（`MetricCard.archive` 里只有
         # 表名清单 `tables`，而多表指标的 `source_table` 恒为空串——只给 tables
         # 的话那份代码要改；给 table 是零成本的兼容）。
-        payload["metric"] = {**result.card.archive, "table": result.card.source_table}
+        payload["metric"] = {
+            **result.card.archive,
+            "table": result.card.source_table,
+            # 口径版本：与历史轮次一起留档，前端「按原日期重查」时核对
+            # 口径有没有变过。
+            "caliber": result.card.caliber,
+        }
+    if result.resolved_time:
+        # 实际统计日期（「昨天」被解析成的具体日期；区间轮是完整区间）：
+        # 历史重查的两个动作「按原日期重查 / 按今天更新」都靠它。
+        payload["resolved_time"] = result.resolved_time
     if result.result and not result.attribution:
         # 归因轮次不给数据表：那只是**最后一条切片**的行，标题却写着「数据（N 行）」，
         # 看着像这份报告的依据。凭据在 `queries` 对账区（每条都有 SQL + 类型）。

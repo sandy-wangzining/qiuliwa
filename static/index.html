@@ -514,6 +514,7 @@ function markActive(id) {
 // `loadCatalog` 再调用本函数更新结论。
 function refreshHistoryReplayNote() {
   let text = '';
+  let actions = null;
   if (lastHistoryMessage) {
     const restored = lastHistoryMessage.query_conditions
       || (lastHistoryMessage.meta || {}).query_conditions;
@@ -536,9 +537,25 @@ function refreshHistoryReplayNote() {
       } else {
         text = '指标目录尚未加载，加载完成后会判断这一轮的条件能否继续复用。';
       }
+    } else if (restored && catalogState === 'ready') {
+      // 条件可复跑时提供两个动作：按原日期重查（把滚动时间词钉回当时实际
+      // 统计的日期/区间）、按今天更新（滚动时间词按今天的日历重新解析）。
+      // 只在历史轮带 resolved_time（滚动时间词被解析过）时渲染。时间表达式
+      // 与 resolved_time 相同说明它本来就是绝对日期/区间（没有跨天漂移），
+      // 不挂动作、时间可直接在编辑器里改——否则绝对日期轮会被「按今天更新」
+      // 静默改成昨天，查出来的是另一个日子的数。
+      const drifted = lastHistoryMessage.resolved_time
+        && lastHistoryMessage.resolved_time !== restored.time;
+      actions = lastHistoryMessage.resolved_time ? {
+        original: drifted
+          ? {...restored, time: lastHistoryMessage.resolved_time} : null,
+        today: drifted && restored.time !== '昨天'
+          ? {...restored, time: restored.time} : null,
+      } : null;
+      if (actions && !actions.original && !actions.today) actions = null;
     }
   }
-  if (!text) {
+  if (!text && !actions) {
     if (historyReplayNote) { historyReplayNote.remove(); historyReplayNote = null; }
     return;
   }
@@ -549,6 +566,31 @@ function refreshHistoryReplayNote() {
     inner.appendChild(historyReplayNote);
   }
   historyReplayNote.textContent = text;
+  if (actions) {
+    const replay = (conditions) => {
+      setConfirmedConditions(conditions);
+      send(conditions);
+    };
+    const row = document.createElement('span');
+    row.className = 'hist-actions';
+    if (actions.original) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '按原日期重查';
+      btn.title = '按当时实际统计的日期 ' + esc(actions.original.time) + ' 重查';
+      btn.onclick = () => replay(actions.original);
+      row.appendChild(btn);
+    }
+    if (actions.today) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '按今天更新';
+      btn.title = '按今天的日历重新解析时间词（如「昨天」）';
+      btn.onclick = () => replay(actions.today);
+      row.appendChild(btn);
+    }
+    historyReplayNote.appendChild(row);
+  }
 }
 
 // 当前会话收到**新的有效终局**并写入了可复跑条件：旧历史那一轮留下的
