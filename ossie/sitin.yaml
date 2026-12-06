@@ -20891,8 +20891,7 @@ metrics:
 - name: fw_online_duration_1d
   description: 当日在线时长，秒（dws_user_pwa_behavior_di.online_duration 合计）
   ai_context:
-    synonyms:
-    - 当日在线时长，秒（dws_user_pw
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -20964,8 +20963,7 @@ metrics:
 - name: fw_online_duration_7d
   description: 近 7 日在线时长，秒（online_duration 合计，含当天）
   ai_context:
-    synonyms:
-    - 近 7 日在线时长，秒（online_d
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21037,8 +21035,7 @@ metrics:
 - name: fw_online_duration_30d
   description: 近 30 日在线时长，秒（online_duration 合计，含当天）
   ai_context:
-    synonyms:
-    - 近 30 日在线时长，秒（online_
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21110,8 +21107,7 @@ metrics:
 - name: fw_live_online_duration_1d
   description: 当日 Live 开播在线时长，秒（live_online_duration 合计）
   ai_context:
-    synonyms:
-    - 当日 Live 开播在线时长，秒（liv
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21183,8 +21179,7 @@ metrics:
 - name: fw_live_online_duration_7d
   description: 近 7 日 Live 开播在线时长，秒（含当天）
   ai_context:
-    synonyms:
-    - 近 7 日 Live 开播在线时长，秒（
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21256,8 +21251,7 @@ metrics:
 - name: fw_live_online_duration_30d
   description: 近 30 日 Live 开播在线时长，秒（含当天）
   ai_context:
-    synonyms:
-    - 近 30 日 Live 开播在线时长，秒
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21329,8 +21323,7 @@ metrics:
 - name: fw_active_days_7d
   description: 近 7 日活跃天数：online_duration > 0 的去重业务日数（0~7）
   ai_context:
-    synonyms:
-    - 近 7 日活跃天数：online_dur
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21402,8 +21395,7 @@ metrics:
 - name: fw_active_days_30d
   description: 近 30 日活跃天数：online_duration > 0 的去重业务日数（0~30）
   ai_context:
-    synonyms:
-    - 近 30 日活跃天数：online_du
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21475,8 +21467,7 @@ metrics:
 - name: fw_live_days_7d
   description: 近 7 日开播天数：live_online_duration > 0 的去重业务日数（0~7）
   ai_context:
-    synonyms:
-    - 近 7 日开播天数：live_onlin
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21548,8 +21539,7 @@ metrics:
 - name: fw_live_days_30d
   description: 近 30 日开播天数：live_online_duration > 0 的去重业务日数（0~30）
   ai_context:
-    synonyms:
-    - 近 30 日开播天数：live_onli
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21621,8 +21611,7 @@ metrics:
 - name: fw_is_ig_active_1d
   description: 当日是否 IG 活跃：当日存在已闭合 IG 平台在线会话为 1，否则为 0
   ai_context:
-    synonyms:
-    - 当日是否 IG 活跃：当日存在已闭合 I
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21694,8 +21683,7 @@ metrics:
 - name: fw_ig_online_duration_7d
   description: 近 7 日 IG 托管会话在线总秒数（dwd_social_online_session_di，platform = IG）
   ai_context:
-    synonyms:
-    - 近 7 日 IG 托管会话在线总秒数（d
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21767,8 +21755,7 @@ metrics:
 - name: fw_total_income_usd_1d
   description: 当日总创收，美元：剔除 10 类系统奖励与 mock 后的正向余额流水合计
   ai_context:
-    synonyms:
-    - 当日总创收，美元：剔除 10 类系统奖励
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21840,8 +21827,7 @@ metrics:
 - name: fw_total_income_usd_7d
   description: 近 7 日总创收，美元：剔除 10 类系统奖励与 mock 后的正向余额流水合计
   ai_context:
-    synonyms:
-    - 近 7 日总创收，美元：剔除 10 类系
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21913,8 +21899,7 @@ metrics:
 - name: fw_total_income_usd_30d
   description: 近 30 日总创收，美元：剔除 10 类系统奖励与 mock 后的正向余额流水合计
   ai_context:
-    synonyms:
-    - 近 30 日总创收，美元：剔除 10 类
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -21986,8 +21971,7 @@ metrics:
 - name: fw_video_income_usd_1d
   description: 当日视频创收，美元：change_type = VIDEO_CALL 的正向余额流水合计
   ai_context:
-    synonyms:
-    - 当日视频创收，美元：change_typ
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22059,8 +22043,7 @@ metrics:
 - name: fw_video_income_usd_7d
   description: 近 7 日视频创收，美元：change_type = VIDEO_CALL 的正向余额流水合计
   ai_context:
-    synonyms:
-    - 近 7 日视频创收，美元：change_
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22132,8 +22115,7 @@ metrics:
 - name: fw_video_income_usd_30d
   description: 近 30 日视频创收，美元：change_type = VIDEO_CALL 的正向余额流水合计
   ai_context:
-    synonyms:
-    - 近 30 日视频创收，美元：change
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22205,8 +22187,7 @@ metrics:
 - name: fw_message_income_usd_1d
   description: 当日消息创收，美元：change_type 为 MESSAGE_TEXT、PWA4、INS_MESSAGE_TEXT 的正向余额流水合计
   ai_context:
-    synonyms:
-    - 当日消息创收，美元：change_typ
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22278,8 +22259,7 @@ metrics:
 - name: fw_message_income_usd_7d
   description: 近 7 日消息创收，美元：change_type 为 MESSAGE_TEXT、PWA4、INS_MESSAGE_TEXT 的正向余额流水合计
   ai_context:
-    synonyms:
-    - 近 7 日消息创收，美元：change_
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22351,8 +22331,7 @@ metrics:
 - name: fw_message_income_usd_30d
   description: 近 30 日消息创收，美元：change_type 为 MESSAGE_TEXT、PWA4、INS_MESSAGE_TEXT 的正向余额流水合计
   ai_context:
-    synonyms:
-    - 近 30 日消息创收，美元：change
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22424,8 +22403,7 @@ metrics:
 - name: fw_withdraw_apply_amount_usd_1d
   description: 当日提现申请金额，美元：按创建日归集、全部状态、含 0 金额
   ai_context:
-    synonyms:
-    - 当日提现申请金额，美元：按创建日归集、全
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22497,8 +22475,7 @@ metrics:
 - name: fw_withdraw_apply_amount_usd_7d
   description: 近 7 日提现申请金额，美元：全部状态、含 0 金额
   ai_context:
-    synonyms:
-    - 近 7 日提现申请金额，美元：全部状态、
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22570,8 +22547,7 @@ metrics:
 - name: fw_withdraw_apply_amount_usd_30d
   description: 近 30 日提现申请金额，美元：全部状态、含 0 金额
   ai_context:
-    synonyms:
-    - 近 30 日提现申请金额，美元：全部状态
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22643,8 +22619,7 @@ metrics:
 - name: fw_withdraw_apply_cnt_7d
   description: 近 7 日提现申请单数（全部状态，含 0 金额）
   ai_context:
-    synonyms:
-    - 近 7 日提现申请单数（全部状态，含 0
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22716,8 +22691,7 @@ metrics:
 - name: fw_cum_withdraw_amount_usd
   description: 截至 bizdate 全历史累计提现金额，美元（遍历 pt <= bizdate 全部提现分区；全部状态，含被拒/失败/待审，与 ads_pwa_activity_di 成材口径一致）
   ai_context:
-    synonyms:
-    - 截至 bizdate 全历史累计提现金额
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22789,8 +22763,7 @@ metrics:
 - name: fw_is_chengcai
   description: 是否已成材：全部状态的累计提现金额 >= 50 美元为 1，否则为 0（与 ads_pwa_activity_di.chengcai_new_users 同口径）
   ai_context:
-    synonyms:
-    - 是否已成材：全部状态的累计提现金额 >=
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22862,8 +22835,7 @@ metrics:
 - name: fw_video_ring_exposure_count_1d
   description: 当日恋爱铃被曝光次数（记在被展示女端行）
   ai_context:
-    synonyms:
-    - 当日恋爱铃被曝光次数（记在被展示女端行）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -22935,8 +22907,7 @@ metrics:
 - name: fw_video_ring_exposure_count_7d
   description: 近 7 日恋爱铃被曝光次数
   ai_context:
-    synonyms:
-    - 近 7 日恋爱铃被曝光次数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23008,8 +22979,7 @@ metrics:
 - name: fw_video_ring_exposure_count_30d
   description: 近 30 日恋爱铃被曝光次数
   ai_context:
-    synonyms:
-    - 近 30 日恋爱铃被曝光次数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23081,8 +23051,7 @@ metrics:
 - name: fw_video_ring_click_count_1d
   description: 当日恋爱铃被点击次数
   ai_context:
-    synonyms:
-    - 当日恋爱铃被点击次数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23154,8 +23123,7 @@ metrics:
 - name: fw_video_ring_click_count_7d
   description: 近 7 日恋爱铃被点击次数
   ai_context:
-    synonyms:
-    - 近 7 日恋爱铃被点击次数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23227,8 +23195,7 @@ metrics:
 - name: fw_video_ring_click_count_30d
   description: 近 30 日恋爱铃被点击次数
   ai_context:
-    synonyms:
-    - 近 30 日恋爱铃被点击次数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23301,8 +23268,7 @@ metrics:
   description: 当日收到视频来电次数（被叫主口径）：order_type = VIDEO_CALL、create_user_id = male_user_id、status <> CALL_BACK，且 reason_type
     不在 FEMALE_BUSY、MALE_CANCEL_WITHIN_5S、INIT_MALE_CANCEL 内
   ai_context:
-    synonyms:
-    - 当日收到视频来电次数（被叫主口径）：or
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23375,8 +23341,7 @@ metrics:
 - name: fw_video_connect_receive_cnt_7d
   description: 近 7 日收到视频来电次数（被叫主口径）
   ai_context:
-    synonyms:
-    - 近 7 日收到视频来电次数（被叫主口径）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23448,8 +23413,7 @@ metrics:
 - name: fw_video_connect_receive_cnt_30d
   description: 近 30 日收到视频来电次数（被叫主口径）
   ai_context:
-    synonyms:
-    - 近 30 日收到视频来电次数（被叫主口径
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23521,8 +23485,7 @@ metrics:
 - name: fw_receive_video_count_1d
   description: 当日在线收到系统分发视频次数（行为日表触达口径，含 mock）
   ai_context:
-    synonyms:
-    - 当日在线收到系统分发视频次数（行为日表触
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23594,8 +23557,7 @@ metrics:
 - name: fw_receive_video_count_7d
   description: 近 7 日在线收到系统分发视频次数（含 mock）
   ai_context:
-    synonyms:
-    - '近 7 日在线收到系统分发视频次数（含 '
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23667,8 +23629,7 @@ metrics:
 - name: fw_receive_video_count_30d
   description: 近 30 日在线收到系统分发视频次数（含 mock）
   ai_context:
-    synonyms:
-    - 近 30 日在线收到系统分发视频次数（含
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23740,8 +23701,7 @@ metrics:
 - name: fw_video_accept_cnt_1d
   description: 当日女用户接受视频次数：被叫分发口径且 call_duration > 0
   ai_context:
-    synonyms:
-    - '当日女用户接受视频次数：被叫分发口径且 '
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23813,8 +23773,7 @@ metrics:
 - name: fw_video_accept_cnt_7d
   description: 近 7 日女用户接受视频次数：被叫分发口径且 call_duration > 0
   ai_context:
-    synonyms:
-    - 近 7 日女用户接受视频次数：被叫分发口
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23886,8 +23845,7 @@ metrics:
 - name: fw_video_accept_cnt_30d
   description: 近 30 日女用户接受视频次数：被叫分发口径且 call_duration > 0
   ai_context:
-    synonyms:
-    - 近 30 日女用户接受视频次数：被叫分发
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -23959,8 +23917,7 @@ metrics:
 - name: fw_video_reject_cnt_1d
   description: 当日拒接或超时未接受次数：被叫分发口径且 reason_type 为 FEMALE_CALL_REJECT、FEMALE_NO_RESPONSE、FEMALE_NO_RESPONSE_BACKEND
   ai_context:
-    synonyms:
-    - 当日拒接或超时未接受次数：被叫分发口径且
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24032,8 +23989,7 @@ metrics:
 - name: fw_video_reject_cnt_7d
   description: 近 7 日拒接或超时未接受次数
   ai_context:
-    synonyms:
-    - 近 7 日拒接或超时未接受次数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24105,8 +24061,7 @@ metrics:
 - name: fw_video_reject_cnt_30d
   description: 近 30 日拒接或超时未接受次数
   ai_context:
-    synonyms:
-    - 近 30 日拒接或超时未接受次数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24178,8 +24133,7 @@ metrics:
 - name: fw_video_connect_succ_cnt_1d
   description: 当日视频接通次数：被叫分发口径且 call_duration > 0（与 video_accept_cnt_1d 同口径）
   ai_context:
-    synonyms:
-    - 当日视频接通次数：被叫分发口径且 cal
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24251,8 +24205,7 @@ metrics:
 - name: fw_video_connect_succ_cnt_7d
   description: 近 7 日视频接通次数（与 video_accept_cnt 同口径）
   ai_context:
-    synonyms:
-    - 近 7 日视频接通次数（与 video_
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24324,8 +24277,7 @@ metrics:
 - name: fw_video_connect_succ_cnt_30d
   description: 近 30 日视频接通次数（与 video_accept_cnt_30d 同口径）
   ai_context:
-    synonyms:
-    - 近 30 日视频接通次数（与 video
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24397,8 +24349,7 @@ metrics:
 - name: fw_video_valid_connect_cnt_1d
   description: 当日有效视频通话接通次数：被叫分发口径、status = PAID、5 <= call_duration < 10000
   ai_context:
-    synonyms:
-    - 当日有效视频通话接通次数：被叫分发口径、
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24470,8 +24421,7 @@ metrics:
 - name: fw_video_valid_connect_cnt_7d
   description: 近 7 日有效视频通话接通次数：被叫分发口径、status = PAID、5 <= call_duration < 10000
   ai_context:
-    synonyms:
-    - 近 7 日有效视频通话接通次数：被叫分发
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24543,8 +24493,7 @@ metrics:
 - name: fw_video_valid_connect_cnt_30d
   description: 近 30 日有效视频通话接通次数：被叫分发口径、status = PAID、5 <= call_duration < 10000
   ai_context:
-    synonyms:
-    - 近 30 日有效视频通话接通次数：被叫分
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24616,8 +24565,7 @@ metrics:
 - name: fw_video_connect_call_duration_1d
   description: 当日视频通话有效总时长，秒：被叫分发口径且 0 < call_duration < 10000 的时长合计
   ai_context:
-    synonyms:
-    - 当日视频通话有效总时长，秒：被叫分发口径
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24689,8 +24637,7 @@ metrics:
 - name: fw_video_connect_call_duration_7d
   description: 近 7 日视频通话有效总时长，秒：被叫分发口径且 0 < call_duration < 10000 的时长合计
   ai_context:
-    synonyms:
-    - 近 7 日视频通话有效总时长，秒：被叫分
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24762,8 +24709,7 @@ metrics:
 - name: fw_video_connect_call_duration_30d
   description: 近 30 日视频通话有效总时长，秒：被叫分发口径且 0 < call_duration < 10000 的时长合计
   ai_context:
-    synonyms:
-    - 近 30 日视频通话有效总时长，秒：被叫
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24835,8 +24781,7 @@ metrics:
 - name: fw_avg_video_connect_call_duration_1d
   description: 当日平均视频通话时长，秒：video_connect_call_duration_1d 除以同口径接通次数（0<call_duration<10000），分母为 0 时为 NULL
   ai_context:
-    synonyms:
-    - 当日平均视频通话时长，秒：video_c
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24908,8 +24853,7 @@ metrics:
 - name: fw_avg_video_connect_call_duration_7d
   description: 近 7 日平均视频通话时长，秒：video_connect_call_duration_7d 除以同口径接通次数（0<call_duration<10000），分母为 0 时为 NULL
   ai_context:
-    synonyms:
-    - 近 7 日平均视频通话时长，秒：vide
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -24981,8 +24925,7 @@ metrics:
 - name: fw_avg_video_connect_call_duration_30d
   description: 近 30 日平均视频通话时长，秒：video_connect_call_duration_30d 除以同口径接通次数（0<call_duration<10000），分母为 0 时为 NULL
   ai_context:
-    synonyms:
-    - 近 30 日平均视频通话时长，秒：vid
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25054,8 +24997,7 @@ metrics:
 - name: fw_chat_round_cnt_7d
   description: 近 7 日总对话轮数：女方发言段后紧接男方发言计一轮（F→M），各会话轮数之和；M→F 与末尾女方段不计
   ai_context:
-    synonyms:
-    - 近 7 日总对话轮数：女方发言段后紧接男
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25127,8 +25069,7 @@ metrics:
 - name: fw_chat_uv_7d
   description: 近 7 日对话会话数（distinct chat_id）
   ai_context:
-    synonyms:
-    - '近 7 日对话会话数（distinct '
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25200,8 +25141,7 @@ metrics:
 - name: fw_reply_uv_7d
   description: 近 7 日被回复过至少 1 轮的会话数
   ai_context:
-    synonyms:
-    - 近 7 日被回复过至少 1 轮的会话数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25273,8 +25213,7 @@ metrics:
 - name: fw_reply_10_rounds_uv_7d
   description: 近 7 日回复轮数 >= 10 的会话数
   ai_context:
-    synonyms:
-    - 近 7 日回复轮数 >= 10 的会话数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25346,8 +25285,7 @@ metrics:
 - name: fw_reply_50_rounds_uv_7d
   description: 近 7 日回复轮数 >= 50 的会话数
   ai_context:
-    synonyms:
-    - 近 7 日回复轮数 >= 50 的会话数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25419,8 +25357,7 @@ metrics:
 - name: fw_receive_msg_cnt_1d
   description: 当日收到消息数（黄红探针加社交卡）：男方 real_male 消息挂黄红或探针任务，加 social_auth 任务数
   ai_context:
-    synonyms:
-    - 当日收到消息数（黄红探针加社交卡）：男方
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25492,8 +25429,7 @@ metrics:
 - name: fw_receive_msg_cnt_7d
   description: 近 7 日收到消息数（黄红探针加社交卡）
   ai_context:
-    synonyms:
-    - 近 7 日收到消息数（黄红探针加社交卡）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25565,8 +25501,7 @@ metrics:
 - name: fw_receive_msg_cnt_30d
   description: 近 30 日收到消息数（黄红探针加社交卡）
   ai_context:
-    synonyms:
-    - 近 30 日收到消息数（黄红探针加社交卡
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25638,8 +25573,7 @@ metrics:
 - name: fw_replied_msg_cnt_1d
   description: 当日已回复条数：有 report-reply 且该消息探针未超时算已回复
   ai_context:
-    synonyms:
-    - 当日已回复条数：有 report-rep
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25711,8 +25645,7 @@ metrics:
 - name: fw_replied_msg_cnt_7d
   description: 近 7 日已回复条数：有 report-reply 且该消息探针未超时算已回复
   ai_context:
-    synonyms:
-    - 近 7 日已回复条数：有 report-
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25784,8 +25717,7 @@ metrics:
 - name: fw_replied_msg_cnt_30d
   description: 近 30 日已回复条数：有 report-reply 且该消息探针未超时算已回复
   ai_context:
-    synonyms:
-    - 近 30 日已回复条数：有 report
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25857,8 +25789,7 @@ metrics:
 - name: fw_avg_reply_interval_sec_1d
   description: 当日平均回复间隔，秒：仅黄红探针、排除探针超时与负间隔，分母为有效回复数（replied_valid_cnt_1d）；无样本为 NULL
   ai_context:
-    synonyms:
-    - 当日平均回复间隔，秒：仅黄红探针、排除探
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -25930,8 +25861,7 @@ metrics:
 - name: fw_avg_reply_interval_sec_7d
   description: 近 7 日平均回复间隔，秒：仅黄红探针、排除探针超时与负间隔，分母为有效回复数（replied_valid_cnt_7d）；无样本为 NULL
   ai_context:
-    synonyms:
-    - 近 7 日平均回复间隔，秒：仅黄红探针、
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26003,8 +25933,7 @@ metrics:
 - name: fw_avg_reply_interval_sec_30d
   description: 近 30 日平均回复间隔，秒：仅黄红探针、排除探针超时与负间隔，分母为有效回复数（replied_valid_cnt_30d）；无样本为 NULL
   ai_context:
-    synonyms:
-    - 近 30 日平均回复间隔，秒：仅黄红探针
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26076,8 +26005,7 @@ metrics:
 - name: fw_concurrent_chat_male_uv_1d
   description: 当日并行会话男用户数：给该女发送净消息（content_type <> 99）的去重男用户数
   ai_context:
-    synonyms:
-    - 当日并行会话男用户数：给该女发送净消息（
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26149,8 +26077,7 @@ metrics:
 - name: fw_concurrent_chat_male_uv_7d
   description: 近 7 日并行会话男用户数：发送净消息的去重男用户数
   ai_context:
-    synonyms:
-    - 近 7 日并行会话男用户数：发送净消息的
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26222,8 +26149,7 @@ metrics:
 - name: fw_red_conv_cnt
   description: 当前红灯会话数：会话状态为 RED 的去重会话数（截至取数时点）
   ai_context:
-    synonyms:
-    - 当前红灯会话数：会话状态为 RED 的去
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26295,8 +26221,7 @@ metrics:
 - name: fw_yellow_conv_cnt
   description: 当前黄灯会话数：会话状态为 YELLOW 的去重会话数
   ai_context:
-    synonyms:
-    - 当前黄灯会话数：会话状态为 YELLOW
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26368,8 +26293,7 @@ metrics:
 - name: fw_dist_stopped_conv_cnt
   description: 当前停分发会话数：distribution_stopped = true 的去重会话数
   ai_context:
-    synonyms:
-    - 当前停分发会话数：distributio
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26441,8 +26365,7 @@ metrics:
 - name: fw_earnings_paused_conv_cnt
   description: 当前暂停收益会话数：earnings_paused = true 的去重会话数
   ai_context:
-    synonyms:
-    - 当前暂停收益会话数：earnings_p
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26514,8 +26437,7 @@ metrics:
 - name: fw_blocked_by_male_uv_7d
   description: 近 7 日被男用户拉黑的去重男用户数：未解除拉黑记录里拉黑方去重
   ai_context:
-    synonyms:
-    - 近 7 日被男用户拉黑的去重男用户数：未
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26587,8 +26509,7 @@ metrics:
 - name: fw_break_msg_cnt_1d
   description: 当日击穿次数（该女发起）：strategy 为 pity_random、pity_random_v2 的消息条数
   ai_context:
-    synonyms:
-    - 当日击穿次数（该女发起）：strateg
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26660,8 +26581,7 @@ metrics:
 - name: fw_break_male_uv_1d
   description: 当日击穿触达男用户数：被该女击穿的男用户去重数
   ai_context:
-    synonyms:
-    - 当日击穿触达男用户数：被该女击穿的男用户
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26733,8 +26653,7 @@ metrics:
 - name: fw_day_dog_msg_cnt_1d
   description: 当日舔狗击穿消息数（该女发起，strategy = pity_random_v2）
   ai_context:
-    synonyms:
-    - 当日舔狗击穿消息数（该女发起，strat
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26806,8 +26725,7 @@ metrics:
 - name: fw_hour_dog_burst_cnt_1d
   description: 当日小时爆发舔狗次数：单小时内给同一男发 >= 2 条 pity_random_v2 消息的小时男用户组合数
   ai_context:
-    synonyms:
-    - 当日小时爆发舔狗次数：单小时内给同一男发
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26879,8 +26797,7 @@ metrics:
 - name: fw_followup_msg_cnt_1d
   description: 当日追发消息数（服务端定时追发，strategy 为 timed_followup_minute、timed_followup_hour、timed_followup_day）
   ai_context:
-    synonyms:
-    - 当日追发消息数（服务端定时追发，stra
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -26952,8 +26869,7 @@ metrics:
 - name: fw_card_click_pd_1d
   description: 当日划卡点击人·天：卡面点击或进入主页事件的目标为该女、按 ssid 按天去重
   ai_context:
-    synonyms:
-    - 当日划卡点击人·天：卡面点击或进入主页事
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27025,8 +26941,7 @@ metrics:
 - name: fw_card_click_pd_7d
   description: 近 7 日划卡点击人·天
   ai_context:
-    synonyms:
-    - 近 7 日划卡点击人·天
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27098,8 +27013,7 @@ metrics:
 - name: fw_card_click_pd_30d
   description: 近 30 日划卡点击人·天
   ai_context:
-    synonyms:
-    - 近 30 日划卡点击人·天
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27171,8 +27085,7 @@ metrics:
 - name: fw_list_click_pd_1d
   description: 当日列表点击人·天：列表招呼、喜欢、进入主页等事件的目标为该女、按 ssid 按天去重
   ai_context:
-    synonyms:
-    - 当日列表点击人·天：列表招呼、喜欢、进入
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27244,8 +27157,7 @@ metrics:
 - name: fw_list_click_pd_7d
   description: 近 7 日列表点击人·天
   ai_context:
-    synonyms:
-    - 近 7 日列表点击人·天
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27317,8 +27229,7 @@ metrics:
 - name: fw_list_click_pd_30d
   description: 近 30 日列表点击人·天
   ai_context:
-    synonyms:
-    - 近 30 日列表点击人·天
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27390,8 +27301,7 @@ metrics:
 - name: fw_swipe_exposed_cnt_1d
   description: 当日服务端被划卡曝光次数：作为 target_id 且 target_type = female_user 的划卡记录数
   ai_context:
-    synonyms:
-    - 当日服务端被划卡曝光次数：作为 targ
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27463,8 +27373,7 @@ metrics:
 - name: fw_swipe_right_cnt_1d
   description: 当日服务端被右滑次数：is_like = true 的划卡记录数
   ai_context:
-    synonyms:
-    - 当日服务端被右滑次数：is_like =
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27536,8 +27445,7 @@ metrics:
 - name: fw_swipe_exposed_cnt_7d
   description: 近 7 日服务端被划卡曝光次数
   ai_context:
-    synonyms:
-    - 近 7 日服务端被划卡曝光次数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27609,8 +27517,7 @@ metrics:
 - name: fw_swipe_right_cnt_7d
   description: 近 7 日服务端被右滑次数
   ai_context:
-    synonyms:
-    - 近 7 日服务端被右滑次数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27682,8 +27589,7 @@ metrics:
 - name: fw_swipe_exposed_cnt_30d
   description: 近 30 日服务端被划卡曝光次数
   ai_context:
-    synonyms:
-    - 近 30 日服务端被划卡曝光次数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27755,8 +27661,7 @@ metrics:
 - name: fw_swipe_right_cnt_30d
   description: 近 30 日服务端被右滑次数
   ai_context:
-    synonyms:
-    - 近 30 日服务端被右滑次数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27828,8 +27733,7 @@ metrics:
 - name: fw_chat_round_cnt_1d
   description: 当日总对话轮数：女方发言段后紧接男方发言计一轮（F→M），各会话轮数之和；M→F 与末尾女方段不计
   ai_context:
-    synonyms:
-    - 当日总对话轮数：女方发言段后紧接男方发言
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27901,8 +27805,7 @@ metrics:
 - name: fw_chat_round_cnt_30d
   description: 近 30 日总对话轮数：女方发言段后紧接男方发言计一轮（F→M），各会话轮数之和；M→F 与末尾女方段不计
   ai_context:
-    synonyms:
-    - 近 30 日总对话轮数：女方发言段后紧接
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -27974,8 +27877,7 @@ metrics:
 - name: fw_chat_uv_1d
   description: 当日对话会话数（distinct chat_id，仅女方实际发言过的会话）
   ai_context:
-    synonyms:
-    - 当日对话会话数（distinct cha
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28047,8 +27949,7 @@ metrics:
 - name: fw_chat_uv_30d
   description: 近 30 日对话会话数（distinct chat_id，仅女方实际发言过的会话）
   ai_context:
-    synonyms:
-    - 近 30 日对话会话数（distinct
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28120,8 +28021,7 @@ metrics:
 - name: fw_reply_uv_1d
   description: 当日被回复过至少 1 轮的会话数
   ai_context:
-    synonyms:
-    - 当日被回复过至少 1 轮的会话数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28193,8 +28093,7 @@ metrics:
 - name: fw_reply_uv_30d
   description: 近 30 日被回复过至少 1 轮的会话数
   ai_context:
-    synonyms:
-    - 近 30 日被回复过至少 1 轮的会话数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28266,8 +28165,7 @@ metrics:
 - name: fw_reply_10_rounds_uv_1d
   description: 当日回复轮数 >= 10 的会话数
   ai_context:
-    synonyms:
-    - 当日回复轮数 >= 10 的会话数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28339,8 +28237,7 @@ metrics:
 - name: fw_reply_10_rounds_uv_30d
   description: 近 30 日回复轮数 >= 10 的会话数
   ai_context:
-    synonyms:
-    - 近 30 日回复轮数 >= 10 的会话
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28412,8 +28309,7 @@ metrics:
 - name: fw_reply_50_rounds_uv_1d
   description: 当日回复轮数 >= 50 的会话数
   ai_context:
-    synonyms:
-    - 当日回复轮数 >= 50 的会话数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28485,8 +28381,7 @@ metrics:
 - name: fw_reply_50_rounds_uv_30d
   description: 近 30 日回复轮数 >= 50 的会话数
   ai_context:
-    synonyms:
-    - 近 30 日回复轮数 >= 50 的会话
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28558,8 +28453,7 @@ metrics:
 - name: fw_ig_online_duration_1d
   description: 当日 IG 托管会话在线总秒数（dwd_social_online_session_di，platform = IG）
   ai_context:
-    synonyms:
-    - 当日 IG 托管会话在线总秒数（dwd_
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28631,8 +28525,7 @@ metrics:
 - name: fw_ig_online_duration_30d
   description: 近 30 日 IG 托管会话在线总秒数（dwd_social_online_session_di，platform = IG）
   ai_context:
-    synonyms:
-    - 近 30 日 IG 托管会话在线总秒数（
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28704,8 +28597,7 @@ metrics:
 - name: fw_withdraw_apply_cnt_1d
   description: 当日提现申请单数（全部状态，含 0 金额）
   ai_context:
-    synonyms:
-    - 当日提现申请单数（全部状态，含 0 金额
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28777,8 +28669,7 @@ metrics:
 - name: fw_withdraw_apply_cnt_30d
   description: 近 30 日提现申请单数（全部状态，含 0 金额）
   ai_context:
-    synonyms:
-    - '近 30 日提现申请单数（全部状态，含 '
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28850,8 +28741,7 @@ metrics:
 - name: fw_blocked_by_male_uv_1d
   description: 当日被男用户拉黑的去重男用户数：未解除拉黑记录里拉黑方去重
   ai_context:
-    synonyms:
-    - 当日被男用户拉黑的去重男用户数：未解除拉
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28923,8 +28813,7 @@ metrics:
 - name: fw_blocked_by_male_uv_30d
   description: 近 30 日被男用户拉黑的去重男用户数：未解除拉黑记录里拉黑方去重
   ai_context:
-    synonyms:
-    - 近 30 日被男用户拉黑的去重男用户数：
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -28996,8 +28885,7 @@ metrics:
 - name: fw_concurrent_chat_male_uv_30d
   description: 近 30 日并行会话男用户数：发送净消息的去重男用户数
   ai_context:
-    synonyms:
-    - 近 30 日并行会话男用户数：发送净消息
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29069,8 +28957,7 @@ metrics:
 - name: mw_is_new_user
   description: 是否新用户：注册日期等于统计日期为 1，否则为 0
   ai_context:
-    synonyms:
-    - 是否新用户：注册日期等于统计日期为 1，
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29135,8 +29022,7 @@ metrics:
 - name: mw_is_paid
   description: 是否付费：iOS 或 Android 内购任一为 1，否则为 0；继承 dws_male_profile_df 终身标记
   ai_context:
-    synonyms:
-    - 是否付费：iOS 或 Android 内
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29201,8 +29087,7 @@ metrics:
 - name: mw_consume_coin_1d
   description: 当日消费金币
   ai_context:
-    synonyms:
-    - 当日消费金币
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29267,8 +29152,7 @@ metrics:
 - name: mw_consume_coin_7d
   description: 近 7 日消费金币
   ai_context:
-    synonyms:
-    - 近 7 日消费金币
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29333,8 +29217,7 @@ metrics:
 - name: mw_consume_coin_30d
   description: 近 30 日消费金币
   ai_context:
-    synonyms:
-    - 近 30 日消费金币
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29399,8 +29282,7 @@ metrics:
 - name: mw_consume_count_1d
   description: 当日消费笔数
   ai_context:
-    synonyms:
-    - 当日消费笔数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29465,8 +29347,7 @@ metrics:
 - name: mw_consume_count_7d
   description: 近 7 日消费笔数
   ai_context:
-    synonyms:
-    - 近 7 日消费笔数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29531,8 +29412,7 @@ metrics:
 - name: mw_consume_count_30d
   description: 近 30 日消费笔数
   ai_context:
-    synonyms:
-    - 近 30 日消费笔数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29597,8 +29477,7 @@ metrics:
 - name: mw_consume_day_count_1d
   description: 当日有消费的天数（0 或 1）
   ai_context:
-    synonyms:
-    - 当日有消费的天数（0 或 1）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29663,8 +29542,7 @@ metrics:
 - name: mw_consume_day_count_7d
   description: 近 7 日有消费的天数
   ai_context:
-    synonyms:
-    - 近 7 日有消费的天数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29729,8 +29607,7 @@ metrics:
 - name: mw_consume_day_count_30d
   description: 近 30 日有消费的天数
   ai_context:
-    synonyms:
-    - 近 30 日有消费的天数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29795,8 +29672,7 @@ metrics:
 - name: mw_is_repurchase_1d
   description: 当日是否复购：当日消费笔数大于等于 2 为 1（不是有消费天数）
   ai_context:
-    synonyms:
-    - '当日是否复购：当日消费笔数大于等于 2 '
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29861,8 +29737,7 @@ metrics:
 - name: mw_is_repurchase_7d
   description: 近 7 日是否复购：近 7 日有消费天数大于等于 2 为 1
   ai_context:
-    synonyms:
-    - 近 7 日是否复购：近 7 日有消费天数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29927,8 +29802,7 @@ metrics:
 - name: mw_is_repurchase_30d
   description: 近 30 日是否复购：近 30 日有消费天数大于等于 2 为 1
   ai_context:
-    synonyms:
-    - 近 30 日是否复购：近 30 日有消费
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -29993,8 +29867,7 @@ metrics:
 - name: mw_call_amount_1d
   description: 当日付费通话金额，美元；amount 为男方支付金额；含 MOCK_VIDEO、VOICE_CALL 等全部 PAID 订单，真人视频金额用 paid_video_call_amount_1d
   ai_context:
-    synonyms:
-    - 当日付费通话金额，美元；amount 为
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30059,8 +29932,7 @@ metrics:
 - name: mw_call_amount_7d
   description: 近 7 日付费通话金额，美元；含 MOCK_VIDEO、VOICE_CALL 等全部 PAID 订单，真人视频金额用 paid_video_call_amount_7d
   ai_context:
-    synonyms:
-    - 近 7 日付费通话金额，美元；含 MOC
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30125,8 +29997,7 @@ metrics:
 - name: mw_call_amount_30d
   description: 近 30 日付费通话金额，美元；含 MOCK_VIDEO、VOICE_CALL 等全部 PAID 订单，真人视频金额用 paid_video_call_amount_30d
   ai_context:
-    synonyms:
-    - 近 30 日付费通话金额，美元；含 MO
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30191,8 +30062,7 @@ metrics:
 - name: mw_video_call_init_count_1d
   description: 当日发起视频通话数（order_type = VIDEO_CALL，按 create_user_id）
   ai_context:
-    synonyms:
-    - 当日发起视频通话数（order_type
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30257,8 +30127,7 @@ metrics:
 - name: mw_video_call_init_count_7d
   description: 近 7 日发起视频通话数（order_type = VIDEO_CALL，按 create_user_id）
   ai_context:
-    synonyms:
-    - 近 7 日发起视频通话数（order_t
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30323,8 +30192,7 @@ metrics:
 - name: mw_video_call_init_count_30d
   description: 近 30 日发起视频通话数（order_type = VIDEO_CALL，按 create_user_id）
   ai_context:
-    synonyms:
-    - 近 30 日发起视频通话数（order_
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30390,8 +30258,7 @@ metrics:
   description: 当日真实付费视频通话数：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的订单数，按 male_user_id
     归集；不含 0 秒空单和免费额度内 0 金额订单
   ai_context:
-    synonyms:
-    - 当日真实付费视频通话数：status =
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30458,8 +30325,7 @@ metrics:
   description: 近 7 日真实付费视频通话数：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的订单数，按 male_user_id
     归集；不含 0 秒空单和免费额度内 0 金额订单
   ai_context:
-    synonyms:
-    - 近 7 日真实付费视频通话数：statu
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30526,8 +30392,7 @@ metrics:
   description: 近 30 日真实付费视频通话数：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的订单数，按 male_user_id
     归集；不含 0 秒空单和免费额度内 0 金额订单
   ai_context:
-    synonyms:
-    - 近 30 日真实付费视频通话数：stat
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30594,8 +30459,7 @@ metrics:
   description: 当日真实付费视频通话金额，美元：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的 amount
     合计
   ai_context:
-    synonyms:
-    - 当日真实付费视频通话金额，美元：stat
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30662,8 +30526,7 @@ metrics:
   description: 近 7 日真实付费视频通话金额，美元：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的 amount
     合计
   ai_context:
-    synonyms:
-    - 近 7 日真实付费视频通话金额，美元：s
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30730,8 +30593,7 @@ metrics:
   description: 近 30 日真实付费视频通话金额，美元：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的 amount
     合计
   ai_context:
-    synonyms:
-    - 近 30 日真实付费视频通话金额，美元：
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30798,8 +30660,7 @@ metrics:
   description: 当日真实付费视频通话时长，秒：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的 call_duration
     合计
   ai_context:
-    synonyms:
-    - 当日真实付费视频通话时长，秒：statu
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30866,8 +30727,7 @@ metrics:
   description: 近 7 日真实付费视频通话时长，秒：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的 call_duration
     合计
   ai_context:
-    synonyms:
-    - 近 7 日真实付费视频通话时长，秒：st
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -30934,8 +30794,7 @@ metrics:
   description: 近 30 日真实付费视频通话时长，秒：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的 call_duration
     合计
   ai_context:
-    synonyms:
-    - 近 30 日真实付费视频通话时长，秒：s
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31001,8 +30860,7 @@ metrics:
 - name: mw_swipe_count_1d
   description: 当日划卡数（右滑加左滑）
   ai_context:
-    synonyms:
-    - 当日划卡数（右滑加左滑）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31067,8 +30925,7 @@ metrics:
 - name: mw_swipe_count_7d
   description: 近 7 日划卡数（右滑加左滑）
   ai_context:
-    synonyms:
-    - 近 7 日划卡数（右滑加左滑）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31133,8 +30990,7 @@ metrics:
 - name: mw_swipe_count_30d
   description: 近 30 日划卡数（右滑加左滑）
   ai_context:
-    synonyms:
-    - 近 30 日划卡数（右滑加左滑）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31199,8 +31055,7 @@ metrics:
 - name: mw_match_count_1d
   description: 当日匹配人数：match_status 为 1 或 2 的 target_user_id 去重数
   ai_context:
-    synonyms:
-    - '当日匹配人数：match_status '
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31265,8 +31120,7 @@ metrics:
 - name: mw_match_count_7d
   description: 近 7 日匹配人数：match_status 为 1 或 2 的 target_user_id 去重数
   ai_context:
-    synonyms:
-    - 近 7 日匹配人数：match_stat
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31331,8 +31185,7 @@ metrics:
 - name: mw_match_count_30d
   description: 近 30 日匹配人数：match_status 为 1 或 2 的 target_user_id 去重数
   ai_context:
-    synonyms:
-    - 近 30 日匹配人数：match_sta
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31397,8 +31250,7 @@ metrics:
 - name: mw_msg_count_1d
   description: 当日发消息数（sender_role = real_male，含控制信令）
   ai_context:
-    synonyms:
-    - 当日发消息数（sender_role =
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31463,8 +31315,7 @@ metrics:
 - name: mw_msg_count_7d
   description: 近 7 日发消息数（sender_role = real_male，含控制信令）
   ai_context:
-    synonyms:
-    - 近 7 日发消息数（sender_rol
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31529,8 +31380,7 @@ metrics:
 - name: mw_msg_count_30d
   description: 近 30 日发消息数（sender_role = real_male，含控制信令）
   ai_context:
-    synonyms:
-    - 近 30 日发消息数（sender_ro
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31595,8 +31445,7 @@ metrics:
 - name: fp_video_ring_exposure_count
   description: 近7日恋爱铃被曝光次数（女端）
   ai_context:
-    synonyms:
-    - 近7日恋爱铃被曝光次数（女端）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31633,8 +31482,7 @@ metrics:
 - name: fp_video_ring_click_count
   description: 近7日恋爱铃被点击次数（女端）
   ai_context:
-    synonyms:
-    - 近7日恋爱铃被点击次数（女端）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31671,8 +31519,7 @@ metrics:
 - name: fp_video_connect_recieve_cnt
   description: 近7日收到视频来电次数（女端）
   ai_context:
-    synonyms:
-    - 近7日收到视频来电次数（女端）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31709,8 +31556,7 @@ metrics:
 - name: fp_video_connect_succ_cnt
   description: 近7日视频通话（接通）次数（女端）
   ai_context:
-    synonyms:
-    - 近7日视频通话（接通）次数（女端）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31747,8 +31593,7 @@ metrics:
 - name: fp_video_connect_call_duration
   description: 近7日视频通话总时长（秒）（女端）
   ai_context:
-    synonyms:
-    - 近7日视频通话总时长（秒）（女端）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31785,8 +31630,7 @@ metrics:
 - name: fp_avg_video_connect_call_duration
   description: 近7日平均视频通话总时长（秒）（女端）
   ai_context:
-    synonyms:
-    - 近7日平均视频通话总时长（秒）（女端）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31823,8 +31667,7 @@ metrics:
 - name: fp_chat_round_cnt
   description: 窗口内（当天+过去3天，美东业务日）总对话轮数：该用户所有 chat 的轮数之和；一轮 = 一个女方发言段后紧跟一个男方发言段（男方没回不算）
   ai_context:
-    synonyms:
-    - 窗口内（当天+过去3天，美东业务日）总对
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31861,8 +31704,7 @@ metrics:
 - name: fp_chat_uv
   description: 窗口内对话人数 = distinct chat_id（窗口内聊过天的会话数）
   ai_context:
-    synonyms:
-    - 窗口内对话人数 = distinct c
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31899,8 +31741,7 @@ metrics:
 - name: fp_reply_uv
   description: 窗口内有回复人数 = 至少被回复过 1 轮的 distinct chat_id 数
   ai_context:
-    synonyms:
-    - '窗口内有回复人数 = 至少被回复过 1 '
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31937,8 +31778,7 @@ metrics:
 - name: fp_reply_10_rounds_uv
   description: 窗口内回复轮数 ≥10 的 distinct chat_id 数
   ai_context:
-    synonyms:
-    - 窗口内回复轮数 ≥10 的 distin
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -31975,8 +31815,7 @@ metrics:
 - name: fp_reply_50_rounds_uv
   description: 窗口内回复轮数 ≥50 的 distinct chat_id 数
   ai_context:
-    synonyms:
-    - 窗口内回复轮数 ≥50 的 distin
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32013,8 +31852,7 @@ metrics:
 - name: fp_recieve_msg_cnt
   description: 近7日收到消息数
   ai_context:
-    synonyms:
-    - 近7日收到消息数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32051,8 +31889,7 @@ metrics:
 - name: fp_replied_msg_cnt
   description: 近7日回复消息数
   ai_context:
-    synonyms:
-    - 近7日回复消息数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32089,8 +31926,7 @@ metrics:
 - name: fp_avg_reply_interval_sec
   description: 近7日平均回复间隔（秒）
   ai_context:
-    synonyms:
-    - 近7日平均回复间隔（秒）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32127,8 +31963,7 @@ metrics:
 - name: fp_card_click_pd
   description: 近7个美东日划卡点击人·天
   ai_context:
-    synonyms:
-    - 近7个美东日划卡点击人·天
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32165,8 +32000,7 @@ metrics:
 - name: fp_list_click_pd
   description: 近7个美东日列表点击人·天
   ai_context:
-    synonyms:
-    - 近7个美东日列表点击人·天
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32203,8 +32037,7 @@ metrics:
 - name: mp_is_paid
   description: 是否付费：iOS 或 Android 内购任一为 1，否则为 0
   ai_context:
-    synonyms:
-    - 是否付费：iOS 或 Android 内
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32269,8 +32102,7 @@ metrics:
 - name: mp_consume_coin_7d
   description: 近 7 日消费金币
   ai_context:
-    synonyms:
-    - 近 7 日消费金币
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32335,8 +32167,7 @@ metrics:
 - name: mp_consume_coin_30d
   description: 近 30 日消费金币
   ai_context:
-    synonyms:
-    - 近 30 日消费金币
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32401,8 +32232,7 @@ metrics:
 - name: mp_consume_count_30d
   description: 近 30 日消费笔数
   ai_context:
-    synonyms:
-    - 近 30 日消费笔数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32467,8 +32297,7 @@ metrics:
 - name: mp_consume_day_count_30d
   description: 近 30 日有消费的天数
   ai_context:
-    synonyms:
-    - 近 30 日有消费的天数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32533,8 +32362,7 @@ metrics:
 - name: mp_is_repurchase_30d
   description: 是否复购：近 30 日消费天数大于等于 2 为 1
   ai_context:
-    synonyms:
-    - '是否复购：近 30 日消费天数大于等于 '
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32599,8 +32427,7 @@ metrics:
 - name: mp_call_amount_30d
   description: 近 30 日付费通话金额，美元
   ai_context:
-    synonyms:
-    - 近 30 日付费通话金额，美元
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32665,8 +32492,7 @@ metrics:
 - name: mp_video_call_init_count_30d
   description: 近 30 日发起视频通话数
   ai_context:
-    synonyms:
-    - 近 30 日发起视频通话数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32731,8 +32557,7 @@ metrics:
 - name: mp_swipe_count_30d
   description: 近 30 日划卡数
   ai_context:
-    synonyms:
-    - 近 30 日划卡数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32797,8 +32622,7 @@ metrics:
 - name: mp_match_count_30d
   description: 近 30 日匹配数，按 match_status 统计
   ai_context:
-    synonyms:
-    - 近 30 日匹配数，按 match_st
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32863,8 +32687,7 @@ metrics:
 - name: mp_msg_count_7d
   description: 近 7 日发消息数
   ai_context:
-    synonyms:
-    - 近 7 日发消息数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32929,8 +32752,7 @@ metrics:
 - name: mp_msg_count_30d
   description: 近 30 日发消息数
   ai_context:
-    synonyms:
-    - 近 30 日发消息数
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -32995,8 +32817,7 @@ metrics:
 - name: ua_video_ring_exposure_count
   description: 近7日恋爱铃被曝光次数（女端）
   ai_context:
-    synonyms:
-    - 近7日恋爱铃被曝光次数（女端）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -33033,8 +32854,7 @@ metrics:
 - name: ua_video_ring_click_count
   description: 近7日恋爱铃被点击次数（女端）
   ai_context:
-    synonyms:
-    - 近7日恋爱铃被点击次数（女端）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -33071,8 +32891,7 @@ metrics:
 - name: ua_video_connect_recieve_cnt
   description: 近7日收到视频来电次数（女端）
   ai_context:
-    synonyms:
-    - 近7日收到视频来电次数（女端）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -33109,8 +32928,7 @@ metrics:
 - name: ua_video_connect_succ_cnt
   description: 近7日视频通话（接通）次数（女端）
   ai_context:
-    synonyms:
-    - 近7日视频通话（接通）次数（女端）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -33147,8 +32965,7 @@ metrics:
 - name: ua_video_connect_call_duration
   description: 近7日视频通话总时长（秒）（女端）
   ai_context:
-    synonyms:
-    - 近7日视频通话总时长（秒）（女端）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -33185,8 +33002,7 @@ metrics:
 - name: ua_avg_video_connect_call_duration
   description: 近7日平均视频通话总时长（秒）（女端）
   ai_context:
-    synonyms:
-    - 近7日平均视频通话总时长（秒）（女端）
+    synonyms: []
   expression:
     dialects:
     - dialect: MAXCOMPUTE

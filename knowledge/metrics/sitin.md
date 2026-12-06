@@ -3398,8 +3398,7 @@ where {partition}
 
 ```yaml
 metric: fw_online_duration_1d
-aliases:
-- 当日在线时长，秒（dws_user_pw
+aliases: []
 domain: sitin
 definition: 当日在线时长，秒（dws_user_pwa_behavior_di.online_duration 合计）
 source_table: sitindw.dws_female_profile_wide_df
@@ -3447,8 +3446,7 @@ where {partition}
 
 ```yaml
 metric: fw_online_duration_7d
-aliases:
-- 近 7 日在线时长，秒（online_d
+aliases: []
 domain: sitin
 definition: 近 7 日在线时长，秒（online_duration 合计，含当天）
 source_table: sitindw.dws_female_profile_wide_df
@@ -3497,8 +3495,7 @@ where {partition}
 
 ```yaml
 metric: fw_online_duration_30d
-aliases:
-- 近 30 日在线时长，秒（online_
+aliases: []
 domain: sitin
 definition: 近 30 日在线时长，秒（online_duration 合计，含当天）
 source_table: sitindw.dws_female_profile_wide_df
@@ -3547,8 +3544,7 @@ where {partition}
 
 ```yaml
 metric: fw_live_online_duration_1d
-aliases:
-- 当日 Live 开播在线时长，秒（liv
+aliases: []
 domain: sitin
 definition: 当日 Live 开播在线时长，秒（live_online_duration 合计）
 source_table: sitindw.dws_female_profile_wide_df
@@ -3596,8 +3592,7 @@ where {partition}
 
 ```yaml
 metric: fw_live_online_duration_7d
-aliases:
-- 近 7 日 Live 开播在线时长，秒（
+aliases: []
 domain: sitin
 definition: 近 7 日 Live 开播在线时长，秒（含当天）
 source_table: sitindw.dws_female_profile_wide_df
@@ -3646,8 +3641,7 @@ where {partition}
 
 ```yaml
 metric: fw_live_online_duration_30d
-aliases:
-- 近 30 日 Live 开播在线时长，秒
+aliases: []
 domain: sitin
 definition: 近 30 日 Live 开播在线时长，秒（含当天）
 source_table: sitindw.dws_female_profile_wide_df
@@ -3696,8 +3690,7 @@ where {partition}
 
 ```yaml
 metric: fw_active_days_7d
-aliases:
-- 近 7 日活跃天数：online_dur
+aliases: []
 domain: sitin
 definition: 近 7 日活跃天数：online_duration > 0 的去重业务日数（0~7）
 source_table: sitindw.dws_female_profile_wide_df
@@ -3746,8 +3739,7 @@ where {partition}
 
 ```yaml
 metric: fw_active_days_30d
-aliases:
-- 近 30 日活跃天数：online_du
+aliases: []
 domain: sitin
 definition: 近 30 日活跃天数：online_duration > 0 的去重业务日数（0~30）
 source_table: sitindw.dws_female_profile_wide_df
@@ -3796,8 +3788,7 @@ where {partition}
 
 ```yaml
 metric: fw_live_days_7d
-aliases:
-- 近 7 日开播天数：live_onlin
+aliases: []
 domain: sitin
 definition: 近 7 日开播天数：live_online_duration > 0 的去重业务日数（0~7）
 source_table: sitindw.dws_female_profile_wide_df
@@ -3846,8 +3837,7 @@ where {partition}
 
 ```yaml
 metric: fw_live_days_30d
-aliases:
-- 近 30 日开播天数：live_onli
+aliases: []
 domain: sitin
 definition: 近 30 日开播天数：live_online_duration > 0 的去重业务日数（0~30）
 source_table: sitindw.dws_female_profile_wide_df
@@ -3896,8 +3886,7 @@ where {partition}
 
 ```yaml
 metric: fw_is_ig_active_1d
-aliases:
-- 当日是否 IG 活跃：当日存在已闭合 I
+aliases: []
 domain: sitin
 definition: 当日是否 IG 活跃：当日存在已闭合 IG 平台在线会话为 1，否则为 0
 source_table: sitindw.dws_female_profile_wide_df
@@ -3945,8 +3934,7 @@ where {partition}
 
 ```yaml
 metric: fw_ig_online_duration_7d
-aliases:
-- 近 7 日 IG 托管会话在线总秒数（d
+aliases: []
 domain: sitin
 definition: 近 7 日 IG 托管会话在线总秒数（dwd_social_online_session_di，platform = IG）
 source_table: sitindw.dws_female_profile_wide_df
@@ -3995,8 +3983,7 @@ where {partition}
 
 ```yaml
 metric: fw_total_income_usd_1d
-aliases:
-- 当日总创收，美元：剔除 10 类系统奖励
+aliases: []
 domain: sitin
 definition: 当日总创收，美元：剔除 10 类系统奖励与 mock 后的正向余额流水合计
 source_table: sitindw.dws_female_profile_wide_df
@@ -4044,8 +4031,7 @@ where {partition}
 
 ```yaml
 metric: fw_total_income_usd_7d
-aliases:
-- 近 7 日总创收，美元：剔除 10 类系
+aliases: []
 domain: sitin
 definition: 近 7 日总创收，美元：剔除 10 类系统奖励与 mock 后的正向余额流水合计
 source_table: sitindw.dws_female_profile_wide_df
@@ -4094,8 +4080,7 @@ where {partition}
 
 ```yaml
 metric: fw_total_income_usd_30d
-aliases:
-- 近 30 日总创收，美元：剔除 10 类
+aliases: []
 domain: sitin
 definition: 近 30 日总创收，美元：剔除 10 类系统奖励与 mock 后的正向余额流水合计
 source_table: sitindw.dws_female_profile_wide_df
@@ -4144,8 +4129,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_income_usd_1d
-aliases:
-- 当日视频创收，美元：change_typ
+aliases: []
 domain: sitin
 definition: 当日视频创收，美元：change_type = VIDEO_CALL 的正向余额流水合计
 source_table: sitindw.dws_female_profile_wide_df
@@ -4193,8 +4177,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_income_usd_7d
-aliases:
-- 近 7 日视频创收，美元：change_
+aliases: []
 domain: sitin
 definition: 近 7 日视频创收，美元：change_type = VIDEO_CALL 的正向余额流水合计
 source_table: sitindw.dws_female_profile_wide_df
@@ -4243,8 +4226,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_income_usd_30d
-aliases:
-- 近 30 日视频创收，美元：change
+aliases: []
 domain: sitin
 definition: 近 30 日视频创收，美元：change_type = VIDEO_CALL 的正向余额流水合计
 source_table: sitindw.dws_female_profile_wide_df
@@ -4293,8 +4275,7 @@ where {partition}
 
 ```yaml
 metric: fw_message_income_usd_1d
-aliases:
-- 当日消息创收，美元：change_typ
+aliases: []
 domain: sitin
 definition: 当日消息创收，美元：change_type 为 MESSAGE_TEXT、PWA4、INS_MESSAGE_TEXT 的正向余额流水合计
 source_table: sitindw.dws_female_profile_wide_df
@@ -4342,8 +4323,7 @@ where {partition}
 
 ```yaml
 metric: fw_message_income_usd_7d
-aliases:
-- 近 7 日消息创收，美元：change_
+aliases: []
 domain: sitin
 definition: 近 7 日消息创收，美元：change_type 为 MESSAGE_TEXT、PWA4、INS_MESSAGE_TEXT 的正向余额流水合计
 source_table: sitindw.dws_female_profile_wide_df
@@ -4392,8 +4372,7 @@ where {partition}
 
 ```yaml
 metric: fw_message_income_usd_30d
-aliases:
-- 近 30 日消息创收，美元：change
+aliases: []
 domain: sitin
 definition: 近 30 日消息创收，美元：change_type 为 MESSAGE_TEXT、PWA4、INS_MESSAGE_TEXT 的正向余额流水合计
 source_table: sitindw.dws_female_profile_wide_df
@@ -4442,8 +4421,7 @@ where {partition}
 
 ```yaml
 metric: fw_withdraw_apply_amount_usd_1d
-aliases:
-- 当日提现申请金额，美元：按创建日归集、全
+aliases: []
 domain: sitin
 definition: 当日提现申请金额，美元：按创建日归集、全部状态、含 0 金额
 source_table: sitindw.dws_female_profile_wide_df
@@ -4491,8 +4469,7 @@ where {partition}
 
 ```yaml
 metric: fw_withdraw_apply_amount_usd_7d
-aliases:
-- 近 7 日提现申请金额，美元：全部状态、
+aliases: []
 domain: sitin
 definition: 近 7 日提现申请金额，美元：全部状态、含 0 金额
 source_table: sitindw.dws_female_profile_wide_df
@@ -4541,8 +4518,7 @@ where {partition}
 
 ```yaml
 metric: fw_withdraw_apply_amount_usd_30d
-aliases:
-- 近 30 日提现申请金额，美元：全部状态
+aliases: []
 domain: sitin
 definition: 近 30 日提现申请金额，美元：全部状态、含 0 金额
 source_table: sitindw.dws_female_profile_wide_df
@@ -4591,8 +4567,7 @@ where {partition}
 
 ```yaml
 metric: fw_withdraw_apply_cnt_7d
-aliases:
-- 近 7 日提现申请单数（全部状态，含 0
+aliases: []
 domain: sitin
 definition: 近 7 日提现申请单数（全部状态，含 0 金额）
 source_table: sitindw.dws_female_profile_wide_df
@@ -4641,8 +4616,7 @@ where {partition}
 
 ```yaml
 metric: fw_cum_withdraw_amount_usd
-aliases:
-- 截至 bizdate 全历史累计提现金额
+aliases: []
 domain: sitin
 definition: 截至 bizdate 全历史累计提现金额，美元（遍历 pt <= bizdate 全部提现分区；全部状态，含被拒/失败/待审，与 ads_pwa_activity_di
   成材口径一致）
@@ -4691,8 +4665,7 @@ where {partition}
 
 ```yaml
 metric: fw_is_chengcai
-aliases:
-- 是否已成材：全部状态的累计提现金额 >=
+aliases: []
 domain: sitin
 definition: 是否已成材：全部状态的累计提现金额 >= 50 美元为 1，否则为 0（与 ads_pwa_activity_di.chengcai_new_users
   同口径）
@@ -4741,8 +4714,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_ring_exposure_count_1d
-aliases:
-- 当日恋爱铃被曝光次数（记在被展示女端行）
+aliases: []
 domain: sitin
 definition: 当日恋爱铃被曝光次数（记在被展示女端行）
 source_table: sitindw.dws_female_profile_wide_df
@@ -4790,8 +4762,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_ring_exposure_count_7d
-aliases:
-- 近 7 日恋爱铃被曝光次数
+aliases: []
 domain: sitin
 definition: 近 7 日恋爱铃被曝光次数
 source_table: sitindw.dws_female_profile_wide_df
@@ -4840,8 +4811,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_ring_exposure_count_30d
-aliases:
-- 近 30 日恋爱铃被曝光次数
+aliases: []
 domain: sitin
 definition: 近 30 日恋爱铃被曝光次数
 source_table: sitindw.dws_female_profile_wide_df
@@ -4890,8 +4860,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_ring_click_count_1d
-aliases:
-- 当日恋爱铃被点击次数
+aliases: []
 domain: sitin
 definition: 当日恋爱铃被点击次数
 source_table: sitindw.dws_female_profile_wide_df
@@ -4939,8 +4908,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_ring_click_count_7d
-aliases:
-- 近 7 日恋爱铃被点击次数
+aliases: []
 domain: sitin
 definition: 近 7 日恋爱铃被点击次数
 source_table: sitindw.dws_female_profile_wide_df
@@ -4989,8 +4957,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_ring_click_count_30d
-aliases:
-- 近 30 日恋爱铃被点击次数
+aliases: []
 domain: sitin
 definition: 近 30 日恋爱铃被点击次数
 source_table: sitindw.dws_female_profile_wide_df
@@ -5039,8 +5006,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_connect_receive_cnt_1d
-aliases:
-- 当日收到视频来电次数（被叫主口径）：or
+aliases: []
 domain: sitin
 definition: 当日收到视频来电次数（被叫主口径）：order_type = VIDEO_CALL、create_user_id = male_user_id、status
   <> CALL_BACK，且 reason_type 不在 FEMALE_BUSY、MALE_CANCEL_WITHIN_5S、INIT_MALE_CANCEL
@@ -5090,8 +5056,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_connect_receive_cnt_7d
-aliases:
-- 近 7 日收到视频来电次数（被叫主口径）
+aliases: []
 domain: sitin
 definition: 近 7 日收到视频来电次数（被叫主口径）
 source_table: sitindw.dws_female_profile_wide_df
@@ -5140,8 +5105,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_connect_receive_cnt_30d
-aliases:
-- 近 30 日收到视频来电次数（被叫主口径
+aliases: []
 domain: sitin
 definition: 近 30 日收到视频来电次数（被叫主口径）
 source_table: sitindw.dws_female_profile_wide_df
@@ -5190,8 +5154,7 @@ where {partition}
 
 ```yaml
 metric: fw_receive_video_count_1d
-aliases:
-- 当日在线收到系统分发视频次数（行为日表触
+aliases: []
 domain: sitin
 definition: 当日在线收到系统分发视频次数（行为日表触达口径，含 mock）
 source_table: sitindw.dws_female_profile_wide_df
@@ -5239,8 +5202,7 @@ where {partition}
 
 ```yaml
 metric: fw_receive_video_count_7d
-aliases:
-- '近 7 日在线收到系统分发视频次数（含 '
+aliases: []
 domain: sitin
 definition: 近 7 日在线收到系统分发视频次数（含 mock）
 source_table: sitindw.dws_female_profile_wide_df
@@ -5289,8 +5251,7 @@ where {partition}
 
 ```yaml
 metric: fw_receive_video_count_30d
-aliases:
-- 近 30 日在线收到系统分发视频次数（含
+aliases: []
 domain: sitin
 definition: 近 30 日在线收到系统分发视频次数（含 mock）
 source_table: sitindw.dws_female_profile_wide_df
@@ -5339,8 +5300,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_accept_cnt_1d
-aliases:
-- '当日女用户接受视频次数：被叫分发口径且 '
+aliases: []
 domain: sitin
 definition: 当日女用户接受视频次数：被叫分发口径且 call_duration > 0
 source_table: sitindw.dws_female_profile_wide_df
@@ -5388,8 +5348,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_accept_cnt_7d
-aliases:
-- 近 7 日女用户接受视频次数：被叫分发口
+aliases: []
 domain: sitin
 definition: 近 7 日女用户接受视频次数：被叫分发口径且 call_duration > 0
 source_table: sitindw.dws_female_profile_wide_df
@@ -5438,8 +5397,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_accept_cnt_30d
-aliases:
-- 近 30 日女用户接受视频次数：被叫分发
+aliases: []
 domain: sitin
 definition: 近 30 日女用户接受视频次数：被叫分发口径且 call_duration > 0
 source_table: sitindw.dws_female_profile_wide_df
@@ -5488,8 +5446,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_reject_cnt_1d
-aliases:
-- 当日拒接或超时未接受次数：被叫分发口径且
+aliases: []
 domain: sitin
 definition: 当日拒接或超时未接受次数：被叫分发口径且 reason_type 为 FEMALE_CALL_REJECT、FEMALE_NO_RESPONSE、FEMALE_NO_RESPONSE_BACKEND
 source_table: sitindw.dws_female_profile_wide_df
@@ -5537,8 +5494,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_reject_cnt_7d
-aliases:
-- 近 7 日拒接或超时未接受次数
+aliases: []
 domain: sitin
 definition: 近 7 日拒接或超时未接受次数
 source_table: sitindw.dws_female_profile_wide_df
@@ -5587,8 +5543,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_reject_cnt_30d
-aliases:
-- 近 30 日拒接或超时未接受次数
+aliases: []
 domain: sitin
 definition: 近 30 日拒接或超时未接受次数
 source_table: sitindw.dws_female_profile_wide_df
@@ -5637,8 +5592,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_connect_succ_cnt_1d
-aliases:
-- 当日视频接通次数：被叫分发口径且 cal
+aliases: []
 domain: sitin
 definition: 当日视频接通次数：被叫分发口径且 call_duration > 0（与 video_accept_cnt_1d 同口径）
 source_table: sitindw.dws_female_profile_wide_df
@@ -5686,8 +5640,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_connect_succ_cnt_7d
-aliases:
-- 近 7 日视频接通次数（与 video_
+aliases: []
 domain: sitin
 definition: 近 7 日视频接通次数（与 video_accept_cnt 同口径）
 source_table: sitindw.dws_female_profile_wide_df
@@ -5736,8 +5689,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_connect_succ_cnt_30d
-aliases:
-- 近 30 日视频接通次数（与 video
+aliases: []
 domain: sitin
 definition: 近 30 日视频接通次数（与 video_accept_cnt_30d 同口径）
 source_table: sitindw.dws_female_profile_wide_df
@@ -5786,8 +5738,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_valid_connect_cnt_1d
-aliases:
-- 当日有效视频通话接通次数：被叫分发口径、
+aliases: []
 domain: sitin
 definition: 当日有效视频通话接通次数：被叫分发口径、status = PAID、5 <= call_duration < 10000
 source_table: sitindw.dws_female_profile_wide_df
@@ -5835,8 +5786,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_valid_connect_cnt_7d
-aliases:
-- 近 7 日有效视频通话接通次数：被叫分发
+aliases: []
 domain: sitin
 definition: 近 7 日有效视频通话接通次数：被叫分发口径、status = PAID、5 <= call_duration < 10000
 source_table: sitindw.dws_female_profile_wide_df
@@ -5885,8 +5835,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_valid_connect_cnt_30d
-aliases:
-- 近 30 日有效视频通话接通次数：被叫分
+aliases: []
 domain: sitin
 definition: 近 30 日有效视频通话接通次数：被叫分发口径、status = PAID、5 <= call_duration < 10000
 source_table: sitindw.dws_female_profile_wide_df
@@ -5935,8 +5884,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_connect_call_duration_1d
-aliases:
-- 当日视频通话有效总时长，秒：被叫分发口径
+aliases: []
 domain: sitin
 definition: 当日视频通话有效总时长，秒：被叫分发口径且 0 < call_duration < 10000 的时长合计
 source_table: sitindw.dws_female_profile_wide_df
@@ -5984,8 +5932,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_connect_call_duration_7d
-aliases:
-- 近 7 日视频通话有效总时长，秒：被叫分
+aliases: []
 domain: sitin
 definition: 近 7 日视频通话有效总时长，秒：被叫分发口径且 0 < call_duration < 10000 的时长合计
 source_table: sitindw.dws_female_profile_wide_df
@@ -6034,8 +5981,7 @@ where {partition}
 
 ```yaml
 metric: fw_video_connect_call_duration_30d
-aliases:
-- 近 30 日视频通话有效总时长，秒：被叫
+aliases: []
 domain: sitin
 definition: 近 30 日视频通话有效总时长，秒：被叫分发口径且 0 < call_duration < 10000 的时长合计
 source_table: sitindw.dws_female_profile_wide_df
@@ -6084,8 +6030,7 @@ where {partition}
 
 ```yaml
 metric: fw_avg_video_connect_call_duration_1d
-aliases:
-- 当日平均视频通话时长，秒：video_c
+aliases: []
 domain: sitin
 definition: 当日平均视频通话时长，秒：video_connect_call_duration_1d 除以同口径接通次数（0<call_duration<10000），分母为
   0 时为 NULL
@@ -6134,8 +6079,7 @@ where {partition}
 
 ```yaml
 metric: fw_avg_video_connect_call_duration_7d
-aliases:
-- 近 7 日平均视频通话时长，秒：vide
+aliases: []
 domain: sitin
 definition: 近 7 日平均视频通话时长，秒：video_connect_call_duration_7d 除以同口径接通次数（0<call_duration<10000），分母为
   0 时为 NULL
@@ -6185,8 +6129,7 @@ where {partition}
 
 ```yaml
 metric: fw_avg_video_connect_call_duration_30d
-aliases:
-- 近 30 日平均视频通话时长，秒：vid
+aliases: []
 domain: sitin
 definition: 近 30 日平均视频通话时长，秒：video_connect_call_duration_30d 除以同口径接通次数（0<call_duration<10000），分母为
   0 时为 NULL
@@ -6236,8 +6179,7 @@ where {partition}
 
 ```yaml
 metric: fw_chat_round_cnt_7d
-aliases:
-- 近 7 日总对话轮数：女方发言段后紧接男
+aliases: []
 domain: sitin
 definition: 近 7 日总对话轮数：女方发言段后紧接男方发言计一轮（F→M），各会话轮数之和；M→F 与末尾女方段不计
 source_table: sitindw.dws_female_profile_wide_df
@@ -6286,8 +6228,7 @@ where {partition}
 
 ```yaml
 metric: fw_chat_uv_7d
-aliases:
-- '近 7 日对话会话数（distinct '
+aliases: []
 domain: sitin
 definition: 近 7 日对话会话数（distinct chat_id）
 source_table: sitindw.dws_female_profile_wide_df
@@ -6336,8 +6277,7 @@ where {partition}
 
 ```yaml
 metric: fw_reply_uv_7d
-aliases:
-- 近 7 日被回复过至少 1 轮的会话数
+aliases: []
 domain: sitin
 definition: 近 7 日被回复过至少 1 轮的会话数
 source_table: sitindw.dws_female_profile_wide_df
@@ -6386,8 +6326,7 @@ where {partition}
 
 ```yaml
 metric: fw_reply_10_rounds_uv_7d
-aliases:
-- 近 7 日回复轮数 >= 10 的会话数
+aliases: []
 domain: sitin
 definition: 近 7 日回复轮数 >= 10 的会话数
 source_table: sitindw.dws_female_profile_wide_df
@@ -6436,8 +6375,7 @@ where {partition}
 
 ```yaml
 metric: fw_reply_50_rounds_uv_7d
-aliases:
-- 近 7 日回复轮数 >= 50 的会话数
+aliases: []
 domain: sitin
 definition: 近 7 日回复轮数 >= 50 的会话数
 source_table: sitindw.dws_female_profile_wide_df
@@ -6486,8 +6424,7 @@ where {partition}
 
 ```yaml
 metric: fw_receive_msg_cnt_1d
-aliases:
-- 当日收到消息数（黄红探针加社交卡）：男方
+aliases: []
 domain: sitin
 definition: 当日收到消息数（黄红探针加社交卡）：男方 real_male 消息挂黄红或探针任务，加 social_auth 任务数
 source_table: sitindw.dws_female_profile_wide_df
@@ -6535,8 +6472,7 @@ where {partition}
 
 ```yaml
 metric: fw_receive_msg_cnt_7d
-aliases:
-- 近 7 日收到消息数（黄红探针加社交卡）
+aliases: []
 domain: sitin
 definition: 近 7 日收到消息数（黄红探针加社交卡）
 source_table: sitindw.dws_female_profile_wide_df
@@ -6585,8 +6521,7 @@ where {partition}
 
 ```yaml
 metric: fw_receive_msg_cnt_30d
-aliases:
-- 近 30 日收到消息数（黄红探针加社交卡
+aliases: []
 domain: sitin
 definition: 近 30 日收到消息数（黄红探针加社交卡）
 source_table: sitindw.dws_female_profile_wide_df
@@ -6635,8 +6570,7 @@ where {partition}
 
 ```yaml
 metric: fw_replied_msg_cnt_1d
-aliases:
-- 当日已回复条数：有 report-rep
+aliases: []
 domain: sitin
 definition: 当日已回复条数：有 report-reply 且该消息探针未超时算已回复
 source_table: sitindw.dws_female_profile_wide_df
@@ -6684,8 +6618,7 @@ where {partition}
 
 ```yaml
 metric: fw_replied_msg_cnt_7d
-aliases:
-- 近 7 日已回复条数：有 report-
+aliases: []
 domain: sitin
 definition: 近 7 日已回复条数：有 report-reply 且该消息探针未超时算已回复
 source_table: sitindw.dws_female_profile_wide_df
@@ -6734,8 +6667,7 @@ where {partition}
 
 ```yaml
 metric: fw_replied_msg_cnt_30d
-aliases:
-- 近 30 日已回复条数：有 report
+aliases: []
 domain: sitin
 definition: 近 30 日已回复条数：有 report-reply 且该消息探针未超时算已回复
 source_table: sitindw.dws_female_profile_wide_df
@@ -6784,8 +6716,7 @@ where {partition}
 
 ```yaml
 metric: fw_avg_reply_interval_sec_1d
-aliases:
-- 当日平均回复间隔，秒：仅黄红探针、排除探
+aliases: []
 domain: sitin
 definition: 当日平均回复间隔，秒：仅黄红探针、排除探针超时与负间隔，分母为有效回复数（replied_valid_cnt_1d）；无样本为 NULL
 source_table: sitindw.dws_female_profile_wide_df
@@ -6833,8 +6764,7 @@ where {partition}
 
 ```yaml
 metric: fw_avg_reply_interval_sec_7d
-aliases:
-- 近 7 日平均回复间隔，秒：仅黄红探针、
+aliases: []
 domain: sitin
 definition: 近 7 日平均回复间隔，秒：仅黄红探针、排除探针超时与负间隔，分母为有效回复数（replied_valid_cnt_7d）；无样本为 NULL
 source_table: sitindw.dws_female_profile_wide_df
@@ -6883,8 +6813,7 @@ where {partition}
 
 ```yaml
 metric: fw_avg_reply_interval_sec_30d
-aliases:
-- 近 30 日平均回复间隔，秒：仅黄红探针
+aliases: []
 domain: sitin
 definition: 近 30 日平均回复间隔，秒：仅黄红探针、排除探针超时与负间隔，分母为有效回复数（replied_valid_cnt_30d）；无样本为 NULL
 source_table: sitindw.dws_female_profile_wide_df
@@ -6933,8 +6862,7 @@ where {partition}
 
 ```yaml
 metric: fw_concurrent_chat_male_uv_1d
-aliases:
-- 当日并行会话男用户数：给该女发送净消息（
+aliases: []
 domain: sitin
 definition: 当日并行会话男用户数：给该女发送净消息（content_type <> 99）的去重男用户数
 source_table: sitindw.dws_female_profile_wide_df
@@ -6982,8 +6910,7 @@ where {partition}
 
 ```yaml
 metric: fw_concurrent_chat_male_uv_7d
-aliases:
-- 近 7 日并行会话男用户数：发送净消息的
+aliases: []
 domain: sitin
 definition: 近 7 日并行会话男用户数：发送净消息的去重男用户数
 source_table: sitindw.dws_female_profile_wide_df
@@ -7032,8 +6959,7 @@ where {partition}
 
 ```yaml
 metric: fw_red_conv_cnt
-aliases:
-- 当前红灯会话数：会话状态为 RED 的去
+aliases: []
 domain: sitin
 definition: 当前红灯会话数：会话状态为 RED 的去重会话数（截至取数时点）
 source_table: sitindw.dws_female_profile_wide_df
@@ -7081,8 +7007,7 @@ where {partition}
 
 ```yaml
 metric: fw_yellow_conv_cnt
-aliases:
-- 当前黄灯会话数：会话状态为 YELLOW
+aliases: []
 domain: sitin
 definition: 当前黄灯会话数：会话状态为 YELLOW 的去重会话数
 source_table: sitindw.dws_female_profile_wide_df
@@ -7130,8 +7055,7 @@ where {partition}
 
 ```yaml
 metric: fw_dist_stopped_conv_cnt
-aliases:
-- 当前停分发会话数：distributio
+aliases: []
 domain: sitin
 definition: 当前停分发会话数：distribution_stopped = true 的去重会话数
 source_table: sitindw.dws_female_profile_wide_df
@@ -7179,8 +7103,7 @@ where {partition}
 
 ```yaml
 metric: fw_earnings_paused_conv_cnt
-aliases:
-- 当前暂停收益会话数：earnings_p
+aliases: []
 domain: sitin
 definition: 当前暂停收益会话数：earnings_paused = true 的去重会话数
 source_table: sitindw.dws_female_profile_wide_df
@@ -7228,8 +7151,7 @@ where {partition}
 
 ```yaml
 metric: fw_blocked_by_male_uv_7d
-aliases:
-- 近 7 日被男用户拉黑的去重男用户数：未
+aliases: []
 domain: sitin
 definition: 近 7 日被男用户拉黑的去重男用户数：未解除拉黑记录里拉黑方去重
 source_table: sitindw.dws_female_profile_wide_df
@@ -7278,8 +7200,7 @@ where {partition}
 
 ```yaml
 metric: fw_break_msg_cnt_1d
-aliases:
-- 当日击穿次数（该女发起）：strateg
+aliases: []
 domain: sitin
 definition: 当日击穿次数（该女发起）：strategy 为 pity_random、pity_random_v2 的消息条数
 source_table: sitindw.dws_female_profile_wide_df
@@ -7327,8 +7248,7 @@ where {partition}
 
 ```yaml
 metric: fw_break_male_uv_1d
-aliases:
-- 当日击穿触达男用户数：被该女击穿的男用户
+aliases: []
 domain: sitin
 definition: 当日击穿触达男用户数：被该女击穿的男用户去重数
 source_table: sitindw.dws_female_profile_wide_df
@@ -7376,8 +7296,7 @@ where {partition}
 
 ```yaml
 metric: fw_day_dog_msg_cnt_1d
-aliases:
-- 当日舔狗击穿消息数（该女发起，strat
+aliases: []
 domain: sitin
 definition: 当日舔狗击穿消息数（该女发起，strategy = pity_random_v2）
 source_table: sitindw.dws_female_profile_wide_df
@@ -7425,8 +7344,7 @@ where {partition}
 
 ```yaml
 metric: fw_hour_dog_burst_cnt_1d
-aliases:
-- 当日小时爆发舔狗次数：单小时内给同一男发
+aliases: []
 domain: sitin
 definition: 当日小时爆发舔狗次数：单小时内给同一男发 >= 2 条 pity_random_v2 消息的小时男用户组合数
 source_table: sitindw.dws_female_profile_wide_df
@@ -7474,8 +7392,7 @@ where {partition}
 
 ```yaml
 metric: fw_followup_msg_cnt_1d
-aliases:
-- 当日追发消息数（服务端定时追发，stra
+aliases: []
 domain: sitin
 definition: 当日追发消息数（服务端定时追发，strategy 为 timed_followup_minute、timed_followup_hour、timed_followup_day）
 source_table: sitindw.dws_female_profile_wide_df
@@ -7523,8 +7440,7 @@ where {partition}
 
 ```yaml
 metric: fw_card_click_pd_1d
-aliases:
-- 当日划卡点击人·天：卡面点击或进入主页事
+aliases: []
 domain: sitin
 definition: 当日划卡点击人·天：卡面点击或进入主页事件的目标为该女、按 ssid 按天去重
 source_table: sitindw.dws_female_profile_wide_df
@@ -7572,8 +7488,7 @@ where {partition}
 
 ```yaml
 metric: fw_card_click_pd_7d
-aliases:
-- 近 7 日划卡点击人·天
+aliases: []
 domain: sitin
 definition: 近 7 日划卡点击人·天
 source_table: sitindw.dws_female_profile_wide_df
@@ -7622,8 +7537,7 @@ where {partition}
 
 ```yaml
 metric: fw_card_click_pd_30d
-aliases:
-- 近 30 日划卡点击人·天
+aliases: []
 domain: sitin
 definition: 近 30 日划卡点击人·天
 source_table: sitindw.dws_female_profile_wide_df
@@ -7672,8 +7586,7 @@ where {partition}
 
 ```yaml
 metric: fw_list_click_pd_1d
-aliases:
-- 当日列表点击人·天：列表招呼、喜欢、进入
+aliases: []
 domain: sitin
 definition: 当日列表点击人·天：列表招呼、喜欢、进入主页等事件的目标为该女、按 ssid 按天去重
 source_table: sitindw.dws_female_profile_wide_df
@@ -7721,8 +7634,7 @@ where {partition}
 
 ```yaml
 metric: fw_list_click_pd_7d
-aliases:
-- 近 7 日列表点击人·天
+aliases: []
 domain: sitin
 definition: 近 7 日列表点击人·天
 source_table: sitindw.dws_female_profile_wide_df
@@ -7771,8 +7683,7 @@ where {partition}
 
 ```yaml
 metric: fw_list_click_pd_30d
-aliases:
-- 近 30 日列表点击人·天
+aliases: []
 domain: sitin
 definition: 近 30 日列表点击人·天
 source_table: sitindw.dws_female_profile_wide_df
@@ -7821,8 +7732,7 @@ where {partition}
 
 ```yaml
 metric: fw_swipe_exposed_cnt_1d
-aliases:
-- 当日服务端被划卡曝光次数：作为 targ
+aliases: []
 domain: sitin
 definition: 当日服务端被划卡曝光次数：作为 target_id 且 target_type = female_user 的划卡记录数
 source_table: sitindw.dws_female_profile_wide_df
@@ -7870,8 +7780,7 @@ where {partition}
 
 ```yaml
 metric: fw_swipe_right_cnt_1d
-aliases:
-- 当日服务端被右滑次数：is_like =
+aliases: []
 domain: sitin
 definition: 当日服务端被右滑次数：is_like = true 的划卡记录数
 source_table: sitindw.dws_female_profile_wide_df
@@ -7919,8 +7828,7 @@ where {partition}
 
 ```yaml
 metric: fw_swipe_exposed_cnt_7d
-aliases:
-- 近 7 日服务端被划卡曝光次数
+aliases: []
 domain: sitin
 definition: 近 7 日服务端被划卡曝光次数
 source_table: sitindw.dws_female_profile_wide_df
@@ -7969,8 +7877,7 @@ where {partition}
 
 ```yaml
 metric: fw_swipe_right_cnt_7d
-aliases:
-- 近 7 日服务端被右滑次数
+aliases: []
 domain: sitin
 definition: 近 7 日服务端被右滑次数
 source_table: sitindw.dws_female_profile_wide_df
@@ -8019,8 +7926,7 @@ where {partition}
 
 ```yaml
 metric: fw_swipe_exposed_cnt_30d
-aliases:
-- 近 30 日服务端被划卡曝光次数
+aliases: []
 domain: sitin
 definition: 近 30 日服务端被划卡曝光次数
 source_table: sitindw.dws_female_profile_wide_df
@@ -8069,8 +7975,7 @@ where {partition}
 
 ```yaml
 metric: fw_swipe_right_cnt_30d
-aliases:
-- 近 30 日服务端被右滑次数
+aliases: []
 domain: sitin
 definition: 近 30 日服务端被右滑次数
 source_table: sitindw.dws_female_profile_wide_df
@@ -8119,8 +8024,7 @@ where {partition}
 
 ```yaml
 metric: fw_chat_round_cnt_1d
-aliases:
-- 当日总对话轮数：女方发言段后紧接男方发言
+aliases: []
 domain: sitin
 definition: 当日总对话轮数：女方发言段后紧接男方发言计一轮（F→M），各会话轮数之和；M→F 与末尾女方段不计
 source_table: sitindw.dws_female_profile_wide_df
@@ -8168,8 +8072,7 @@ where {partition}
 
 ```yaml
 metric: fw_chat_round_cnt_30d
-aliases:
-- 近 30 日总对话轮数：女方发言段后紧接
+aliases: []
 domain: sitin
 definition: 近 30 日总对话轮数：女方发言段后紧接男方发言计一轮（F→M），各会话轮数之和；M→F 与末尾女方段不计
 source_table: sitindw.dws_female_profile_wide_df
@@ -8218,8 +8121,7 @@ where {partition}
 
 ```yaml
 metric: fw_chat_uv_1d
-aliases:
-- 当日对话会话数（distinct cha
+aliases: []
 domain: sitin
 definition: 当日对话会话数（distinct chat_id，仅女方实际发言过的会话）
 source_table: sitindw.dws_female_profile_wide_df
@@ -8267,8 +8169,7 @@ where {partition}
 
 ```yaml
 metric: fw_chat_uv_30d
-aliases:
-- 近 30 日对话会话数（distinct
+aliases: []
 domain: sitin
 definition: 近 30 日对话会话数（distinct chat_id，仅女方实际发言过的会话）
 source_table: sitindw.dws_female_profile_wide_df
@@ -8317,8 +8218,7 @@ where {partition}
 
 ```yaml
 metric: fw_reply_uv_1d
-aliases:
-- 当日被回复过至少 1 轮的会话数
+aliases: []
 domain: sitin
 definition: 当日被回复过至少 1 轮的会话数
 source_table: sitindw.dws_female_profile_wide_df
@@ -8366,8 +8266,7 @@ where {partition}
 
 ```yaml
 metric: fw_reply_uv_30d
-aliases:
-- 近 30 日被回复过至少 1 轮的会话数
+aliases: []
 domain: sitin
 definition: 近 30 日被回复过至少 1 轮的会话数
 source_table: sitindw.dws_female_profile_wide_df
@@ -8416,8 +8315,7 @@ where {partition}
 
 ```yaml
 metric: fw_reply_10_rounds_uv_1d
-aliases:
-- 当日回复轮数 >= 10 的会话数
+aliases: []
 domain: sitin
 definition: 当日回复轮数 >= 10 的会话数
 source_table: sitindw.dws_female_profile_wide_df
@@ -8465,8 +8363,7 @@ where {partition}
 
 ```yaml
 metric: fw_reply_10_rounds_uv_30d
-aliases:
-- 近 30 日回复轮数 >= 10 的会话
+aliases: []
 domain: sitin
 definition: 近 30 日回复轮数 >= 10 的会话数
 source_table: sitindw.dws_female_profile_wide_df
@@ -8515,8 +8412,7 @@ where {partition}
 
 ```yaml
 metric: fw_reply_50_rounds_uv_1d
-aliases:
-- 当日回复轮数 >= 50 的会话数
+aliases: []
 domain: sitin
 definition: 当日回复轮数 >= 50 的会话数
 source_table: sitindw.dws_female_profile_wide_df
@@ -8564,8 +8460,7 @@ where {partition}
 
 ```yaml
 metric: fw_reply_50_rounds_uv_30d
-aliases:
-- 近 30 日回复轮数 >= 50 的会话
+aliases: []
 domain: sitin
 definition: 近 30 日回复轮数 >= 50 的会话数
 source_table: sitindw.dws_female_profile_wide_df
@@ -8614,8 +8509,7 @@ where {partition}
 
 ```yaml
 metric: fw_ig_online_duration_1d
-aliases:
-- 当日 IG 托管会话在线总秒数（dwd_
+aliases: []
 domain: sitin
 definition: 当日 IG 托管会话在线总秒数（dwd_social_online_session_di，platform = IG）
 source_table: sitindw.dws_female_profile_wide_df
@@ -8663,8 +8557,7 @@ where {partition}
 
 ```yaml
 metric: fw_ig_online_duration_30d
-aliases:
-- 近 30 日 IG 托管会话在线总秒数（
+aliases: []
 domain: sitin
 definition: 近 30 日 IG 托管会话在线总秒数（dwd_social_online_session_di，platform = IG）
 source_table: sitindw.dws_female_profile_wide_df
@@ -8713,8 +8606,7 @@ where {partition}
 
 ```yaml
 metric: fw_withdraw_apply_cnt_1d
-aliases:
-- 当日提现申请单数（全部状态，含 0 金额
+aliases: []
 domain: sitin
 definition: 当日提现申请单数（全部状态，含 0 金额）
 source_table: sitindw.dws_female_profile_wide_df
@@ -8762,8 +8654,7 @@ where {partition}
 
 ```yaml
 metric: fw_withdraw_apply_cnt_30d
-aliases:
-- '近 30 日提现申请单数（全部状态，含 '
+aliases: []
 domain: sitin
 definition: 近 30 日提现申请单数（全部状态，含 0 金额）
 source_table: sitindw.dws_female_profile_wide_df
@@ -8812,8 +8703,7 @@ where {partition}
 
 ```yaml
 metric: fw_blocked_by_male_uv_1d
-aliases:
-- 当日被男用户拉黑的去重男用户数：未解除拉
+aliases: []
 domain: sitin
 definition: 当日被男用户拉黑的去重男用户数：未解除拉黑记录里拉黑方去重
 source_table: sitindw.dws_female_profile_wide_df
@@ -8861,8 +8751,7 @@ where {partition}
 
 ```yaml
 metric: fw_blocked_by_male_uv_30d
-aliases:
-- 近 30 日被男用户拉黑的去重男用户数：
+aliases: []
 domain: sitin
 definition: 近 30 日被男用户拉黑的去重男用户数：未解除拉黑记录里拉黑方去重
 source_table: sitindw.dws_female_profile_wide_df
@@ -8911,8 +8800,7 @@ where {partition}
 
 ```yaml
 metric: fw_concurrent_chat_male_uv_30d
-aliases:
-- 近 30 日并行会话男用户数：发送净消息
+aliases: []
 domain: sitin
 definition: 近 30 日并行会话男用户数：发送净消息的去重男用户数
 source_table: sitindw.dws_female_profile_wide_df
@@ -8964,8 +8852,7 @@ where {partition}
 
 ```yaml
 metric: mw_is_new_user
-aliases:
-- 是否新用户：注册日期等于统计日期为 1，
+aliases: []
 domain: sitin
 definition: 是否新用户：注册日期等于统计日期为 1，否则为 0
 source_table: sitindw.dws_male_profile_wide_df
@@ -9011,8 +8898,7 @@ where {partition}
 
 ```yaml
 metric: mw_is_paid
-aliases:
-- 是否付费：iOS 或 Android 内
+aliases: []
 domain: sitin
 definition: 是否付费：iOS 或 Android 内购任一为 1，否则为 0；继承 dws_male_profile_df 终身标记
 source_table: sitindw.dws_male_profile_wide_df
@@ -9058,8 +8944,7 @@ where {partition}
 
 ```yaml
 metric: mw_consume_coin_1d
-aliases:
-- 当日消费金币
+aliases: []
 domain: sitin
 definition: 当日消费金币
 source_table: sitindw.dws_male_profile_wide_df
@@ -9105,8 +8990,7 @@ where {partition}
 
 ```yaml
 metric: mw_consume_coin_7d
-aliases:
-- 近 7 日消费金币
+aliases: []
 domain: sitin
 definition: 近 7 日消费金币
 source_table: sitindw.dws_male_profile_wide_df
@@ -9153,8 +9037,7 @@ where {partition}
 
 ```yaml
 metric: mw_consume_coin_30d
-aliases:
-- 近 30 日消费金币
+aliases: []
 domain: sitin
 definition: 近 30 日消费金币
 source_table: sitindw.dws_male_profile_wide_df
@@ -9201,8 +9084,7 @@ where {partition}
 
 ```yaml
 metric: mw_consume_count_1d
-aliases:
-- 当日消费笔数
+aliases: []
 domain: sitin
 definition: 当日消费笔数
 source_table: sitindw.dws_male_profile_wide_df
@@ -9248,8 +9130,7 @@ where {partition}
 
 ```yaml
 metric: mw_consume_count_7d
-aliases:
-- 近 7 日消费笔数
+aliases: []
 domain: sitin
 definition: 近 7 日消费笔数
 source_table: sitindw.dws_male_profile_wide_df
@@ -9296,8 +9177,7 @@ where {partition}
 
 ```yaml
 metric: mw_consume_count_30d
-aliases:
-- 近 30 日消费笔数
+aliases: []
 domain: sitin
 definition: 近 30 日消费笔数
 source_table: sitindw.dws_male_profile_wide_df
@@ -9344,8 +9224,7 @@ where {partition}
 
 ```yaml
 metric: mw_consume_day_count_1d
-aliases:
-- 当日有消费的天数（0 或 1）
+aliases: []
 domain: sitin
 definition: 当日有消费的天数（0 或 1）
 source_table: sitindw.dws_male_profile_wide_df
@@ -9391,8 +9270,7 @@ where {partition}
 
 ```yaml
 metric: mw_consume_day_count_7d
-aliases:
-- 近 7 日有消费的天数
+aliases: []
 domain: sitin
 definition: 近 7 日有消费的天数
 source_table: sitindw.dws_male_profile_wide_df
@@ -9439,8 +9317,7 @@ where {partition}
 
 ```yaml
 metric: mw_consume_day_count_30d
-aliases:
-- 近 30 日有消费的天数
+aliases: []
 domain: sitin
 definition: 近 30 日有消费的天数
 source_table: sitindw.dws_male_profile_wide_df
@@ -9487,8 +9364,7 @@ where {partition}
 
 ```yaml
 metric: mw_is_repurchase_1d
-aliases:
-- '当日是否复购：当日消费笔数大于等于 2 '
+aliases: []
 domain: sitin
 definition: 当日是否复购：当日消费笔数大于等于 2 为 1（不是有消费天数）
 source_table: sitindw.dws_male_profile_wide_df
@@ -9534,8 +9410,7 @@ where {partition}
 
 ```yaml
 metric: mw_is_repurchase_7d
-aliases:
-- 近 7 日是否复购：近 7 日有消费天数
+aliases: []
 domain: sitin
 definition: 近 7 日是否复购：近 7 日有消费天数大于等于 2 为 1
 source_table: sitindw.dws_male_profile_wide_df
@@ -9582,8 +9457,7 @@ where {partition}
 
 ```yaml
 metric: mw_is_repurchase_30d
-aliases:
-- 近 30 日是否复购：近 30 日有消费
+aliases: []
 domain: sitin
 definition: 近 30 日是否复购：近 30 日有消费天数大于等于 2 为 1
 source_table: sitindw.dws_male_profile_wide_df
@@ -9630,8 +9504,7 @@ where {partition}
 
 ```yaml
 metric: mw_call_amount_1d
-aliases:
-- 当日付费通话金额，美元；amount 为
+aliases: []
 domain: sitin
 definition: 当日付费通话金额，美元；amount 为男方支付金额；含 MOCK_VIDEO、VOICE_CALL 等全部 PAID 订单，真人视频金额用
   paid_video_call_amount_1d
@@ -9678,8 +9551,7 @@ where {partition}
 
 ```yaml
 metric: mw_call_amount_7d
-aliases:
-- 近 7 日付费通话金额，美元；含 MOC
+aliases: []
 domain: sitin
 definition: 近 7 日付费通话金额，美元；含 MOCK_VIDEO、VOICE_CALL 等全部 PAID 订单，真人视频金额用 paid_video_call_amount_7d
 source_table: sitindw.dws_male_profile_wide_df
@@ -9726,8 +9598,7 @@ where {partition}
 
 ```yaml
 metric: mw_call_amount_30d
-aliases:
-- 近 30 日付费通话金额，美元；含 MO
+aliases: []
 domain: sitin
 definition: 近 30 日付费通话金额，美元；含 MOCK_VIDEO、VOICE_CALL 等全部 PAID 订单，真人视频金额用 paid_video_call_amount_30d
 source_table: sitindw.dws_male_profile_wide_df
@@ -9774,8 +9645,7 @@ where {partition}
 
 ```yaml
 metric: mw_video_call_init_count_1d
-aliases:
-- 当日发起视频通话数（order_type
+aliases: []
 domain: sitin
 definition: 当日发起视频通话数（order_type = VIDEO_CALL，按 create_user_id）
 source_table: sitindw.dws_male_profile_wide_df
@@ -9821,8 +9691,7 @@ where {partition}
 
 ```yaml
 metric: mw_video_call_init_count_7d
-aliases:
-- 近 7 日发起视频通话数（order_t
+aliases: []
 domain: sitin
 definition: 近 7 日发起视频通话数（order_type = VIDEO_CALL，按 create_user_id）
 source_table: sitindw.dws_male_profile_wide_df
@@ -9869,8 +9738,7 @@ where {partition}
 
 ```yaml
 metric: mw_video_call_init_count_30d
-aliases:
-- 近 30 日发起视频通话数（order_
+aliases: []
 domain: sitin
 definition: 近 30 日发起视频通话数（order_type = VIDEO_CALL，按 create_user_id）
 source_table: sitindw.dws_male_profile_wide_df
@@ -9917,8 +9785,7 @@ where {partition}
 
 ```yaml
 metric: mw_paid_video_call_count_1d
-aliases:
-- 当日真实付费视频通话数：status =
+aliases: []
 domain: sitin
 definition: 当日真实付费视频通话数：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration
   > 0 的订单数，按 male_user_id 归集；不含 0 秒空单和免费额度内 0 金额订单
@@ -9965,8 +9832,7 @@ where {partition}
 
 ```yaml
 metric: mw_paid_video_call_count_7d
-aliases:
-- 近 7 日真实付费视频通话数：statu
+aliases: []
 domain: sitin
 definition: 近 7 日真实付费视频通话数：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且
   call_duration > 0 的订单数，按 male_user_id 归集；不含 0 秒空单和免费额度内 0 金额订单
@@ -10014,8 +9880,7 @@ where {partition}
 
 ```yaml
 metric: mw_paid_video_call_count_30d
-aliases:
-- 近 30 日真实付费视频通话数：stat
+aliases: []
 domain: sitin
 definition: 近 30 日真实付费视频通话数：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且
   call_duration > 0 的订单数，按 male_user_id 归集；不含 0 秒空单和免费额度内 0 金额订单
@@ -10063,8 +9928,7 @@ where {partition}
 
 ```yaml
 metric: mw_paid_video_call_amount_1d
-aliases:
-- 当日真实付费视频通话金额，美元：stat
+aliases: []
 domain: sitin
 definition: 当日真实付费视频通话金额，美元：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且
   call_duration > 0 的 amount 合计
@@ -10111,8 +9975,7 @@ where {partition}
 
 ```yaml
 metric: mw_paid_video_call_amount_7d
-aliases:
-- 近 7 日真实付费视频通话金额，美元：s
+aliases: []
 domain: sitin
 definition: 近 7 日真实付费视频通话金额，美元：status = PAID 且 order_type = VIDEO_CALL 且 amount >
   0 且 call_duration > 0 的 amount 合计
@@ -10160,8 +10023,7 @@ where {partition}
 
 ```yaml
 metric: mw_paid_video_call_amount_30d
-aliases:
-- 近 30 日真实付费视频通话金额，美元：
+aliases: []
 domain: sitin
 definition: 近 30 日真实付费视频通话金额，美元：status = PAID 且 order_type = VIDEO_CALL 且 amount >
   0 且 call_duration > 0 的 amount 合计
@@ -10209,8 +10071,7 @@ where {partition}
 
 ```yaml
 metric: mw_paid_video_call_duration_1d
-aliases:
-- 当日真实付费视频通话时长，秒：statu
+aliases: []
 domain: sitin
 definition: 当日真实付费视频通话时长，秒：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且
   call_duration > 0 的 call_duration 合计
@@ -10257,8 +10118,7 @@ where {partition}
 
 ```yaml
 metric: mw_paid_video_call_duration_7d
-aliases:
-- 近 7 日真实付费视频通话时长，秒：st
+aliases: []
 domain: sitin
 definition: 近 7 日真实付费视频通话时长，秒：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0
   且 call_duration > 0 的 call_duration 合计
@@ -10306,8 +10166,7 @@ where {partition}
 
 ```yaml
 metric: mw_paid_video_call_duration_30d
-aliases:
-- 近 30 日真实付费视频通话时长，秒：s
+aliases: []
 domain: sitin
 definition: 近 30 日真实付费视频通话时长，秒：status = PAID 且 order_type = VIDEO_CALL 且 amount >
   0 且 call_duration > 0 的 call_duration 合计
@@ -10355,8 +10214,7 @@ where {partition}
 
 ```yaml
 metric: mw_swipe_count_1d
-aliases:
-- 当日划卡数（右滑加左滑）
+aliases: []
 domain: sitin
 definition: 当日划卡数（右滑加左滑）
 source_table: sitindw.dws_male_profile_wide_df
@@ -10402,8 +10260,7 @@ where {partition}
 
 ```yaml
 metric: mw_swipe_count_7d
-aliases:
-- 近 7 日划卡数（右滑加左滑）
+aliases: []
 domain: sitin
 definition: 近 7 日划卡数（右滑加左滑）
 source_table: sitindw.dws_male_profile_wide_df
@@ -10450,8 +10307,7 @@ where {partition}
 
 ```yaml
 metric: mw_swipe_count_30d
-aliases:
-- 近 30 日划卡数（右滑加左滑）
+aliases: []
 domain: sitin
 definition: 近 30 日划卡数（右滑加左滑）
 source_table: sitindw.dws_male_profile_wide_df
@@ -10498,8 +10354,7 @@ where {partition}
 
 ```yaml
 metric: mw_match_count_1d
-aliases:
-- '当日匹配人数：match_status '
+aliases: []
 domain: sitin
 definition: 当日匹配人数：match_status 为 1 或 2 的 target_user_id 去重数
 source_table: sitindw.dws_male_profile_wide_df
@@ -10545,8 +10400,7 @@ where {partition}
 
 ```yaml
 metric: mw_match_count_7d
-aliases:
-- 近 7 日匹配人数：match_stat
+aliases: []
 domain: sitin
 definition: 近 7 日匹配人数：match_status 为 1 或 2 的 target_user_id 去重数
 source_table: sitindw.dws_male_profile_wide_df
@@ -10593,8 +10447,7 @@ where {partition}
 
 ```yaml
 metric: mw_match_count_30d
-aliases:
-- 近 30 日匹配人数：match_sta
+aliases: []
 domain: sitin
 definition: 近 30 日匹配人数：match_status 为 1 或 2 的 target_user_id 去重数
 source_table: sitindw.dws_male_profile_wide_df
@@ -10641,8 +10494,7 @@ where {partition}
 
 ```yaml
 metric: mw_msg_count_1d
-aliases:
-- 当日发消息数（sender_role =
+aliases: []
 domain: sitin
 definition: 当日发消息数（sender_role = real_male，含控制信令）
 source_table: sitindw.dws_male_profile_wide_df
@@ -10688,8 +10540,7 @@ where {partition}
 
 ```yaml
 metric: mw_msg_count_7d
-aliases:
-- 近 7 日发消息数（sender_rol
+aliases: []
 domain: sitin
 definition: 近 7 日发消息数（sender_role = real_male，含控制信令）
 source_table: sitindw.dws_male_profile_wide_df
@@ -10736,8 +10587,7 @@ where {partition}
 
 ```yaml
 metric: mw_msg_count_30d
-aliases:
-- 近 30 日发消息数（sender_ro
+aliases: []
 domain: sitin
 definition: 近 30 日发消息数（sender_role = real_male，含控制信令）
 source_table: sitindw.dws_male_profile_wide_df
@@ -10787,8 +10637,7 @@ where {partition}
 
 ```yaml
 metric: fp_video_ring_exposure_count
-aliases:
-- 近7日恋爱铃被曝光次数（女端）
+aliases: []
 domain: sitin
 definition: 近7日恋爱铃被曝光次数（女端）
 source_table: sitindw.dws_female_profile_df
@@ -10826,8 +10675,7 @@ where {partition}
 
 ```yaml
 metric: fp_video_ring_click_count
-aliases:
-- 近7日恋爱铃被点击次数（女端）
+aliases: []
 domain: sitin
 definition: 近7日恋爱铃被点击次数（女端）
 source_table: sitindw.dws_female_profile_df
@@ -10865,8 +10713,7 @@ where {partition}
 
 ```yaml
 metric: fp_video_connect_recieve_cnt
-aliases:
-- 近7日收到视频来电次数（女端）
+aliases: []
 domain: sitin
 definition: 近7日收到视频来电次数（女端）
 source_table: sitindw.dws_female_profile_df
@@ -10904,8 +10751,7 @@ where {partition}
 
 ```yaml
 metric: fp_video_connect_succ_cnt
-aliases:
-- 近7日视频通话（接通）次数（女端）
+aliases: []
 domain: sitin
 definition: 近7日视频通话（接通）次数（女端）
 source_table: sitindw.dws_female_profile_df
@@ -10943,8 +10789,7 @@ where {partition}
 
 ```yaml
 metric: fp_video_connect_call_duration
-aliases:
-- 近7日视频通话总时长（秒）（女端）
+aliases: []
 domain: sitin
 definition: 近7日视频通话总时长（秒）（女端）
 source_table: sitindw.dws_female_profile_df
@@ -10982,8 +10827,7 @@ where {partition}
 
 ```yaml
 metric: fp_avg_video_connect_call_duration
-aliases:
-- 近7日平均视频通话总时长（秒）（女端）
+aliases: []
 domain: sitin
 definition: 近7日平均视频通话总时长（秒）（女端）
 source_table: sitindw.dws_female_profile_df
@@ -11021,8 +10865,7 @@ where {partition}
 
 ```yaml
 metric: fp_chat_round_cnt
-aliases:
-- 窗口内（当天+过去3天，美东业务日）总对
+aliases: []
 domain: sitin
 definition: 窗口内（当天+过去3天，美东业务日）总对话轮数：该用户所有 chat 的轮数之和；一轮 = 一个女方发言段后紧跟一个男方发言段（男方没回不算）
 source_table: sitindw.dws_female_profile_df
@@ -11060,8 +10903,7 @@ where {partition}
 
 ```yaml
 metric: fp_chat_uv
-aliases:
-- 窗口内对话人数 = distinct c
+aliases: []
 domain: sitin
 definition: 窗口内对话人数 = distinct chat_id（窗口内聊过天的会话数）
 source_table: sitindw.dws_female_profile_df
@@ -11099,8 +10941,7 @@ where {partition}
 
 ```yaml
 metric: fp_reply_uv
-aliases:
-- '窗口内有回复人数 = 至少被回复过 1 '
+aliases: []
 domain: sitin
 definition: 窗口内有回复人数 = 至少被回复过 1 轮的 distinct chat_id 数
 source_table: sitindw.dws_female_profile_df
@@ -11138,8 +10979,7 @@ where {partition}
 
 ```yaml
 metric: fp_reply_10_rounds_uv
-aliases:
-- 窗口内回复轮数 ≥10 的 distin
+aliases: []
 domain: sitin
 definition: 窗口内回复轮数 ≥10 的 distinct chat_id 数
 source_table: sitindw.dws_female_profile_df
@@ -11177,8 +11017,7 @@ where {partition}
 
 ```yaml
 metric: fp_reply_50_rounds_uv
-aliases:
-- 窗口内回复轮数 ≥50 的 distin
+aliases: []
 domain: sitin
 definition: 窗口内回复轮数 ≥50 的 distinct chat_id 数
 source_table: sitindw.dws_female_profile_df
@@ -11216,8 +11055,7 @@ where {partition}
 
 ```yaml
 metric: fp_recieve_msg_cnt
-aliases:
-- 近7日收到消息数
+aliases: []
 domain: sitin
 definition: 近7日收到消息数
 source_table: sitindw.dws_female_profile_df
@@ -11255,8 +11093,7 @@ where {partition}
 
 ```yaml
 metric: fp_replied_msg_cnt
-aliases:
-- 近7日回复消息数
+aliases: []
 domain: sitin
 definition: 近7日回复消息数
 source_table: sitindw.dws_female_profile_df
@@ -11294,8 +11131,7 @@ where {partition}
 
 ```yaml
 metric: fp_avg_reply_interval_sec
-aliases:
-- 近7日平均回复间隔（秒）
+aliases: []
 domain: sitin
 definition: 近7日平均回复间隔（秒）
 source_table: sitindw.dws_female_profile_df
@@ -11333,8 +11169,7 @@ where {partition}
 
 ```yaml
 metric: fp_card_click_pd
-aliases:
-- 近7个美东日划卡点击人·天
+aliases: []
 domain: sitin
 definition: 近7个美东日划卡点击人·天
 source_table: sitindw.dws_female_profile_df
@@ -11372,8 +11207,7 @@ where {partition}
 
 ```yaml
 metric: fp_list_click_pd
-aliases:
-- 近7个美东日列表点击人·天
+aliases: []
 domain: sitin
 definition: 近7个美东日列表点击人·天
 source_table: sitindw.dws_female_profile_df
@@ -11414,8 +11248,7 @@ where {partition}
 
 ```yaml
 metric: mp_is_paid
-aliases:
-- 是否付费：iOS 或 Android 内
+aliases: []
 domain: sitin
 definition: 是否付费：iOS 或 Android 内购任一为 1，否则为 0
 source_table: sitindw.dws_male_profile_df
@@ -11461,8 +11294,7 @@ where {partition}
 
 ```yaml
 metric: mp_consume_coin_7d
-aliases:
-- 近 7 日消费金币
+aliases: []
 domain: sitin
 definition: 近 7 日消费金币
 source_table: sitindw.dws_male_profile_df
@@ -11509,8 +11341,7 @@ where {partition}
 
 ```yaml
 metric: mp_consume_coin_30d
-aliases:
-- 近 30 日消费金币
+aliases: []
 domain: sitin
 definition: 近 30 日消费金币
 source_table: sitindw.dws_male_profile_df
@@ -11557,8 +11388,7 @@ where {partition}
 
 ```yaml
 metric: mp_consume_count_30d
-aliases:
-- 近 30 日消费笔数
+aliases: []
 domain: sitin
 definition: 近 30 日消费笔数
 source_table: sitindw.dws_male_profile_df
@@ -11605,8 +11435,7 @@ where {partition}
 
 ```yaml
 metric: mp_consume_day_count_30d
-aliases:
-- 近 30 日有消费的天数
+aliases: []
 domain: sitin
 definition: 近 30 日有消费的天数
 source_table: sitindw.dws_male_profile_df
@@ -11653,8 +11482,7 @@ where {partition}
 
 ```yaml
 metric: mp_is_repurchase_30d
-aliases:
-- '是否复购：近 30 日消费天数大于等于 '
+aliases: []
 domain: sitin
 definition: 是否复购：近 30 日消费天数大于等于 2 为 1
 source_table: sitindw.dws_male_profile_df
@@ -11701,8 +11529,7 @@ where {partition}
 
 ```yaml
 metric: mp_call_amount_30d
-aliases:
-- 近 30 日付费通话金额，美元
+aliases: []
 domain: sitin
 definition: 近 30 日付费通话金额，美元
 source_table: sitindw.dws_male_profile_df
@@ -11749,8 +11576,7 @@ where {partition}
 
 ```yaml
 metric: mp_video_call_init_count_30d
-aliases:
-- 近 30 日发起视频通话数
+aliases: []
 domain: sitin
 definition: 近 30 日发起视频通话数
 source_table: sitindw.dws_male_profile_df
@@ -11797,8 +11623,7 @@ where {partition}
 
 ```yaml
 metric: mp_swipe_count_30d
-aliases:
-- 近 30 日划卡数
+aliases: []
 domain: sitin
 definition: 近 30 日划卡数
 source_table: sitindw.dws_male_profile_df
@@ -11845,8 +11670,7 @@ where {partition}
 
 ```yaml
 metric: mp_match_count_30d
-aliases:
-- 近 30 日匹配数，按 match_st
+aliases: []
 domain: sitin
 definition: 近 30 日匹配数，按 match_status 统计
 source_table: sitindw.dws_male_profile_df
@@ -11893,8 +11717,7 @@ where {partition}
 
 ```yaml
 metric: mp_msg_count_7d
-aliases:
-- 近 7 日发消息数
+aliases: []
 domain: sitin
 definition: 近 7 日发消息数
 source_table: sitindw.dws_male_profile_df
@@ -11941,8 +11764,7 @@ where {partition}
 
 ```yaml
 metric: mp_msg_count_30d
-aliases:
-- 近 30 日发消息数
+aliases: []
 domain: sitin
 definition: 近 30 日发消息数
 source_table: sitindw.dws_male_profile_df
@@ -11992,8 +11814,7 @@ where {partition}
 
 ```yaml
 metric: ua_video_ring_exposure_count
-aliases:
-- 近7日恋爱铃被曝光次数（女端）
+aliases: []
 domain: sitin
 definition: 近7日恋爱铃被曝光次数（女端）
 source_table: sitindw.dws_user_active_profile_df
@@ -12031,8 +11852,7 @@ where {partition}
 
 ```yaml
 metric: ua_video_ring_click_count
-aliases:
-- 近7日恋爱铃被点击次数（女端）
+aliases: []
 domain: sitin
 definition: 近7日恋爱铃被点击次数（女端）
 source_table: sitindw.dws_user_active_profile_df
@@ -12070,8 +11890,7 @@ where {partition}
 
 ```yaml
 metric: ua_video_connect_recieve_cnt
-aliases:
-- 近7日收到视频来电次数（女端）
+aliases: []
 domain: sitin
 definition: 近7日收到视频来电次数（女端）
 source_table: sitindw.dws_user_active_profile_df
@@ -12109,8 +11928,7 @@ where {partition}
 
 ```yaml
 metric: ua_video_connect_succ_cnt
-aliases:
-- 近7日视频通话（接通）次数（女端）
+aliases: []
 domain: sitin
 definition: 近7日视频通话（接通）次数（女端）
 source_table: sitindw.dws_user_active_profile_df
@@ -12148,8 +11966,7 @@ where {partition}
 
 ```yaml
 metric: ua_video_connect_call_duration
-aliases:
-- 近7日视频通话总时长（秒）（女端）
+aliases: []
 domain: sitin
 definition: 近7日视频通话总时长（秒）（女端）
 source_table: sitindw.dws_user_active_profile_df
@@ -12187,8 +12004,7 @@ where {partition}
 
 ```yaml
 metric: ua_avg_video_connect_call_duration
-aliases:
-- 近7日平均视频通话总时长（秒）（女端）
+aliases: []
 domain: sitin
 definition: 近7日平均视频通话总时长（秒）（女端）
 source_table: sitindw.dws_user_active_profile_df
