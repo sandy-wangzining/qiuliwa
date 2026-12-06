@@ -138,21 +138,18 @@ def _enforce_amount_threshold(
     """把原话里「金额大于 N」「金额在 3 到 10 之间」这类**明确的单笔金额阈值**
     逐条写进受限参数。
 
-    模型可能漏填（COUNT 会返回无阈值的笔数），也可能只填区间的一边——与每条
-    阈值同方向的模型比较条件（`>` 与 `>=` 是同一方向的下界，`<` 与 `<=` 同理）
-    以原话数值为准**整体替换**。只删同比较符的话，「在10以上」+ 模型填
-    `amount > 10` 会留下 `(amount > 10) AND (amount >= 10)`，把恰等于 10 的
-    边界行静默滤掉（COUNT 少算、SUM 少加）。同一列上的**其它方向**比较条件
-    （区间上界对下界而言）由另一条阈值自己替换。模型已填对的阈值被同值替换，
-    不会被删掉或按截断值重写。区间（下界 + 上界）意味着两条阈值同时生效，
-    任何一条漏填都会被这里补齐。
+    原话明确给出的整组金额谓词**覆盖同一筛选槽**：模型在该列上自填的**任何
+    方向**的比较条件都不再可信——「大于 1」时模型多填的「小于 2」会被 AND
+    进去，把本应命中的 1 笔静默滤成 0 笔。所以原话有阈值组时，该列的比较
+    谓词以原话数值为准整体替换；用户明确说了「且」时区间两侧都在阈值组里，
+    一并保留（区间上界由另一条阈值自己替换模型错填的上界），「且等于 N」的
+    等值同样由阈值组解析带进来（阈值组外不另设等值豁免，模型自填的等值
+    照旧被整组替换）。
     """
-    for op, _value in thresholds:
-        same_direction = (">", ">=") if op in (">", ">=") else ("<", "<=")
-        plan.filters = [
-            predicate for predicate in plan.filters
-            if not (predicate.column == column and predicate.op in same_direction)
-        ]
+    plan.filters = [
+        predicate for predicate in plan.filters
+        if not (predicate.column == column and predicate.op in _MEASURE_COMPARISON_OPS)
+    ]
     for op, value in thresholds:
         plan.filters.append(QueryFilter(column=column, op=op, value=value))
 
@@ -296,20 +293,15 @@ def compile_sql(
         # 代码从原话解析出的单笔金额阈值（required_amount_filter）本身就是
         # 明确的行级明细筛选（「退款记录里金额大于10的退款金额合计」），
         # 不算模型把聚合条件误放成行级筛选；其余度量列比较照旧拦下。
-        # 同一阈值列上：与阈值同方向的比较（> / >= / < / <=）已被
-        # _enforce_amount_threshold 整体替换成代码解析值（区间两侧都落实）；
-        # 等值 / 不等值不是阈值语法的产物（阈值正则只产出 > / >= / < / <=），
-        # 照旧拦下。
+        # 阈值列上的模型比较条件已被 _enforce_amount_threshold 按原话数值
+        # 整体替换（整组金额谓词覆盖同一筛选槽），这里不再拦截。
         threshold_column = (
             required_amount_filter[0][0] if required_amount_filter is not None else None
         )
         offending = [
             predicate for predicate in plan.filters
             if predicate.column in measure_columns and predicate.op in _MEASURE_COMPARISON_OPS
-            and not (
-                predicate.column == threshold_column
-                and predicate.op in (">", ">=", "<", "<=")
-            )
+            and predicate.column != threshold_column
         ]
         if offending:
             correction = json.dumps(

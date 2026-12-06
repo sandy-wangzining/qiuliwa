@@ -455,6 +455,59 @@ def test_整体比率_系数与NULLIF分母按原公式重算():
     assert "整体 0.6" in text, text
 
 
+def test_整体比率_十进制精度_NULLIF相抵不为天文数字():
+    """B2：`refund / NULLIF(3 * payment - refund, 0)`，两组支付 0.06、0.04，
+    退款 0.12、0.18。整段分母 3×0.10 − 0.30 = 0，整体应为未定义。
+
+    修复前 float 求和把 0.06 + 0.04 算成 0.09999999999999999，NULLIF 不再
+    置空，整体变成 5,404,319,552,844,595——逐组其实是 2 和 −3。"""
+    from src.multitable import ratio_formula_nodes
+
+    nodes = ratio_formula_nodes("refund / NULLIF(3 * payment - refund, 0)")
+    spec = interpret.FormulaOverall(
+        numerator=(("refund", 1.0),),
+        denominator=(("payment", 3.0), ("refund", -1.0)),
+        numerator_node=nodes[0],
+        denominator_node=nodes[1],
+    )
+    result = _result(
+        ["app_name", "payment", "refund", "custom_combo"],
+        [["haven", 0.06, 0.12, 2.0], ["sitin", 0.04, 0.18, -3.0]],
+    )
+    text = build_headline(result, "自定义组合", "custom_combo", is_ratio=True,
+                          ratio_columns=spec)
+    assert "整体未定义" in text, text
+    assert "最高 2" in text and "最低 -3" in text, text
+    for bad in ("5,404,319", "1e15", "×10"):
+        assert bad not in text, text
+
+
+def test_整体比率_Decimal输入不抛类型错误():
+    """B2：MaxCompute 的 DECIMAL 列经 pyodps 过来就是 Decimal。修复前
+    `3.0 * Decimal(...)` 直接抛 TypeError，整条摘要降级成「没能生成可读的
+    摘要」——数查到了，一个都没交付。Decimal 输入与 float 输入同判。"""
+    from src.multitable import ratio_formula_nodes
+
+    nodes = ratio_formula_nodes("refund / NULLIF(3 * payment - refund, 0)")
+    spec = interpret.FormulaOverall(
+        numerator=(("refund", 1.0),),
+        denominator=(("payment", 3.0), ("refund", -1.0)),
+        numerator_node=nodes[0],
+        denominator_node=nodes[1],
+    )
+    result = _result(
+        ["app_name", "payment", "refund", "custom_combo"],
+        [
+            ["haven", Decimal("0.06"), Decimal("0.12"), Decimal("2")],
+            ["sitin", Decimal("0.04"), Decimal("0.18"), Decimal("-3")],
+        ],
+    )
+    text = build_headline(result, "自定义组合", "custom_combo", is_ratio=True,
+                          ratio_columns=spec)
+    assert "整体未定义" in text, text
+    assert "最高 2" in text and "最低 -3" in text, text
+
+
 def test_认不出分子分母的比率也不许求和():
     """单表比率就是这种形态：表达式是 `sum(revenue) / nullif(sum(spend), 0)`，
     结果里只有一列 roas，拿不到分子分母。

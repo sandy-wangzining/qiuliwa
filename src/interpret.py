@@ -247,7 +247,29 @@ def _mul_scalar(node: exp.Mul) -> tuple[float, exp.Expression] | None:
     return None
 
 
-def _eval_formula_node(node: Any, values: dict[str, float | None]) -> float | None:
+def _decimal_sum(values: list[Any]) -> Decimal | None:
+    """按数仓十进制精度求和：每个数值先按最短往返十进制文本转成 Decimal
+    再相加，没有数值时返回 None（SQL 的 SUM 空集 = NULL 语义）。
+
+    不能用 float 求和：0.06 + 0.04 在 float 里是 0.09999999999999999，
+    套进 `NULLIF(3 * payment - refund, 0)` 会得到一个 1e-17 级别的假分母，
+    比率被算成 5.4×10¹⁵ 这种天文数字——整段按 SQL 语义明明是 NULL。
+    """
+    total: Decimal | None = None
+    for value in values:
+        if value is None or not is_number(value):
+            continue
+        decimal = Decimal(str(value))
+        total = decimal if total is None else total + decimal
+    return total
+
+
+def _to_decimal(value: Any) -> Decimal:
+    """数值统一成 Decimal（Decimal 原样保留，其余走最短往返十进制文本）。"""
+    return value if isinstance(value, Decimal) else Decimal(str(value))
+
+
+def _eval_formula_node(node: Any, values: dict[str, float | None]) -> Decimal | None:
     """按 SQL 空值规则把公式节点套在「整段分量值 / 单行分量值」上求值。
 
     `values` 是 列名(小写) → 该行分量值（单行）或行和（整段；整列全 NULL 时
@@ -255,6 +277,12 @@ def _eval_formula_node(node: Any, values: dict[str, float | None]) -> float | No
     `nullif(x, 0)` 在 x 为 NULL 或 0 时给 NULL——这正是「同一公式套在两个
     整段分量上」时独立 SQL 的空值语义（Q4：整段 refund = payment 时
     NULLIF(0, 0) = NULL，线性重算却会给出 0）。
+
+    **全部用 Decimal 运算**（数仓十进制精度）：float 求和会把相抵的两项
+    算出一个 1e-17 的残差，`NULLIF` 不再置空、比率爆炸成 5.4×10¹⁵；
+    反过来 `Decimal × float` 直接抛 TypeError。B2 的
+    `refund / NULLIF(3 * payment - refund, 0)` 两组支付 0.06、0.04、
+    退款 0.12、0.18 时，整段分母按 Decimal 精确算出 0，整体标为未定义。
     """
     if isinstance(node, exp.Paren):
         return _eval_formula_node(node.this, values)
@@ -275,7 +303,7 @@ def _eval_formula_node(node: Any, values: dict[str, float | None]) -> float | No
             return None  # 非标量乘积形状到不了这里（解析层已限定）
         scalar, other = pair
         value = _eval_formula_node(other, values)
-        return None if value is None else scalar * value
+        return None if value is None else _to_decimal(scalar) * value
     if isinstance(node, exp.Div):
         left = _eval_formula_node(node.this, values)
         right = _eval_formula_node(node.expression, values)
@@ -285,20 +313,21 @@ def _eval_formula_node(node: Any, values: dict[str, float | None]) -> float | No
     if isinstance(node, exp.Coalesce):
         # 解析层只放行 `coalesce(x, 0)`（第二参为 0）与整体兜底
         value = _eval_formula_node(node.this, values)
-        return 0.0 if value is None else value
+        return Decimal(0) if value is None else value
     if isinstance(node, exp.Nullif):
         value = _eval_formula_node(node.this, values)
         return None if value is None or value == 0 else value
     if isinstance(node, exp.Column):
-        return values.get(node.name.lower())
+        value = values.get(node.name.lower())
+        return None if value is None else _to_decimal(value)
     if isinstance(node, exp.Literal) and not node.is_string:
-        return float(node.this)
+        return Decimal(str(node.this))
     return None
 
 
 def _single_row_ratio_parts(
     result: QueryResult, ratio_columns: tuple[str, str] | FormulaOverall
-) -> tuple[float | None, str, float | None, str, bool, bool]:
+) -> tuple[Decimal | None, str, Decimal | None, str, bool, bool]:
     """单行结果里比率两侧的分量值。
 
     返回 (分子值, 分子标签, 分母值, 分母标签, 原始分子是否在场, 原始分母是否在场)。
@@ -314,18 +343,18 @@ def _single_row_ratio_parts(
     row = result.rows[0]
     columns = list(result.columns)
     if isinstance(ratio_columns, FormulaOverall):
-        def linear(terms: tuple[tuple[str, float], ...]) -> float | None:
-            total = 0.0
+        def linear(terms: tuple[tuple[str, float], ...]) -> Decimal | None:
+            total = Decimal(0)
             for column, coefficient in terms:
                 if not column:
-                    total += coefficient
+                    total += _to_decimal(coefficient)
                     continue
                 if column not in columns:
                     return None
                 value = row[columns.index(column)]
                 if value is None:
                     return None
-                total += coefficient * float(value)
+                total += _to_decimal(coefficient) * _to_decimal(value)
             return total
 
         raw_numerator = linear(ratio_columns.numerator)
@@ -335,7 +364,7 @@ def _single_row_ratio_parts(
             and ratio_columns.denominator_node is not None
         ):
             values = {
-                str(column).lower(): float(cell) if is_number(cell) else None
+                str(column).lower(): _to_decimal(cell) if is_number(cell) else None
                 for column, cell in zip(columns, row, strict=False)
             }
             numerator = _eval_formula_node(ratio_columns.numerator_node, values)
@@ -493,18 +522,24 @@ def build_headline(
     )
 
 
-def _linear_value(result: QueryResult, terms: tuple[tuple[str, float], ...]) -> float | None:
-    """线性形式在区间分量聚合上的值：常数项 + Σ 系数 × 该列的行和。列缺失返回 None。"""
+def _linear_value(result: QueryResult, terms: tuple[tuple[str, float], ...]) -> Decimal | None:
+    """线性形式在区间分量聚合上的值：常数项 + Σ 系数 × 该列的行和。列缺失返回 None。
+
+    行和用 `_decimal_sum`（数仓十进制精度）：float 求和会留下 1e-17 级的
+    残差，相抵的分母不再是 0，比率被算成天文数字（B2）。"""
     columns = list(result.columns)
-    total = 0.0
+    total = Decimal(0)
     for column, coefficient in terms:
         if not column:
-            total += coefficient
+            total += _to_decimal(coefficient)
             continue
         if column not in columns:
             return None
         index = columns.index(column)
-        total += coefficient * float(_sum_values([row[index] for row in result.rows]))
+        column_sum = _decimal_sum([row[index] for row in result.rows])
+        # 与旧 float 实现一致：整列全空按 0 贡献（`_sum_values` 空列表返回 0），
+        # 只有列不存在才返回 None。
+        total += _to_decimal(coefficient) * (column_sum if column_sum is not None else Decimal(0))
     return total
 
 
@@ -513,16 +548,23 @@ def _linear_value(result: QueryResult, terms: tuple[tuple[str, float], ...]) -> 
 _OVERALL_NULL = object()
 
 
-def _column_sums(result: QueryResult) -> dict[str, float | None]:
-    """数值列的行和；整列全 NULL（或整列缺失）时该列为 None——对应 SQL 里
-    SUM 空集 = NULL，而不是 0。"""
-    sums: dict[str, float | None] = {}
+def _column_sums(result: QueryResult) -> dict[str, Decimal | None]:
+    """数值列的行和（数仓十进制精度）；整列全 NULL（或整列缺失）时该列为
+    None——对应 SQL 里 SUM 空集 = NULL，而不是 0。
+
+    **每个数值先按最短往返十进制文本转成 Decimal 再求和**：B2 里两组支付
+    0.06、0.04 的 float 行和是 0.09999999999999999，套进
+    `NULLIF(3 * payment - refund, 0)` 后 NULLIF 不再置空，比率被算成
+    5.4×10¹⁵；Decimal 行和是精确的 0.10，整段分母为 0、整体标为未定义。
+    """
+    sums: dict[str, Decimal | None] = {}
     for index, column in enumerate(result.columns):
         values = [row[index] for row in result.rows if row[index] is not None]
-        if values and all(is_number(value) for value in values):
-            sums[str(column).lower()] = _sum_values(values)
-        else:
-            sums[str(column).lower()] = None
+        sums[str(column).lower()] = (
+            _decimal_sum(values)
+            if values and all(is_number(value) for value in values)
+            else None
+        )
     return sums
 
 

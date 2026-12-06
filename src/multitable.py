@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from sqlglot import exp
 
 from src.catalog import MetricCatalog
-from src.models import MetricCard, MetricComponent
+from src.models import MetricCard, MetricComponent, QueryConditions
 from src.partition import render_card_filters, time_grain_sql
 from src.sql_expression import _IDENTIFIER, bare_measure, parse_expression
 
@@ -622,6 +622,96 @@ def product_capability(card: MetricCard, kb: MetricCatalog) -> ProductSupport:
 # ---------------------------------------------------------------------------
 
 
+#: check_saved_queries 里按时间粒度词跳过的维度词：它们走时间解析，不算业务维度。
+_SAVED_TIME_GRAIN_WORDS = frozenset(
+    {"天", "日", "每天", "按天", "周", "周粒度", "月", "季", "年", "月度", "日度"}
+)
+
+
+def _local_dimension_column(card: MetricCard, word: str) -> str | None:
+    """把已保存条件里的维度词对到候选卡片的声明字段（与编译期同一份声明口径）。
+
+    只按候选卡片 entity_columns 的声明匹配：列名全等、描述全等、词在描述里或
+    描述在词里（唯一命中才算）。匹配不上返回 None——候选卡片没有声明这个维度。
+    """
+    needle = (word or "").strip().lower()
+    if not needle:
+        return None
+    for column in card.entity_columns:
+        if column.name.lower() == needle:
+            return column.name
+    for column in card.entity_columns:
+        if column.desc and column.desc.strip().lower() == needle:
+            return column.name
+    hits = [
+        column.name for column in card.entity_columns
+        if column.desc and (needle in column.desc.lower() or column.desc.lower() in needle)
+    ]
+    return hits[0] if len(hits) == 1 else None
+
+
+def check_saved_queries(
+    candidate: MetricCard,
+    saved: list[tuple[str, QueryConditions]],
+    kb: MetricCatalog,
+) -> list[str]:
+    """候选卡片变更后，重编译代表性已保存条件，返回受影响问题清单（PRD 设计约束 3）。
+
+    发布前用候选卡片核对少量代表性的已保存条件：卡片自身校验、指标 ID、
+    条件引用的筛选字段（可筛选维度）与分组维度（可分组维度）。移除仍被使用的
+    维度时，这里报出受影响的查询样例，而不是等用户复跑才发现「条件丢了」。
+    返回空清单表示这批已保存条件都能按候选卡片原样复跑。
+    """
+    problems: list[str] = []
+    if candidate.is_multi_table:
+        for problem in validate_card(candidate, kb):
+            problems.append(f"候选卡片「{candidate.qualified}」校验未通过：{problem}")
+        support = product_capability(candidate, kb)
+        filterable = {PRODUCT_DIMENSION} if support.enabled else set()
+        groupable = {PRODUCT_DIMENSION} if support.group_enabled else set()
+    else:
+        try:
+            schema = kb.table(candidate.source_table)
+        except Exception:  # noqa: BLE001 — 表不在知识库时只按声明字段判
+            schema = None
+        table_columns = {column.name.lower() for column in schema.columns} if schema else set()
+        declared = {column.name for column in candidate.entity_columns}
+        blocked = {candidate.partition.key.lower(), *(
+            name.lower() for name in candidate.blocked_filters
+        )}
+        filterable = (table_columns | {name.lower() for name in declared}) - blocked
+        groupable = declared
+
+    for question, conditions in saved:
+        sample = f"样例「{question}」"
+        if conditions.metric != candidate.metric:
+            problems.append(
+                f"{sample}：条件引用的指标 ID「{conditions.metric}」与候选卡片"
+                f"「{candidate.metric}」不一致"
+            )
+            continue
+        if conditions.plan is not None:
+            # HAVING 只筛选本轮指标的聚合值（AggregateFilter 只有 op/value，
+            # 没有 column），不是可筛选字段——字段核对只看行级 filters，
+            # 指标聚合阈值只要指标 ID 一致就一直可用（上面已对过 ID）。
+            for item in conditions.plan.filters:
+                if item.column.lower() not in {name.lower() for name in filterable}:
+                    problems.append(
+                        f"{sample}：字段「{item.column}」不再可筛选"
+                        f"（当前可筛选：{'、'.join(sorted(filterable)) or '无'}）"
+                    )
+        for word in conditions.dimensions:
+            if word.strip() in _SAVED_TIME_GRAIN_WORDS:
+                continue
+            column = _local_dimension_column(candidate, word)
+            if column is None or column not in groupable:
+                problems.append(
+                    f"{sample}：维度「{word}」不再可分组"
+                    f"（当前可分组：{'、'.join(sorted(groupable)) or '无'}）"
+                )
+    return problems
+
+
 def validate_card(
     card: MetricCard, kb: MetricCatalog, *, include_references: bool = True
 ) -> list[str]:
@@ -850,6 +940,11 @@ def _build_core(
 
     if join.pre_aggregate:
         # 先各自聚合，再按产出维度关联。求和类走这条路。
+        # 空键口径：卡片声明 `null_key: unattributed` 时，两侧同时为 NULL 的
+        # 分组键按同一种哨兵编码、等号对齐合并成一行，外侧再 NULLIF 还原——
+        # 默认路径与产品路径的「未归属」组用同一种键编码（B3）。只作用于
+        # 产出维度键：extra_keys 这类匹配订单的空业务键保持未匹配状态。
+        null_key_merge = join.type == "full" and join.null_key == "unattributed"
         subqueries = []
         for component in card.components:
             # **和护栏共用同一份渲染结果**：`{date}` / `{date_compact}` 在这里
@@ -857,12 +952,23 @@ def _build_core(
             # 去核对必然对不上——一次本来正确的卡片配置会被判成"缺口径过滤"。
             where = _side_where(component, partition_clause, side_filters)
             group = ", ".join(dimensions)
+            key_selects = ", ".join(
+                f"coalesce({key}, '{_NULL_JOIN_KEY}') AS {key}"
+                if null_key_merge else key
+                for key in dimensions
+            )
             subqueries.append(
-                f"(SELECT {group}, {component.value} AS {component.key}\n"
+                f"(SELECT {key_selects}, {component.value} AS {component.key}\n"
                 f"   FROM {component.table} WHERE {where}\n"
                 f"   GROUP BY {group})"
             )
-        selects = [f"{_key_ref(card, aliases, key)} AS {key}" for key in dimensions]
+        if null_key_merge:
+            selects = [
+                f"NULLIF({_key_ref(card, aliases, key)}, '{_NULL_JOIN_KEY}') AS {key}"
+                for key in dimensions
+            ]
+        else:
+            selects = [f"{_key_ref(card, aliases, key)} AS {key}" for key in dimensions]
         selects += [f"{aliases[c.key]}.{c.key}" for c in card.components]
         selects.append(f"{_render_metric_expression(card, aliases)} AS {card.metric}")
         return f"SELECT {', '.join(selects)}\n{_join_clause(card, aliases, subqueries)}"

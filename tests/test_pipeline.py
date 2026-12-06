@@ -3773,6 +3773,229 @@ def test_金额阈值_上下界矛盾澄清零执行(kind, out):
     assert "金额" in (result.message or ""), result.message
 
 
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "昨天退款金额大于 3 或退款金额小于 10 的退款笔数",
+        "昨天退款金额大于 3 或小于 10 的退款笔数",
+    ],
+)
+def test_金额阈值_或连接澄清零执行(kind, question, out):
+    """B1：两个金额条件用「或」连接时当前计划只支持 AND——既不能静默当
+    AND 执行（返回 0 笔错数），也不能只留一边，必须澄清且执行 0 次。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(sql=_REFUND_COUNT_THRESHOLD_SQL, intent=_REFUND_COUNT_INTENT),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "或" in (result.message or ""), result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_金额阈值_模型多加反向条件按原话整组替换(kind, out):
+    """B1：问「大于 1」时模型多填的「小于 2」不能 AND 进去（否则唯一退款
+    2.1396 被静默滤成 0 笔）——原话给出的整组金额谓词覆盖同一筛选槽，
+    SQL 只留 amount > 1，执行 1 次返回 1 笔。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天退款金额大于 1 的退款笔数",
+        llm=_PlanValueStub(
+            sql=_REFUND_COUNT_THRESHOLD_SQL,
+            intent=_REFUND_COUNT_INTENT,
+            plan={"filters": [{"column": "amount", "op": "<", "value": 2}]},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert "amount > 1" in result.sql, result.sql
+    assert "amount < 2" not in result.sql, result.sql
+    assert result.result.rows[0][0] == 1, result.result.rows
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_金额阈值_阈值组与同列等值按原话同时保留(kind, out):
+    """V2-1：阈值组存在时同列显式等值不能被静默丢弃——「大于 10 且等于
+    93.2938」两条谓词同时生效，返回 93.2938；只按大于 10 会静默错成
+    129.5555。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "2026-09-23 退款金额大于 10 且退款金额等于 93.2938 的退款金额合计",
+        llm=_PlanValueStub(
+            sql=_REFUND_AMOUNT_SQL,
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "2026-09-23"}, "dimensions": [], "filters": [],
+            },
+            plan={"filters": [
+                {"column": "amount", "op": ">", "value": 10},
+                {"column": "amount", "op": "=", "value": 93.2938},
+            ]},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert "amount > 10" in result.sql, result.sql
+    assert "amount = 93.2938" in result.sql, result.sql
+    assert result.result.rows[0][0] == pytest.approx(93.2938), result.result.rows
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_金额阈值_等值与阈值边界矛盾澄清零执行(kind, out):
+    """V2-1 配套：等值金额不满足阈值边界（「大于 10 且等于 5」）没有任何金额
+    能同时满足——澄清且执行 0 次，不能执行一个恒空的查询。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "2026-09-23 退款金额大于 10 且退款金额等于 5 的退款金额合计",
+        llm=_PlanValueStub(
+            sql=_REFUND_AMOUNT_SQL,
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "2026-09-23"}, "dimensions": [], "filters": [],
+            },
+            plan={"filters": [{"column": "amount", "op": "=", "value": 5}]},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "矛盾" in result.message, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_金额阈值_只改日期继承已确认条件(kind, out):
+    """B1：首轮确认「大于 1」后，只把日期改成前天、不带任何新金额条件——
+    已确认的 amount > 1 必须继承，不能退化成无阈值笔数。"""
+    source = _CountingSource()
+    first = pipeline.run(
+        "昨天退款金额大于 1 的退款笔数",
+        llm=_PlanStub(sql=_REFUND_COUNT_THRESHOLD_SQL, intent=_REFUND_COUNT_INTENT),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert first.ok and first.conditions is not None, first.message
+    assert source.executions == 1
+    conditions = first.conditions.model_copy(deep=True)
+    conditions.time = "前天"
+    replay = pipeline.run(
+        "按条件重新查询退款笔数",
+        conditions=conditions,
+        llm=_PlanStub(sql=_REFUND_COUNT_THRESHOLD_SQL, intent=_REFUND_COUNT_INTENT),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert replay.ok, replay.message
+    assert source.executions == 2
+    assert "amount > 1" in replay.sql, replay.sql
+    assert "pt = '20260924'" in replay.sql, replay.sql
+
+
+# ---------------------------------------------------------------------------
+# 交易域样板（PRD 设计验收 4）
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def trade_template_fixture(tmp_path):
+    """两笔不同订单各支付 100（支付总额 200）；退款分区可配置是否就绪。"""
+    payments = [
+        _row("u1", 100.0, "20260925", app="haven", pay_index=1),
+        _row("u2", 100.0, "20260925", app="haven", pay_index=2),
+    ]
+    ready = {
+        "dwd_trade_payment_di": ["20260925"],
+        "dwd_trade_refund_di": ["20260925"],
+    }
+    return _trade_fixture(tmp_path, payments, [], ready), ready
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_交易域样板_两笔不同订单各支付100合计200(kind, trade_template_fixture, out):
+    """两笔不同订单各支付 100：支付总额是 200，不是按订单去重后的 100。"""
+    fixture, _ = trade_template_fixture
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天支付金额",
+        llm=_PlanStub(
+            sql="SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+                "WHERE pt = '20260925'",
+            intent={"metric": "payment_amount", "entity": None,
+                    "time": {"expr": "昨天"}, "dimensions": [], "filters": []},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert result.result.rows[0][0] == 200, result.result.rows
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_交易域样板_有支付退款就绪无事件返回0(kind, trade_template_fixture, out):
+    """有支付、退款分区已就绪且无事件：退款率是 0%，不是「查不到数据」。"""
+    fixture, _ = trade_template_fixture
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天退款率",
+        llm=_PlanStub(
+            sql="SELECT 1",
+            intent={"metric": "退款率", "entity": None,
+                    "time": {"expr": "昨天"}, "dimensions": [], "filters": []},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert float(result.result.rows[0][result.result.columns.index("refund_rate")]) == 0.0
+    assert "查不到" not in result.message, "退款就绪且无事件是 0%，不是没数据"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_交易域样板_退款分区未就绪标明日期和来源(kind, trade_template_fixture, out):
+    """退款分区未就绪：明确失败并标明缺哪个来源表的哪一天，绝不降级成 0。"""
+    import json as _json
+    fixture, ready = trade_template_fixture
+    ready["dwd_trade_refund_di"] = ["20260924"]
+    (fixture / "partitions.json").write_text(_json.dumps(ready), encoding="utf-8")
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天退款率",
+        llm=_PlanStub(
+            sql="SELECT 1",
+            intent={"metric": "退款率", "entity": None,
+                    "time": {"expr": "昨天"}, "dimensions": [], "filters": []},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "dwd_trade_refund_di" in result.message, "要标明未就绪的来源表"
+    assert "20260925" in result.message, "要标明未就绪的日期"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_交易域样板_按新用户拆退款率澄清人群归属零执行(kind, trade_template_fixture, out):
+    """「按新用户拆退款率」：两侧 is_new_user 分别按支付日/退款日定义，
+    先澄清人群归属，业务 SQL 执行 0 次。"""
+    fixture, _ = trade_template_fixture
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "按新用户拆昨天的退款率",
+        llm=_PlanStub(
+            sql="SELECT 1",
+            intent={"metric": "退款率", "entity": None,
+                    "time": {"expr": "昨天"}, "dimensions": ["新用户"], "filters": []},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "支付日" in result.message and "退款日" in result.message, result.message
+    assert "人群归属" in result.message, result.message
+
+
 # ---------------------------------------------------------------------------
 # 最终验收回修：V1-1 阈值写法 / V2-1 金额卡阈值 / V2-2 原始行+聚合混合
 # ---------------------------------------------------------------------------

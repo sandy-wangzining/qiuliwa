@@ -267,7 +267,10 @@ details.meta summary { color: var(--fg-3); font-size: 12px; cursor: pointer; }
 details.meta h4 { margin: 17px 0 7px; color: var(--fg-2); font-size: 12px; font-weight: 600; }
 details.meta p { margin: 0; color: var(--fg-2); font-size: 12px; line-height: 1.8; }
 .caveat { padding-left: 19px; color: var(--warn); font-size: 12px; }
-.hist-note { margin: 0 0 14px; color: var(--fg-3); font-size: 12px; }
+.hist-note { margin: 0 0 14px; color: var(--fg-3); font-size: 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hist-actions { display: inline-flex; gap: 6px; }
+.hist-actions button { padding: 3px 10px; font-size: 12px; border: 1px solid var(--line, #d9dde8); border-radius: 4px; background: var(--bg-2, #fff); color: var(--fg-2, #444); cursor: pointer; }
+.hist-actions button:hover { border-color: #5276d6; color: #5276d6; }
 .query-alarm { margin-top: 12px; padding: 10px 13px; border-left: 2px solid #d9b16d;
   background: #fdf8ee; color: var(--warn); font-size: 12px; line-height: 1.8; }
 .queries { margin-top: 15px; }

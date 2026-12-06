@@ -1687,3 +1687,95 @@ def test_多表产品_条件复跑_未消费筛选拒绝零执行(product_servic
     assert "新用户" in result["message"], result["message"]
     assert not result.get("sql"), f"拒绝路径不该执行 SQL：{result.get('sql')!r}"
     assert "query_conditions" not in result, "失败轮不下发可复跑条件"
+
+
+# ---------------------------------------------------------------------------
+# 设计约束 2 · 网页条件可见、可改、可复跑：实际日期与口径版本留档
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_网页结果带实际日期与口径版本(service, mode):
+    """结果载荷携带实际统计日期（resolved_time）与口径版本（metric.caliber），
+    历史轮次也落库这两项——「按原日期重查 / 按今天更新」的输入都在里面。"""
+    client, _ = service
+    response = client.post("/api/query", json={
+        "question": "昨天支付金额", "query_mode": mode,
+    })
+    result = _result_event(response)
+    assert result["ok"], result["message"]
+    assert result["resolved_time"] == "2026-09-25", result["resolved_time"]
+    caliber = result["metric"]["caliber"]
+    assert caliber and len(caliber) == 12, result["metric"]
+    conversation_id = result["conversation_id"]
+    history = client.get(f"/api/conversations/{conversation_id}").json()
+    last = history["messages"][-1]
+    assert last["resolved_time"] == "2026-09-25"
+    assert (last["meta"] or {}).get("caliber") == caliber
+    assert last["query_conditions"]["time"] == "昨天", (
+        "历史保存的是原始时间表达式，重查动作据此换算"
+    )
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_网页区间轮记录完整区间_按原区间重查同口径(product_service, mode):
+    """V2-2：区间轮的 resolved_time 记完整区间而不是最后一天——「按原日期
+    重查」把条件钉回 2026-09-19 到 2026-09-25 后仍得到同一份周口径结果，
+    不能收窄成单日（单日退款率会把周口径 3.03% 换成 0.08% 那一档）。"""
+    client = product_service
+    first = _result_event(client.post("/api/query", json={
+        "question": "近7天各产品的退款率", "query_mode": mode,
+    }))
+    assert first["ok"], first["message"]
+    assert first["resolved_time"] == "2026-09-19 到 2026-09-25", first["resolved_time"]
+    assert first["query_conditions"]["time"] == "近7天", (
+        "首问条件保存原始时间表达式"
+    )
+    conversation_id = first["conversation_id"]
+    history = client.get("/api/conversations/" + conversation_id).json()
+    last = history["messages"][-1]
+    assert last["resolved_time"] == "2026-09-19 到 2026-09-25"
+
+    replayed = _result_event(client.post("/api/query", json={
+        "question": "按条件查询", "conversation_id": conversation_id,
+        "query_mode": mode,
+        "conditions": {**first["query_conditions"],
+                       "time": first["resolved_time"]},
+    }))
+    assert replayed["ok"], replayed["message"]
+    assert replayed["data"]["rows"] == first["data"]["rows"], (
+        "按原区间重查与首问逐行一致（周口径），不是单日收窄"
+    )
+    assert "20260919" in replayed["sql"] and "20260925" in replayed["sql"], (
+        "重查 SQL 覆盖完整区间：" + replayed["sql"]
+    )
+
+
+def test_口径版本随口径内容变化():
+    """caliber 是口径定义内容的哈希：定义、聚合式、固定过滤或关联规则
+    任何一处改动都产生新版本；无关字段（owner、caveats）不影响。"""
+    from src.models import ComputeSpec, JoinSpec, MetricCard, MetricComponent
+
+    base = MetricCard(
+        metric="m", definition="定义A", layer="DWD",
+        partition={"key": "pt", "format": "yyyymmdd", "timezone": "America/New_York"},
+        components=[
+            MetricComponent(key="pay", table="t1", value="sum(amount)"),
+            MetricComponent(key="refund", table="t2", value="sum(amount)"),
+        ],
+        join=JoinSpec(keys=["pt"]),
+        compute=ComputeSpec(expression="refund / pay"),
+        owner="a", caveats=["c"],
+    )
+    changed_definition = base.model_copy(deep=True, update={"definition": "定义B"})
+    assert changed_definition.caliber != base.caliber
+    changed_expression = base.model_copy(
+        deep=True, update={"compute": ComputeSpec(expression="refund * 2 / pay")},
+    )
+    assert changed_expression.caliber != base.caliber
+    changed_join = base.model_copy(
+        deep=True, update={"join": JoinSpec(keys=["pt"], null_key="unattributed")},
+    )
+    assert changed_join.caliber != base.caliber
+    changed_owner = base.model_copy(deep=True, update={"owner": "b"})
+    assert changed_owner.caliber == base.caliber

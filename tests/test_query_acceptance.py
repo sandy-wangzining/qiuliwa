@@ -6,6 +6,7 @@ import sys
 from datetime import date
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 import yaml
 
@@ -83,3 +84,149 @@ def test_mcs_replay_rejects_an_explicitly_selected_case_for_an_unconfigured_metr
     with pytest.raises(SystemExit) as error:
         evaluate_queries.main()
     assert error.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# B4 · 回放把 SQL 执行失败误判成拒答通过
+# ---------------------------------------------------------------------------
+
+
+class _ReplayLLM:
+    """evaluate_queries 回放用的模型桩：解析器给固定意图，编译给空计划。"""
+
+    def __init__(self, intent):
+        self.intent = intent
+
+    def complete(self, system, user, **kwargs):
+        import re
+        if "解析器" in system:
+            return json.dumps(self.intent, ensure_ascii=False)
+        if "语义查询参数" in system:
+            return json.dumps({})
+        if "可视化专家" in system:
+            rows = int(re.search(r"共 (\d+) 行", user).group(1))
+            payload = json.loads(re.search(r"^(\[.*\])$", user, re.M).group(1))
+            key = list(payload[0])[-1]
+            return json.dumps(
+                {"title": "t", "xAxis": {"type": "category",
+                 "data": [f"c{i}" for i in range(rows)]},
+                 "yAxis": {"type": "value"},
+                 "series": [{"type": "bar", "data": [row[key] for row in payload]}]},
+                ensure_ascii=False,
+            )
+        if "数据分析师" in system:
+            return "ok"
+        return "```sql\nSELECT 1\n```"
+
+
+def _run_evaluate(tmp_path, monkeypatch, cases, llm):
+    monkeypatch.setattr(evaluate_queries, "os", SimpleNamespace(environ=dict(os.environ)))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    report_path = tmp_path / "report.json"
+    monkeypatch.setattr(sys, "argv", [
+        "evaluate_queries.py", "--mode", "knowledge", "--cases", *cases,
+        "--report", str(report_path),
+    ])
+    monkeypatch.setattr("src.llm.build_llm", lambda: llm)
+    code = evaluate_queries.main()
+    return code, json.loads(report_path.read_text(encoding="utf-8"))["cases"]
+
+
+def test_预期空结果也检查ok_执行失败不算空结果():
+    """B4：预期空结果也检查状态——pipeline 的契约是「空结果是明确的失败，
+    不是 0」：ok=False 且带说明才算空结果通过；执行器失败（result 为 None）
+    或把 0 行当成功（ok=True）都不能被「预期空」放过。"""
+    empty = pd.DataFrame({"refund_count": []}, dtype="int64")
+
+    def fake(ok, result, message=""):
+        return SimpleNamespace(ok=ok, result=result, message=message,
+                               card=SimpleNamespace(metric="refund_count"))
+
+    empty_result = SimpleNamespace(sql="", table="", partition="",
+                                   columns=["refund_count"], rows=[], row_count=0)
+    assert compare_result(fake(False, empty_result, "查不到数据"), empty, "refund_count")
+    assert not compare_result(fake(True, empty_result, ""), empty, "refund_count"), (
+        "把 0 行当成功结果汇报不能通过"
+    )
+    assert not compare_result(fake(False, None, "取数失败"), empty, "refund_count"), (
+        "执行器失败（无结果行）不是空结果"
+    )
+
+
+def test_拒答回放_执行器调用后失败不是拒答(tmp_path, monkeypatch):
+    """B4：结构化链路注入数据源异常——execute 1 次、ok=False 且无结果。
+    旧判定把它当拒答通过；现在业务 SQL 执行次数 > 0，标执行失败。"""
+    llm = _ReplayLLM({"metric": "refund_rate", "entity": None,
+                      "time": {"expr": "2026-09-25"}, "dimensions": ["渠道"], "filters": []})
+    real_run = pipeline.run
+
+    def run_and_fail(question, **kwargs):
+        kwargs["datasource"].execute("SELECT 1")  # 执行器被调用一次后失败
+        return SimpleNamespace(ok=False, result=None, message="取数失败", sql="", conditions=None)
+
+    monkeypatch.setattr(pipeline, "run", run_and_fail)
+    code, records = _run_evaluate(tmp_path, monkeypatch, ["unsupported_multitable_dimension"], llm)
+    monkeypatch.setattr(pipeline, "run", real_run)
+    record, = records
+    assert code == 1
+    assert record["outcome"] == "execution_failure" and not record["passed"], record
+    assert record["executions"] == 1, record
+
+
+def test_拒答回放_澄清状态与零执行同时成立(tmp_path, monkeypatch):
+    """B4 正向对照：真拒答是澄清状态（ok=False、无结果、有说明）**且**
+    业务 SQL 执行 0 次，参考 SQL 也没有执行。"""
+    llm = _ReplayLLM({"metric": "refund_rate", "entity": None,
+                      "time": {"expr": "2026-09-25"}, "dimensions": ["渠道"], "filters": []})
+    code, records = _run_evaluate(tmp_path, monkeypatch, ["unsupported_multitable_dimension"], llm)
+    record, = records
+    assert code == 0
+    assert record["outcome"] == "refused" and record["passed"], record
+    assert record["executions"] == 0, record
+    assert record["reference_executions"] == 0, record
+    assert record["message"], "澄清必须带说明"
+
+
+def test_成功取数_记录执行次数并核对分区谓词(tmp_path, monkeypatch):
+    """B4：成功取数检查状态、实际分区/谓词（与参考 SQL 的 WHERE 叶子谓词对账）、
+    逐组结果与状态；业务 SQL 与参考 SQL 的执行次数分开记。"""
+    llm = _ReplayLLM({"metric": "payment_amount", "entity": None,
+                      "time": {"expr": "2026-09-25"}, "dimensions": [], "filters": []})
+    code, records = _run_evaluate(tmp_path, monkeypatch, ["payment_total"], llm)
+    record, = records
+    assert code == 0
+    assert record["outcome"] == "correct" and record["passed"], record
+    assert record["executions"] == 1, record
+    assert record["reference_executions"] == 1, record
+    assert record["missing_predicates"] == [], record
+    assert record["rows"][0][0] == pytest.approx(record["expected_rows"][0]["payment_amount"])
+
+
+def test_谓词核对_漏分区或筛选不算通过():
+    """B4：谓词核对按参考 SQL 的 WHERE 叶子谓词逐个兑现——SQL 漏掉 pt 分区
+    或筛选照样能跑出数，不能只对逐组结果。"""
+    needles = evaluate_queries._where_leaf_needles(
+        "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di "
+        "WHERE pt='20260925' AND is_new_user=1"
+    )
+    assert "pt = '20260925'" in needles, needles
+    assert "is_new_user = 1" in needles, needles
+    executed = (
+        "SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+        "WHERE (pt = '20260925') AND (is_new_user = 1) LIMIT 10000"
+    )
+    assert all(evaluate_queries._sql_contains(executed, needle) for needle in needles)
+    missing_partition = executed.replace("pt = '20260925'", "pt = '20260924'")
+    assert not evaluate_queries._sql_contains(missing_partition, "pt = '20260925'")
+    missing_filter = executed.replace("AND (is_new_user = 1)", "")
+    assert not evaluate_queries._sql_contains(missing_filter, "is_new_user = 1")
+    # 卡片声明的枚举过滤渲染成 IN 列表：值覆盖视为同一谓词兑现。
+    assert evaluate_queries._sql_contains(
+        "SELECT 1 WHERE order_type IN ('VIDEO_CALL', 'VOICE_CALL')",
+        "order_type = 'VIDEO_CALL'",
+    )
+    # IN 列表逗号后有无空格都是同一个谓词。
+    assert evaluate_queries._sql_contains(
+        "SELECT 1 WHERE platform IN ('ios','android')",
+        "platform IN ('ios', 'android')",
+    )

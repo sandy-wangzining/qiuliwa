@@ -396,10 +396,12 @@ function element(tag) {
     tagName: tag, className: '', id: '', textContent: '', innerHTML: '', hidden: false,
     value: '', open: false, dataset: {}, style: {}, onclick: null, oninput: null,
     classList: {toggle() {}},
-    appendChild() {}, replaceChildren() {}, removeAttribute() {}, setAttribute() {},
+    appendChild(node) { this.children.push(node); }, replaceChildren() {},
+    removeAttribute() {}, setAttribute() {},
     querySelectorAll() { return []; },
     querySelector() { return element('button'); },
     remove() { const index = children.indexOf(this); if (index >= 0) children.splice(index, 1); },
+    children: [],
   };
 }
 function field(id) {
@@ -435,6 +437,8 @@ const build = new Function(
   const setQueryMode = mode => { queryMode = mode; };
   const loadHistory = () => {};
   const addUser = () => {}, addAssistant = () => ({render() {}});
+  const sentConditions = [];
+  const send = conditions => { sentConditions.push(conditions); };
   const responses = {};
   let catalogRequest = null;
   const apiFetch = url => {
@@ -463,6 +467,7 @@ const build = new Function(
       const note = children.find(node => node.id === 'historyReplayNote');
       return note ? note.textContent : '';
     },
+    sentConditions() { return sentConditions; },
   };
 `);
 
@@ -670,6 +675,68 @@ async function check() {
   await app.openConversation('switched-old');
   app.acceptTerminalConditions(null, currentSeq);
   assert.equal(app.notes().length, 1, '没有 query_conditions 的终局不该清提示');
+
+  // 17) 历史轮带 resolved_time、时间词是「昨天」：只给「按原日期重查」，
+  //     把滚动时间词钉回当时实际统计的那一天；点击后按原日期发起重查。
+  app.setCatalog([MULTI]);
+  app.respond('pinned', history('pinned', [message({
+    query_conditions: {metric: 'refund_rate', time: '昨天', filters: [], plan: null},
+    resolved_time: '2026-09-25',
+  })]));
+  await app.openConversation('pinned');
+  assert.equal(app.notes().length, 1, '有 resolved_time 的可复跑轮要显示重查动作');
+  const pinnedNote = children.find(node => node.id === 'historyReplayNote');
+  const pinnedRow = pinnedNote.children.find(node => node.className === 'hist-actions');
+  const pinnedLabels = pinnedRow.children.map(btn => btn.textContent);
+  assert.deepEqual(pinnedLabels, ['按原日期重查'], '「昨天」轮只提供按原日期重查');
+  assert.ok(pinnedRow.children[0].title.includes('2026-09-25'), '按钮要说明钉回的实际日期');
+  pinnedRow.children[0].onclick();
+  assert.equal(app.sentConditions().length, 1, '点击重查要发起一次请求');
+  assert.equal(app.sentConditions()[0].time, '2026-09-25', '按原日期重查要钉回实际日期');
+  assert.equal(app.sentConditions()[0].metric, 'refund_rate', '重查要保留原指标');
+
+  // 18) 历史轮带 resolved_time、时间词是绝对日期：resolved_time 与时间表达式
+  //     相同（真实绝对日期轮就是这样），没有跨天漂移——不挂任何动作，
+  //     时间直接在编辑器里改；绝不能给「按今天更新」把绝对日期改成昨天。
+  app.respond('abs-date', history('abs-date', [message({
+    query_conditions: {metric: 'refund_rate', time: '2026-09-20', filters: [], plan: null},
+    resolved_time: '2026-09-20',
+  })]));
+  await app.openConversation('abs-date');
+  assert.equal(app.notes().length, 0, '绝对日期轮没有漂移，不该挂重查动作');
+
+  // 19) 历史轮没有 resolved_time（滚动时间词没被解析过）：不加动作按钮，
+  //     时间直接在编辑器里改，不额外打扰。
+  app.respond('no-actions', history('no-actions', [message({
+    query_conditions: {metric: 'refund_rate', time: '昨天', filters: [], plan: null},
+  })]));
+  await app.openConversation('no-actions');
+  assert.equal(app.notes().length, 0, '没有 resolved_time 的轮次不该挂重查按钮');
+
+  // 20) 区间轮（近7天）带 resolved_time 完整区间：两个动作都在——按原日期
+  //     重查钉回完整区间（周口径，不是收窄成单日），按今天更新重发原始
+  //     滚动时间词让后端按今天的日历重解。
+  app.respond('week-range', history('week-range', [message({
+    query_conditions: {metric: 'refund_rate', time: '近7天', filters: [], plan: null},
+    resolved_time: '2026-09-19 到 2026-09-25',
+  })]));
+  await app.openConversation('week-range');
+  assert.equal(app.notes().length, 1, '区间轮带 resolved_time 要显示重查动作');
+  const weekNote = children.find(node => node.id === 'historyReplayNote');
+  const weekRow = weekNote.children.find(node => node.className === 'hist-actions');
+  assert.deepEqual(weekRow.children.map(btn => btn.textContent),
+    ['按原日期重查', '按今天更新'], '区间轮两个动作都要提供');
+  assert.ok(weekRow.children[0].title.includes('2026-09-19 到 2026-09-25'),
+    '按原日期重查要说明钉回的完整区间：' + weekRow.children[0].title);
+  const weekSentBefore = app.sentConditions().length;
+  weekRow.children[0].onclick();
+  assert.equal(app.sentConditions().length, weekSentBefore + 1, '点击按原日期重查要发起一次请求');
+  assert.equal(app.sentConditions()[weekSentBefore].time, '2026-09-19 到 2026-09-25',
+    '按原日期重查要钉回完整区间，不是收窄成单日');
+  weekRow.children[1].onclick();
+  assert.equal(app.sentConditions().length, weekSentBefore + 2, '点击按今天更新要发起一次请求');
+  assert.equal(app.sentConditions()[weekSentBefore + 1].time, '近7天',
+    '按今天更新要重发原始滚动时间词按今天日历重解');
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });
 """

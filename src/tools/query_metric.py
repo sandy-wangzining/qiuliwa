@@ -945,11 +945,15 @@ def _money_count_signals(text: str) -> tuple[bool, bool]:
 #: 下界（大于/不小于）、上界（小于/不超过）、后缀（在10以上/以下）和区间
 #: （在3到10之间）是同一套诉求的不同形态，区间按两个比较项（>= 下界、
 #: <= 上界）落实——「大于1且小于2」这类并列条件必须两个谓词同时生效。
+#: 等值（等于/!=）同样按原话进阈值组：阈值组存在时整组覆盖同一筛选槽，
+#: 「大于10且等于93.2938」的等值不能被静默丢掉，否则返回的是只按
+#: 大于10 的错误合计。
 #: 比较符交替顺序刻意把「大于等于/小于等于」放在「大于/小于」前面：
-#: 正则 alternation 先命中者胜，反了会把「小于等于」截成「小于」。
+#: 正则 alternation 先命中者胜，反了会把「小于等于」截成「小于」；
+#: 「不等于」排在「等于」前面同理。
 _AMOUNT_ITEM_RE = re.compile(
     r"(?:(?P<anchor>金额)\s*)?"
-    r"(?P<op>>=|<=|>|<|大于等于|不小于|不少于|不低于|"
+    r"(?P<op>!=|=|>=|<=|>|<|不等于|等于|大于等于|不小于|不少于|不低于|"
     r"小于等于|不超过|不大于|不多于|"
     r"大于|超过|高于|多于|小于|低于|不到|不足)"
     r"\s*(?P<num>[0-9零一二两三四五六七八九十百千万亿,.\s]+)"
@@ -968,6 +972,10 @@ _AMOUNT_RANGE_RE = re.compile(
 #: 两个并列阈值之间的连接词：「大于1且小于2」的第二项没有「金额」前缀，
 #: 只有中间是纯连接词时才并入同一份金额条件，不能把句子别处的比较拉进来。
 _AMOUNT_CONJUNCTION_GAP = re.compile(r"^[\s,，、]*(?:且|并且|和|同时|以及|还有|也)[\s,，、]*$")
+#: 「大于 3 或小于 10」这类用「或」连接的金额条件：当前取数只支持 AND，
+#: 两个条件都要同时满足。当 AND 执行是静默错数（0 笔）、只留一边同样是——
+#: 由调用方澄清并执行 0 次。
+_AMOUNT_OR_MARKER = "__amount_or__"
 #: 「金额+比较词」出现但后面没有能解析的数值（「金额大于几万」「金额在多少以上」）——
 #: 阈值没法兑现时宁可澄清，也不能执行无阈值查询把 1 笔当成带阈值的答案。
 _AMOUNT_COMPARISON_HINT_RE = re.compile(
@@ -1067,15 +1075,16 @@ def _decimal_threshold_text(value) -> str:
     return repr(float(value))
 
 
-def _amount_threshold_items(text: str) -> list[tuple[str, float]] | None:
+def _amount_threshold_items(text: str) -> list[tuple[str, float]] | str | None:
     """从原话里收集全部单笔金额阈值，返回 [(比较符, 阈值), …]，按出现顺序。
 
     三种形态共用同一套解析：
-      - 普通比较（`金额大于1`、`金额小于2`）：有「金额」前缀，或与上一个已
-        接受的比较之间只有连接词（「大于1**且**小于2」的第二项）；
+      - 普通比较（`金额大于1`、`金额小于2`、`金额等于5`）：有「金额」前缀，
+        或与上一个已接受的比较之间只有连接词（「大于1**且**小于2」的第二项）；
       - 后缀（`金额在10以上` / `在10以下`）：数值在前、方向词在后；
       - 区间（`金额在3到10之间`）：按 `>= 3` 与 `<= 10` 两个比较项落实。
 
+    两个金额条件之间出现「或」（`大于3或小于10`）时返回 `_AMOUNT_OR_MARKER`。
     阈值数值解析失败返回 None——调用方必须澄清且执行 0 次，不能执行一个
     没有谓词的查询把无阈值结果当答案。
     """
@@ -1101,6 +1110,7 @@ def _amount_threshold_items(text: str) -> list[tuple[str, float]] | None:
             True, match.group("num"),
         ))
     item_ops = {
+        "=": "=", "等于": "=", "!=": "!=", "不等于": "!=",
         ">": ">", "大于": ">", "超过": ">", "高于": ">", "多于": ">",
         ">=": ">=", "大于等于": ">=", "不小于": ">=", "不少于": ">=", "不低于": ">=",
         "<": "<", "小于": "<", "低于": "<", "不到": "<", "不足": "<",
@@ -1117,6 +1127,10 @@ def _amount_threshold_items(text: str) -> list[tuple[str, float]] | None:
     items: list[tuple[str, float]] = []
     last_end: int | None = None
     for start, end, op, anchored, token in sorted(candidates, key=lambda item: item[0]):
+        if last_end is not None and "或" in text[last_end:start]:
+            # 两个金额条件之间出现「或」：既不能静默当 AND 执行，也不能只留
+            # 一边——调用方必须澄清且执行 0 次。
+            return _AMOUNT_OR_MARKER
         if not anchored and (
             last_end is None or not _AMOUNT_CONJUNCTION_GAP.fullmatch(text[last_end:start])
         ):
@@ -1153,6 +1167,12 @@ def _amount_threshold_requirement(
     if not _AMOUNT_COMPARISON_HINT_RE.search(text):
         return None
     items = _amount_threshold_items(text)
+    if items is _AMOUNT_OR_MARKER:
+        return (
+            "原话里的金额条件用了「或」（如「大于 3 或小于 10」），"
+            "当前取数只支持同时满足的「且」条件；请改成区间写法"
+            "（如「金额在 3 到 10 之间」）或分开查询，本次没有执行取数。"
+        )
     if items is None:
         return (
             "原话提到单笔金额阈值（「金额大于…」「金额在…到…之间」），"
@@ -1170,7 +1190,7 @@ def _amount_threshold_requirement(
         if op in (">", ">="):
             bounds["lo"] = max(bounds.get("lo", float("-inf")), value)
             bounds["lo_eq"] = op == ">="
-        else:
+        elif op in ("<", "<="):
             bounds["hi"] = min(bounds.get("hi", float("inf")), value)
             bounds["hi_eq"] = op == "<="
     if (
@@ -1188,6 +1208,23 @@ def _amount_threshold_requirement(
             "原话里的金额条件互相矛盾（下界大于上界，或边界相等但区间是开的），"
             "没有任何金额能同时满足；请核对金额条件后重试，本次没有执行取数。"
         )
+    # 「等于 N」与其它边界一起核对：等于 5 且大于 10 没有任何金额能同时
+    # 满足，边界相等时开区间同样矛盾（大于等于10且等于10 满足、大于10且
+    # 等于10 不满足）。「不等于」不产生约束，跳过。
+    for op, value in items:
+        if op != "=":
+            continue
+        if (
+            "lo" in bounds
+            and (value < bounds["lo"] or (value == bounds["lo"] and not bounds["lo_eq"]))
+        ) or (
+            "hi" in bounds
+            and (value > bounds["hi"] or (value == bounds["hi"] and not bounds["hi_eq"]))
+        ):
+            return (
+                "原话里的金额条件互相矛盾（等值金额不满足其它边界），"
+                "没有任何金额能同时满足；请核对金额条件后重试，本次没有执行取数。"
+            )
     result = []
     for op, value in items:
         if isinstance(value, float) and value.is_integer():
@@ -3247,6 +3284,27 @@ def _run_impl(
                 )
             group_dimension = ""
             if business_dimensions:
+                # 新用户口径在两侧定义不同（支付表按支付日、退款表按退款日），
+                # 按新用户拆组合指标要先确认人群归属——静默执行会给出一个
+                # 看着正常、口径却是编的数。
+                if any(
+                    word.strip() in {"新用户", "新老用户", "老用户", "新客", "老客"}
+                    or retrieve._normalize_dimension(word, card) == "is_new_user"
+                    for word in business_dimensions
+                ):
+                    return _result(
+                        ok=False,
+                        question=question,
+                        card=card,
+                        intent=intent,
+                        steps=steps,
+                        message=(
+                            "「新用户」在这张指标的两张表里口径不同：支付表按支付日、"
+                            "退款表按退款日定义。按新用户拆退款率需要先确认人群归属"
+                            "（按支付日还是退款日判新老），本次没有执行取数；"
+                            "确认后请分别查询两张单表指标。"
+                        ),
+                    )
                 if not support.group_enabled:
                     return _result(
                         ok=False,
@@ -3349,7 +3407,13 @@ def _run_impl(
         # ---- [4] 时间换算 + 分区存在性检查 ----
         # 时间换算提到归因分支之前：它是纯计算，而归因要拿它算对照区间。
         time_slot = resolve_time_safe(intent, card, today)
-        resolved_time = time_slot.resolved
+        # 实际统计日期：区间轮记录完整区间（「近7天」→ 2026-09-19 到
+        # 2026-09-25），前端「按原日期重查」才能按原区间复跑而不是收窄成
+        # 单日；单日轮记录那一天。
+        resolved_time = (
+            f"{time_slot.range_start} 到 {time_slot.range_end}"
+            if time_slot.is_range else time_slot.resolved
+        )
         partition_key = card.partition.key
 
         # ---- [4.5] 归因：问"为什么变"时，工具回数据、报告由模型写 ----
@@ -3962,6 +4026,14 @@ def _entity_filter_error(filters: dict[str, str | list[str]], card: MetricCard, 
     if card.is_multi_table:
         # 多表卡片的 SQL 由 multitable 拼装。本轮只开放经过双侧核对的产品维度；
         # 其余实体（渠道、平台）仍然落不下来——静默丢掉就等于换了个口径回答。
+        if any(str(col).lower() == "is_new_user" for col in filters):
+            # 两侧 is_new_user 定义不同：先确认人群归属，执行 0 次。
+            return (
+                "「新用户」在组合指标的两张表里口径不同：支付表按支付日、"
+                "退款表按退款日定义。按新用户筛选退款率需要先确认人群归属"
+                "（按支付日还是退款日判新老），本次没有执行取数；"
+                "确认后请分别查询两张单表指标。"
+            )
         support = multitable.product_capability(card, kb)
         if support.enabled and set(filters) <= {multitable.PRODUCT_DIMENSION}:
             return ""

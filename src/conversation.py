@@ -49,7 +49,7 @@ class Turn:
     metric_name: str = ""
     dimensions: list[str] = field(default_factory=list)
     partition_clause: str = ""
-    resolved_time: str = ""  # "昨天"解析成了哪一天，便于排查日期类问题
+    resolved_time: str = ""  # "昨天"解析成了哪一天；区间轮记完整区间（2026-09-19 到 2026-09-25）
     sql: str = ""
     # 图表配置（ECharts option 的 JSON）。存下来，重开历史对话时图还在
     chart_json: str = ""

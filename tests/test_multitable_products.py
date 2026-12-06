@@ -18,7 +18,8 @@ import pytest
 from src import interpret, multitable
 from src.datasource import FixtureDataSource, to_query_result
 from src.kb import KnowledgeBase
-from src.models import ComputeSpec, EntityColumn, JoinSpec, MetricCard, MetricComponent, QueryResult
+from src.models import (ComputeSpec, EntityColumn, JoinSpec, MetricCard,
+                        MetricComponent, QueryConditions, QueryPlan, QueryResult)
 from src.ossie import OssieKnowledgeBase
 from src.tools.query_metric import _ratio_hint
 
@@ -1034,6 +1035,240 @@ def test_组合卡系数比率_空值规则通过时照常给整体():
 # ---------------------------------------------------------------------------
 # Q5 · 双侧空键合并、单侧缺失的摘要语义
 # ---------------------------------------------------------------------------
+
+
+def _null_key_card(null_key=None) -> MetricCard:
+    """B3：组合卡声明 `join.keys: [pt, app_name]` 与空键口径，分量复用 metric_ref。"""
+    return MetricCard(
+        metric="custom_refund_rate",
+        aliases=["定制退款率"],
+        definition="测试用：退款 / 支付（按 pt + app_name 对齐）",
+        layer="DWD",
+        partition={"key": "pt", "format": "yyyymmdd", "timezone": "America/New_York"},
+        components=[
+            MetricComponent(key="payment", table="sitindw.dwd_trade_payment_di",
+                            value="sum(amount)", metric_ref="payment_amount"),
+            MetricComponent(key="refund", table="sitindw.dwd_trade_refund_di",
+                            value="sum(amount)", metric_ref="refund_amount"),
+        ],
+        join=JoinSpec(type="full", pre_aggregate=True, keys=["pt", "app_name"],
+                      null_key=null_key),
+        compute=ComputeSpec(expression="coalesce(refund, 0) / payment"),
+        entity_columns=[EntityColumn(name="app_name", desc="产品名称")],
+        owner="test",
+        caveats=["测试卡片"],
+    )
+
+
+def _null_key_fixture(tmp_path):
+    """双侧 app_name 均为 NULL 各一行（支付 100 / 退款 30）+ 正常产品 haven
+    独立一组（支付 40 / 退款 10，比率 0.25）。"""
+    payments = [
+        _row("u1", 100.0, "20260925", app=None, pay_index=1),
+        _row("u3", 40.0, "20260925", app="haven", pay_index=2),
+    ]
+    refunds = [
+        _row("u2", 30.0, "20260925", app=None, pay_index=3),
+        _row("u4", 10.0, "20260925", app="haven", pay_index=4),
+    ]
+    return _trade_fixture(tmp_path, payments, refunds, {
+        "dwd_trade_payment_di": ["20260925"],
+        "dwd_trade_refund_di": ["20260925"],
+    })
+
+
+def _rows_of(df):
+    return sorted((str(row.app_name), float(row.payment), float(row.refund))
+                  for row in df.itertuples(index=False))
+
+
+def test_默认路径_声明空键口径后双侧空键合并为未归属组(kb, tmp_path):
+    """B3：卡片声明 `null_key: unattributed` 后，默认路径把两侧空产品键
+    合并成同一未归属组——支付 100 / 退款 30 是一行 0.30，正常产品 haven
+    独立成组 0.25；卡片校验通过。"""
+    card = _null_key_card(null_key="unattributed")
+    assert multitable.validate_card(card, kb) == [], multitable.validate_card(card, kb)
+    ds = FixtureDataSource(fixture_dir=_null_key_fixture(tmp_path))
+    got = ds.execute(multitable.build_multi(card, "pt = '20260925'", kb).sql)
+    assert len(got) == 2, got
+    null_row = got[got.app_name.isna()].iloc[0]
+    assert float(null_row.payment) == pytest.approx(100.0)
+    assert float(null_row.refund) == pytest.approx(30.0)
+    assert float(null_row.custom_refund_rate) == pytest.approx(0.30)
+    haven_row = got[got.app_name == "haven"].iloc[0]
+    assert float(haven_row.payment) == pytest.approx(40.0)
+    assert float(haven_row.custom_refund_rate) == pytest.approx(0.25)
+
+
+def test_显式产品分组_与默认路径同一键编码(kb, tmp_path):
+    """B3：显式产品分组与默认路径的未归属组用同一种键编码——两边产出
+    完全相同的两行（NULL 组 0.30 + haven 0.25）。"""
+    card = _null_key_card(null_key="unattributed")
+    ds = FixtureDataSource(fixture_dir=_null_key_fixture(tmp_path))
+    default = ds.execute(multitable.build_multi(card, "pt = '20260925'", kb).sql)
+    grouped = ds.execute(multitable.build_multi(
+        card, "pt = '20260925'", kb, group_dimension="app_name",
+    ).sql)
+    assert len(grouped) == 2, grouped
+    assert _rows_of(grouped) == _rows_of(default)
+
+
+def test_空键口径未声明_默认路径保持旧行为(kb, tmp_path):
+    """B3 兼容性：卡片没有声明空键口径时，默认路径不改语义——等号不匹配
+    NULL，两侧空键各成一行（三行：支付侧空组、haven、退款侧空组）。"""
+    card = _null_key_card(null_key=None)
+    ds = FixtureDataSource(fixture_dir=_null_key_fixture(tmp_path))
+    got = ds.execute(multitable.build_multi(card, "pt = '20260925'", kb).sql)
+    assert len(got) == 3, got
+
+
+def test_匹配订单的空业务键保持未匹配状态(kb, tmp_path):
+    """B3：明细关联卡的 extra_keys 是只用于对齐的空业务键——即使卡片声明了
+    空键口径，两侧 order_id 都为 NULL 时仍保持未匹配（不合并）。
+
+    可观察判据：同一用户两条支付（order_id 均 NULL）+ 一条退款（order_id NULL），
+    未匹配时支付侧 count 2、退款侧 count 1；若 NULL 键被「合并」成匹配
+    （NULL 安全相等），退款侧会被放大成 2。"""
+    card = MetricCard(
+        metric="custom_order_rate",
+        aliases=["定制订单对齐率"],
+        definition="测试用：明细关联（pt 对齐 + order_id 匹配）",
+        layer="DWD",
+        partition={"key": "pt", "format": "yyyymmdd", "timezone": "America/New_York"},
+        components=[
+            MetricComponent(key="pay_cnt", table="sitindw.dwd_trade_payment_di",
+                            value="count(user_id)"),
+            MetricComponent(key="refund_cnt", table="sitindw.dwd_trade_refund_di",
+                            value="count(user_id)"),
+        ],
+        join=JoinSpec(type="full", pre_aggregate=False, keys=["pt"],
+                      extra_keys=["order_id", "user_id"], null_key="unattributed"),
+        compute=ComputeSpec(expression="coalesce(pay_cnt, 0) - coalesce(refund_cnt, 0)"),
+        owner="test",
+        caveats=["测试卡片"],
+    )
+    payment_row = [
+        "r1-20260925-u1", None, "u1", "haven", "android", "p1", "t", "src",
+        "google pay", "m", "USD", 100.0, 0, "2026-09-25 10:00:00", "20260925",
+    ]
+    directory = _trade_fixture(
+        tmp_path,
+        payments=[payment_row, ["r2-20260925-u1", *payment_row[1:]]],
+        refunds=[["r3-20260925-u1", *payment_row[1:]]],
+        ready={
+            "dwd_trade_payment_di": ["20260925"],
+            "dwd_trade_refund_di": ["20260925"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=directory)
+    sql = multitable.build_multi(card, "pt = '20260925'", kb).sql
+    assert "coalesce(order_id" not in sql, "空业务键不能参与未归属合并"
+    got = ds.execute(sql)
+    assert len(got) == 1, got
+    row = got.iloc[0]
+    assert float(row.pay_cnt) == 2.0, row
+    assert float(row.refund_cnt) == 1.0, "退款侧不能被空键匹配放大"
+
+
+# ---------------------------------------------------------------------------
+# 设计约束 3 · 卡片变更带旧查询一起验
+# ---------------------------------------------------------------------------
+
+
+def _saved_conditions(metric="custom_refund_rate", dimensions=None, plan=None):
+    return [(
+        "昨天各产品的定制退款率",
+        QueryConditions(
+            metric=metric, time="昨天",
+            dimensions=dimensions or ["产品"], plan=plan,
+        ),
+    )]
+
+
+def test_卡片变更_候选卡可复跑已保存条件返回空清单(kb):
+    """候选卡片与已保存条件的指标 ID、维度与筛选能力都对得上时，返回空清单。"""
+    card = _null_key_card(null_key="unattributed")
+    assert multitable.check_saved_queries(card, _saved_conditions(), kb) == []
+
+
+def test_卡片变更_移除仍被使用的维度报告受影响样例(kb):
+    """移除仍被使用的维度（entity_columns 去掉 app_name）时，报出受影响的
+    查询样例，而不是等用户复跑才发现「条件丢了」。"""
+    card = _null_key_card(null_key="unattributed").model_copy(
+        deep=True, update={"entity_columns": []},
+    )
+    problems = multitable.check_saved_queries(card, _saved_conditions(), kb)
+    assert problems, "移除仍被使用的维度必须报出来"
+    assert any("昨天各产品的定制退款率" in problem for problem in problems), problems
+    assert any("「产品」" in problem for problem in problems), problems
+
+
+def test_卡片变更_指标ID不一致报告(kb):
+    """已保存条件引用的指标 ID 与候选卡片不一致时明确报告，不静默放行。"""
+    card = _null_key_card(null_key="unattributed")
+    problems = multitable.check_saved_queries(
+        card, _saved_conditions(metric="refund_rate"), kb,
+    )
+    assert problems and any("refund_rate" in problem for problem in problems), problems
+
+
+def test_卡片变更_筛选字段不再可筛选报告(kb):
+    """已保存条件的 plan 引用了候选卡不再开放的筛选字段（组合卡只开放产品），
+    报出字段与当前可筛选清单。"""
+    from src.models import QueryPlan
+    card = _null_key_card(null_key="unattributed")
+    plan = QueryPlan(filters=[{"column": "platform", "op": "=", "value": "ios"}])
+    problems = multitable.check_saved_queries(card, _saved_conditions(plan=plan), kb)
+    assert problems, "不再可筛选的字段必须报出来"
+    assert any("platform" in problem for problem in problems), problems
+
+
+def test_卡片变更_单表卡移除筛选字段同样报告(kb):
+    """单表候选卡：把字段列入 blocked_filters（表里有、但这个指标不许筛）后，
+    已保存条件里引用它的筛选要报出来。"""
+    candidate = kb.match_metric("payment_amount").model_copy(
+        deep=True, update={"blocked_filters": {"is_new_user": "该指标不使用新老口径"}},
+    )
+    saved = [(
+        "昨天新用户的支付金额",
+        QueryConditions(
+            metric="payment_amount", time="昨天", dimensions=[],
+            plan=QueryPlan(filters=[{"column": "is_new_user", "op": "=", "value": 1}]),
+        ),
+    )]
+    problems = multitable.check_saved_queries(candidate, saved, kb)
+    assert problems and any("is_new_user" in problem for problem in problems), problems
+
+
+def test_卡片变更_带HAVING的已保存条件不崩且不受影响(kb):
+    """V1-1：HAVING 只筛选指标聚合值（AggregateFilter 只有 op/value），不是
+    可筛选字段——带 HAVING 的已保存条件不能被 `item.column` 解引用崩掉，
+    指标 ID 一致时按可复跑返回空清单。"""
+    from src.models import QueryPlan
+    saved = [(
+        "上周支付金额超过200万美元的产品",
+        QueryConditions(
+            metric="payment_amount", time="2026-09-19 到 2026-09-25",
+            dimensions=["产品"],
+            plan=QueryPlan(filters=[], having=[{"op": ">", "value": 200}]),
+        ),
+    )]
+    problems = multitable.check_saved_queries(kb.match_metric("payment_amount"), saved, kb)
+    assert problems == [], problems
+
+
+def test_卡片变更_HAVING跳过字段核对但filters照查(kb):
+    """V1-1 配套：HAVING 不是字段，但同一条已保存条件里的行级 filters 仍按
+    可筛选清单核对——跳过 HAVING 不能顺带吞掉 filters 的检查。"""
+    from src.models import QueryPlan
+    card = _null_key_card(null_key="unattributed")
+    plan = QueryPlan(
+        filters=[{"column": "platform", "op": "=", "value": "ios"}],
+        having=[{"op": ">", "value": 200}],
+    )
+    problems = multitable.check_saved_queries(card, _saved_conditions(plan=plan), kb)
+    assert problems, "HAVING 可跳过，filters 的字段核对不能丢"
+    assert any("platform" in problem for problem in problems), problems
 
 
 def test_双侧空键合并为同一未归属组(kb, tmp_path):
