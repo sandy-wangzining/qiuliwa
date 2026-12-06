@@ -422,6 +422,35 @@ def test_上一轮归因时显式other仍只回一句():
     assert not metric_tool.calls
 
 
+def test_收尾句被模型判成data也不执行取数():
+    """Q3：「谢谢你，先这样」整句是寒暄/收尾。模型误判成 data、还给了
+    错误但可执行的指标槽位时，首步理解强制按 other 分流——只回一句、
+    零取数，指标槽位是模型自造的，不能拿它执行 SQL。"""
+    question = "谢谢你，先这样"
+    stub = EntryStub(
+        {
+            question: {
+                "request_type": "data",
+                "is_followup": False,
+                "metric": "payment_amount",
+                "time": {"expr": "昨天"},
+            }
+        }
+    )
+    metric_tool = SpyTool("query_metric")
+    result = agent.ask(
+        question,
+        llm=stub,
+        kb=KnowledgeBase(),
+        registry=_registry(metric_tool),
+        today=date(2026, 3, 31),
+    )
+
+    assert result.ok, result.message
+    assert not metric_tool.calls, "收尾句被误判成 data 也必须零取数"
+    assert stub.tool_rounds == 0
+
+
 def test_上一轮归因时口径追问仍走知识工具():
     """上一轮归因只影响数据追问；「支付金额怎么算」仍是口径问题，零取数。"""
     conversation = Conversation()

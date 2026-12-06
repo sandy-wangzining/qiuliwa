@@ -325,6 +325,136 @@ def test_分母为零不给比率():
     assert "全是空值" in text, "整列都是 null 要说出来，不能顺手回一个 0"
 
 
+# ---------------------------------------------------------------------------
+# Q5 · 单行比率的空值说明：区分分母缺失、分母为 0、分子缺失与真实 0
+# ---------------------------------------------------------------------------
+
+
+def test_单行比率_分母缺失保留分量并说明未定义():
+    """haven 只有退款 30、没有支付：指标列是 NULL，但数据行存在。
+
+    摘要要保留「refund = 30」并说明分母缺失，不能笼统说「该条件下没有数据」。
+    """
+    result = _result(
+        ["app_name", "refund", "payment", "refund_rate"],
+        [["haven", 30.0, None, None]],
+    )
+    text = build_headline(result, "退款率", "refund_rate", is_ratio=True,
+                          ratio_columns=("refund", "payment"))
+    assert "30" in text, text
+    assert "分母" in text and "缺失" in text, text
+    assert "该条件下没有数据" not in text, text
+
+
+def test_单行比率_分母为0说明未定义():
+    result = _result(
+        ["app_name", "refund", "payment", "refund_rate"],
+        [["z", 2.0, 0.0, None]],
+    )
+    text = build_headline(result, "退款率", "refund_rate", is_ratio=True,
+                          ratio_columns=("refund", "payment"))
+    assert "2" in text
+    assert "为 0" in text and "未定义" in text, text
+    assert "该条件下没有数据" not in text, text
+
+
+def test_单行比率_分子缺失说明未定义():
+    result = _result(
+        ["app_name", "refund", "payment", "refund_rate"],
+        [["b", None, 60.0, None]],
+    )
+    text = build_headline(result, "退款率", "refund_rate", is_ratio=True,
+                          ratio_columns=("refund", "payment"))
+    assert "60" in text
+    assert "分子" in text and "缺失" in text, text
+
+
+def test_单行比率_有支付无退款是真实0不是未定义():
+    """分母在、分子兜底为 0（coalesce 后的 SQL 值）：真实 0，正常给数。"""
+    result = _result(
+        ["app_name", "refund", "payment", "refund_rate"],
+        [["b", 0.0, 60.0, 0.0]],
+    )
+    text = build_headline(result, "退款率", "refund_rate", is_ratio=True,
+                          ratio_columns=("refund", "payment"))
+    assert "0" in text and "未定义" not in text, text
+
+
+def test_单行比率_两侧分量都在但公式结果为NULL():
+    """`nullif(refund - payment, 0)` 在单行 refund = payment 时是 NULL：
+    分量都在场、公式把它们置成了 NULL——说「按公式为 NULL」，
+    不能把在场的分量说成「缺失」。"""
+    from src.multitable import ratio_formula_nodes
+
+    nodes = ratio_formula_nodes("nullif(refund - payment, 0) / nullif(payment, 0)")
+    spec = interpret.FormulaOverall(
+        numerator=(("refund", 1.0), ("payment", -1.0)),
+        denominator=(("payment", 1.0),),
+        numerator_node=nodes[0],
+        denominator_node=nodes[1],
+    )
+    result = _result(
+        ["app_name", "refund", "payment", "custom_combo"],
+        [["a", 100.0, 100.0, None]],
+    )
+    text = build_headline(result, "自定义组合", "custom_combo", is_ratio=True,
+                          ratio_columns=spec)
+    assert "未定义" in text, text
+    assert "按公式为 NULL" in text, text
+    assert "缺失" not in text, text
+    assert "该条件下没有数据" not in text, text
+
+
+# ---------------------------------------------------------------------------
+# Q4 · 整体比率按原样公式的空值规则重算（NULLIF 相抵是 NULL，不是 0）
+# ---------------------------------------------------------------------------
+
+
+def test_整体比率_NULLIF相抵为NULL不给0():
+    """两组支付各 100、退款 90/110：逐组 -0.1/0.1。整段 refund = payment = 200，
+    独立 SQL 的 `nullif(refund - payment, 0)` 是 NULL——整体未定义、只给逐组，
+    不能线性重算出「整体 0」。"""
+    from src.multitable import ratio_formula_nodes
+
+    nodes = ratio_formula_nodes("nullif(refund - payment, 0) / nullif(payment, 0)")
+    spec = interpret.FormulaOverall(
+        numerator=(("refund", 1.0), ("payment", -1.0)),
+        denominator=(("payment", 1.0),),
+        numerator_node=nodes[0],
+        denominator_node=nodes[1],
+    )
+    result = _result(
+        ["app_name", "payment", "refund", "custom_combo"],
+        [["a", 100.0, 90.0, -0.1], ["b", 100.0, 110.0, 0.1]],
+    )
+    text = build_headline(result, "自定义组合", "custom_combo", is_ratio=True,
+                          ratio_columns=spec)
+    assert "整体未定义" in text, text
+    assert "整体 0" not in text, text
+    assert "0.1" in text and "-0.1" in text, text
+
+
+def test_整体比率_系数与NULLIF分母按原公式重算():
+    """支付 300、退款 90：`2 * coalesce(refund, 0) / nullif(payment, 0)` 整体是
+    2×90/300 = 0.6——NULLIF(300, 0) = 300 照常通过，系数也不能丢。"""
+    from src.multitable import ratio_formula_nodes
+
+    nodes = ratio_formula_nodes("2 * coalesce(refund, 0) / nullif(payment, 0)")
+    spec = interpret.FormulaOverall(
+        numerator=(("refund", 2.0),),
+        denominator=(("payment", 1.0),),
+        numerator_node=nodes[0],
+        denominator_node=nodes[1],
+    )
+    result = _result(
+        ["app_name", "payment", "refund", "custom_combo"],
+        [["a", 100.0, 10.0, 0.2], ["b", 100.0, 20.0, 0.4], ["c", 100.0, 60.0, 1.2]],
+    )
+    text = build_headline(result, "自定义组合", "custom_combo", is_ratio=True,
+                          ratio_columns=spec)
+    assert "整体 0.6" in text, text
+
+
 def test_认不出分子分母的比率也不许求和():
     """单表比率就是这种形态：表达式是 `sum(revenue) / nullif(sum(spend), 0)`，
     结果里只有一列 roas，拿不到分子分母。

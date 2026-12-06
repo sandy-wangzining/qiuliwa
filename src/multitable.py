@@ -34,6 +34,11 @@ PRODUCT_DIMENSION = "app_name"
 # 但和产品组合时的周期去重/重算路径不在本轮交付范围。
 PRODUCT_TIME_GRAINS = frozenset({"day", "week", "month"})
 
+#: 全外关联合并双侧空键用的哨兵值（Q5）。MaxCompute 的 JOIN 不允许 OR
+#: 条件（ODPS-0130252），两侧各自把 NULL 键映射到这个哨兵再按等号对齐，
+#: 外侧 NULLIF 还原成 NULL。前缀选得很偏，正常产品键不会撞上。
+_NULL_JOIN_KEY = "__qiuliwa_null_key__"
+
 _STRING_TYPES = frozenset({"string", "varchar", "char"})
 
 
@@ -454,6 +459,38 @@ def ratio_linear_forms(
     if coefficient != 1.0:
         numerator = {key: value * coefficient for key, value in numerator.items()}
     return numerator, denominator
+
+
+def ratio_formula_nodes(
+    expression: str,
+) -> tuple[exp.Expression, exp.Expression] | None:
+    """比率表达式的 (分子节点, 分母节点)，保留原样的函数形状。
+
+    `ratio_linear_forms` 只拿「系数 × 分量 + 常数」的线性系数，`nullif(x, 0)`
+    和 `coalesce(x, 0)` 都被摊平成同一列。整体值要「复用同一公式套在整段
+    分量上」，线性系数丢掉的空值规则（Q4：整段 refund = payment 时
+    `nullif(refund - payment, 0)` 给 NULL，线性重算却给 0）只有原 AST 才
+    保留得住——摘要层用这套节点按 SQL 空值语义重算整体与单行分量。
+
+    形状约定与 `ratio_linear_forms` 完全一致：顶层 `A / B`，或常量 × `(A / B)`
+    （系数折进分子节点），其余返回 None。
+    """
+    try:
+        tree = parse_expression(bare_measure(expression).strip())
+    except ValueError:
+        return None
+    if isinstance(tree, exp.Paren):
+        tree = tree.this
+    if isinstance(tree, exp.Div):
+        return tree.this, tree.expression
+    if isinstance(tree, exp.Mul):
+        scalar, other = _scalar_operand(tree)
+        if other is not None and isinstance(other, exp.Paren):
+            other = other.this
+        if scalar is not None and isinstance(other, exp.Div):
+            coefficient = exp.Literal.number(f"{scalar:g}")
+            return exp.Mul(this=coefficient, expression=other.this), other.expression
+    return None
 
 
 def non_additive_components(card: MetricCard) -> list[tuple[str, str]]:
@@ -889,6 +926,22 @@ def _build_product_core(
             alias if expression == alias else f"{expression} AS {alias}"
             for expression, alias in keys
         ]
+        if card.join.type == "full":
+            # 全外关联的等号比较不会匹配 NULL 键：两侧产品键同时为空时产出
+            # 两个空产品组（Q5）。「双侧同时为空」的 OR 分支在 MaxCompute 的
+            # JOIN 里被禁止（ODPS-0130252 Cartesian product），所以两侧各自
+            # 把空键映射到同一哨兵、按等号对齐；外侧再 NULLIF 还原成 NULL——
+            # 合并后的未归属组仍以 NULL 键产出，支付 100/退款 30 是一行、
+            # 退款率 0.30，不是两行各算各的。GROUP BY 仍用原始键表达式，
+            # 护栏的分组键义务不受影响。
+            selects = [
+                (
+                    f"coalesce({alias}, '{_NULL_JOIN_KEY}') AS {alias}"
+                    if expression == alias
+                    else f"coalesce({expression}, '{_NULL_JOIN_KEY}') AS {alias}"
+                )
+                for expression, alias in keys
+            ]
         selects.append(f"{component.value} AS {component.key}")
         layer_sql = (
             f"SELECT {', '.join(selects)}\n"
@@ -906,7 +959,14 @@ def _build_product_core(
             )
         )
 
-    selects = [f"{_key_ref(card, aliases, alias)} AS {alias}" for alias in key_aliases]
+    selects = []
+    for alias in key_aliases:
+        reference = _key_ref(card, aliases, alias)
+        if card.join.type == "full":
+            # 分量层把空键映射成了哨兵，这里还原成 NULL：未归属组对外
+            # 仍是 NULL 键（上游契约要求给键，保留 NULL 便于标出异常）。
+            reference = f"NULLIF({reference}, '{_NULL_JOIN_KEY}')"
+        selects.append(f"{reference} AS {alias}")
     # 分量列各自保留原聚合值（没有这一侧为 NULL），补零只用于相应公式。
     selects += [f"{aliases[c.key]}.{c.key}" for c in card.components]
     selects.append(f"{_render_metric_expression(card, aliases)} AS {card.metric}")

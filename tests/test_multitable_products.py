@@ -990,6 +990,108 @@ def test_标准退款率整体值不被系数逻辑破坏():
     assert "整体 0.3" in headline, headline
 
 
+def test_组合卡NULLIF公式_整体为NULL只给逐组():
+    """Q4：`nullif(refund - payment, 0) / nullif(payment, 0)` 两组支付各 100、
+    退款 90/110，逐组 -0.1/0.1。整段 refund = payment = 200：独立 SQL 的
+    NULLIF(0, 0) 是 NULL。摘要整体未定义、保留两组明细，绝不线性重算出
+    「整体 0」。"""
+    card = _combo_card("nullif(refund - payment, 0) / nullif(payment, 0)")
+    result = QueryResult(
+        sql="s", table="t", partition="20260925",
+        columns=["app_name", "payment", "refund", "custom_combo"],
+        rows=[["a", 100.0, 90.0, -0.1], ["b", 100.0, 110.0, 0.1]],
+        row_count=2,
+    )
+    is_ratio, spec = _ratio_hint(card, result)
+    assert is_ratio is True
+    assert isinstance(spec, interpret.FormulaOverall), spec
+    assert spec.numerator_node is not None and spec.denominator_node is not None, (
+        "整体值要按原样公式的空值规则重算，节点必须带上"
+    )
+    headline = interpret.build_headline(
+        result, card.definition, card.metric, is_ratio, spec
+    )
+    assert "整体未定义" in headline, headline
+    assert "整体 0" not in headline, headline
+    assert "0.1" in headline and "-0.1" in headline, headline
+
+
+def test_组合卡系数比率_空值规则通过时照常给整体():
+    """`2 * coalesce(refund, 0) / nullif(payment, 0)` 支付 300、退款 90：
+    NULLIF(300, 0) = 300 不置空，整体 2×90/300 = 0.6 照常给。"""
+    card = _combo_card("2 * coalesce(refund, 0) / nullif(payment, 0)")
+    result = _three_product_rows()
+    is_ratio, spec = _ratio_hint(card, result)
+    assert is_ratio is True
+    assert isinstance(spec, interpret.FormulaOverall), spec
+    assert spec.numerator_node is not None and spec.denominator_node is not None
+    headline = interpret.build_headline(
+        result, card.definition, card.metric, is_ratio, spec
+    )
+    assert "整体 0.6" in headline, headline
+
+
+# ---------------------------------------------------------------------------
+# Q5 · 双侧空键合并、单侧缺失的摘要语义
+# ---------------------------------------------------------------------------
+
+
+def test_双侧空键合并为同一未归属组(kb, tmp_path):
+    """支付与退款的产品键同时为 NULL：等号比较不会匹配 NULL 键，全外关联
+    会产出两个空产品组。业务把两侧空键归为同一未归属组——应合并成一行，
+    支付 100 / 退款 30、退款率 0.30，而不是两行各算各的。"""
+    card = kb.match_metric("退款率")
+    payments = [_row("u1", 100.0, "20260531", app=None, pay_index=1)]
+    refunds = [_row("u2", 30.0, "20260531", app=None, pay_index=2)]
+    directory = _trade_fixture(tmp_path, payments, refunds, {
+        "dwd_trade_payment_di": ["20260531"],
+        "dwd_trade_refund_di": ["20260531"],
+    })
+    ds = FixtureDataSource(fixture_dir=directory)
+    got = ds.execute(
+        multitable.build_multi(
+            card, "pt = '20260531'", kb, group_dimension="app_name",
+        ).sql
+    )
+    assert len(got) == 1, got
+    row = got.iloc[0]
+    assert float(row.payment) == pytest.approx(100.0)
+    assert float(row.refund) == pytest.approx(30.0)
+    assert float(row.refund_rate) == pytest.approx(0.30)
+
+
+def test_单侧退款_摘要保留分量并说明分母缺失(kb, tmp_path):
+    """haven 有 30 退款、没有支付：SQL 一行 refund=30/payment=NULL、
+    refund_rate=NULL。摘要保留「refund = 30」并说明分母缺失，
+    不再说「该条件下没有数据」。"""
+    from src.datasource import to_query_result
+    from src.tools.query_metric import _ratio_hint
+
+    card = kb.match_metric("退款率")
+    payments = [_row("u1", 100.0, "20260531", app="other", pay_index=1)]
+    refunds = [_row("u2", 30.0, "20260531", app="haven", pay_index=2)]
+    directory = _trade_fixture(tmp_path, payments, refunds, {
+        "dwd_trade_payment_di": ["20260531"],
+        "dwd_trade_refund_di": ["20260531"],
+    })
+    ds = FixtureDataSource(fixture_dir=directory)
+    sql = multitable.build_multi(
+        card, "pt = '20260531'", kb, group_dimension="app_name",
+        side_filters=["app_name = 'haven'"],
+    ).sql
+    df = ds.execute(sql)
+    assert len(df) == 1, df
+    result = to_query_result(df, sql, card.qualified, "20260531")
+    is_ratio, spec = _ratio_hint(card, result)
+    assert is_ratio is True and spec == ("refund", "payment"), spec
+    headline = interpret.build_headline(
+        result, card.definition, card.metric, is_ratio, spec
+    )
+    assert "30" in headline, headline
+    assert "分母" in headline and "缺失" in headline, headline
+    assert "该条件下没有数据" not in headline, headline
+
+
 # ---------------------------------------------------------------------------
 # R3 · P2 整体不可证明时模型解读不进入正文（与 R4 同一条边界）
 # ---------------------------------------------------------------------------
