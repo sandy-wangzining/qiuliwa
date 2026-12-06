@@ -89,7 +89,7 @@ left join
         app_id,
         app_name
     from sitindw.dim_pub_app_df
-    where pt = '${bizdate}'
+    where pt = max_pt('sitindw.dim_pub_app_df')
 ) t3
     on t3.app_id = cast(t2.app_name as bigint)
 ;

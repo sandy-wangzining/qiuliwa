@@ -2177,3 +2177,10082 @@ where {partition}
 - 安装事件名有 `install` / `af_install` 两种写法，只过滤一种会漏
 - 与 `ug_spend` 的 `installs` 口径不同（后者来自媒体侧平台报表），两边对不上是正常的
 - 与 `af_revenue` 所在的 `dwd_traffic_af_event_di` 是两张回传表，**不要相加**
+
+## AB 实验 / 风控任务 / 配对会话（生产表补充）
+
+### ab_experiment_enroll_uv 实验入组用户数
+
+```yaml
+metric: ab_experiment_enroll_uv
+aliases: [实验入组用户数, 实验曝光用户数, 实验进组人数, AB实验用户数, 实验组用户数]
+domain: sitin
+definition: 指定实验在统计日首次曝光并进组的去重用户数（experiment × user 一行，按首次曝光日分区）
+source_table: sitindw.dwd_ab_enrollment_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(distinct user_id) AS ab_experiment_enroll_uv}
+entity_columns:
+- {name: experiment_id, desc: 实验 ID，需关联 dim_ab_group_df 取实验与分组名称}
+- {name: group_id, desc: 分组 ID，需关联 dim_ab_group_df 取是否对照组}
+- {name: app_id, desc: App 编号}
+- {name: service, desc: 接入方}
+required_filters: []
+refresh: 每日产出 T-1（随 AB 链路）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+一行 = 一个实验里的一个用户；同一用户可同时进多个实验，按 experiment_id 分组后 `count(distinct user_id)` 才是单个实验的入组人数，不能跨实验相加当总人数。
+`group_id` 关联 `dim_ab_group_df`（experiment × group 一行，含 `group_name`、`is_control`）才能得到分组维度。
+
+#### 参考 SQL
+
+```sql
+select count(distinct user_id) AS ab_experiment_enroll_uv
+from sitindw.dwd_ab_enrollment_di
+where {partition}
+```
+
+#### 坑
+
+- 入组明细按**首次曝光日**分区；同一用户后续日期不会重复进组，跨天求和会把不同日期的入组人数相加，不是「实验总人数」
+- 同一用户可进多个实验、多组，跨实验直接 `count(distinct user_id)` 会去重掉重复用户，必须按 experiment_id 分组
+- `created_time` 是 PG 写库时间，只用于追溯/增量，不是入组时间
+
+### ab_experiment_pay_amount 实验组支付金额
+
+```yaml
+metric: ab_experiment_pay_amount
+aliases: [实验组支付金额, AB实验支付金额, 实验付费金额]
+domain: sitin
+definition: 实验组用户在统计日的支付金额合计（美元），来自 AB 用户日行为稀疏表
+source_table: sitindw.dws_ab_user_behavior_di
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(pay_amount) AS ab_experiment_pay_amount}
+entity_columns:
+- {name: experiment_id, desc: 实验 ID}
+- {name: group_id, desc: 分组 ID}
+- {name: app_id, desc: App 编号}
+required_filters: []
+refresh: 每日产出 T-1（随 AB 链路）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+表是**稀疏**的：只存当天有行为的用户，一人一天至多一行；`sum(pay_amount)` 是当日有行为用户的支付合计。
+兄弟表达：支付笔数 = `sum(pay_count)`；三方支付金额 = `sum(dtc_pay_amount)`。
+
+#### 参考 SQL
+
+```sql
+select sum(pay_amount) AS ab_experiment_pay_amount
+from sitindw.dws_ab_user_behavior_di
+where {partition}
+```
+
+#### 坑
+
+- 稀疏表只覆盖当天有行为的进组用户，不能拿它当「实验全量用户」；未产生行为的用户不在行里
+- 同一用户每天至多一行，跨天求和可以（金额可加），但要分组实验和组别，不要把不同实验混在一起
+- 与 `payment_amount`（全量支付表）口径不同：这里只统计进组且有行为的用户，两者不能互相校验
+
+### ab_experiment_launch_count 实验组 App 启动次数
+
+```yaml
+metric: ab_experiment_launch_count
+aliases: [实验组启动次数, AB实验启动次数, 实验app_launch]
+domain: sitin
+definition: 实验组用户在统计日的 App 启动次数合计
+source_table: sitindw.dws_ab_user_behavior_di
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(launch_count) AS ab_experiment_launch_count}
+entity_columns:
+- {name: experiment_id, desc: 实验 ID}
+- {name: group_id, desc: 分组 ID}
+- {name: app_id, desc: App 编号}
+required_filters: []
+refresh: 每日产出 T-1（随 AB 链路）
+owner: 待口径 owner 确认
+```
+
+#### 参考 SQL
+
+```sql
+select sum(launch_count) AS ab_experiment_launch_count
+from sitindw.dws_ab_user_behavior_di
+where {partition}
+```
+
+#### 坑
+
+- 稀疏表只存当天有启动/行为的用户；没有行为的进组用户不在行里，所以不是「全实验组的启动次数」
+- 跨天求和可以（次数可加），但要固定 experiment_id 和 group_id
+
+
+
+### message_task_count 消息风控任务数
+
+```yaml
+metric: message_task_count
+aliases: [消息任务数, 风控任务数, 黄红任务数, 探针任务数, 人回任务数]
+domain: sitin
+definition: 指定业务日创建的消息风控任务数（一行一个任务，任务类型含 pending/probe/video_tips/social_auth/rollback）
+source_table: sitindw.dwd_social_message_task_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS message_task_count}
+entity_columns:
+- {name: task_type, desc: 任务类型：pending / probe / video_tips / social_auth / rollback}
+- {name: status, desc: 风险等级快照：GREEN / YELLOW / RED / GREEN_AUTO_SENDING}
+- {name: probe_type, desc: 探针类型：voice / selfie（仅 probe 任务）}
+- {name: is_archived, desc: 是否已归档：1 已归档，0 活动任务}
+required_filters: []
+refresh: 每日产出 T-1（动态分区，回刷近 90 天）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+一行一个任务（`task_id` 唯一），活动表与归档表已按业务主键合并。按任务类型/风险等级过滤后 `count(1)` 即任务数；去重人数用 `count(distinct user_id)`（女用户）或 `count(distinct target_user_id)`（男方）。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS message_task_count
+from sitindw.dwd_social_message_task_di
+where {partition}
+```
+
+#### 坑
+
+- 一行一个任务，不是一条消息；与 `dwd_sitin_message_hi` 的消息条数不是一个口径
+- `completion_reason` 只在已归档行有值；活动任务为空，统计完成率要区分 `is_archived`
+- `message_id` 与 `trigger_message_id` 是两套 ID，前者才是消息中心 ID
+
+### user_block_count 拉黑次数
+
+```yaml
+metric: user_block_count
+aliases: [拉黑次数, 拉黑记录数, 被拉黑次数, user_block数]
+domain: sitin
+definition: 指定拉黑日发生的拉黑记录数（一行一次拉黑，含已解除记录）
+source_table: sitindw.dwd_social_user_block_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS user_block_count}
+entity_columns:
+- {name: is_active, desc: 是否仍有效：1 有效，0 已解除（deleted_at 非空）}
+- {name: blocker_user_id, desc: 拉黑方（男）用户 ID}
+- {name: blocked_user_id, desc: 被拉黑方（女）用户 ID}
+required_filters: []
+refresh: 每日产出 T-1（动态分区，回刷近 120 天）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+一行一次拉黑（`user_block.id` 唯一）；`count(1)` 是拉黑次数，按用户去重时用 `count(distinct blocker_user_id)` 或 `blocked_user_id`。
+`is_active = 0` 表示已解除，但记录仍保留在拉黑日分区。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS user_block_count
+from sitindw.dwd_social_user_block_di
+where {partition}
+```
+
+#### 坑
+
+- 解除会改写历史行（回刷近 120 天），同一任务在不同时间重跑结果可能变化，按 `bizdate` 看趋势时要说明快照时间
+- 方向已固化为 `blocker_user_id`（拉黑方）/ `blocked_user_id`（被拉黑方），不要沿用源表的 user_id/target_id 猜测方向
+- 与 `dws_female_profile_hf.blocked_male_cnt_7d`（滚动 7 天被拉黑人数）不是一个口径：这里是事件明细，那里是画像快照
+
+### male_consume_coin_7d 男性 7 日金币消耗
+
+```yaml
+metric: male_consume_coin_7d
+aliases: [男性7日金币消耗, 男端近7天消耗金币, 男性金币消耗]
+domain: sitin
+definition: 指定快照日男性用户近 7 天消耗金币数合计（每人一行快照，含 7 天滚动窗口）
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(consume_coin_7d) AS male_consume_coin_7d}
+entity_columns:
+- {name: age, desc: 年龄}
+- {name: race, desc: 人种}
+- {name: platform, desc: 客户端平台：ios / android / pc / unknown}
+- {name: is_paid, desc: 是否付费：iOS/Android 内购过为 1，否则 0}
+required_filters: []
+rolling_window: true
+refresh: 每日产出（快照表）
+owner: 待口径 owner 确认
+```
+
+#### 参考 SQL
+
+```sql
+select sum(consume_coin_7d) AS male_consume_coin_7d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 每人一行快照，`consume_coin_7d` 是近 7 天滚动计数；跨天直接 `sum` 会把重叠窗口重复计入，只能按单个分区看或按天分组看趋势
+- 与 `coin_consume`（dwd 事件表）口径不同：这里是用户画像快照里的滚动值，事件表是逐笔消耗明细
+- 兄弟字段：`consume_coin_30d`、`consume_count_30d`、`consume_avg_coin_30d` 等，滚动窗口同样不能跨天相加
+
+## 男端画像指标（dws_male_profile_df 快照字段）
+
+### male_is_paid_uv 男端付费用户数
+
+```yaml
+metric: male_is_paid_uv
+aliases: [男端付费用户数]
+domain: sitin
+definition: 男端当日快照中付费用户数（iOS/Android 内购过为 1）
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(is_paid) AS male_is_paid_uv}
+entity_columns:
+- {name: age, desc: 年龄}
+- {name: race, desc: 人种}
+- {name: platform, desc: 客户端平台：ios / android / pc / unknown}
+- {name: is_paid, desc: 是否付费：iOS/Android 内购过为 1，否则 0}
+required_filters: []
+rolling_window: true
+refresh: 每日产出（快照表）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+底表一人一行快照，`is_paid` 是该用户截至快照日的滚动计数/标记；`sum(is_paid)` 是快照内合计。
+
+#### 参考 SQL
+
+```sql
+select sum(is_paid) AS male_is_paid_uv
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- **快照滚动值，不能跨天相加**：7 日/30 日窗口在相邻分区大面积重叠，跨天 `sum` 会把同一用户重复计入；只能按单个分区看或按天分组看趋势
+- 与事件明细表（`dwd_trade_payment_di`、`dwd_currency_flow_di`）口径不同：这里是画像快照的滚动值，事件表是逐笔明细
+- `age` / `race` 等画像字段可能为 unknown，分组时不要当成真实值
+
+### male_consume_coin_30d 男端 30 日金币消耗
+
+```yaml
+metric: male_consume_coin_30d
+aliases: [男端 30 日金币消耗]
+domain: sitin
+definition: 男端用户近 30 天消耗金币数合计
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(consume_coin_30d) AS male_consume_coin_30d}
+entity_columns:
+- {name: age, desc: 年龄}
+- {name: race, desc: 人种}
+- {name: platform, desc: 客户端平台：ios / android / pc / unknown}
+- {name: is_paid, desc: 是否付费：iOS/Android 内购过为 1，否则 0}
+required_filters: []
+rolling_window: true
+refresh: 每日产出（快照表）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+底表一人一行快照，`consume_coin_30d` 是该用户截至快照日的滚动计数/标记；`sum(consume_coin_30d)` 是快照内合计。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_coin_30d) AS male_consume_coin_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- **快照滚动值，不能跨天相加**：7 日/30 日窗口在相邻分区大面积重叠，跨天 `sum` 会把同一用户重复计入；只能按单个分区看或按天分组看趋势
+- 与事件明细表（`dwd_trade_payment_di`、`dwd_currency_flow_di`）口径不同：这里是画像快照的滚动值，事件表是逐笔明细
+- `age` / `race` 等画像字段可能为 unknown，分组时不要当成真实值
+
+### male_consume_count_30d 男端 30 日付费次数
+
+```yaml
+metric: male_consume_count_30d
+aliases: [男端 30 日付费次数]
+domain: sitin
+definition: 男端用户近 30 天付费次数合计
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(consume_count_30d) AS male_consume_count_30d}
+entity_columns:
+- {name: age, desc: 年龄}
+- {name: race, desc: 人种}
+- {name: platform, desc: 客户端平台：ios / android / pc / unknown}
+- {name: is_paid, desc: 是否付费：iOS/Android 内购过为 1，否则 0}
+required_filters: []
+rolling_window: true
+refresh: 每日产出（快照表）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+底表一人一行快照，`consume_count_30d` 是该用户截至快照日的滚动计数/标记；`sum(consume_count_30d)` 是快照内合计。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_count_30d) AS male_consume_count_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- **快照滚动值，不能跨天相加**：7 日/30 日窗口在相邻分区大面积重叠，跨天 `sum` 会把同一用户重复计入；只能按单个分区看或按天分组看趋势
+- 与事件明细表（`dwd_trade_payment_di`、`dwd_currency_flow_di`）口径不同：这里是画像快照的滚动值，事件表是逐笔明细
+- `age` / `race` 等画像字段可能为 unknown，分组时不要当成真实值
+
+### male_video_call_init_30d 男端 30 日视频发起次数
+
+```yaml
+metric: male_video_call_init_30d
+aliases: [男端 30 日视频发起次数]
+domain: sitin
+definition: 男端用户近 30 天发起视频通话次数合计
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(video_call_init_count_30d) AS male_video_call_init_30d}
+entity_columns:
+- {name: age, desc: 年龄}
+- {name: race, desc: 人种}
+- {name: platform, desc: 客户端平台：ios / android / pc / unknown}
+- {name: is_paid, desc: 是否付费：iOS/Android 内购过为 1，否则 0}
+required_filters: []
+rolling_window: true
+refresh: 每日产出（快照表）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+底表一人一行快照，`video_call_init_count_30d` 是该用户截至快照日的滚动计数/标记；`sum(video_call_init_count_30d)` 是快照内合计。
+
+#### 参考 SQL
+
+```sql
+select sum(video_call_init_count_30d) AS male_video_call_init_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- **快照滚动值，不能跨天相加**：7 日/30 日窗口在相邻分区大面积重叠，跨天 `sum` 会把同一用户重复计入；只能按单个分区看或按天分组看趋势
+- 与事件明细表（`dwd_trade_payment_di`、`dwd_currency_flow_di`）口径不同：这里是画像快照的滚动值，事件表是逐笔明细
+- `age` / `race` 等画像字段可能为 unknown，分组时不要当成真实值
+
+### male_match_count_30d 男端 30 日匹配数
+
+```yaml
+metric: male_match_count_30d
+aliases: [男端 30 日匹配数]
+domain: sitin
+definition: 男端用户近 30 天划卡匹配数合计
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(match_count_30d) AS male_match_count_30d}
+entity_columns:
+- {name: age, desc: 年龄}
+- {name: race, desc: 人种}
+- {name: platform, desc: 客户端平台：ios / android / pc / unknown}
+- {name: is_paid, desc: 是否付费：iOS/Android 内购过为 1，否则 0}
+required_filters: []
+rolling_window: true
+refresh: 每日产出（快照表）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+底表一人一行快照，`match_count_30d` 是该用户截至快照日的滚动计数/标记；`sum(match_count_30d)` 是快照内合计。
+
+#### 参考 SQL
+
+```sql
+select sum(match_count_30d) AS male_match_count_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- **快照滚动值，不能跨天相加**：7 日/30 日窗口在相邻分区大面积重叠，跨天 `sum` 会把同一用户重复计入；只能按单个分区看或按天分组看趋势
+- 与事件明细表（`dwd_trade_payment_di`、`dwd_currency_flow_di`）口径不同：这里是画像快照的滚动值，事件表是逐笔明细
+- `age` / `race` 等画像字段可能为 unknown，分组时不要当成真实值
+
+### male_msg_count_7d 男端 7 日消息条数
+
+```yaml
+metric: male_msg_count_7d
+aliases: [男端 7 日消息条数]
+domain: sitin
+definition: 男端用户近 7 天消息条数合计
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(msg_count_7d) AS male_msg_count_7d}
+entity_columns:
+- {name: age, desc: 年龄}
+- {name: race, desc: 人种}
+- {name: platform, desc: 客户端平台：ios / android / pc / unknown}
+- {name: is_paid, desc: 是否付费：iOS/Android 内购过为 1，否则 0}
+required_filters: []
+rolling_window: true
+refresh: 每日产出（快照表）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+底表一人一行快照，`msg_count_7d` 是该用户截至快照日的滚动计数/标记；`sum(msg_count_7d)` 是快照内合计。
+
+#### 参考 SQL
+
+```sql
+select sum(msg_count_7d) AS male_msg_count_7d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- **快照滚动值，不能跨天相加**：7 日/30 日窗口在相邻分区大面积重叠，跨天 `sum` 会把同一用户重复计入；只能按单个分区看或按天分组看趋势
+- 与事件明细表（`dwd_trade_payment_di`、`dwd_currency_flow_di`）口径不同：这里是画像快照的滚动值，事件表是逐笔明细
+- `age` / `race` 等画像字段可能为 unknown，分组时不要当成真实值
+
+### male_repurchase_uv_30d 男端 30 日复购用户数
+
+```yaml
+metric: male_repurchase_uv_30d
+aliases: [男端 30 日复购用户数]
+domain: sitin
+definition: 男端当日快照中近 30 日有复购的用户数
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(is_repurchase_30d) AS male_repurchase_uv_30d}
+entity_columns:
+- {name: age, desc: 年龄}
+- {name: race, desc: 人种}
+- {name: platform, desc: 客户端平台：ios / android / pc / unknown}
+- {name: is_paid, desc: 是否付费：iOS/Android 内购过为 1，否则 0}
+required_filters: []
+rolling_window: true
+refresh: 每日产出（快照表）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+底表一人一行快照，`is_repurchase_30d` 是该用户截至快照日的滚动计数/标记；`sum(is_repurchase_30d)` 是快照内合计。
+
+#### 参考 SQL
+
+```sql
+select sum(is_repurchase_30d) AS male_repurchase_uv_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- **快照滚动值，不能跨天相加**：7 日/30 日窗口在相邻分区大面积重叠，跨天 `sum` 会把同一用户重复计入；只能按单个分区看或按天分组看趋势
+- 与事件明细表（`dwd_trade_payment_di`、`dwd_currency_flow_di`）口径不同：这里是画像快照的滚动值，事件表是逐笔明细
+- `age` / `race` 等画像字段可能为 unknown，分组时不要当成真实值
+
+## DWD/DWS 明细指标（第二批：消息 / 通话 / 投放 / 金币）
+
+### message_text_count 文本消息条数
+
+```yaml
+metric: message_text_count
+aliases: [文本消息条数]
+domain: sitin
+definition: 文本消息（content_type=1）条数
+source_table: sitindw.dwd_social_message_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS message_text_count}
+entity_columns:
+- {name: from_app_name, desc: from_app_name}
+- {name: from_gender, desc: from_gender}
+- {name: content_type, desc: content_type}
+- {name: channel, desc: channel}
+required_filters: ["content_type = 'text'"]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+文本消息（content_type=1）条数。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS message_text_count
+from sitindw.dwd_social_message_di
+where {partition}
+  and content_type = 'text'
+```
+
+#### 坑
+
+- 按内容类型/发送角色过滤后计数；与 message_count（全部消息）口径不同，不能把各类型相加后重复当总量。
+
+### message_image_count 图片消息条数
+
+```yaml
+metric: message_image_count
+aliases: [图片消息条数]
+domain: sitin
+definition: 图片消息（content_type=2）条数
+source_table: sitindw.dwd_social_message_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS message_image_count}
+entity_columns:
+- {name: from_app_name, desc: from_app_name}
+- {name: from_gender, desc: from_gender}
+- {name: content_type, desc: content_type}
+- {name: channel, desc: channel}
+required_filters: ["content_type = 'image'"]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+图片消息（content_type=2）条数。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS message_image_count
+from sitindw.dwd_social_message_di
+where {partition}
+  and content_type = 'image'
+```
+
+#### 坑
+
+- 按内容类型/发送角色过滤后计数；与 message_count（全部消息）口径不同，不能把各类型相加后重复当总量。
+
+### message_voice_count 语音消息条数
+
+```yaml
+metric: message_voice_count
+aliases: [语音消息条数]
+domain: sitin
+definition: 语音消息（content_type=3）条数
+source_table: sitindw.dwd_social_message_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS message_voice_count}
+entity_columns:
+- {name: from_app_name, desc: from_app_name}
+- {name: from_gender, desc: from_gender}
+- {name: content_type, desc: content_type}
+- {name: channel, desc: channel}
+required_filters: ["content_type = 'voice'"]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+语音消息（content_type=3）条数。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS message_voice_count
+from sitindw.dwd_social_message_di
+where {partition}
+  and content_type = 'voice'
+```
+
+#### 坑
+
+- 按内容类型/发送角色过滤后计数；与 message_count（全部消息）口径不同，不能把各类型相加后重复当总量。
+
+### message_video_count 视频消息条数
+
+```yaml
+metric: message_video_count
+aliases: [视频消息条数]
+domain: sitin
+definition: 视频消息（content_type=4）条数
+source_table: sitindw.dwd_social_message_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS message_video_count}
+entity_columns:
+- {name: from_app_name, desc: from_app_name}
+- {name: from_gender, desc: from_gender}
+- {name: content_type, desc: content_type}
+- {name: channel, desc: channel}
+required_filters: ["content_type = 'video'"]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+视频消息（content_type=4）条数。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS message_video_count
+from sitindw.dwd_social_message_di
+where {partition}
+  and content_type = 'video'
+```
+
+#### 坑
+
+- 按内容类型/发送角色过滤后计数；与 message_count（全部消息）口径不同，不能把各类型相加后重复当总量。
+
+### message_gift_count 礼物消息条数
+
+```yaml
+metric: message_gift_count
+aliases: [礼物消息条数]
+domain: sitin
+definition: 礼物消息（content_type=6）条数
+source_table: sitindw.dwd_social_message_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS message_gift_count}
+entity_columns:
+- {name: from_app_name, desc: from_app_name}
+- {name: from_gender, desc: from_gender}
+- {name: content_type, desc: content_type}
+- {name: channel, desc: channel}
+required_filters: ["content_type = 'gift'"]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+礼物消息（content_type=6）条数。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS message_gift_count
+from sitindw.dwd_social_message_di
+where {partition}
+  and content_type = 'gift'
+```
+
+#### 坑
+
+- 按内容类型/发送角色过滤后计数；与 message_count（全部消息）口径不同，不能把各类型相加后重复当总量。
+
+### message_male_send_count 男方发送消息条数
+
+```yaml
+metric: message_male_send_count
+aliases: [男方发送消息条数]
+domain: sitin
+definition: 男方（real_male）发送消息条数
+source_table: sitindw.dwd_social_message_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS message_male_send_count}
+entity_columns:
+- {name: from_app_name, desc: from_app_name}
+- {name: from_gender, desc: from_gender}
+- {name: content_type, desc: content_type}
+- {name: channel, desc: channel}
+required_filters: ["from_role = 'real_male'"]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+男方（real_male）发送消息条数。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS message_male_send_count
+from sitindw.dwd_social_message_di
+where {partition}
+  and from_role = 'real_male'
+```
+
+#### 坑
+
+- 按内容类型/发送角色过滤后计数；与 message_count（全部消息）口径不同，不能把各类型相加后重复当总量。
+
+### message_female_send_count 女方真人消息条数
+
+```yaml
+metric: message_female_send_count
+aliases: [女方真人消息条数]
+domain: sitin
+definition: 女方真人（female_host）发送消息条数
+source_table: sitindw.dwd_social_message_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS message_female_send_count}
+entity_columns:
+- {name: from_app_name, desc: from_app_name}
+- {name: from_gender, desc: from_gender}
+- {name: content_type, desc: content_type}
+- {name: channel, desc: channel}
+required_filters: ["from_role = 'female_host'"]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+女方真人（female_host）发送消息条数。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS message_female_send_count
+from sitindw.dwd_social_message_di
+where {partition}
+  and from_role = 'female_host'
+```
+
+#### 坑
+
+- 按内容类型/发送角色过滤后计数；与 message_count（全部消息）口径不同，不能把各类型相加后重复当总量。
+
+### message_dh_send_count 数字人消息条数
+
+```yaml
+metric: message_dh_send_count
+aliases: [数字人消息条数]
+domain: sitin
+definition: 数字人（dh）发送消息条数
+source_table: sitindw.dwd_social_message_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: count(1) AS message_dh_send_count}
+entity_columns:
+- {name: from_app_name, desc: from_app_name}
+- {name: from_gender, desc: from_gender}
+- {name: content_type, desc: content_type}
+- {name: channel, desc: channel}
+required_filters: ["from_role = 'dh'"]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+数字人（dh）发送消息条数。
+
+#### 参考 SQL
+
+```sql
+select count(1) AS message_dh_send_count
+from sitindw.dwd_social_message_di
+where {partition}
+  and from_role = 'dh'
+```
+
+#### 坑
+
+- 按内容类型/发送角色过滤后计数；与 message_count（全部消息）口径不同，不能把各类型相加后重复当总量。
+
+### call_duration_total 通话总时长（秒）
+
+```yaml
+metric: call_duration_total
+aliases: [通话总时长（秒）]
+domain: sitin
+definition: 通话时长合计（秒）
+source_table: sitindw.dwd_social_call_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(call_duration) AS call_duration_total}
+entity_columns:
+- {name: app_name, desc: app_name}
+- {name: order_type, desc: order_type}
+- {name: status, desc: status}
+required_filters: ["status = 'PAID'"]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+通话时长合计（秒）。
+
+#### 参考 SQL
+
+```sql
+select sum(call_duration) AS call_duration_total
+from sitindw.dwd_social_call_di
+where {partition}
+```
+
+#### 坑
+
+- call_duration 为加通时长；MISS_CALL/异常 -1 需先过滤，建议按 status=PAID 使用。 按订单类型/状态过滤后使用；卡片默认锁定 status = PAID，排除未接通与异常 -1 时长。
+
+### call_duration_avg 平均通话时长（秒）
+
+```yaml
+metric: call_duration_avg
+aliases: [平均通话时长（秒）]
+domain: sitin
+definition: 通话平均时长（秒/单）
+source_table: sitindw.dwd_social_call_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: avg(call_duration) AS call_duration_avg}
+entity_columns:
+- {name: app_name, desc: app_name}
+- {name: order_type, desc: order_type}
+- {name: status, desc: status}
+required_filters: ["status = 'PAID'"]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+通话平均时长（秒/单）。
+
+#### 参考 SQL
+
+```sql
+select avg(call_duration) AS call_duration_avg
+from sitindw.dwd_social_call_di
+where {partition}
+```
+
+#### 坑
+
+- 按订单平均，不是按人；MISS_CALL 等未接通订单会拉低均值，需按 status=PAID 过滤。 按订单类型/状态过滤后使用；卡片默认锁定 status = PAID，排除未接通与异常 -1 时长。
+
+### call_free_duration_total 免费通话总时长（秒）
+
+```yaml
+metric: call_free_duration_total
+aliases: [免费通话总时长（秒）]
+domain: sitin
+definition: 免费通话时长合计（秒）
+source_table: sitindw.dwd_social_call_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(free_call_duration) AS call_free_duration_total}
+entity_columns:
+- {name: app_name, desc: app_name}
+- {name: order_type, desc: order_type}
+- {name: status, desc: status}
+required_filters: ["status = 'PAID'"]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+免费通话时长合计（秒）。
+
+#### 参考 SQL
+
+```sql
+select sum(free_call_duration) AS call_free_duration_total
+from sitindw.dwd_social_call_di
+where {partition}
+```
+
+#### 坑
+
+- 只统计实际产生的免费时长；与付费金额无关。 按订单类型/状态过滤后使用；卡片默认锁定 status = PAID，排除未接通与异常 -1 时长。
+
+### xmp_impressions XMP 展示数
+
+```yaml
+metric: xmp_impressions
+aliases: [XMP 展示数]
+domain: sitin
+definition: XMP 广告展示次数
+source_table: sitindw.dwd_traffic_xmp_ad_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
+compute: {expression: sum(impressions) AS xmp_impressions}
+entity_columns:
+- {name: channel, desc: channel}
+- {name: app_name, desc: app_name}
+- {name: platform, desc: platform}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+XMP 广告展示次数。
+
+#### 参考 SQL
+
+```sql
+select sum(impressions) AS xmp_impressions
+from sitindw.dwd_traffic_xmp_ad_di
+where {partition}
+```
+
+#### 坑
+
+- 按广告维度汇总；比率字段（ctr/cpc/cpm/roas）不能直接 sum，需用分量重算。
+
+### xmp_clicks XMP 点击数
+
+```yaml
+metric: xmp_clicks
+aliases: [XMP 点击数]
+domain: sitin
+definition: XMP 广告点击数
+source_table: sitindw.dwd_traffic_xmp_ad_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
+compute: {expression: sum(clicks) AS xmp_clicks}
+entity_columns:
+- {name: channel, desc: channel}
+- {name: app_name, desc: app_name}
+- {name: platform, desc: platform}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+XMP 广告点击数。
+
+#### 参考 SQL
+
+```sql
+select sum(clicks) AS xmp_clicks
+from sitindw.dwd_traffic_xmp_ad_di
+where {partition}
+```
+
+#### 坑
+
+- 按广告维度汇总；比率字段（ctr/cpc/cpm/roas）不能直接 sum，需用分量重算。
+
+### xmp_installs XMP 安装数
+
+```yaml
+metric: xmp_installs
+aliases: [XMP 安装数]
+domain: sitin
+definition: XMP 归因安装数
+source_table: sitindw.dwd_traffic_xmp_ad_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
+compute: {expression: sum(installs) AS xmp_installs}
+entity_columns:
+- {name: channel, desc: channel}
+- {name: app_name, desc: app_name}
+- {name: platform, desc: platform}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+XMP 归因安装数。
+
+#### 参考 SQL
+
+```sql
+select sum(installs) AS xmp_installs
+from sitindw.dwd_traffic_xmp_ad_di
+where {partition}
+```
+
+#### 坑
+
+- 按广告维度汇总；比率字段（ctr/cpc/cpm/roas）不能直接 sum，需用分量重算。
+
+### xmp_purchase_value XMP 购买金额
+
+```yaml
+metric: xmp_purchase_value
+aliases: [XMP 购买金额]
+domain: sitin
+definition: XMP 平台购买金额（美元）
+source_table: sitindw.dwd_traffic_xmp_ad_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
+compute: {expression: sum(purchase_value) AS xmp_purchase_value}
+entity_columns:
+- {name: channel, desc: channel}
+- {name: app_name, desc: app_name}
+- {name: platform, desc: platform}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+XMP 平台购买金额（美元）。
+
+#### 参考 SQL
+
+```sql
+select sum(purchase_value) AS xmp_purchase_value
+from sitindw.dwd_traffic_xmp_ad_di
+where {partition}
+```
+
+#### 坑
+
+- 按广告维度汇总；比率字段（ctr/cpc/cpm/roas）不能直接 sum，需用分量重算。
+
+### xmp_af_profit XMP AppsFlyer 利润
+
+```yaml
+metric: xmp_af_profit
+aliases: [XMP AppsFlyer 利润]
+domain: sitin
+definition: AppsFlyer 回传利润（美元）
+source_table: sitindw.dwd_traffic_xmp_ad_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
+compute: {expression: sum(af_profit) AS xmp_af_profit}
+entity_columns:
+- {name: channel, desc: channel}
+- {name: app_name, desc: app_name}
+- {name: platform, desc: platform}
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+AppsFlyer 回传利润（美元）。
+
+#### 参考 SQL
+
+```sql
+select sum(af_profit) AS xmp_af_profit
+from sitindw.dwd_traffic_xmp_ad_di
+where {partition}
+```
+
+#### 坑
+
+- 按广告维度汇总；比率字段（ctr/cpc/cpm/roas）不能直接 sum，需用分量重算。
+
+### ug_installs 投放安装数
+
+```yaml
+metric: ug_installs
+aliases: [投放安装数]
+domain: sitin
+definition: 投放层级安装数合计
+source_table: sitindw.dws_ug_level_stat_di
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
+compute: {expression: sum(installs) AS ug_installs}
+entity_columns:
+- {name: channel, desc: channel}
+- {name: level, desc: level}
+- {name: level_name, desc: level_name}
+required_filters: [level = 'campaign'（锁定广告计划层，避免跨层级重复统计）]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+投放层级安装数合计。
+
+#### 参考 SQL
+
+```sql
+select sum(installs) AS ug_installs
+from sitindw.dws_ug_level_stat_di
+where {partition}
+```
+
+#### 坑
+
+- 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。roas 等比率字段不能 sum，需用 revenue/spend 重算。
+
+### ug_purchase_value 投放购买金额
+
+```yaml
+metric: ug_purchase_value
+aliases: [投放购买金额]
+domain: sitin
+definition: 投放层级购买金额（美元）
+source_table: sitindw.dws_ug_level_stat_di
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
+compute: {expression: sum(purchase_value) AS ug_purchase_value}
+entity_columns:
+- {name: channel, desc: channel}
+- {name: level, desc: level}
+- {name: level_name, desc: level_name}
+required_filters: [level = 'campaign'（锁定广告计划层，避免跨层级重复统计）]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+投放层级购买金额（美元）。
+
+#### 参考 SQL
+
+```sql
+select sum(purchase_value) AS ug_purchase_value
+from sitindw.dws_ug_level_stat_di
+where {partition}
+```
+
+#### 坑
+
+- 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。roas 等比率字段不能 sum，需用 revenue/spend 重算。
+
+### ug_new_revenue 投放新用户收入
+
+```yaml
+metric: ug_new_revenue
+aliases: [投放新用户收入]
+domain: sitin
+definition: 投放层级新用户收入（美元）
+source_table: sitindw.dws_ug_level_stat_di
+layer: DWS
+partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
+compute: {expression: sum(new_revenue) AS ug_new_revenue}
+entity_columns:
+- {name: channel, desc: channel}
+- {name: level, desc: level}
+- {name: level_name, desc: level_name}
+required_filters: [level = 'campaign'（锁定广告计划层，避免跨层级重复统计）]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+投放层级新用户收入（美元）。
+
+#### 参考 SQL
+
+```sql
+select sum(new_revenue) AS ug_new_revenue
+from sitindw.dws_ug_level_stat_di
+where {partition}
+```
+
+#### 坑
+
+- 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。roas 等比率字段不能 sum，需用 revenue/spend 重算。
+
+### coin_income 金币收入
+
+```yaml
+metric: coin_income
+aliases: [金币收入]
+domain: sitin
+definition: 金币流水中的收入方向（op_type=1）金币合计
+source_table: sitindw.dwd_currency_flow_di
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: sum(coin_value) AS coin_income}
+entity_columns:
+- {name: type, desc: type}
+required_filters: ["op_type = 1"]
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+金币流水中的收入方向（op_type=1）金币合计。
+
+#### 参考 SQL
+
+```sql
+select sum(coin_value) AS coin_income
+from sitindw.dwd_currency_flow_di
+where {partition}
+  and op_type = 1
+```
+
+#### 坑
+
+- 一行一条金币流水；op_type=1 为收入、2 为支出，不要把收支混加；与 coin_consume（支出）口径相反。
+
+## 女端画像宽表 指标（dws_female_profile_wide_df · fw 自动补充）
+
+### fw_online_duration_1d 当日在线时长，秒（dws_user_pwa_be
+
+```yaml
+metric: fw_online_duration_1d
+aliases:
+- 当日在线时长，秒（dws_user_pw
+domain: sitin
+definition: 当日在线时长，秒（dws_user_pwa_behavior_di.online_duration 合计）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(online_duration_1d) AS fw_online_duration_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日在线时长，秒（dws_user_pwa_behavior_di.online_duration 合计）。
+
+#### 参考 SQL
+
+```sql
+select sum(online_duration_1d) AS fw_online_duration_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_online_duration_7d 近 7 日在线时长，秒（online_durat
+
+```yaml
+metric: fw_online_duration_7d
+aliases:
+- 近 7 日在线时长，秒（online_d
+domain: sitin
+definition: 近 7 日在线时长，秒（online_duration 合计，含当天）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(online_duration_7d) AS fw_online_duration_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日在线时长，秒（online_duration 合计，含当天）。
+
+#### 参考 SQL
+
+```sql
+select sum(online_duration_7d) AS fw_online_duration_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_online_duration_30d 近 30 日在线时长，秒（online_dura
+
+```yaml
+metric: fw_online_duration_30d
+aliases:
+- 近 30 日在线时长，秒（online_
+domain: sitin
+definition: 近 30 日在线时长，秒（online_duration 合计，含当天）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(online_duration_30d) AS fw_online_duration_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日在线时长，秒（online_duration 合计，含当天）。
+
+#### 参考 SQL
+
+```sql
+select sum(online_duration_30d) AS fw_online_duration_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_live_online_duration_1d 当日 Live 开播在线时长，秒（live_on
+
+```yaml
+metric: fw_live_online_duration_1d
+aliases:
+- 当日 Live 开播在线时长，秒（liv
+domain: sitin
+definition: 当日 Live 开播在线时长，秒（live_online_duration 合计）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(live_online_duration_1d) AS fw_live_online_duration_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日 Live 开播在线时长，秒（live_online_duration 合计）。
+
+#### 参考 SQL
+
+```sql
+select sum(live_online_duration_1d) AS fw_live_online_duration_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_live_online_duration_7d 近 7 日 Live 开播在线时长，秒（含当天）
+
+```yaml
+metric: fw_live_online_duration_7d
+aliases:
+- 近 7 日 Live 开播在线时长，秒（
+domain: sitin
+definition: 近 7 日 Live 开播在线时长，秒（含当天）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(live_online_duration_7d) AS fw_live_online_duration_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日 Live 开播在线时长，秒（含当天）。
+
+#### 参考 SQL
+
+```sql
+select sum(live_online_duration_7d) AS fw_live_online_duration_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_live_online_duration_30d 近 30 日 Live 开播在线时长，秒（含当天
+
+```yaml
+metric: fw_live_online_duration_30d
+aliases:
+- 近 30 日 Live 开播在线时长，秒
+domain: sitin
+definition: 近 30 日 Live 开播在线时长，秒（含当天）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(live_online_duration_30d) AS fw_live_online_duration_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日 Live 开播在线时长，秒（含当天）。
+
+#### 参考 SQL
+
+```sql
+select sum(live_online_duration_30d) AS fw_live_online_duration_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_active_days_7d 近 7 日活跃天数：online_duratio
+
+```yaml
+metric: fw_active_days_7d
+aliases:
+- 近 7 日活跃天数：online_dur
+domain: sitin
+definition: 近 7 日活跃天数：online_duration > 0 的去重业务日数（0~7）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(active_days_7d) AS fw_active_days_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日活跃天数：online_duration > 0 的去重业务日数（0~7）。
+
+#### 参考 SQL
+
+```sql
+select sum(active_days_7d) AS fw_active_days_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_active_days_30d 近 30 日活跃天数：online_durati
+
+```yaml
+metric: fw_active_days_30d
+aliases:
+- 近 30 日活跃天数：online_du
+domain: sitin
+definition: 近 30 日活跃天数：online_duration > 0 的去重业务日数（0~30）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(active_days_30d) AS fw_active_days_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日活跃天数：online_duration > 0 的去重业务日数（0~30）。
+
+#### 参考 SQL
+
+```sql
+select sum(active_days_30d) AS fw_active_days_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_live_days_7d 近 7 日开播天数：live_online_du
+
+```yaml
+metric: fw_live_days_7d
+aliases:
+- 近 7 日开播天数：live_onlin
+domain: sitin
+definition: 近 7 日开播天数：live_online_duration > 0 的去重业务日数（0~7）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(live_days_7d) AS fw_live_days_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日开播天数：live_online_duration > 0 的去重业务日数（0~7）。
+
+#### 参考 SQL
+
+```sql
+select sum(live_days_7d) AS fw_live_days_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_live_days_30d 近 30 日开播天数：live_online_d
+
+```yaml
+metric: fw_live_days_30d
+aliases:
+- 近 30 日开播天数：live_onli
+domain: sitin
+definition: 近 30 日开播天数：live_online_duration > 0 的去重业务日数（0~30）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(live_days_30d) AS fw_live_days_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日开播天数：live_online_duration > 0 的去重业务日数（0~30）。
+
+#### 参考 SQL
+
+```sql
+select sum(live_days_30d) AS fw_live_days_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_is_ig_active_1d 当日是否 IG 活跃：当日存在已闭合 IG 平台
+
+```yaml
+metric: fw_is_ig_active_1d
+aliases:
+- 当日是否 IG 活跃：当日存在已闭合 I
+domain: sitin
+definition: 当日是否 IG 活跃：当日存在已闭合 IG 平台在线会话为 1，否则为 0
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(is_ig_active_1d) AS fw_is_ig_active_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日是否 IG 活跃：当日存在已闭合 IG 平台在线会话为 1，否则为 0。
+
+#### 参考 SQL
+
+```sql
+select sum(is_ig_active_1d) AS fw_is_ig_active_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_ig_online_duration_7d 近 7 日 IG 托管会话在线总秒数（dwd_s
+
+```yaml
+metric: fw_ig_online_duration_7d
+aliases:
+- 近 7 日 IG 托管会话在线总秒数（d
+domain: sitin
+definition: 近 7 日 IG 托管会话在线总秒数（dwd_social_online_session_di，platform = IG）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(ig_online_duration_7d) AS fw_ig_online_duration_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日 IG 托管会话在线总秒数（dwd_social_online_session_di，platform = IG）。
+
+#### 参考 SQL
+
+```sql
+select sum(ig_online_duration_7d) AS fw_ig_online_duration_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_total_income_usd_1d 当日总创收，美元：剔除 10 类系统奖励与 mo
+
+```yaml
+metric: fw_total_income_usd_1d
+aliases:
+- 当日总创收，美元：剔除 10 类系统奖励
+domain: sitin
+definition: 当日总创收，美元：剔除 10 类系统奖励与 mock 后的正向余额流水合计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(total_income_usd_1d) AS fw_total_income_usd_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日总创收，美元：剔除 10 类系统奖励与 mock 后的正向余额流水合计。
+
+#### 参考 SQL
+
+```sql
+select sum(total_income_usd_1d) AS fw_total_income_usd_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_total_income_usd_7d 近 7 日总创收，美元：剔除 10 类系统奖励与
+
+```yaml
+metric: fw_total_income_usd_7d
+aliases:
+- 近 7 日总创收，美元：剔除 10 类系
+domain: sitin
+definition: 近 7 日总创收，美元：剔除 10 类系统奖励与 mock 后的正向余额流水合计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(total_income_usd_7d) AS fw_total_income_usd_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日总创收，美元：剔除 10 类系统奖励与 mock 后的正向余额流水合计。
+
+#### 参考 SQL
+
+```sql
+select sum(total_income_usd_7d) AS fw_total_income_usd_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_total_income_usd_30d 近 30 日总创收，美元：剔除 10 类系统奖励
+
+```yaml
+metric: fw_total_income_usd_30d
+aliases:
+- 近 30 日总创收，美元：剔除 10 类
+domain: sitin
+definition: 近 30 日总创收，美元：剔除 10 类系统奖励与 mock 后的正向余额流水合计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(total_income_usd_30d) AS fw_total_income_usd_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日总创收，美元：剔除 10 类系统奖励与 mock 后的正向余额流水合计。
+
+#### 参考 SQL
+
+```sql
+select sum(total_income_usd_30d) AS fw_total_income_usd_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_income_usd_1d 当日视频创收，美元：change_type = 
+
+```yaml
+metric: fw_video_income_usd_1d
+aliases:
+- 当日视频创收，美元：change_typ
+domain: sitin
+definition: 当日视频创收，美元：change_type = VIDEO_CALL 的正向余额流水合计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_income_usd_1d) AS fw_video_income_usd_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日视频创收，美元：change_type = VIDEO_CALL 的正向余额流水合计。
+
+#### 参考 SQL
+
+```sql
+select sum(video_income_usd_1d) AS fw_video_income_usd_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_income_usd_7d 近 7 日视频创收，美元：change_type
+
+```yaml
+metric: fw_video_income_usd_7d
+aliases:
+- 近 7 日视频创收，美元：change_
+domain: sitin
+definition: 近 7 日视频创收，美元：change_type = VIDEO_CALL 的正向余额流水合计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_income_usd_7d) AS fw_video_income_usd_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日视频创收，美元：change_type = VIDEO_CALL 的正向余额流水合计。
+
+#### 参考 SQL
+
+```sql
+select sum(video_income_usd_7d) AS fw_video_income_usd_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_income_usd_30d 近 30 日视频创收，美元：change_typ
+
+```yaml
+metric: fw_video_income_usd_30d
+aliases:
+- 近 30 日视频创收，美元：change
+domain: sitin
+definition: 近 30 日视频创收，美元：change_type = VIDEO_CALL 的正向余额流水合计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_income_usd_30d) AS fw_video_income_usd_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日视频创收，美元：change_type = VIDEO_CALL 的正向余额流水合计。
+
+#### 参考 SQL
+
+```sql
+select sum(video_income_usd_30d) AS fw_video_income_usd_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_message_income_usd_1d 当日消息创收，美元：change_type 为 
+
+```yaml
+metric: fw_message_income_usd_1d
+aliases:
+- 当日消息创收，美元：change_typ
+domain: sitin
+definition: 当日消息创收，美元：change_type 为 MESSAGE_TEXT、PWA4、INS_MESSAGE_TEXT 的正向余额流水合计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(message_income_usd_1d) AS fw_message_income_usd_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日消息创收，美元：change_type 为 MESSAGE_TEXT、PWA4、INS_MESSAGE_TEXT 的正向余额流水合计。
+
+#### 参考 SQL
+
+```sql
+select sum(message_income_usd_1d) AS fw_message_income_usd_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_message_income_usd_7d 近 7 日消息创收，美元：change_type
+
+```yaml
+metric: fw_message_income_usd_7d
+aliases:
+- 近 7 日消息创收，美元：change_
+domain: sitin
+definition: 近 7 日消息创收，美元：change_type 为 MESSAGE_TEXT、PWA4、INS_MESSAGE_TEXT 的正向余额流水合计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(message_income_usd_7d) AS fw_message_income_usd_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日消息创收，美元：change_type 为 MESSAGE_TEXT、PWA4、INS_MESSAGE_TEXT 的正向余额流水合计。
+
+#### 参考 SQL
+
+```sql
+select sum(message_income_usd_7d) AS fw_message_income_usd_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_message_income_usd_30d 近 30 日消息创收，美元：change_typ
+
+```yaml
+metric: fw_message_income_usd_30d
+aliases:
+- 近 30 日消息创收，美元：change
+domain: sitin
+definition: 近 30 日消息创收，美元：change_type 为 MESSAGE_TEXT、PWA4、INS_MESSAGE_TEXT 的正向余额流水合计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(message_income_usd_30d) AS fw_message_income_usd_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日消息创收，美元：change_type 为 MESSAGE_TEXT、PWA4、INS_MESSAGE_TEXT 的正向余额流水合计。
+
+#### 参考 SQL
+
+```sql
+select sum(message_income_usd_30d) AS fw_message_income_usd_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_withdraw_apply_amount_usd_1d 当日提现申请金额，美元：按创建日归集、全部状态、
+
+```yaml
+metric: fw_withdraw_apply_amount_usd_1d
+aliases:
+- 当日提现申请金额，美元：按创建日归集、全
+domain: sitin
+definition: 当日提现申请金额，美元：按创建日归集、全部状态、含 0 金额
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(withdraw_apply_amount_usd_1d) AS fw_withdraw_apply_amount_usd_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日提现申请金额，美元：按创建日归集、全部状态、含 0 金额。
+
+#### 参考 SQL
+
+```sql
+select sum(withdraw_apply_amount_usd_1d) AS fw_withdraw_apply_amount_usd_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_withdraw_apply_amount_usd_7d 近 7 日提现申请金额，美元：全部状态、含 0 
+
+```yaml
+metric: fw_withdraw_apply_amount_usd_7d
+aliases:
+- 近 7 日提现申请金额，美元：全部状态、
+domain: sitin
+definition: 近 7 日提现申请金额，美元：全部状态、含 0 金额
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(withdraw_apply_amount_usd_7d) AS fw_withdraw_apply_amount_usd_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日提现申请金额，美元：全部状态、含 0 金额。
+
+#### 参考 SQL
+
+```sql
+select sum(withdraw_apply_amount_usd_7d) AS fw_withdraw_apply_amount_usd_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_withdraw_apply_amount_usd_30d 近 30 日提现申请金额，美元：全部状态、含 0
+
+```yaml
+metric: fw_withdraw_apply_amount_usd_30d
+aliases:
+- 近 30 日提现申请金额，美元：全部状态
+domain: sitin
+definition: 近 30 日提现申请金额，美元：全部状态、含 0 金额
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(withdraw_apply_amount_usd_30d) AS fw_withdraw_apply_amount_usd_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日提现申请金额，美元：全部状态、含 0 金额。
+
+#### 参考 SQL
+
+```sql
+select sum(withdraw_apply_amount_usd_30d) AS fw_withdraw_apply_amount_usd_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_withdraw_apply_cnt_7d 近 7 日提现申请单数（全部状态，含 0 金额）
+
+```yaml
+metric: fw_withdraw_apply_cnt_7d
+aliases:
+- 近 7 日提现申请单数（全部状态，含 0
+domain: sitin
+definition: 近 7 日提现申请单数（全部状态，含 0 金额）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(withdraw_apply_cnt_7d) AS fw_withdraw_apply_cnt_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日提现申请单数（全部状态，含 0 金额）。
+
+#### 参考 SQL
+
+```sql
+select sum(withdraw_apply_cnt_7d) AS fw_withdraw_apply_cnt_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_cum_withdraw_amount_usd 截至 bizdate 全历史累计提现金额，美元（
+
+```yaml
+metric: fw_cum_withdraw_amount_usd
+aliases:
+- 截至 bizdate 全历史累计提现金额
+domain: sitin
+definition: 截至 bizdate 全历史累计提现金额，美元（遍历 pt <= bizdate 全部提现分区；全部状态，含被拒/失败/待审，与 ads_pwa_activity_di
+  成材口径一致）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(cum_withdraw_amount_usd) AS fw_cum_withdraw_amount_usd
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+截至 bizdate 全历史累计提现金额，美元（遍历 pt <= bizdate 全部提现分区；全部状态，含被拒/失败/待审，与 ads_pwa_activity_di 成材口径一致）。
+
+#### 参考 SQL
+
+```sql
+select sum(cum_withdraw_amount_usd) AS fw_cum_withdraw_amount_usd
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_is_chengcai 是否已成材：全部状态的累计提现金额 >= 50 
+
+```yaml
+metric: fw_is_chengcai
+aliases:
+- 是否已成材：全部状态的累计提现金额 >=
+domain: sitin
+definition: 是否已成材：全部状态的累计提现金额 >= 50 美元为 1，否则为 0（与 ads_pwa_activity_di.chengcai_new_users
+  同口径）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(is_chengcai) AS fw_is_chengcai
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+是否已成材：全部状态的累计提现金额 >= 50 美元为 1，否则为 0（与 ads_pwa_activity_di.chengcai_new_users 同口径）。
+
+#### 参考 SQL
+
+```sql
+select sum(is_chengcai) AS fw_is_chengcai
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_ring_exposure_count_1d 当日恋爱铃被曝光次数（记在被展示女端行）
+
+```yaml
+metric: fw_video_ring_exposure_count_1d
+aliases:
+- 当日恋爱铃被曝光次数（记在被展示女端行）
+domain: sitin
+definition: 当日恋爱铃被曝光次数（记在被展示女端行）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_ring_exposure_count_1d) AS fw_video_ring_exposure_count_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日恋爱铃被曝光次数（记在被展示女端行）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_ring_exposure_count_1d) AS fw_video_ring_exposure_count_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_ring_exposure_count_7d 近 7 日恋爱铃被曝光次数
+
+```yaml
+metric: fw_video_ring_exposure_count_7d
+aliases:
+- 近 7 日恋爱铃被曝光次数
+domain: sitin
+definition: 近 7 日恋爱铃被曝光次数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_ring_exposure_count_7d) AS fw_video_ring_exposure_count_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日恋爱铃被曝光次数。
+
+#### 参考 SQL
+
+```sql
+select sum(video_ring_exposure_count_7d) AS fw_video_ring_exposure_count_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_ring_exposure_count_30d 近 30 日恋爱铃被曝光次数
+
+```yaml
+metric: fw_video_ring_exposure_count_30d
+aliases:
+- 近 30 日恋爱铃被曝光次数
+domain: sitin
+definition: 近 30 日恋爱铃被曝光次数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_ring_exposure_count_30d) AS fw_video_ring_exposure_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日恋爱铃被曝光次数。
+
+#### 参考 SQL
+
+```sql
+select sum(video_ring_exposure_count_30d) AS fw_video_ring_exposure_count_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_ring_click_count_1d 当日恋爱铃被点击次数
+
+```yaml
+metric: fw_video_ring_click_count_1d
+aliases:
+- 当日恋爱铃被点击次数
+domain: sitin
+definition: 当日恋爱铃被点击次数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_ring_click_count_1d) AS fw_video_ring_click_count_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日恋爱铃被点击次数。
+
+#### 参考 SQL
+
+```sql
+select sum(video_ring_click_count_1d) AS fw_video_ring_click_count_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_ring_click_count_7d 近 7 日恋爱铃被点击次数
+
+```yaml
+metric: fw_video_ring_click_count_7d
+aliases:
+- 近 7 日恋爱铃被点击次数
+domain: sitin
+definition: 近 7 日恋爱铃被点击次数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_ring_click_count_7d) AS fw_video_ring_click_count_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日恋爱铃被点击次数。
+
+#### 参考 SQL
+
+```sql
+select sum(video_ring_click_count_7d) AS fw_video_ring_click_count_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_ring_click_count_30d 近 30 日恋爱铃被点击次数
+
+```yaml
+metric: fw_video_ring_click_count_30d
+aliases:
+- 近 30 日恋爱铃被点击次数
+domain: sitin
+definition: 近 30 日恋爱铃被点击次数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_ring_click_count_30d) AS fw_video_ring_click_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日恋爱铃被点击次数。
+
+#### 参考 SQL
+
+```sql
+select sum(video_ring_click_count_30d) AS fw_video_ring_click_count_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_connect_receive_cnt_1d 当日收到视频来电次数（被叫主口径）：order_
+
+```yaml
+metric: fw_video_connect_receive_cnt_1d
+aliases:
+- 当日收到视频来电次数（被叫主口径）：or
+domain: sitin
+definition: 当日收到视频来电次数（被叫主口径）：order_type = VIDEO_CALL、create_user_id = male_user_id、status
+  <> CALL_BACK，且 reason_type 不在 FEMALE_BUSY、MALE_CANCEL_WITHIN_5S、INIT_MALE_CANCEL
+  内
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_receive_cnt_1d) AS fw_video_connect_receive_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日收到视频来电次数（被叫主口径）：order_type = VIDEO_CALL、create_user_id = male_user_id、status <> CALL_BACK，且 reason_type 不在 FEMALE_BUSY、MALE_CANCEL_WITHIN_5S、INIT_MALE_CANCEL 内。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_receive_cnt_1d) AS fw_video_connect_receive_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_connect_receive_cnt_7d 近 7 日收到视频来电次数（被叫主口径）
+
+```yaml
+metric: fw_video_connect_receive_cnt_7d
+aliases:
+- 近 7 日收到视频来电次数（被叫主口径）
+domain: sitin
+definition: 近 7 日收到视频来电次数（被叫主口径）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_receive_cnt_7d) AS fw_video_connect_receive_cnt_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日收到视频来电次数（被叫主口径）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_receive_cnt_7d) AS fw_video_connect_receive_cnt_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_connect_receive_cnt_30d 近 30 日收到视频来电次数（被叫主口径）
+
+```yaml
+metric: fw_video_connect_receive_cnt_30d
+aliases:
+- 近 30 日收到视频来电次数（被叫主口径
+domain: sitin
+definition: 近 30 日收到视频来电次数（被叫主口径）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_receive_cnt_30d) AS fw_video_connect_receive_cnt_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日收到视频来电次数（被叫主口径）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_receive_cnt_30d) AS fw_video_connect_receive_cnt_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_receive_video_count_1d 当日在线收到系统分发视频次数（行为日表触达口径，
+
+```yaml
+metric: fw_receive_video_count_1d
+aliases:
+- 当日在线收到系统分发视频次数（行为日表触
+domain: sitin
+definition: 当日在线收到系统分发视频次数（行为日表触达口径，含 mock）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(receive_video_count_1d) AS fw_receive_video_count_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日在线收到系统分发视频次数（行为日表触达口径，含 mock）。
+
+#### 参考 SQL
+
+```sql
+select sum(receive_video_count_1d) AS fw_receive_video_count_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_receive_video_count_7d 近 7 日在线收到系统分发视频次数（含 mock
+
+```yaml
+metric: fw_receive_video_count_7d
+aliases:
+- '近 7 日在线收到系统分发视频次数（含 '
+domain: sitin
+definition: 近 7 日在线收到系统分发视频次数（含 mock）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(receive_video_count_7d) AS fw_receive_video_count_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日在线收到系统分发视频次数（含 mock）。
+
+#### 参考 SQL
+
+```sql
+select sum(receive_video_count_7d) AS fw_receive_video_count_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_receive_video_count_30d 近 30 日在线收到系统分发视频次数（含 moc
+
+```yaml
+metric: fw_receive_video_count_30d
+aliases:
+- 近 30 日在线收到系统分发视频次数（含
+domain: sitin
+definition: 近 30 日在线收到系统分发视频次数（含 mock）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(receive_video_count_30d) AS fw_receive_video_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日在线收到系统分发视频次数（含 mock）。
+
+#### 参考 SQL
+
+```sql
+select sum(receive_video_count_30d) AS fw_receive_video_count_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_accept_cnt_1d 当日女用户接受视频次数：被叫分发口径且 call
+
+```yaml
+metric: fw_video_accept_cnt_1d
+aliases:
+- '当日女用户接受视频次数：被叫分发口径且 '
+domain: sitin
+definition: 当日女用户接受视频次数：被叫分发口径且 call_duration > 0
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_accept_cnt_1d) AS fw_video_accept_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日女用户接受视频次数：被叫分发口径且 call_duration > 0。
+
+#### 参考 SQL
+
+```sql
+select sum(video_accept_cnt_1d) AS fw_video_accept_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_accept_cnt_7d 近 7 日女用户接受视频次数：被叫分发口径且 c
+
+```yaml
+metric: fw_video_accept_cnt_7d
+aliases:
+- 近 7 日女用户接受视频次数：被叫分发口
+domain: sitin
+definition: 近 7 日女用户接受视频次数：被叫分发口径且 call_duration > 0
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_accept_cnt_7d) AS fw_video_accept_cnt_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日女用户接受视频次数：被叫分发口径且 call_duration > 0。
+
+#### 参考 SQL
+
+```sql
+select sum(video_accept_cnt_7d) AS fw_video_accept_cnt_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_accept_cnt_30d 近 30 日女用户接受视频次数：被叫分发口径且 
+
+```yaml
+metric: fw_video_accept_cnt_30d
+aliases:
+- 近 30 日女用户接受视频次数：被叫分发
+domain: sitin
+definition: 近 30 日女用户接受视频次数：被叫分发口径且 call_duration > 0
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_accept_cnt_30d) AS fw_video_accept_cnt_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日女用户接受视频次数：被叫分发口径且 call_duration > 0。
+
+#### 参考 SQL
+
+```sql
+select sum(video_accept_cnt_30d) AS fw_video_accept_cnt_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_reject_cnt_1d 当日拒接或超时未接受次数：被叫分发口径且 rea
+
+```yaml
+metric: fw_video_reject_cnt_1d
+aliases:
+- 当日拒接或超时未接受次数：被叫分发口径且
+domain: sitin
+definition: 当日拒接或超时未接受次数：被叫分发口径且 reason_type 为 FEMALE_CALL_REJECT、FEMALE_NO_RESPONSE、FEMALE_NO_RESPONSE_BACKEND
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_reject_cnt_1d) AS fw_video_reject_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日拒接或超时未接受次数：被叫分发口径且 reason_type 为 FEMALE_CALL_REJECT、FEMALE_NO_RESPONSE、FEMALE_NO_RESPONSE_BACKEND。
+
+#### 参考 SQL
+
+```sql
+select sum(video_reject_cnt_1d) AS fw_video_reject_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_reject_cnt_7d 近 7 日拒接或超时未接受次数
+
+```yaml
+metric: fw_video_reject_cnt_7d
+aliases:
+- 近 7 日拒接或超时未接受次数
+domain: sitin
+definition: 近 7 日拒接或超时未接受次数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_reject_cnt_7d) AS fw_video_reject_cnt_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日拒接或超时未接受次数。
+
+#### 参考 SQL
+
+```sql
+select sum(video_reject_cnt_7d) AS fw_video_reject_cnt_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_reject_cnt_30d 近 30 日拒接或超时未接受次数
+
+```yaml
+metric: fw_video_reject_cnt_30d
+aliases:
+- 近 30 日拒接或超时未接受次数
+domain: sitin
+definition: 近 30 日拒接或超时未接受次数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_reject_cnt_30d) AS fw_video_reject_cnt_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日拒接或超时未接受次数。
+
+#### 参考 SQL
+
+```sql
+select sum(video_reject_cnt_30d) AS fw_video_reject_cnt_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_connect_succ_cnt_1d 当日视频接通次数：被叫分发口径且 call_du
+
+```yaml
+metric: fw_video_connect_succ_cnt_1d
+aliases:
+- 当日视频接通次数：被叫分发口径且 cal
+domain: sitin
+definition: 当日视频接通次数：被叫分发口径且 call_duration > 0（与 video_accept_cnt_1d 同口径）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_succ_cnt_1d) AS fw_video_connect_succ_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日视频接通次数：被叫分发口径且 call_duration > 0（与 video_accept_cnt_1d 同口径）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_succ_cnt_1d) AS fw_video_connect_succ_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_connect_succ_cnt_7d 近 7 日视频接通次数（与 video_acce
+
+```yaml
+metric: fw_video_connect_succ_cnt_7d
+aliases:
+- 近 7 日视频接通次数（与 video_
+domain: sitin
+definition: 近 7 日视频接通次数（与 video_accept_cnt 同口径）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_succ_cnt_7d) AS fw_video_connect_succ_cnt_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日视频接通次数（与 video_accept_cnt 同口径）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_succ_cnt_7d) AS fw_video_connect_succ_cnt_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_connect_succ_cnt_30d 近 30 日视频接通次数（与 video_acc
+
+```yaml
+metric: fw_video_connect_succ_cnt_30d
+aliases:
+- 近 30 日视频接通次数（与 video
+domain: sitin
+definition: 近 30 日视频接通次数（与 video_accept_cnt_30d 同口径）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_succ_cnt_30d) AS fw_video_connect_succ_cnt_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日视频接通次数（与 video_accept_cnt_30d 同口径）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_succ_cnt_30d) AS fw_video_connect_succ_cnt_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_valid_connect_cnt_1d 当日有效视频通话接通次数：被叫分发口径、stat
+
+```yaml
+metric: fw_video_valid_connect_cnt_1d
+aliases:
+- 当日有效视频通话接通次数：被叫分发口径、
+domain: sitin
+definition: 当日有效视频通话接通次数：被叫分发口径、status = PAID、5 <= call_duration < 10000
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_valid_connect_cnt_1d) AS fw_video_valid_connect_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日有效视频通话接通次数：被叫分发口径、status = PAID、5 <= call_duration < 10000。
+
+#### 参考 SQL
+
+```sql
+select sum(video_valid_connect_cnt_1d) AS fw_video_valid_connect_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_valid_connect_cnt_7d 近 7 日有效视频通话接通次数：被叫分发口径、s
+
+```yaml
+metric: fw_video_valid_connect_cnt_7d
+aliases:
+- 近 7 日有效视频通话接通次数：被叫分发
+domain: sitin
+definition: 近 7 日有效视频通话接通次数：被叫分发口径、status = PAID、5 <= call_duration < 10000
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_valid_connect_cnt_7d) AS fw_video_valid_connect_cnt_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日有效视频通话接通次数：被叫分发口径、status = PAID、5 <= call_duration < 10000。
+
+#### 参考 SQL
+
+```sql
+select sum(video_valid_connect_cnt_7d) AS fw_video_valid_connect_cnt_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_valid_connect_cnt_30d 近 30 日有效视频通话接通次数：被叫分发口径、
+
+```yaml
+metric: fw_video_valid_connect_cnt_30d
+aliases:
+- 近 30 日有效视频通话接通次数：被叫分
+domain: sitin
+definition: 近 30 日有效视频通话接通次数：被叫分发口径、status = PAID、5 <= call_duration < 10000
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_valid_connect_cnt_30d) AS fw_video_valid_connect_cnt_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日有效视频通话接通次数：被叫分发口径、status = PAID、5 <= call_duration < 10000。
+
+#### 参考 SQL
+
+```sql
+select sum(video_valid_connect_cnt_30d) AS fw_video_valid_connect_cnt_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_connect_call_duration_1d 当日视频通话有效总时长，秒：被叫分发口径且 0 
+
+```yaml
+metric: fw_video_connect_call_duration_1d
+aliases:
+- 当日视频通话有效总时长，秒：被叫分发口径
+domain: sitin
+definition: 当日视频通话有效总时长，秒：被叫分发口径且 0 < call_duration < 10000 的时长合计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_call_duration_1d) AS fw_video_connect_call_duration_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日视频通话有效总时长，秒：被叫分发口径且 0 < call_duration < 10000 的时长合计。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_call_duration_1d) AS fw_video_connect_call_duration_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_connect_call_duration_7d 近 7 日视频通话有效总时长，秒：被叫分发口径且
+
+```yaml
+metric: fw_video_connect_call_duration_7d
+aliases:
+- 近 7 日视频通话有效总时长，秒：被叫分
+domain: sitin
+definition: 近 7 日视频通话有效总时长，秒：被叫分发口径且 0 < call_duration < 10000 的时长合计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_call_duration_7d) AS fw_video_connect_call_duration_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日视频通话有效总时长，秒：被叫分发口径且 0 < call_duration < 10000 的时长合计。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_call_duration_7d) AS fw_video_connect_call_duration_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_video_connect_call_duration_30d 近 30 日视频通话有效总时长，秒：被叫分发口径
+
+```yaml
+metric: fw_video_connect_call_duration_30d
+aliases:
+- 近 30 日视频通话有效总时长，秒：被叫
+domain: sitin
+definition: 近 30 日视频通话有效总时长，秒：被叫分发口径且 0 < call_duration < 10000 的时长合计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_call_duration_30d) AS fw_video_connect_call_duration_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日视频通话有效总时长，秒：被叫分发口径且 0 < call_duration < 10000 的时长合计。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_call_duration_30d) AS fw_video_connect_call_duration_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_avg_video_connect_call_duration_1d 当日平均视频通话时长，秒：video_conne
+
+```yaml
+metric: fw_avg_video_connect_call_duration_1d
+aliases:
+- 当日平均视频通话时长，秒：video_c
+domain: sitin
+definition: 当日平均视频通话时长，秒：video_connect_call_duration_1d 除以同口径接通次数（0<call_duration<10000），分母为
+  0 时为 NULL
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(avg_video_connect_call_duration_1d) AS fw_avg_video_connect_call_duration_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日平均视频通话时长，秒：video_connect_call_duration_1d 除以同口径接通次数（0<call_duration<10000），分母为 0 时为 NULL。
+
+#### 参考 SQL
+
+```sql
+select sum(avg_video_connect_call_duration_1d) AS fw_avg_video_connect_call_duration_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_avg_video_connect_call_duration_7d 近 7 日平均视频通话时长，秒：video_co
+
+```yaml
+metric: fw_avg_video_connect_call_duration_7d
+aliases:
+- 近 7 日平均视频通话时长，秒：vide
+domain: sitin
+definition: 近 7 日平均视频通话时长，秒：video_connect_call_duration_7d 除以同口径接通次数（0<call_duration<10000），分母为
+  0 时为 NULL
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(avg_video_connect_call_duration_7d) AS fw_avg_video_connect_call_duration_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日平均视频通话时长，秒：video_connect_call_duration_7d 除以同口径接通次数（0<call_duration<10000），分母为 0 时为 NULL。
+
+#### 参考 SQL
+
+```sql
+select sum(avg_video_connect_call_duration_7d) AS fw_avg_video_connect_call_duration_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_avg_video_connect_call_duration_30d 近 30 日平均视频通话时长，秒：video_c
+
+```yaml
+metric: fw_avg_video_connect_call_duration_30d
+aliases:
+- 近 30 日平均视频通话时长，秒：vid
+domain: sitin
+definition: 近 30 日平均视频通话时长，秒：video_connect_call_duration_30d 除以同口径接通次数（0<call_duration<10000），分母为
+  0 时为 NULL
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(avg_video_connect_call_duration_30d) AS fw_avg_video_connect_call_duration_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日平均视频通话时长，秒：video_connect_call_duration_30d 除以同口径接通次数（0<call_duration<10000），分母为 0 时为 NULL。
+
+#### 参考 SQL
+
+```sql
+select sum(avg_video_connect_call_duration_30d) AS fw_avg_video_connect_call_duration_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_chat_round_cnt_7d 近 7 日总对话轮数：女方发言段后紧接男方发言计
+
+```yaml
+metric: fw_chat_round_cnt_7d
+aliases:
+- 近 7 日总对话轮数：女方发言段后紧接男
+domain: sitin
+definition: 近 7 日总对话轮数：女方发言段后紧接男方发言计一轮（F→M），各会话轮数之和；M→F 与末尾女方段不计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(chat_round_cnt_7d) AS fw_chat_round_cnt_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日总对话轮数：女方发言段后紧接男方发言计一轮（F→M），各会话轮数之和；M→F 与末尾女方段不计。
+
+#### 参考 SQL
+
+```sql
+select sum(chat_round_cnt_7d) AS fw_chat_round_cnt_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_chat_uv_7d 近 7 日对话会话数（distinct chat
+
+```yaml
+metric: fw_chat_uv_7d
+aliases:
+- '近 7 日对话会话数（distinct '
+domain: sitin
+definition: 近 7 日对话会话数（distinct chat_id）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(chat_uv_7d) AS fw_chat_uv_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日对话会话数（distinct chat_id）。
+
+#### 参考 SQL
+
+```sql
+select sum(chat_uv_7d) AS fw_chat_uv_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_reply_uv_7d 近 7 日被回复过至少 1 轮的会话数
+
+```yaml
+metric: fw_reply_uv_7d
+aliases:
+- 近 7 日被回复过至少 1 轮的会话数
+domain: sitin
+definition: 近 7 日被回复过至少 1 轮的会话数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(reply_uv_7d) AS fw_reply_uv_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日被回复过至少 1 轮的会话数。
+
+#### 参考 SQL
+
+```sql
+select sum(reply_uv_7d) AS fw_reply_uv_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_reply_10_rounds_uv_7d 近 7 日回复轮数 >= 10 的会话数
+
+```yaml
+metric: fw_reply_10_rounds_uv_7d
+aliases:
+- 近 7 日回复轮数 >= 10 的会话数
+domain: sitin
+definition: 近 7 日回复轮数 >= 10 的会话数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(reply_10_rounds_uv_7d) AS fw_reply_10_rounds_uv_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日回复轮数 >= 10 的会话数。
+
+#### 参考 SQL
+
+```sql
+select sum(reply_10_rounds_uv_7d) AS fw_reply_10_rounds_uv_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_reply_50_rounds_uv_7d 近 7 日回复轮数 >= 50 的会话数
+
+```yaml
+metric: fw_reply_50_rounds_uv_7d
+aliases:
+- 近 7 日回复轮数 >= 50 的会话数
+domain: sitin
+definition: 近 7 日回复轮数 >= 50 的会话数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(reply_50_rounds_uv_7d) AS fw_reply_50_rounds_uv_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日回复轮数 >= 50 的会话数。
+
+#### 参考 SQL
+
+```sql
+select sum(reply_50_rounds_uv_7d) AS fw_reply_50_rounds_uv_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_receive_msg_cnt_1d 当日收到消息数（黄红探针加社交卡）：男方 rea
+
+```yaml
+metric: fw_receive_msg_cnt_1d
+aliases:
+- 当日收到消息数（黄红探针加社交卡）：男方
+domain: sitin
+definition: 当日收到消息数（黄红探针加社交卡）：男方 real_male 消息挂黄红或探针任务，加 social_auth 任务数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(receive_msg_cnt_1d) AS fw_receive_msg_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日收到消息数（黄红探针加社交卡）：男方 real_male 消息挂黄红或探针任务，加 social_auth 任务数。
+
+#### 参考 SQL
+
+```sql
+select sum(receive_msg_cnt_1d) AS fw_receive_msg_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_receive_msg_cnt_7d 近 7 日收到消息数（黄红探针加社交卡）
+
+```yaml
+metric: fw_receive_msg_cnt_7d
+aliases:
+- 近 7 日收到消息数（黄红探针加社交卡）
+domain: sitin
+definition: 近 7 日收到消息数（黄红探针加社交卡）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(receive_msg_cnt_7d) AS fw_receive_msg_cnt_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日收到消息数（黄红探针加社交卡）。
+
+#### 参考 SQL
+
+```sql
+select sum(receive_msg_cnt_7d) AS fw_receive_msg_cnt_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_receive_msg_cnt_30d 近 30 日收到消息数（黄红探针加社交卡）
+
+```yaml
+metric: fw_receive_msg_cnt_30d
+aliases:
+- 近 30 日收到消息数（黄红探针加社交卡
+domain: sitin
+definition: 近 30 日收到消息数（黄红探针加社交卡）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(receive_msg_cnt_30d) AS fw_receive_msg_cnt_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日收到消息数（黄红探针加社交卡）。
+
+#### 参考 SQL
+
+```sql
+select sum(receive_msg_cnt_30d) AS fw_receive_msg_cnt_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_replied_msg_cnt_1d 当日已回复条数：有 report-reply 且
+
+```yaml
+metric: fw_replied_msg_cnt_1d
+aliases:
+- 当日已回复条数：有 report-rep
+domain: sitin
+definition: 当日已回复条数：有 report-reply 且该消息探针未超时算已回复
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(replied_msg_cnt_1d) AS fw_replied_msg_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日已回复条数：有 report-reply 且该消息探针未超时算已回复。
+
+#### 参考 SQL
+
+```sql
+select sum(replied_msg_cnt_1d) AS fw_replied_msg_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_replied_msg_cnt_7d 近 7 日已回复条数：有 report-repl
+
+```yaml
+metric: fw_replied_msg_cnt_7d
+aliases:
+- 近 7 日已回复条数：有 report-
+domain: sitin
+definition: 近 7 日已回复条数：有 report-reply 且该消息探针未超时算已回复
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(replied_msg_cnt_7d) AS fw_replied_msg_cnt_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日已回复条数：有 report-reply 且该消息探针未超时算已回复。
+
+#### 参考 SQL
+
+```sql
+select sum(replied_msg_cnt_7d) AS fw_replied_msg_cnt_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_replied_msg_cnt_30d 近 30 日已回复条数：有 report-rep
+
+```yaml
+metric: fw_replied_msg_cnt_30d
+aliases:
+- 近 30 日已回复条数：有 report
+domain: sitin
+definition: 近 30 日已回复条数：有 report-reply 且该消息探针未超时算已回复
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(replied_msg_cnt_30d) AS fw_replied_msg_cnt_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日已回复条数：有 report-reply 且该消息探针未超时算已回复。
+
+#### 参考 SQL
+
+```sql
+select sum(replied_msg_cnt_30d) AS fw_replied_msg_cnt_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_avg_reply_interval_sec_1d 当日平均回复间隔，秒：仅黄红探针、排除探针超时与
+
+```yaml
+metric: fw_avg_reply_interval_sec_1d
+aliases:
+- 当日平均回复间隔，秒：仅黄红探针、排除探
+domain: sitin
+definition: 当日平均回复间隔，秒：仅黄红探针、排除探针超时与负间隔，分母为有效回复数（replied_valid_cnt_1d）；无样本为 NULL
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(avg_reply_interval_sec_1d) AS fw_avg_reply_interval_sec_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日平均回复间隔，秒：仅黄红探针、排除探针超时与负间隔，分母为有效回复数（replied_valid_cnt_1d）；无样本为 NULL。
+
+#### 参考 SQL
+
+```sql
+select sum(avg_reply_interval_sec_1d) AS fw_avg_reply_interval_sec_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_avg_reply_interval_sec_7d 近 7 日平均回复间隔，秒：仅黄红探针、排除探针
+
+```yaml
+metric: fw_avg_reply_interval_sec_7d
+aliases:
+- 近 7 日平均回复间隔，秒：仅黄红探针、
+domain: sitin
+definition: 近 7 日平均回复间隔，秒：仅黄红探针、排除探针超时与负间隔，分母为有效回复数（replied_valid_cnt_7d）；无样本为 NULL
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(avg_reply_interval_sec_7d) AS fw_avg_reply_interval_sec_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日平均回复间隔，秒：仅黄红探针、排除探针超时与负间隔，分母为有效回复数（replied_valid_cnt_7d）；无样本为 NULL。
+
+#### 参考 SQL
+
+```sql
+select sum(avg_reply_interval_sec_7d) AS fw_avg_reply_interval_sec_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_avg_reply_interval_sec_30d 近 30 日平均回复间隔，秒：仅黄红探针、排除探
+
+```yaml
+metric: fw_avg_reply_interval_sec_30d
+aliases:
+- 近 30 日平均回复间隔，秒：仅黄红探针
+domain: sitin
+definition: 近 30 日平均回复间隔，秒：仅黄红探针、排除探针超时与负间隔，分母为有效回复数（replied_valid_cnt_30d）；无样本为 NULL
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(avg_reply_interval_sec_30d) AS fw_avg_reply_interval_sec_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日平均回复间隔，秒：仅黄红探针、排除探针超时与负间隔，分母为有效回复数（replied_valid_cnt_30d）；无样本为 NULL。
+
+#### 参考 SQL
+
+```sql
+select sum(avg_reply_interval_sec_30d) AS fw_avg_reply_interval_sec_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_concurrent_chat_male_uv_1d 当日并行会话男用户数：给该女发送净消息（cont
+
+```yaml
+metric: fw_concurrent_chat_male_uv_1d
+aliases:
+- 当日并行会话男用户数：给该女发送净消息（
+domain: sitin
+definition: 当日并行会话男用户数：给该女发送净消息（content_type <> 99）的去重男用户数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(concurrent_chat_male_uv_1d) AS fw_concurrent_chat_male_uv_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日并行会话男用户数：给该女发送净消息（content_type <> 99）的去重男用户数。
+
+#### 参考 SQL
+
+```sql
+select sum(concurrent_chat_male_uv_1d) AS fw_concurrent_chat_male_uv_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_concurrent_chat_male_uv_7d 近 7 日并行会话男用户数：发送净消息的去重男用
+
+```yaml
+metric: fw_concurrent_chat_male_uv_7d
+aliases:
+- 近 7 日并行会话男用户数：发送净消息的
+domain: sitin
+definition: 近 7 日并行会话男用户数：发送净消息的去重男用户数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(concurrent_chat_male_uv_7d) AS fw_concurrent_chat_male_uv_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日并行会话男用户数：发送净消息的去重男用户数。
+
+#### 参考 SQL
+
+```sql
+select sum(concurrent_chat_male_uv_7d) AS fw_concurrent_chat_male_uv_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_red_conv_cnt 当前红灯会话数：会话状态为 RED 的去重会话数
+
+```yaml
+metric: fw_red_conv_cnt
+aliases:
+- 当前红灯会话数：会话状态为 RED 的去
+domain: sitin
+definition: 当前红灯会话数：会话状态为 RED 的去重会话数（截至取数时点）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(red_conv_cnt) AS fw_red_conv_cnt
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当前红灯会话数：会话状态为 RED 的去重会话数（截至取数时点）。
+
+#### 参考 SQL
+
+```sql
+select sum(red_conv_cnt) AS fw_red_conv_cnt
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_yellow_conv_cnt 当前黄灯会话数：会话状态为 YELLOW 的去重
+
+```yaml
+metric: fw_yellow_conv_cnt
+aliases:
+- 当前黄灯会话数：会话状态为 YELLOW
+domain: sitin
+definition: 当前黄灯会话数：会话状态为 YELLOW 的去重会话数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(yellow_conv_cnt) AS fw_yellow_conv_cnt
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当前黄灯会话数：会话状态为 YELLOW 的去重会话数。
+
+#### 参考 SQL
+
+```sql
+select sum(yellow_conv_cnt) AS fw_yellow_conv_cnt
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_dist_stopped_conv_cnt 当前停分发会话数：distribution_st
+
+```yaml
+metric: fw_dist_stopped_conv_cnt
+aliases:
+- 当前停分发会话数：distributio
+domain: sitin
+definition: 当前停分发会话数：distribution_stopped = true 的去重会话数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(dist_stopped_conv_cnt) AS fw_dist_stopped_conv_cnt
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当前停分发会话数：distribution_stopped = true 的去重会话数。
+
+#### 参考 SQL
+
+```sql
+select sum(dist_stopped_conv_cnt) AS fw_dist_stopped_conv_cnt
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_earnings_paused_conv_cnt 当前暂停收益会话数：earnings_pause
+
+```yaml
+metric: fw_earnings_paused_conv_cnt
+aliases:
+- 当前暂停收益会话数：earnings_p
+domain: sitin
+definition: 当前暂停收益会话数：earnings_paused = true 的去重会话数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(earnings_paused_conv_cnt) AS fw_earnings_paused_conv_cnt
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当前暂停收益会话数：earnings_paused = true 的去重会话数。
+
+#### 参考 SQL
+
+```sql
+select sum(earnings_paused_conv_cnt) AS fw_earnings_paused_conv_cnt
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_blocked_by_male_uv_7d 近 7 日被男用户拉黑的去重男用户数：未解除拉黑
+
+```yaml
+metric: fw_blocked_by_male_uv_7d
+aliases:
+- 近 7 日被男用户拉黑的去重男用户数：未
+domain: sitin
+definition: 近 7 日被男用户拉黑的去重男用户数：未解除拉黑记录里拉黑方去重
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(blocked_by_male_uv_7d) AS fw_blocked_by_male_uv_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日被男用户拉黑的去重男用户数：未解除拉黑记录里拉黑方去重。
+
+#### 参考 SQL
+
+```sql
+select sum(blocked_by_male_uv_7d) AS fw_blocked_by_male_uv_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_break_msg_cnt_1d 当日击穿次数（该女发起）：strategy 为 
+
+```yaml
+metric: fw_break_msg_cnt_1d
+aliases:
+- 当日击穿次数（该女发起）：strateg
+domain: sitin
+definition: 当日击穿次数（该女发起）：strategy 为 pity_random、pity_random_v2 的消息条数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(break_msg_cnt_1d) AS fw_break_msg_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日击穿次数（该女发起）：strategy 为 pity_random、pity_random_v2 的消息条数。
+
+#### 参考 SQL
+
+```sql
+select sum(break_msg_cnt_1d) AS fw_break_msg_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_break_male_uv_1d 当日击穿触达男用户数：被该女击穿的男用户去重数
+
+```yaml
+metric: fw_break_male_uv_1d
+aliases:
+- 当日击穿触达男用户数：被该女击穿的男用户
+domain: sitin
+definition: 当日击穿触达男用户数：被该女击穿的男用户去重数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(break_male_uv_1d) AS fw_break_male_uv_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日击穿触达男用户数：被该女击穿的男用户去重数。
+
+#### 参考 SQL
+
+```sql
+select sum(break_male_uv_1d) AS fw_break_male_uv_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_day_dog_msg_cnt_1d 当日舔狗击穿消息数（该女发起，strategy 
+
+```yaml
+metric: fw_day_dog_msg_cnt_1d
+aliases:
+- 当日舔狗击穿消息数（该女发起，strat
+domain: sitin
+definition: 当日舔狗击穿消息数（该女发起，strategy = pity_random_v2）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(day_dog_msg_cnt_1d) AS fw_day_dog_msg_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日舔狗击穿消息数（该女发起，strategy = pity_random_v2）。
+
+#### 参考 SQL
+
+```sql
+select sum(day_dog_msg_cnt_1d) AS fw_day_dog_msg_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_hour_dog_burst_cnt_1d 当日小时爆发舔狗次数：单小时内给同一男发 >= 
+
+```yaml
+metric: fw_hour_dog_burst_cnt_1d
+aliases:
+- 当日小时爆发舔狗次数：单小时内给同一男发
+domain: sitin
+definition: 当日小时爆发舔狗次数：单小时内给同一男发 >= 2 条 pity_random_v2 消息的小时男用户组合数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(hour_dog_burst_cnt_1d) AS fw_hour_dog_burst_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日小时爆发舔狗次数：单小时内给同一男发 >= 2 条 pity_random_v2 消息的小时男用户组合数。
+
+#### 参考 SQL
+
+```sql
+select sum(hour_dog_burst_cnt_1d) AS fw_hour_dog_burst_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_followup_msg_cnt_1d 当日追发消息数（服务端定时追发，strategy
+
+```yaml
+metric: fw_followup_msg_cnt_1d
+aliases:
+- 当日追发消息数（服务端定时追发，stra
+domain: sitin
+definition: 当日追发消息数（服务端定时追发，strategy 为 timed_followup_minute、timed_followup_hour、timed_followup_day）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(followup_msg_cnt_1d) AS fw_followup_msg_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日追发消息数（服务端定时追发，strategy 为 timed_followup_minute、timed_followup_hour、timed_followup_day）。
+
+#### 参考 SQL
+
+```sql
+select sum(followup_msg_cnt_1d) AS fw_followup_msg_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_card_click_pd_1d 当日划卡点击人·天：卡面点击或进入主页事件的目标
+
+```yaml
+metric: fw_card_click_pd_1d
+aliases:
+- 当日划卡点击人·天：卡面点击或进入主页事
+domain: sitin
+definition: 当日划卡点击人·天：卡面点击或进入主页事件的目标为该女、按 ssid 按天去重
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(card_click_pd_1d) AS fw_card_click_pd_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日划卡点击人·天：卡面点击或进入主页事件的目标为该女、按 ssid 按天去重。
+
+#### 参考 SQL
+
+```sql
+select sum(card_click_pd_1d) AS fw_card_click_pd_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_card_click_pd_7d 近 7 日划卡点击人·天
+
+```yaml
+metric: fw_card_click_pd_7d
+aliases:
+- 近 7 日划卡点击人·天
+domain: sitin
+definition: 近 7 日划卡点击人·天
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(card_click_pd_7d) AS fw_card_click_pd_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日划卡点击人·天。
+
+#### 参考 SQL
+
+```sql
+select sum(card_click_pd_7d) AS fw_card_click_pd_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_card_click_pd_30d 近 30 日划卡点击人·天
+
+```yaml
+metric: fw_card_click_pd_30d
+aliases:
+- 近 30 日划卡点击人·天
+domain: sitin
+definition: 近 30 日划卡点击人·天
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(card_click_pd_30d) AS fw_card_click_pd_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日划卡点击人·天。
+
+#### 参考 SQL
+
+```sql
+select sum(card_click_pd_30d) AS fw_card_click_pd_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_list_click_pd_1d 当日列表点击人·天：列表招呼、喜欢、进入主页等事
+
+```yaml
+metric: fw_list_click_pd_1d
+aliases:
+- 当日列表点击人·天：列表招呼、喜欢、进入
+domain: sitin
+definition: 当日列表点击人·天：列表招呼、喜欢、进入主页等事件的目标为该女、按 ssid 按天去重
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(list_click_pd_1d) AS fw_list_click_pd_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日列表点击人·天：列表招呼、喜欢、进入主页等事件的目标为该女、按 ssid 按天去重。
+
+#### 参考 SQL
+
+```sql
+select sum(list_click_pd_1d) AS fw_list_click_pd_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_list_click_pd_7d 近 7 日列表点击人·天
+
+```yaml
+metric: fw_list_click_pd_7d
+aliases:
+- 近 7 日列表点击人·天
+domain: sitin
+definition: 近 7 日列表点击人·天
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(list_click_pd_7d) AS fw_list_click_pd_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日列表点击人·天。
+
+#### 参考 SQL
+
+```sql
+select sum(list_click_pd_7d) AS fw_list_click_pd_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_list_click_pd_30d 近 30 日列表点击人·天
+
+```yaml
+metric: fw_list_click_pd_30d
+aliases:
+- 近 30 日列表点击人·天
+domain: sitin
+definition: 近 30 日列表点击人·天
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(list_click_pd_30d) AS fw_list_click_pd_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日列表点击人·天。
+
+#### 参考 SQL
+
+```sql
+select sum(list_click_pd_30d) AS fw_list_click_pd_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_swipe_exposed_cnt_1d 当日服务端被划卡曝光次数：作为 target_i
+
+```yaml
+metric: fw_swipe_exposed_cnt_1d
+aliases:
+- 当日服务端被划卡曝光次数：作为 targ
+domain: sitin
+definition: 当日服务端被划卡曝光次数：作为 target_id 且 target_type = female_user 的划卡记录数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(swipe_exposed_cnt_1d) AS fw_swipe_exposed_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日服务端被划卡曝光次数：作为 target_id 且 target_type = female_user 的划卡记录数。
+
+#### 参考 SQL
+
+```sql
+select sum(swipe_exposed_cnt_1d) AS fw_swipe_exposed_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_swipe_right_cnt_1d 当日服务端被右滑次数：is_like = tru
+
+```yaml
+metric: fw_swipe_right_cnt_1d
+aliases:
+- 当日服务端被右滑次数：is_like =
+domain: sitin
+definition: 当日服务端被右滑次数：is_like = true 的划卡记录数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(swipe_right_cnt_1d) AS fw_swipe_right_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日服务端被右滑次数：is_like = true 的划卡记录数。
+
+#### 参考 SQL
+
+```sql
+select sum(swipe_right_cnt_1d) AS fw_swipe_right_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_swipe_exposed_cnt_7d 近 7 日服务端被划卡曝光次数
+
+```yaml
+metric: fw_swipe_exposed_cnt_7d
+aliases:
+- 近 7 日服务端被划卡曝光次数
+domain: sitin
+definition: 近 7 日服务端被划卡曝光次数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(swipe_exposed_cnt_7d) AS fw_swipe_exposed_cnt_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日服务端被划卡曝光次数。
+
+#### 参考 SQL
+
+```sql
+select sum(swipe_exposed_cnt_7d) AS fw_swipe_exposed_cnt_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_swipe_right_cnt_7d 近 7 日服务端被右滑次数
+
+```yaml
+metric: fw_swipe_right_cnt_7d
+aliases:
+- 近 7 日服务端被右滑次数
+domain: sitin
+definition: 近 7 日服务端被右滑次数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(swipe_right_cnt_7d) AS fw_swipe_right_cnt_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日服务端被右滑次数。
+
+#### 参考 SQL
+
+```sql
+select sum(swipe_right_cnt_7d) AS fw_swipe_right_cnt_7d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_swipe_exposed_cnt_30d 近 30 日服务端被划卡曝光次数
+
+```yaml
+metric: fw_swipe_exposed_cnt_30d
+aliases:
+- 近 30 日服务端被划卡曝光次数
+domain: sitin
+definition: 近 30 日服务端被划卡曝光次数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(swipe_exposed_cnt_30d) AS fw_swipe_exposed_cnt_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日服务端被划卡曝光次数。
+
+#### 参考 SQL
+
+```sql
+select sum(swipe_exposed_cnt_30d) AS fw_swipe_exposed_cnt_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_swipe_right_cnt_30d 近 30 日服务端被右滑次数
+
+```yaml
+metric: fw_swipe_right_cnt_30d
+aliases:
+- 近 30 日服务端被右滑次数
+domain: sitin
+definition: 近 30 日服务端被右滑次数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(swipe_right_cnt_30d) AS fw_swipe_right_cnt_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日服务端被右滑次数。
+
+#### 参考 SQL
+
+```sql
+select sum(swipe_right_cnt_30d) AS fw_swipe_right_cnt_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_chat_round_cnt_1d 当日总对话轮数：女方发言段后紧接男方发言计一轮（
+
+```yaml
+metric: fw_chat_round_cnt_1d
+aliases:
+- 当日总对话轮数：女方发言段后紧接男方发言
+domain: sitin
+definition: 当日总对话轮数：女方发言段后紧接男方发言计一轮（F→M），各会话轮数之和；M→F 与末尾女方段不计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(chat_round_cnt_1d) AS fw_chat_round_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日总对话轮数：女方发言段后紧接男方发言计一轮（F→M），各会话轮数之和；M→F 与末尾女方段不计。
+
+#### 参考 SQL
+
+```sql
+select sum(chat_round_cnt_1d) AS fw_chat_round_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_chat_round_cnt_30d 近 30 日总对话轮数：女方发言段后紧接男方发言
+
+```yaml
+metric: fw_chat_round_cnt_30d
+aliases:
+- 近 30 日总对话轮数：女方发言段后紧接
+domain: sitin
+definition: 近 30 日总对话轮数：女方发言段后紧接男方发言计一轮（F→M），各会话轮数之和；M→F 与末尾女方段不计
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(chat_round_cnt_30d) AS fw_chat_round_cnt_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日总对话轮数：女方发言段后紧接男方发言计一轮（F→M），各会话轮数之和；M→F 与末尾女方段不计。
+
+#### 参考 SQL
+
+```sql
+select sum(chat_round_cnt_30d) AS fw_chat_round_cnt_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_chat_uv_1d 当日对话会话数（distinct chat_id
+
+```yaml
+metric: fw_chat_uv_1d
+aliases:
+- 当日对话会话数（distinct cha
+domain: sitin
+definition: 当日对话会话数（distinct chat_id，仅女方实际发言过的会话）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(chat_uv_1d) AS fw_chat_uv_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日对话会话数（distinct chat_id，仅女方实际发言过的会话）。
+
+#### 参考 SQL
+
+```sql
+select sum(chat_uv_1d) AS fw_chat_uv_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_chat_uv_30d 近 30 日对话会话数（distinct cha
+
+```yaml
+metric: fw_chat_uv_30d
+aliases:
+- 近 30 日对话会话数（distinct
+domain: sitin
+definition: 近 30 日对话会话数（distinct chat_id，仅女方实际发言过的会话）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(chat_uv_30d) AS fw_chat_uv_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日对话会话数（distinct chat_id，仅女方实际发言过的会话）。
+
+#### 参考 SQL
+
+```sql
+select sum(chat_uv_30d) AS fw_chat_uv_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_reply_uv_1d 当日被回复过至少 1 轮的会话数
+
+```yaml
+metric: fw_reply_uv_1d
+aliases:
+- 当日被回复过至少 1 轮的会话数
+domain: sitin
+definition: 当日被回复过至少 1 轮的会话数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(reply_uv_1d) AS fw_reply_uv_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日被回复过至少 1 轮的会话数。
+
+#### 参考 SQL
+
+```sql
+select sum(reply_uv_1d) AS fw_reply_uv_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_reply_uv_30d 近 30 日被回复过至少 1 轮的会话数
+
+```yaml
+metric: fw_reply_uv_30d
+aliases:
+- 近 30 日被回复过至少 1 轮的会话数
+domain: sitin
+definition: 近 30 日被回复过至少 1 轮的会话数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(reply_uv_30d) AS fw_reply_uv_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日被回复过至少 1 轮的会话数。
+
+#### 参考 SQL
+
+```sql
+select sum(reply_uv_30d) AS fw_reply_uv_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_reply_10_rounds_uv_1d 当日回复轮数 >= 10 的会话数
+
+```yaml
+metric: fw_reply_10_rounds_uv_1d
+aliases:
+- 当日回复轮数 >= 10 的会话数
+domain: sitin
+definition: 当日回复轮数 >= 10 的会话数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(reply_10_rounds_uv_1d) AS fw_reply_10_rounds_uv_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日回复轮数 >= 10 的会话数。
+
+#### 参考 SQL
+
+```sql
+select sum(reply_10_rounds_uv_1d) AS fw_reply_10_rounds_uv_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_reply_10_rounds_uv_30d 近 30 日回复轮数 >= 10 的会话数
+
+```yaml
+metric: fw_reply_10_rounds_uv_30d
+aliases:
+- 近 30 日回复轮数 >= 10 的会话
+domain: sitin
+definition: 近 30 日回复轮数 >= 10 的会话数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(reply_10_rounds_uv_30d) AS fw_reply_10_rounds_uv_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日回复轮数 >= 10 的会话数。
+
+#### 参考 SQL
+
+```sql
+select sum(reply_10_rounds_uv_30d) AS fw_reply_10_rounds_uv_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_reply_50_rounds_uv_1d 当日回复轮数 >= 50 的会话数
+
+```yaml
+metric: fw_reply_50_rounds_uv_1d
+aliases:
+- 当日回复轮数 >= 50 的会话数
+domain: sitin
+definition: 当日回复轮数 >= 50 的会话数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(reply_50_rounds_uv_1d) AS fw_reply_50_rounds_uv_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日回复轮数 >= 50 的会话数。
+
+#### 参考 SQL
+
+```sql
+select sum(reply_50_rounds_uv_1d) AS fw_reply_50_rounds_uv_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_reply_50_rounds_uv_30d 近 30 日回复轮数 >= 50 的会话数
+
+```yaml
+metric: fw_reply_50_rounds_uv_30d
+aliases:
+- 近 30 日回复轮数 >= 50 的会话
+domain: sitin
+definition: 近 30 日回复轮数 >= 50 的会话数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(reply_50_rounds_uv_30d) AS fw_reply_50_rounds_uv_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日回复轮数 >= 50 的会话数。
+
+#### 参考 SQL
+
+```sql
+select sum(reply_50_rounds_uv_30d) AS fw_reply_50_rounds_uv_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_ig_online_duration_1d 当日 IG 托管会话在线总秒数（dwd_soci
+
+```yaml
+metric: fw_ig_online_duration_1d
+aliases:
+- 当日 IG 托管会话在线总秒数（dwd_
+domain: sitin
+definition: 当日 IG 托管会话在线总秒数（dwd_social_online_session_di，platform = IG）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(ig_online_duration_1d) AS fw_ig_online_duration_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日 IG 托管会话在线总秒数（dwd_social_online_session_di，platform = IG）。
+
+#### 参考 SQL
+
+```sql
+select sum(ig_online_duration_1d) AS fw_ig_online_duration_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_ig_online_duration_30d 近 30 日 IG 托管会话在线总秒数（dwd_
+
+```yaml
+metric: fw_ig_online_duration_30d
+aliases:
+- 近 30 日 IG 托管会话在线总秒数（
+domain: sitin
+definition: 近 30 日 IG 托管会话在线总秒数（dwd_social_online_session_di，platform = IG）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(ig_online_duration_30d) AS fw_ig_online_duration_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日 IG 托管会话在线总秒数（dwd_social_online_session_di，platform = IG）。
+
+#### 参考 SQL
+
+```sql
+select sum(ig_online_duration_30d) AS fw_ig_online_duration_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_withdraw_apply_cnt_1d 当日提现申请单数（全部状态，含 0 金额）
+
+```yaml
+metric: fw_withdraw_apply_cnt_1d
+aliases:
+- 当日提现申请单数（全部状态，含 0 金额
+domain: sitin
+definition: 当日提现申请单数（全部状态，含 0 金额）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(withdraw_apply_cnt_1d) AS fw_withdraw_apply_cnt_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日提现申请单数（全部状态，含 0 金额）。
+
+#### 参考 SQL
+
+```sql
+select sum(withdraw_apply_cnt_1d) AS fw_withdraw_apply_cnt_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_withdraw_apply_cnt_30d 近 30 日提现申请单数（全部状态，含 0 金额
+
+```yaml
+metric: fw_withdraw_apply_cnt_30d
+aliases:
+- '近 30 日提现申请单数（全部状态，含 '
+domain: sitin
+definition: 近 30 日提现申请单数（全部状态，含 0 金额）
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(withdraw_apply_cnt_30d) AS fw_withdraw_apply_cnt_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日提现申请单数（全部状态，含 0 金额）。
+
+#### 参考 SQL
+
+```sql
+select sum(withdraw_apply_cnt_30d) AS fw_withdraw_apply_cnt_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_blocked_by_male_uv_1d 当日被男用户拉黑的去重男用户数：未解除拉黑记录里
+
+```yaml
+metric: fw_blocked_by_male_uv_1d
+aliases:
+- 当日被男用户拉黑的去重男用户数：未解除拉
+domain: sitin
+definition: 当日被男用户拉黑的去重男用户数：未解除拉黑记录里拉黑方去重
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(blocked_by_male_uv_1d) AS fw_blocked_by_male_uv_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日被男用户拉黑的去重男用户数：未解除拉黑记录里拉黑方去重。
+
+#### 参考 SQL
+
+```sql
+select sum(blocked_by_male_uv_1d) AS fw_blocked_by_male_uv_1d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_blocked_by_male_uv_30d 近 30 日被男用户拉黑的去重男用户数：未解除拉
+
+```yaml
+metric: fw_blocked_by_male_uv_30d
+aliases:
+- 近 30 日被男用户拉黑的去重男用户数：
+domain: sitin
+definition: 近 30 日被男用户拉黑的去重男用户数：未解除拉黑记录里拉黑方去重
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(blocked_by_male_uv_30d) AS fw_blocked_by_male_uv_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日被男用户拉黑的去重男用户数：未解除拉黑记录里拉黑方去重。
+
+#### 参考 SQL
+
+```sql
+select sum(blocked_by_male_uv_30d) AS fw_blocked_by_male_uv_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fw_concurrent_chat_male_uv_30d 近 30 日并行会话男用户数：发送净消息的去重男
+
+```yaml
+metric: fw_concurrent_chat_male_uv_30d
+aliases:
+- 近 30 日并行会话男用户数：发送净消息
+domain: sitin
+definition: 近 30 日并行会话男用户数：发送净消息的去重男用户数
+source_table: sitindw.dws_female_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(concurrent_chat_male_uv_30d) AS fw_concurrent_chat_male_uv_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: user_source
+  desc: user_source
+- name: register_type
+  desc: register_type
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日并行会话男用户数：发送净消息的去重男用户数。
+
+#### 参考 SQL
+
+```sql
+select sum(concurrent_chat_male_uv_30d) AS fw_concurrent_chat_male_uv_30d
+from sitindw.dws_female_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+
+## 男端画像宽表 指标（dws_male_profile_wide_df · mw 自动补充）
+
+### mw_is_new_user 是否新用户：注册日期等于统计日期为 1，否则为 
+
+```yaml
+metric: mw_is_new_user
+aliases:
+- 是否新用户：注册日期等于统计日期为 1，
+domain: sitin
+definition: 是否新用户：注册日期等于统计日期为 1，否则为 0
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(is_new_user) AS mw_is_new_user
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+是否新用户：注册日期等于统计日期为 1，否则为 0。
+
+#### 参考 SQL
+
+```sql
+select sum(is_new_user) AS mw_is_new_user
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_is_paid 是否付费：iOS 或 Android 内购任一为
+
+```yaml
+metric: mw_is_paid
+aliases:
+- 是否付费：iOS 或 Android 内
+domain: sitin
+definition: 是否付费：iOS 或 Android 内购任一为 1，否则为 0；继承 dws_male_profile_df 终身标记
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(is_paid) AS mw_is_paid
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+是否付费：iOS 或 Android 内购任一为 1，否则为 0；继承 dws_male_profile_df 终身标记。
+
+#### 参考 SQL
+
+```sql
+select sum(is_paid) AS mw_is_paid
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_consume_coin_1d 当日消费金币
+
+```yaml
+metric: mw_consume_coin_1d
+aliases:
+- 当日消费金币
+domain: sitin
+definition: 当日消费金币
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_coin_1d) AS mw_consume_coin_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日消费金币。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_coin_1d) AS mw_consume_coin_1d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_consume_coin_7d 近 7 日消费金币
+
+```yaml
+metric: mw_consume_coin_7d
+aliases:
+- 近 7 日消费金币
+domain: sitin
+definition: 近 7 日消费金币
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_coin_7d) AS mw_consume_coin_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日消费金币。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_coin_7d) AS mw_consume_coin_7d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_consume_coin_30d 近 30 日消费金币
+
+```yaml
+metric: mw_consume_coin_30d
+aliases:
+- 近 30 日消费金币
+domain: sitin
+definition: 近 30 日消费金币
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_coin_30d) AS mw_consume_coin_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日消费金币。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_coin_30d) AS mw_consume_coin_30d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_consume_count_1d 当日消费笔数
+
+```yaml
+metric: mw_consume_count_1d
+aliases:
+- 当日消费笔数
+domain: sitin
+definition: 当日消费笔数
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_count_1d) AS mw_consume_count_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日消费笔数。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_count_1d) AS mw_consume_count_1d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_consume_count_7d 近 7 日消费笔数
+
+```yaml
+metric: mw_consume_count_7d
+aliases:
+- 近 7 日消费笔数
+domain: sitin
+definition: 近 7 日消费笔数
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_count_7d) AS mw_consume_count_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日消费笔数。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_count_7d) AS mw_consume_count_7d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_consume_count_30d 近 30 日消费笔数
+
+```yaml
+metric: mw_consume_count_30d
+aliases:
+- 近 30 日消费笔数
+domain: sitin
+definition: 近 30 日消费笔数
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_count_30d) AS mw_consume_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日消费笔数。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_count_30d) AS mw_consume_count_30d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_consume_day_count_1d 当日有消费的天数（0 或 1）
+
+```yaml
+metric: mw_consume_day_count_1d
+aliases:
+- 当日有消费的天数（0 或 1）
+domain: sitin
+definition: 当日有消费的天数（0 或 1）
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_day_count_1d) AS mw_consume_day_count_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日有消费的天数（0 或 1）。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_day_count_1d) AS mw_consume_day_count_1d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_consume_day_count_7d 近 7 日有消费的天数
+
+```yaml
+metric: mw_consume_day_count_7d
+aliases:
+- 近 7 日有消费的天数
+domain: sitin
+definition: 近 7 日有消费的天数
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_day_count_7d) AS mw_consume_day_count_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日有消费的天数。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_day_count_7d) AS mw_consume_day_count_7d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_consume_day_count_30d 近 30 日有消费的天数
+
+```yaml
+metric: mw_consume_day_count_30d
+aliases:
+- 近 30 日有消费的天数
+domain: sitin
+definition: 近 30 日有消费的天数
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_day_count_30d) AS mw_consume_day_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日有消费的天数。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_day_count_30d) AS mw_consume_day_count_30d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_is_repurchase_1d 当日是否复购：当日消费笔数大于等于 2 为 1（
+
+```yaml
+metric: mw_is_repurchase_1d
+aliases:
+- '当日是否复购：当日消费笔数大于等于 2 '
+domain: sitin
+definition: 当日是否复购：当日消费笔数大于等于 2 为 1（不是有消费天数）
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(is_repurchase_1d) AS mw_is_repurchase_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日是否复购：当日消费笔数大于等于 2 为 1（不是有消费天数）。
+
+#### 参考 SQL
+
+```sql
+select sum(is_repurchase_1d) AS mw_is_repurchase_1d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_is_repurchase_7d 近 7 日是否复购：近 7 日有消费天数大于等于
+
+```yaml
+metric: mw_is_repurchase_7d
+aliases:
+- 近 7 日是否复购：近 7 日有消费天数
+domain: sitin
+definition: 近 7 日是否复购：近 7 日有消费天数大于等于 2 为 1
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(is_repurchase_7d) AS mw_is_repurchase_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日是否复购：近 7 日有消费天数大于等于 2 为 1。
+
+#### 参考 SQL
+
+```sql
+select sum(is_repurchase_7d) AS mw_is_repurchase_7d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_is_repurchase_30d 近 30 日是否复购：近 30 日有消费天数大于
+
+```yaml
+metric: mw_is_repurchase_30d
+aliases:
+- 近 30 日是否复购：近 30 日有消费
+domain: sitin
+definition: 近 30 日是否复购：近 30 日有消费天数大于等于 2 为 1
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(is_repurchase_30d) AS mw_is_repurchase_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日是否复购：近 30 日有消费天数大于等于 2 为 1。
+
+#### 参考 SQL
+
+```sql
+select sum(is_repurchase_30d) AS mw_is_repurchase_30d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_call_amount_1d 当日付费通话金额，美元；amount 为男方支付
+
+```yaml
+metric: mw_call_amount_1d
+aliases:
+- 当日付费通话金额，美元；amount 为
+domain: sitin
+definition: 当日付费通话金额，美元；amount 为男方支付金额；含 MOCK_VIDEO、VOICE_CALL 等全部 PAID 订单，真人视频金额用
+  paid_video_call_amount_1d
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(call_amount_1d) AS mw_call_amount_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日付费通话金额，美元；amount 为男方支付金额；含 MOCK_VIDEO、VOICE_CALL 等全部 PAID 订单，真人视频金额用 paid_video_call_amount_1d。
+
+#### 参考 SQL
+
+```sql
+select sum(call_amount_1d) AS mw_call_amount_1d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_call_amount_7d 近 7 日付费通话金额，美元；含 MOCK_VI
+
+```yaml
+metric: mw_call_amount_7d
+aliases:
+- 近 7 日付费通话金额，美元；含 MOC
+domain: sitin
+definition: 近 7 日付费通话金额，美元；含 MOCK_VIDEO、VOICE_CALL 等全部 PAID 订单，真人视频金额用 paid_video_call_amount_7d
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(call_amount_7d) AS mw_call_amount_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日付费通话金额，美元；含 MOCK_VIDEO、VOICE_CALL 等全部 PAID 订单，真人视频金额用 paid_video_call_amount_7d。
+
+#### 参考 SQL
+
+```sql
+select sum(call_amount_7d) AS mw_call_amount_7d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_call_amount_30d 近 30 日付费通话金额，美元；含 MOCK_V
+
+```yaml
+metric: mw_call_amount_30d
+aliases:
+- 近 30 日付费通话金额，美元；含 MO
+domain: sitin
+definition: 近 30 日付费通话金额，美元；含 MOCK_VIDEO、VOICE_CALL 等全部 PAID 订单，真人视频金额用 paid_video_call_amount_30d
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(call_amount_30d) AS mw_call_amount_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日付费通话金额，美元；含 MOCK_VIDEO、VOICE_CALL 等全部 PAID 订单，真人视频金额用 paid_video_call_amount_30d。
+
+#### 参考 SQL
+
+```sql
+select sum(call_amount_30d) AS mw_call_amount_30d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_video_call_init_count_1d 当日发起视频通话数（order_type = V
+
+```yaml
+metric: mw_video_call_init_count_1d
+aliases:
+- 当日发起视频通话数（order_type
+domain: sitin
+definition: 当日发起视频通话数（order_type = VIDEO_CALL，按 create_user_id）
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_call_init_count_1d) AS mw_video_call_init_count_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日发起视频通话数（order_type = VIDEO_CALL，按 create_user_id）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_call_init_count_1d) AS mw_video_call_init_count_1d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_video_call_init_count_7d 近 7 日发起视频通话数（order_type 
+
+```yaml
+metric: mw_video_call_init_count_7d
+aliases:
+- 近 7 日发起视频通话数（order_t
+domain: sitin
+definition: 近 7 日发起视频通话数（order_type = VIDEO_CALL，按 create_user_id）
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_call_init_count_7d) AS mw_video_call_init_count_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日发起视频通话数（order_type = VIDEO_CALL，按 create_user_id）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_call_init_count_7d) AS mw_video_call_init_count_7d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_video_call_init_count_30d 近 30 日发起视频通话数（order_type
+
+```yaml
+metric: mw_video_call_init_count_30d
+aliases:
+- 近 30 日发起视频通话数（order_
+domain: sitin
+definition: 近 30 日发起视频通话数（order_type = VIDEO_CALL，按 create_user_id）
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_call_init_count_30d) AS mw_video_call_init_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日发起视频通话数（order_type = VIDEO_CALL，按 create_user_id）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_call_init_count_30d) AS mw_video_call_init_count_30d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_paid_video_call_count_1d 当日真实付费视频通话数：status = PAI
+
+```yaml
+metric: mw_paid_video_call_count_1d
+aliases:
+- 当日真实付费视频通话数：status =
+domain: sitin
+definition: 当日真实付费视频通话数：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration
+  > 0 的订单数，按 male_user_id 归集；不含 0 秒空单和免费额度内 0 金额订单
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(paid_video_call_count_1d) AS mw_paid_video_call_count_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日真实付费视频通话数：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的订单数，按 male_user_id 归集；不含 0 秒空单和免费额度内 0 金额订单。
+
+#### 参考 SQL
+
+```sql
+select sum(paid_video_call_count_1d) AS mw_paid_video_call_count_1d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_paid_video_call_count_7d 近 7 日真实付费视频通话数：status = 
+
+```yaml
+metric: mw_paid_video_call_count_7d
+aliases:
+- 近 7 日真实付费视频通话数：statu
+domain: sitin
+definition: 近 7 日真实付费视频通话数：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且
+  call_duration > 0 的订单数，按 male_user_id 归集；不含 0 秒空单和免费额度内 0 金额订单
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(paid_video_call_count_7d) AS mw_paid_video_call_count_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日真实付费视频通话数：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的订单数，按 male_user_id 归集；不含 0 秒空单和免费额度内 0 金额订单。
+
+#### 参考 SQL
+
+```sql
+select sum(paid_video_call_count_7d) AS mw_paid_video_call_count_7d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_paid_video_call_count_30d 近 30 日真实付费视频通话数：status =
+
+```yaml
+metric: mw_paid_video_call_count_30d
+aliases:
+- 近 30 日真实付费视频通话数：stat
+domain: sitin
+definition: 近 30 日真实付费视频通话数：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且
+  call_duration > 0 的订单数，按 male_user_id 归集；不含 0 秒空单和免费额度内 0 金额订单
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(paid_video_call_count_30d) AS mw_paid_video_call_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日真实付费视频通话数：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的订单数，按 male_user_id 归集；不含 0 秒空单和免费额度内 0 金额订单。
+
+#### 参考 SQL
+
+```sql
+select sum(paid_video_call_count_30d) AS mw_paid_video_call_count_30d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_paid_video_call_amount_1d 当日真实付费视频通话金额，美元：status =
+
+```yaml
+metric: mw_paid_video_call_amount_1d
+aliases:
+- 当日真实付费视频通话金额，美元：stat
+domain: sitin
+definition: 当日真实付费视频通话金额，美元：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且
+  call_duration > 0 的 amount 合计
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(paid_video_call_amount_1d) AS mw_paid_video_call_amount_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日真实付费视频通话金额，美元：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的 amount 合计。
+
+#### 参考 SQL
+
+```sql
+select sum(paid_video_call_amount_1d) AS mw_paid_video_call_amount_1d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_paid_video_call_amount_7d 近 7 日真实付费视频通话金额，美元：statu
+
+```yaml
+metric: mw_paid_video_call_amount_7d
+aliases:
+- 近 7 日真实付费视频通话金额，美元：s
+domain: sitin
+definition: 近 7 日真实付费视频通话金额，美元：status = PAID 且 order_type = VIDEO_CALL 且 amount >
+  0 且 call_duration > 0 的 amount 合计
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(paid_video_call_amount_7d) AS mw_paid_video_call_amount_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日真实付费视频通话金额，美元：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的 amount 合计。
+
+#### 参考 SQL
+
+```sql
+select sum(paid_video_call_amount_7d) AS mw_paid_video_call_amount_7d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_paid_video_call_amount_30d 近 30 日真实付费视频通话金额，美元：stat
+
+```yaml
+metric: mw_paid_video_call_amount_30d
+aliases:
+- 近 30 日真实付费视频通话金额，美元：
+domain: sitin
+definition: 近 30 日真实付费视频通话金额，美元：status = PAID 且 order_type = VIDEO_CALL 且 amount >
+  0 且 call_duration > 0 的 amount 合计
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(paid_video_call_amount_30d) AS mw_paid_video_call_amount_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日真实付费视频通话金额，美元：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的 amount 合计。
+
+#### 参考 SQL
+
+```sql
+select sum(paid_video_call_amount_30d) AS mw_paid_video_call_amount_30d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_paid_video_call_duration_1d 当日真实付费视频通话时长，秒：status = 
+
+```yaml
+metric: mw_paid_video_call_duration_1d
+aliases:
+- 当日真实付费视频通话时长，秒：statu
+domain: sitin
+definition: 当日真实付费视频通话时长，秒：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且
+  call_duration > 0 的 call_duration 合计
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(paid_video_call_duration_1d) AS mw_paid_video_call_duration_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日真实付费视频通话时长，秒：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的 call_duration 合计。
+
+#### 参考 SQL
+
+```sql
+select sum(paid_video_call_duration_1d) AS mw_paid_video_call_duration_1d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_paid_video_call_duration_7d 近 7 日真实付费视频通话时长，秒：status
+
+```yaml
+metric: mw_paid_video_call_duration_7d
+aliases:
+- 近 7 日真实付费视频通话时长，秒：st
+domain: sitin
+definition: 近 7 日真实付费视频通话时长，秒：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0
+  且 call_duration > 0 的 call_duration 合计
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(paid_video_call_duration_7d) AS mw_paid_video_call_duration_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日真实付费视频通话时长，秒：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的 call_duration 合计。
+
+#### 参考 SQL
+
+```sql
+select sum(paid_video_call_duration_7d) AS mw_paid_video_call_duration_7d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_paid_video_call_duration_30d 近 30 日真实付费视频通话时长，秒：statu
+
+```yaml
+metric: mw_paid_video_call_duration_30d
+aliases:
+- 近 30 日真实付费视频通话时长，秒：s
+domain: sitin
+definition: 近 30 日真实付费视频通话时长，秒：status = PAID 且 order_type = VIDEO_CALL 且 amount >
+  0 且 call_duration > 0 的 call_duration 合计
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(paid_video_call_duration_30d) AS mw_paid_video_call_duration_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日真实付费视频通话时长，秒：status = PAID 且 order_type = VIDEO_CALL 且 amount > 0 且 call_duration > 0 的 call_duration 合计。
+
+#### 参考 SQL
+
+```sql
+select sum(paid_video_call_duration_30d) AS mw_paid_video_call_duration_30d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_swipe_count_1d 当日划卡数（右滑加左滑）
+
+```yaml
+metric: mw_swipe_count_1d
+aliases:
+- 当日划卡数（右滑加左滑）
+domain: sitin
+definition: 当日划卡数（右滑加左滑）
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(swipe_count_1d) AS mw_swipe_count_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日划卡数（右滑加左滑）。
+
+#### 参考 SQL
+
+```sql
+select sum(swipe_count_1d) AS mw_swipe_count_1d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_swipe_count_7d 近 7 日划卡数（右滑加左滑）
+
+```yaml
+metric: mw_swipe_count_7d
+aliases:
+- 近 7 日划卡数（右滑加左滑）
+domain: sitin
+definition: 近 7 日划卡数（右滑加左滑）
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(swipe_count_7d) AS mw_swipe_count_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日划卡数（右滑加左滑）。
+
+#### 参考 SQL
+
+```sql
+select sum(swipe_count_7d) AS mw_swipe_count_7d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_swipe_count_30d 近 30 日划卡数（右滑加左滑）
+
+```yaml
+metric: mw_swipe_count_30d
+aliases:
+- 近 30 日划卡数（右滑加左滑）
+domain: sitin
+definition: 近 30 日划卡数（右滑加左滑）
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(swipe_count_30d) AS mw_swipe_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日划卡数（右滑加左滑）。
+
+#### 参考 SQL
+
+```sql
+select sum(swipe_count_30d) AS mw_swipe_count_30d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_match_count_1d 当日匹配人数：match_status 为 1 
+
+```yaml
+metric: mw_match_count_1d
+aliases:
+- '当日匹配人数：match_status '
+domain: sitin
+definition: 当日匹配人数：match_status 为 1 或 2 的 target_user_id 去重数
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(match_count_1d) AS mw_match_count_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日匹配人数：match_status 为 1 或 2 的 target_user_id 去重数。
+
+#### 参考 SQL
+
+```sql
+select sum(match_count_1d) AS mw_match_count_1d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_match_count_7d 近 7 日匹配人数：match_status 为
+
+```yaml
+metric: mw_match_count_7d
+aliases:
+- 近 7 日匹配人数：match_stat
+domain: sitin
+definition: 近 7 日匹配人数：match_status 为 1 或 2 的 target_user_id 去重数
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(match_count_7d) AS mw_match_count_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日匹配人数：match_status 为 1 或 2 的 target_user_id 去重数。
+
+#### 参考 SQL
+
+```sql
+select sum(match_count_7d) AS mw_match_count_7d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_match_count_30d 近 30 日匹配人数：match_status 
+
+```yaml
+metric: mw_match_count_30d
+aliases:
+- 近 30 日匹配人数：match_sta
+domain: sitin
+definition: 近 30 日匹配人数：match_status 为 1 或 2 的 target_user_id 去重数
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(match_count_30d) AS mw_match_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日匹配人数：match_status 为 1 或 2 的 target_user_id 去重数。
+
+#### 参考 SQL
+
+```sql
+select sum(match_count_30d) AS mw_match_count_30d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_msg_count_1d 当日发消息数（sender_role = rea
+
+```yaml
+metric: mw_msg_count_1d
+aliases:
+- 当日发消息数（sender_role =
+domain: sitin
+definition: 当日发消息数（sender_role = real_male，含控制信令）
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(msg_count_1d) AS mw_msg_count_1d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+当日发消息数（sender_role = real_male，含控制信令）。
+
+#### 参考 SQL
+
+```sql
+select sum(msg_count_1d) AS mw_msg_count_1d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 当日快照字段：按日分区内合计可跨天相加；分组时按维度过滤，避免把不同维度重复计入
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_msg_count_7d 近 7 日发消息数（sender_role = 
+
+```yaml
+metric: mw_msg_count_7d
+aliases:
+- 近 7 日发消息数（sender_rol
+domain: sitin
+definition: 近 7 日发消息数（sender_role = real_male，含控制信令）
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(msg_count_7d) AS mw_msg_count_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日发消息数（sender_role = real_male，含控制信令）。
+
+#### 参考 SQL
+
+```sql
+select sum(msg_count_7d) AS mw_msg_count_7d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mw_msg_count_30d 近 30 日发消息数（sender_role =
+
+```yaml
+metric: mw_msg_count_30d
+aliases:
+- 近 30 日发消息数（sender_ro
+domain: sitin
+definition: 近 30 日发消息数（sender_role = real_male，含控制信令）
+source_table: sitindw.dws_male_profile_wide_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(msg_count_30d) AS mw_msg_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日发消息数（sender_role = real_male，含控制信令）。
+
+#### 参考 SQL
+
+```sql
+select sum(msg_count_30d) AS mw_msg_count_30d
+from sitindw.dws_male_profile_wide_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+
+## 女端画像标签 指标（dws_female_profile_df · fp 自动补充）
+
+### fp_video_ring_exposure_count 近7日恋爱铃被曝光次数（女端）
+
+```yaml
+metric: fp_video_ring_exposure_count
+aliases:
+- 近7日恋爱铃被曝光次数（女端）
+domain: sitin
+definition: 近7日恋爱铃被曝光次数（女端）
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_ring_exposure_count) AS fp_video_ring_exposure_count
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日恋爱铃被曝光次数（女端）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_ring_exposure_count) AS fp_video_ring_exposure_count
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_video_ring_click_count 近7日恋爱铃被点击次数（女端）
+
+```yaml
+metric: fp_video_ring_click_count
+aliases:
+- 近7日恋爱铃被点击次数（女端）
+domain: sitin
+definition: 近7日恋爱铃被点击次数（女端）
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_ring_click_count) AS fp_video_ring_click_count
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日恋爱铃被点击次数（女端）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_ring_click_count) AS fp_video_ring_click_count
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_video_connect_recieve_cnt 近7日收到视频来电次数（女端）
+
+```yaml
+metric: fp_video_connect_recieve_cnt
+aliases:
+- 近7日收到视频来电次数（女端）
+domain: sitin
+definition: 近7日收到视频来电次数（女端）
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_recieve_cnt) AS fp_video_connect_recieve_cnt
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日收到视频来电次数（女端）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_recieve_cnt) AS fp_video_connect_recieve_cnt
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_video_connect_succ_cnt 近7日视频通话（接通）次数（女端）
+
+```yaml
+metric: fp_video_connect_succ_cnt
+aliases:
+- 近7日视频通话（接通）次数（女端）
+domain: sitin
+definition: 近7日视频通话（接通）次数（女端）
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_succ_cnt) AS fp_video_connect_succ_cnt
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日视频通话（接通）次数（女端）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_succ_cnt) AS fp_video_connect_succ_cnt
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_video_connect_call_duration 近7日视频通话总时长（秒）（女端）
+
+```yaml
+metric: fp_video_connect_call_duration
+aliases:
+- 近7日视频通话总时长（秒）（女端）
+domain: sitin
+definition: 近7日视频通话总时长（秒）（女端）
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_call_duration) AS fp_video_connect_call_duration
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日视频通话总时长（秒）（女端）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_call_duration) AS fp_video_connect_call_duration
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_avg_video_connect_call_duration 近7日平均视频通话总时长（秒）（女端）
+
+```yaml
+metric: fp_avg_video_connect_call_duration
+aliases:
+- 近7日平均视频通话总时长（秒）（女端）
+domain: sitin
+definition: 近7日平均视频通话总时长（秒）（女端）
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(avg_video_connect_call_duration) AS fp_avg_video_connect_call_duration
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日平均视频通话总时长（秒）（女端）。
+
+#### 参考 SQL
+
+```sql
+select sum(avg_video_connect_call_duration) AS fp_avg_video_connect_call_duration
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_chat_round_cnt 窗口内（当天+过去3天，美东业务日）总对话轮数：
+
+```yaml
+metric: fp_chat_round_cnt
+aliases:
+- 窗口内（当天+过去3天，美东业务日）总对
+domain: sitin
+definition: 窗口内（当天+过去3天，美东业务日）总对话轮数：该用户所有 chat 的轮数之和；一轮 = 一个女方发言段后紧跟一个男方发言段（男方没回不算）
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(chat_round_cnt) AS fp_chat_round_cnt
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+窗口内（当天+过去3天，美东业务日）总对话轮数：该用户所有 chat 的轮数之和；一轮 = 一个女方发言段后紧跟一个男方发言段（男方没回不算）。
+
+#### 参考 SQL
+
+```sql
+select sum(chat_round_cnt) AS fp_chat_round_cnt
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_chat_uv 窗口内对话人数 = distinct chat_
+
+```yaml
+metric: fp_chat_uv
+aliases:
+- 窗口内对话人数 = distinct c
+domain: sitin
+definition: 窗口内对话人数 = distinct chat_id（窗口内聊过天的会话数）
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(chat_uv) AS fp_chat_uv
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+窗口内对话人数 = distinct chat_id（窗口内聊过天的会话数）。
+
+#### 参考 SQL
+
+```sql
+select sum(chat_uv) AS fp_chat_uv
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_reply_uv 窗口内有回复人数 = 至少被回复过 1 轮的 d
+
+```yaml
+metric: fp_reply_uv
+aliases:
+- '窗口内有回复人数 = 至少被回复过 1 '
+domain: sitin
+definition: 窗口内有回复人数 = 至少被回复过 1 轮的 distinct chat_id 数
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(reply_uv) AS fp_reply_uv
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+窗口内有回复人数 = 至少被回复过 1 轮的 distinct chat_id 数。
+
+#### 参考 SQL
+
+```sql
+select sum(reply_uv) AS fp_reply_uv
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_reply_10_rounds_uv 窗口内回复轮数 ≥10 的 distinct c
+
+```yaml
+metric: fp_reply_10_rounds_uv
+aliases:
+- 窗口内回复轮数 ≥10 的 distin
+domain: sitin
+definition: 窗口内回复轮数 ≥10 的 distinct chat_id 数
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(reply_10_rounds_uv) AS fp_reply_10_rounds_uv
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+窗口内回复轮数 ≥10 的 distinct chat_id 数。
+
+#### 参考 SQL
+
+```sql
+select sum(reply_10_rounds_uv) AS fp_reply_10_rounds_uv
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_reply_50_rounds_uv 窗口内回复轮数 ≥50 的 distinct c
+
+```yaml
+metric: fp_reply_50_rounds_uv
+aliases:
+- 窗口内回复轮数 ≥50 的 distin
+domain: sitin
+definition: 窗口内回复轮数 ≥50 的 distinct chat_id 数
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(reply_50_rounds_uv) AS fp_reply_50_rounds_uv
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+窗口内回复轮数 ≥50 的 distinct chat_id 数。
+
+#### 参考 SQL
+
+```sql
+select sum(reply_50_rounds_uv) AS fp_reply_50_rounds_uv
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_recieve_msg_cnt 近7日收到消息数
+
+```yaml
+metric: fp_recieve_msg_cnt
+aliases:
+- 近7日收到消息数
+domain: sitin
+definition: 近7日收到消息数
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(recieve_msg_cnt) AS fp_recieve_msg_cnt
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日收到消息数。
+
+#### 参考 SQL
+
+```sql
+select sum(recieve_msg_cnt) AS fp_recieve_msg_cnt
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_replied_msg_cnt 近7日回复消息数
+
+```yaml
+metric: fp_replied_msg_cnt
+aliases:
+- 近7日回复消息数
+domain: sitin
+definition: 近7日回复消息数
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(replied_msg_cnt) AS fp_replied_msg_cnt
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日回复消息数。
+
+#### 参考 SQL
+
+```sql
+select sum(replied_msg_cnt) AS fp_replied_msg_cnt
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_avg_reply_interval_sec 近7日平均回复间隔（秒）
+
+```yaml
+metric: fp_avg_reply_interval_sec
+aliases:
+- 近7日平均回复间隔（秒）
+domain: sitin
+definition: 近7日平均回复间隔（秒）
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(avg_reply_interval_sec) AS fp_avg_reply_interval_sec
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日平均回复间隔（秒）。
+
+#### 参考 SQL
+
+```sql
+select sum(avg_reply_interval_sec) AS fp_avg_reply_interval_sec
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_card_click_pd 近7个美东日划卡点击人·天
+
+```yaml
+metric: fp_card_click_pd
+aliases:
+- 近7个美东日划卡点击人·天
+domain: sitin
+definition: 近7个美东日划卡点击人·天
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(card_click_pd) AS fp_card_click_pd
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7个美东日划卡点击人·天。
+
+#### 参考 SQL
+
+```sql
+select sum(card_click_pd) AS fp_card_click_pd
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### fp_list_click_pd 近7个美东日列表点击人·天
+
+```yaml
+metric: fp_list_click_pd
+aliases:
+- 近7个美东日列表点击人·天
+domain: sitin
+definition: 近7个美东日列表点击人·天
+source_table: sitindw.dws_female_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(list_click_pd) AS fp_list_click_pd
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7个美东日列表点击人·天。
+
+#### 参考 SQL
+
+```sql
+select sum(list_click_pd) AS fp_list_click_pd
+from sitindw.dws_female_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+
+## 男端画像标签 指标（dws_male_profile_df · mp 自动补充）
+
+### mp_is_paid 是否付费：iOS 或 Android 内购任一为
+
+```yaml
+metric: mp_is_paid
+aliases:
+- 是否付费：iOS 或 Android 内
+domain: sitin
+definition: 是否付费：iOS 或 Android 内购任一为 1，否则为 0
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(is_paid) AS mp_is_paid
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+是否付费：iOS 或 Android 内购任一为 1，否则为 0。
+
+#### 参考 SQL
+
+```sql
+select sum(is_paid) AS mp_is_paid
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mp_consume_coin_7d 近 7 日消费金币
+
+```yaml
+metric: mp_consume_coin_7d
+aliases:
+- 近 7 日消费金币
+domain: sitin
+definition: 近 7 日消费金币
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_coin_7d) AS mp_consume_coin_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日消费金币。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_coin_7d) AS mp_consume_coin_7d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mp_consume_coin_30d 近 30 日消费金币
+
+```yaml
+metric: mp_consume_coin_30d
+aliases:
+- 近 30 日消费金币
+domain: sitin
+definition: 近 30 日消费金币
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_coin_30d) AS mp_consume_coin_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日消费金币。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_coin_30d) AS mp_consume_coin_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mp_consume_count_30d 近 30 日消费笔数
+
+```yaml
+metric: mp_consume_count_30d
+aliases:
+- 近 30 日消费笔数
+domain: sitin
+definition: 近 30 日消费笔数
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_count_30d) AS mp_consume_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日消费笔数。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_count_30d) AS mp_consume_count_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mp_consume_day_count_30d 近 30 日有消费的天数
+
+```yaml
+metric: mp_consume_day_count_30d
+aliases:
+- 近 30 日有消费的天数
+domain: sitin
+definition: 近 30 日有消费的天数
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(consume_day_count_30d) AS mp_consume_day_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日有消费的天数。
+
+#### 参考 SQL
+
+```sql
+select sum(consume_day_count_30d) AS mp_consume_day_count_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mp_is_repurchase_30d 是否复购：近 30 日消费天数大于等于 2 为 
+
+```yaml
+metric: mp_is_repurchase_30d
+aliases:
+- '是否复购：近 30 日消费天数大于等于 '
+domain: sitin
+definition: 是否复购：近 30 日消费天数大于等于 2 为 1
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(is_repurchase_30d) AS mp_is_repurchase_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+是否复购：近 30 日消费天数大于等于 2 为 1。
+
+#### 参考 SQL
+
+```sql
+select sum(is_repurchase_30d) AS mp_is_repurchase_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mp_call_amount_30d 近 30 日付费通话金额，美元
+
+```yaml
+metric: mp_call_amount_30d
+aliases:
+- 近 30 日付费通话金额，美元
+domain: sitin
+definition: 近 30 日付费通话金额，美元
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(call_amount_30d) AS mp_call_amount_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日付费通话金额，美元。
+
+#### 参考 SQL
+
+```sql
+select sum(call_amount_30d) AS mp_call_amount_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mp_video_call_init_count_30d 近 30 日发起视频通话数
+
+```yaml
+metric: mp_video_call_init_count_30d
+aliases:
+- 近 30 日发起视频通话数
+domain: sitin
+definition: 近 30 日发起视频通话数
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_call_init_count_30d) AS mp_video_call_init_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日发起视频通话数。
+
+#### 参考 SQL
+
+```sql
+select sum(video_call_init_count_30d) AS mp_video_call_init_count_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mp_swipe_count_30d 近 30 日划卡数
+
+```yaml
+metric: mp_swipe_count_30d
+aliases:
+- 近 30 日划卡数
+domain: sitin
+definition: 近 30 日划卡数
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(swipe_count_30d) AS mp_swipe_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日划卡数。
+
+#### 参考 SQL
+
+```sql
+select sum(swipe_count_30d) AS mp_swipe_count_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mp_match_count_30d 近 30 日匹配数，按 match_status
+
+```yaml
+metric: mp_match_count_30d
+aliases:
+- 近 30 日匹配数，按 match_st
+domain: sitin
+definition: 近 30 日匹配数，按 match_status 统计
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(match_count_30d) AS mp_match_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日匹配数，按 match_status 统计。
+
+#### 参考 SQL
+
+```sql
+select sum(match_count_30d) AS mp_match_count_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mp_msg_count_7d 近 7 日发消息数
+
+```yaml
+metric: mp_msg_count_7d
+aliases:
+- 近 7 日发消息数
+domain: sitin
+definition: 近 7 日发消息数
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(msg_count_7d) AS mp_msg_count_7d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 7 日发消息数。
+
+#### 参考 SQL
+
+```sql
+select sum(msg_count_7d) AS mp_msg_count_7d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### mp_msg_count_30d 近 30 日发消息数
+
+```yaml
+metric: mp_msg_count_30d
+aliases:
+- 近 30 日发消息数
+domain: sitin
+definition: 近 30 日发消息数
+source_table: sitindw.dws_male_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(msg_count_30d) AS mp_msg_count_30d
+entity_columns:
+- name: app_name
+  desc: app_name
+- name: platform
+  desc: platform
+- name: age
+  desc: age
+- name: race
+  desc: race
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+rolling_window: true
+```
+
+#### 口径
+
+近 30 日发消息数。
+
+#### 参考 SQL
+
+```sql
+select sum(msg_count_30d) AS mp_msg_count_30d
+from sitindw.dws_male_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 滚动窗口（近 7/30 日）字段，相邻分区窗口重叠，跨天 `sum` 会重复计入；只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+
+## 用户活跃标签 指标（dws_user_active_profile_df · ua 自动补充）
+
+### ua_video_ring_exposure_count 近7日恋爱铃被曝光次数（女端）
+
+```yaml
+metric: ua_video_ring_exposure_count
+aliases:
+- 近7日恋爱铃被曝光次数（女端）
+domain: sitin
+definition: 近7日恋爱铃被曝光次数（女端）
+source_table: sitindw.dws_user_active_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_ring_exposure_count) AS ua_video_ring_exposure_count
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日恋爱铃被曝光次数（女端）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_ring_exposure_count) AS ua_video_ring_exposure_count
+from sitindw.dws_user_active_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### ua_video_ring_click_count 近7日恋爱铃被点击次数（女端）
+
+```yaml
+metric: ua_video_ring_click_count
+aliases:
+- 近7日恋爱铃被点击次数（女端）
+domain: sitin
+definition: 近7日恋爱铃被点击次数（女端）
+source_table: sitindw.dws_user_active_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_ring_click_count) AS ua_video_ring_click_count
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日恋爱铃被点击次数（女端）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_ring_click_count) AS ua_video_ring_click_count
+from sitindw.dws_user_active_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### ua_video_connect_recieve_cnt 近7日收到视频来电次数（女端）
+
+```yaml
+metric: ua_video_connect_recieve_cnt
+aliases:
+- 近7日收到视频来电次数（女端）
+domain: sitin
+definition: 近7日收到视频来电次数（女端）
+source_table: sitindw.dws_user_active_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_recieve_cnt) AS ua_video_connect_recieve_cnt
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日收到视频来电次数（女端）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_recieve_cnt) AS ua_video_connect_recieve_cnt
+from sitindw.dws_user_active_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### ua_video_connect_succ_cnt 近7日视频通话（接通）次数（女端）
+
+```yaml
+metric: ua_video_connect_succ_cnt
+aliases:
+- 近7日视频通话（接通）次数（女端）
+domain: sitin
+definition: 近7日视频通话（接通）次数（女端）
+source_table: sitindw.dws_user_active_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_succ_cnt) AS ua_video_connect_succ_cnt
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日视频通话（接通）次数（女端）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_succ_cnt) AS ua_video_connect_succ_cnt
+from sitindw.dws_user_active_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### ua_video_connect_call_duration 近7日视频通话总时长（秒）（女端）
+
+```yaml
+metric: ua_video_connect_call_duration
+aliases:
+- 近7日视频通话总时长（秒）（女端）
+domain: sitin
+definition: 近7日视频通话总时长（秒）（女端）
+source_table: sitindw.dws_user_active_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(video_connect_call_duration) AS ua_video_connect_call_duration
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日视频通话总时长（秒）（女端）。
+
+#### 参考 SQL
+
+```sql
+select sum(video_connect_call_duration) AS ua_video_connect_call_duration
+from sitindw.dws_user_active_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值
+
+### ua_avg_video_connect_call_duration 近7日平均视频通话总时长（秒）（女端）
+
+```yaml
+metric: ua_avg_video_connect_call_duration
+aliases:
+- 近7日平均视频通话总时长（秒）（女端）
+domain: sitin
+definition: 近7日平均视频通话总时长（秒）（女端）
+source_table: sitindw.dws_user_active_profile_df
+layer: DWS
+partition:
+  key: pt
+  format: yyyymmdd
+  timezone: America/New_York
+compute:
+  expression: sum(avg_video_connect_call_duration) AS ua_avg_video_connect_call_duration
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+近7日平均视频通话总时长（秒）（女端）。
+
+#### 参考 SQL
+
+```sql
+select sum(avg_video_connect_call_duration) AS ua_avg_video_connect_call_duration
+from sitindw.dws_user_active_profile_df
+where {partition}
+```
+
+#### 坑
+
+- 底表一行一用户快照；跨天直接 `sum` 会把同一用户重复计入，只能按单个分区看或按天分组看趋势
+- 画像字段可能为 NULL/unknown，分组时不要当真实值

@@ -28,4 +28,4 @@ CREATE TABLE IF NOT EXISTS sitindw.dws_ug_level_stat_di(
 PARTITIONED BY (
     pt STRING COMMENT '分区日期，yyyyMMdd，北京时间（因为投放账号都是挂在北京时区下）'
 )
-STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='投放转化统计');
+STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='投放转化统计') LIFECYCLE 36500;

@@ -243,7 +243,7 @@ def test_portable_expression_precedence_and_open_vendor_tokens():
 def test_legacy_import_and_native_dump_preserve_all_existing_metrics(tmp_path):
     original = yaml.safe_load(MODEL_PATH.read_text(encoding="utf-8"))
     migrated = normalize_document(original)
-    assert original["version"] == "0.2.0.dev0" and migrated["version"] == VERSION
+    assert original["version"] == VERSION and migrated["version"] == VERSION
     validate_document(migrated)
     legacy = OssieKnowledgeBase()
     path = write_model(tmp_path, legacy.document)

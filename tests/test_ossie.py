@@ -314,31 +314,29 @@ def test_unknown_enum_filter_value_is_rejected(semantic_kb, tmp_path):
 def test_model_rejects_dimension_not_in_fields(tmp_path):
     document = yaml.safe_load(MODEL_PATH.read_text(encoding="utf-8"))
     dataset = next(item for item in document["datasets"] if item["name"] == "dwd_trade_payment_di")
-    metadata = yaml.safe_load(dataset["custom_extensions"][0]["data"])
-    metadata["dimensions"].append({"column": "not_a_column", "synonyms": [], "values": []})
-    dataset["custom_extensions"][0]["data"] = json.dumps(metadata, ensure_ascii=False)
+    metadata = dataset["nonportable_extensions"][0]["data"]
+    metadata["query_dimensions"].append("not_a_column")
     path = tmp_path / "semantic.yaml"
     path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
-    with pytest.raises(KnowledgeBaseError, match="不在字段里"):
+    with pytest.raises(KnowledgeBaseError, match="查询维度"):
         OssieKnowledgeBase(path)
 
 
 def test_model_rejects_unknown_expression_column(tmp_path):
     document = yaml.safe_load(MODEL_PATH.read_text(encoding="utf-8"))
     metric = next(item for item in document["metrics"] if item["name"] == "payment_amount")
-    metric["expression"]["dialects"][0]["expression"] = "sum(not_a_column)"
+    metric["expression"]["dialects"][0]["expression"] = "sum(dwd_trade_payment_di.not_a_column)"
     path = tmp_path / "semantic.yaml"
     path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
-    with pytest.raises(KnowledgeBaseError, match="未知字段"):
+    with pytest.raises(KnowledgeBaseError, match="未声明字段|未知字段"):
         OssieKnowledgeBase(path)
 
 
 def test_model_rejects_unknown_partition_column(tmp_path):
     document = yaml.safe_load(MODEL_PATH.read_text(encoding="utf-8"))
     metric = next(item for item in document["metrics"] if item["name"] == "payment_amount")
-    metadata = yaml.safe_load(metric["custom_extensions"][0]["data"])
+    metadata = metric["nonportable_extensions"][0]["data"]
     metadata["partition"]["key"] = "dt"
-    metric["custom_extensions"][0]["data"] = json.dumps(metadata, ensure_ascii=False)
     path = tmp_path / "semantic.yaml"
     path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
     with pytest.raises(KnowledgeBaseError, match="分区字段"):

@@ -21,4 +21,4 @@ CREATE TABLE IF NOT EXISTS sitindw.dim_ug_promotion_detail_df(
 PARTITIONED BY (
     pt STRING
 )
-STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='增长投放账号维表', 'transactional'='true') LIFECYCLE 26500;
+STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='增长投放账号维表', 'transactional'='true') LIFECYCLE 36500;

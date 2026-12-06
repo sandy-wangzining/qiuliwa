@@ -7,7 +7,8 @@
 --    埋点事件取 sitindw.dwd_byteplus_event_hi（分区 pt 为美东事件小时 yyyyMMddHH，按前 8 位归日）；
 --    用户画像取 sitindw.dim_byteplus_user_profile_df 最新分区（max_pt，当前值口径），按 is_us = true 筛美国用户，画像缺失的用户按新用户计入；
 --    app_name 统一取 dim_pub_app_df 的 app_name（按 byteplus_id 关联）；事件 app_name 不再使用，dim 缺失的 app_id 不进入本表。
--- 2. App 范围：BytePlus 全部男端 App，不限制 app_id；排除 app_id = 653834（女端 PWA）。
+-- 2. App 范围：BytePlus 全部男端 App，不限制 app_id；排除 app_id = 653834（女端 PWA），
+--    并排除 app_package 以 test. 开头的测试包（当前主要为 test.notification.app），避免测试数据抬高 DAU；
 --    app_name 取 8 天窗口内 DWD 出现的全部男端 App；当天实际有数据的 App × user_type（新用户/老用户/ALL）维度输出，
 --    无数据的组合不输出行。
 -- 3. 用户范围：ssid（BytePlus DataFinder 用户 ID）作为用户键；画像存在时只保留 is_us = true 的美国用户，
@@ -30,7 +31,9 @@
 --    无上述事件的 App 回退到通用 *_receive_message_from_user；发消息 = 客户端 *_send_message_to_user；
 --    视频渗透用户 = *_call_end 且 0 < call_duration <= 3600 的去重 ssid；视频时长 = 同口径 call_duration 合计（单次上限 3600 秒）；
 --    语音消息 = 收消息事件 message_type='voice'（按 PRD）；
---    击穿 = *_chat_list_new_added 且 source='pity_random_v2'；击穿 pair = 当日 (ssid, target_id) 去重，
+--    击穿：老 App（24 个 app_id）沿用 *_chat_list_new_added 且 source='pity_random_v2'，事件名含 android、ios 的变体不参与；
+--    其余 App 只认 g_chat_list_new_added 且 source='pity_random_v2'；
+--    击穿 pair = 当日 (ssid, target_id) 去重，
 --    target_id 取 params.target_id、params.other_user_id、params.receiver_user_id 中第一个非空值，
 --    三者为空的事件仍计入击穿用户数与击穿次数、但不计入击穿 pair；
 --    击穿回复 = 同一 (ssid, target_id) 当日存在客户端 *_send_message_to_user（receiver_user_id = target_id）；
@@ -38,7 +41,7 @@
 --    人均使用时长分母为 dau；人均收消息数、人均发消息数、人均视频时长、人均击穿次数分母分别为收消息用户数、
 --    发消息用户数、视频用户数、击穿用户数；击穿回复率分母为击穿 pair 数。
 -- 6. 追发、小时舔狗：业务口径待确认，本表暂不产出，人数与比率输出 NULL；
---    天级舔狗 = 当日有 app_launch 且收到 ≥1 条击穿消息（*_chat_list_new_added 且 source='pity_random_v2'）的去重 ssid 数，发送方不限；
+--    天级舔狗 = 当日有 app_launch 且收到 ≥1 条击穿消息（老 App 按 *_chat_list_new_added 排除 android/ios，其他 App 按 g_chat_list_new_added）的去重 ssid 数，发送方不限；
 --    day_dog_rate = day_dog_uv ÷ 本行 dau。
 -- 7. 输出粒度：业务日 pt × app_name × user_type；app_name 含全部男端 App 和 ALL 全部（ALL 行为跨 App 求和、不去重，
 --    同一用户活跃于多个 App 会在 ALL 行重复计数）；user_type 含 新用户、老用户、ALL 全部（group by ... with cube）；
@@ -90,9 +93,9 @@ create table if not exists ads_male_overview_di
     send_message_per_active_user    decimal(19,4)  comment '人均发消息数，条/人：发送消息条数除以发消息用户数，分母为 0 时为 NULL',
     video_seconds                   decimal(19,4)  comment '视频时长，秒：*_call_end 且 0 < call_duration <= 3600 的 call_duration 合计（单次上限 3600 秒）',
     video_minutes_per_active_user   decimal(19,4)  comment '人均视频时长，分钟/人：视频时长除以 60 再除以视频用户数，分母为 0 时为 NULL',
-    break_uv                        bigint         comment '击穿用户数：当日 *_chat_list_new_added 且 source=pity_random_v2 的去重 ssid 数',
+    break_uv                        bigint         comment '击穿用户数：老 App 按 *_chat_list_new_added 且 source=pity_random_v2（排除 android/ios 变体），其他 App 按 g_chat_list_new_added；去重 ssid 数',
     break_rate                      decimal(19,4)  comment '击穿渗透率：击穿用户数除以 dau，分母为 0 时为 NULL',
-    break_count                     bigint         comment '击穿次数：当日 *_chat_list_new_added 且 source=pity_random_v2 的事件条数',
+    break_count                     bigint         comment '击穿次数：老 App 按 *_chat_list_new_added（排除 android/ios 变体），其他 App 按 g_chat_list_new_added；source=pity_random_v2 的事件条数',
     break_per_active_user           decimal(19,4)  comment '人均击穿次数，次/人：击穿次数除以击穿用户数，分母为 0 时为 NULL',
     break_pair_count                bigint         comment '击穿 pair 数：当日 (ssid, target_id) 去重数，target_id 取 target_id、other_user_id、receiver_user_id 中第一个非空值，三者为空的事件不计入 pair',
     break_replied_pair_count        bigint         comment '击穿回复 pair 数：击穿 pair 中同一 (ssid, target_id) 当日存在客户端 *_send_message_to_user 的 pair 数',
@@ -105,7 +108,7 @@ create table if not exists ads_male_overview_di
     voice_message_rate              decimal(19,4)  comment '语音消息渗透率：语音消息用户数除以 dau，分母为 0 时为 NULL',
     follow_send_uv                  bigint         comment '追发用户数：业务口径待确认，暂不产出，输出 NULL',
     follow_send_rate                decimal(19,4)  comment '追发渗透率：业务口径待确认，暂不产出，输出 NULL',
-    day_dog_uv                      bigint         comment '天级舔狗用户数：当日有 app_launch 且收到 ≥1 条击穿消息（*_chat_list_new_added 且 source=pity_random_v2）的去重 ssid 数，发送方不限',
+    day_dog_uv                      bigint         comment '天级舔狗用户数：当日有 app_launch 且收到 ≥1 条击穿消息（老 App 按 *_chat_list_new_added 排除 android/ios，其他 App 按 g_chat_list_new_added）的去重 ssid 数，发送方不限',
     day_dog_rate                    decimal(19,4)  comment '天级舔狗渗透率：day_dog_uv 除以本行 dau，分母为 0 时为 NULL',
     hour_dog_uv                     bigint         comment '小时舔狗用户数：业务口径待确认，暂不产出，输出 NULL',
     hour_dog_rate                   decimal(19,4)  comment '小时舔狗渗透率：业务口径待确认，暂不产出，输出 NULL',
@@ -150,7 +153,12 @@ event_base as (
         cast(get_json_object(t1.params, '$.call_duration') as double) as call_duration,
         get_json_object(t1.params, '$.message_type') as message_type,
         get_json_object(t1.params, '$.source') as source,
-        coalesce(get_json_object(t1.params, '$.target_id'), get_json_object(t1.params, '$.other_user_id'), get_json_object(t1.params, '$.receiver_user_id')) as target_id
+        coalesce(get_json_object(t1.params, '$.target_id'), get_json_object(t1.params, '$.other_user_id'), get_json_object(t1.params, '$.receiver_user_id')) as target_id,
+        case
+            when t1.app_id in (623101, 789569, 799585, 812405, 817969, 844532, 906534, 923388, 925701, 941399, 957995, 1020408, 1031352, 1035336, 1056237, 1058529, 1058533, 1063642, 1071897, 1072620, 1075814, 1080359, 1082809, 1082833) and t1.event rlike 'chat_list_new_added$' and t1.event not rlike 'android' and t1.event not rlike 'ios' and get_json_object(t1.params, '$.source') = 'pity_random_v2' then 1
+            when t1.event = 'g_chat_list_new_added' and get_json_object(t1.params, '$.source') = 'pity_random_v2' then 1
+            else 0
+        end as is_break_event
     from sitindw.dwd_byteplus_event_hi t1
     inner join (
         select
@@ -170,6 +178,8 @@ event_base as (
     where t1.pt >= concat(to_char(dateadd(to_date('${bizdate}', 'yyyyMMdd'), -7, 'dd'), 'yyyyMMdd'), '00')
       and t1.pt <= concat('${bizdate}', '23')
       and t1.app_id <> 653834
+      -- 测试包与正式包共用 app_id，只能按 app_package 排除 test.* 测试包（如 test.notification.app）
+      and lower(coalesce(t1.app_package, '')) not like 'test.%'
       and t1.ssid is not null
       and t1.ssid <> ''
       and (t3.ssid is null or t3.is_us_flag = 1)
@@ -352,7 +362,7 @@ from (
                     sum(case when event rlike 'send_message_to_user$' and event not rlike 'server' then 1 else 0 end) as send_message_count,
                     max(case when event rlike 'call_end$' and call_duration > 0 and call_duration <= 3600 then 1 else 0 end) as video_flag,
                     cast(sum(case when event rlike 'call_end$' and call_duration > 0 and call_duration <= 3600 then call_duration else 0 end) as decimal(19, 4)) as video_seconds,
-                    sum(case when event rlike 'chat_list_new_added$' and source = 'pity_random_v2' then 1 else 0 end) as break_count,
+                    sum(is_break_event) as break_count,
                     max(case when (event rlike 'receive_message_from_user_inchat$' or (event rlike 'receive_message_from_user$' and event not rlike 'server')) and coalesce(message_type, '') = 'voice' then 1 else 0 end) as voice_message_flag
                 from event_base
                 group by day, app_id, ssid
@@ -372,11 +382,11 @@ from (
                     app_id,
                     ssid,
                     target_id,
-                    max(case when event rlike 'chat_list_new_added$' and source = 'pity_random_v2' then 1 else 0 end) as is_break_pair,
+                    max(is_break_event) as is_break_pair,
                     max(case when event rlike 'send_message_to_user$' and event not rlike 'server' then 1 else 0 end) as has_send
                 from event_base
                 where target_id is not null
-                  and (event rlike 'chat_list_new_added$' or (event rlike 'send_message_to_user$' and event not rlike 'server'))
+                  and (is_break_event = 1 or (event rlike 'send_message_to_user$' and event not rlike 'server'))
                 group by day, app_id, ssid, target_id
             ) t1
             group by day, app_id, ssid

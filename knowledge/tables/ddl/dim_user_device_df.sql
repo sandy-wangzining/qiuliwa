@@ -12,4 +12,4 @@ CREATE TABLE IF NOT EXISTS sitindw.dim_user_device_df(
 PARTITIONED BY (
     pt STRING COMMENT '快照日期 yyyyMMdd（美东）'
 )
-STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='BytePlus 用户-设备维表：一行一个 user_id + device_id + bd_did 组合，用于同设备用户关联') LIFECYCLE 90;
+STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='BytePlus 用户-设备维表：一行一个 user_id + device_id + bd_did 组合，用于同设备用户关联') LIFECYCLE 36500;
