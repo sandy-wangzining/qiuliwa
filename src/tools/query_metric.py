@@ -166,11 +166,12 @@ def _parallel_metrics(question: str, kb: MetricCatalog) -> list[MetricCard]:
 #: 明细/导出类问法：要的是「按表看原始行」，不是指标聚合。模型偶尔会把
 #: 「导出…全部订单信息」映射成某个单表指标并执行一个无关的 SUM——那个数
 #: 看着正常，却完全不是用户要的东西。这里做确定性识别，在执行前拒答。
-#: 动词与名词组的间隔按同一小句放宽：长表名/业务限定会把「导出」和
-#: 「完整字段的表格」拉开到 60 字符以上，固定 30 字符窗口会漏掉这种
-#: 同形态导出问法（实测执行了无关的支付金额聚合）。
+#: 动词与名词组的间隔按**同一小句**放宽：脱敏长表名/业务限定会把「导出」和
+#: 「完整字段的表格」拉开到 90 字符以上，固定窗口会漏掉这种同形态导出问法
+#: （实测执行了无关的支付金额聚合）。表名长度和业务限定不作为独立依据，
+#: 判定只看「导出动作 + 原始行对象」是否同句出现。
 _EXPORT_DETAIL_RE = re.compile(
-    r"(?:导出|下载|导一份|导成|导为|拉取|拉一份)[^。；;！!？?\n]{0,90}?"
+    r"(?:导出|下载|导一份|导成|导为|拉取|拉一份)[^。；;！!？?\n]*?"
     r"(?:明细|记录|订单|字段|全部信息|全部字段|全部数据|所有信息|所有字段|所有数据|"
     r"原始|表格|excel|csv|数据)",
     re.IGNORECASE,
@@ -203,6 +204,14 @@ _DETAIL_VERB_RE = re.compile(
     r"[^，。；;！!？?\n]{0,8}?明细",
     re.IGNORECASE,
 )
+#: 「明细表」出现在**来源位置**（用/从/通过 X 明细表、X 明细表里）时，
+#: 用户要的是该表上的度量：「用退款明细表查一下昨天的退款金额」是金额聚合，
+#: 不能按导出明细拒掉。只和明确的度量对象（金额/笔数/行数…）一起生效，
+#: 「用退款明细表导出」仍走导出分支，「查一下上个月的退款明细」仍是原始行。
+_DETAIL_SOURCE_RE = re.compile(
+    r"(?:用|使用|通过|从|在)[^。；;！!？?\n]{0,12}?明细表|明细表(?:里|中|里面)",
+    re.IGNORECASE,
+)
 # 聚合诉求：「请用退款明细表统计昨天的退款金额合计」要的是确定聚合
 # （退款金额合计），「明细表」只是来源名词——不能按导出明细拒掉。
 # 只认明确的「聚合动词 + 度量对象」组合；「查一下上个月的退款明细」没有
@@ -222,10 +231,10 @@ def _raw_detail_request(question: str) -> bool:
 
     只认明确的原始行诉求；「近7天各产品的退款率」这类聚合问法、以及卡片
     别名里带「明细关联」的指标名都不命中。「明细表/明细」作为**来源名词**
-    出现、且原话有明确聚合诉求（「统计…金额合计」「…明细行数」）时也不是
-    导出——要的是那个聚合结果，不是原始行。明确「列出/查每条明细」这类
-    **原始行动词诉求**优先：即使同句混着「统计金额」，也是混合诉求，
-    澄清且执行 0 次，不静默只交付聚合。
+    出现、且原话有明确度量对象（「统计…金额合计」「…明细行数」「查一下…
+    退款金额」）时也不是导出——要的是该表上的聚合结果，不是原始行。明确
+    「列出/查每条明细」这类**原始行动词诉求**优先：即使同句混着「统计金额」，
+    也是混合诉求，澄清且执行 0 次，不静默只交付聚合。
     """
     text = question or ""
     if _EXPORT_DETAIL_RE.search(text):
@@ -235,6 +244,10 @@ def _raw_detail_request(question: str) -> bool:
         # 明确的聚合诉求优先于「明细表」这类来源名词，不能让它在执行前被误拒；
         # 但同句还带明确原始行诉求（「列出每条…明细」「把所有字段都列出来」
         # 「请给我原始行」）是混合诉求，澄清、零执行，不能只静默交付聚合。
+        return bool(_ROW_LISTING_RE.search(text) or _RAW_ROW_MIX_RE.search(text))
+    if _DETAIL_SOURCE_RE.search(text) and _AGGREGATE_MEASURE_RE.search(text):
+        # 「用退款明细表查一下昨天的退款金额」：来源位置的「明细表」+ 明确度量
+        # = 该表上的聚合，不是导出明细行；混合了原始行诉求时仍澄清、零执行。
         return bool(_ROW_LISTING_RE.search(text) or _RAW_ROW_MIX_RE.search(text))
     if _DETAIL_VERB_RE.search(text):
         # 「列出每条退款明细，再统计金额合计」：明确要原始行，混合诉求澄清、零执行。
@@ -929,17 +942,38 @@ def _money_count_signals(text: str) -> tuple[bool, bool]:
 #: 必须由代码补进受限参数或核对旧入口 SQL 真的兑现了谓词。阈值支持纯数字、
 #: 千分位（10,000）、万/亿单位（1万、1.5万）与中文数字（十、一万、十万）
 #: 等常见写法；「金额+比较词」出现但数值无法确定时，调用方澄清且执行 0 次。
-_AMOUNT_THRESHOLD_RE = re.compile(
-    r"金额\s*(?P<op>>=|>|大于|超过|高于|多于|不小于|不少于|不低于)"
+#: 下界（大于/不小于）、上界（小于/不超过）、后缀（在10以上/以下）和区间
+#: （在3到10之间）是同一套诉求的不同形态，区间按两个比较项（>= 下界、
+#: <= 上界）落实——「大于1且小于2」这类并列条件必须两个谓词同时生效。
+#: 比较符交替顺序刻意把「大于等于/小于等于」放在「大于/小于」前面：
+#: 正则 alternation 先命中者胜，反了会把「小于等于」截成「小于」。
+_AMOUNT_ITEM_RE = re.compile(
+    r"(?:(?P<anchor>金额)\s*)?"
+    r"(?P<op>>=|<=|>|<|大于等于|不小于|不少于|不低于|"
+    r"小于等于|不超过|不大于|不多于|"
+    r"大于|超过|高于|多于|小于|低于|不到|不足)"
     r"\s*(?P<num>[0-9零一二两三四五六七八九十百千万亿,.\s]+)"
-    r"|金额\s*在\s*(?P<num2>[0-9零一二两三四五六七八九十百千万亿,.\s]+?)"
-    r"\s*(?P<op2>以上|及以上|之上)"
 )
+#: 「金额在10以上」的后缀形态：数值在前、方向词在后。
+_AMOUNT_SUFFIX_RE = re.compile(
+    r"金额\s*在\s*(?P<num>[0-9零一二两三四五六七八九十百千万亿,.\s]+?)"
+    r"\s*(?P<op>以上|及以上|之上|以下|及以下|之下)"
+)
+#: 「金额在3到10之间」的区间形态：两个边界按 >= 下界、<= 上界 落实。
+_AMOUNT_RANGE_RE = re.compile(
+    r"金额\s*在\s*(?P<lo>[0-9零一二两三四五六七八九十百千万亿,.\s]+?)"
+    r"\s*(?:到|至|~|～|—|–|－|-)\s*"
+    r"(?P<hi>[0-9零一二两三四五六七八九十百千万亿,.\s]+?)\s*(?:之间|以内|内)"
+)
+#: 两个并列阈值之间的连接词：「大于1且小于2」的第二项没有「金额」前缀，
+#: 只有中间是纯连接词时才并入同一份金额条件，不能把句子别处的比较拉进来。
+_AMOUNT_CONJUNCTION_GAP = re.compile(r"^[\s,，、]*(?:且|并且|和|同时|以及|还有|也)[\s,，、]*$")
 #: 「金额+比较词」出现但后面没有能解析的数值（「金额大于几万」「金额在多少以上」）——
 #: 阈值没法兑现时宁可澄清，也不能执行无阈值查询把 1 笔当成带阈值的答案。
 _AMOUNT_COMPARISON_HINT_RE = re.compile(
-    r"金额\s*(?:大于|超过|高于|多于|不小于|不少于|不低于|>=|>)"
-    r"|金额\s*在[^。；;！!？?\n]{0,6}?(?:以上|及以上|之上)"
+    r"金额\s*(?:大于|超过|高于|多于|不小于|不少于|不低于|大于等于|>=|>"
+    r"|小于|低于|不到|不足|小于等于|不超过|不大于|不多于|<=|<)"
+    r"|金额\s*在[^。；;！!？?\n]{0,10}?(?:以上|及以上|之上|以下|及以下|之下|之间|以内)"
 )
 _CN_DIGITS = {
     "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
@@ -1007,7 +1041,14 @@ def _parse_amount_threshold_value(token: str) -> float | None:
         tail = ascii_match.group("tail")
         if tail:
             # 「1万5」=15000：万后无单位的单个数字是千位口语。
-            value += _CN_DIGITS.get(tail, int(tail)) * (1000 if unit == "万" else 10000000)
+            # 先查中文数字表再试阿拉伯数字——`_CN_DIGITS.get(tail, int(tail))`
+            # 的默认参数会提前求值 `int("五")`，直接抛 ValueError。
+            tail_value = _CN_DIGITS.get(tail)
+            if tail_value is None and tail.isdigit():
+                tail_value = int(tail)
+            if tail_value is None:
+                return None
+            value += tail_value * (1000 if unit == "万" else 10000000)
         return value
     return _parse_cn_integer(token)
 
@@ -1026,17 +1067,82 @@ def _decimal_threshold_text(value) -> str:
     return repr(float(value))
 
 
+def _amount_threshold_items(text: str) -> list[tuple[str, float]] | None:
+    """从原话里收集全部单笔金额阈值，返回 [(比较符, 阈值), …]，按出现顺序。
+
+    三种形态共用同一套解析：
+      - 普通比较（`金额大于1`、`金额小于2`）：有「金额」前缀，或与上一个已
+        接受的比较之间只有连接词（「大于1**且**小于2」的第二项）；
+      - 后缀（`金额在10以上` / `在10以下`）：数值在前、方向词在后；
+      - 区间（`金额在3到10之间`）：按 `>= 3` 与 `<= 10` 两个比较项落实。
+
+    阈值数值解析失败返回 None——调用方必须澄清且执行 0 次，不能执行一个
+    没有谓词的查询把无阈值结果当答案。
+    """
+    text = (text or "").translate(_FULLWIDTH_TO_HALFWIDTH)
+    candidates: list[tuple[int, int, str, bool, str | float]] = []
+    range_span: tuple[int, int] | None = None
+
+    range_match = _AMOUNT_RANGE_RE.search(text)
+    if range_match is not None:
+        lo = _parse_amount_threshold_value(range_match.group("lo"))
+        hi = _parse_amount_threshold_value(range_match.group("hi"))
+        if lo is None or hi is None:
+            return None
+        range_span = (range_match.start(), range_match.end())
+        candidates.append((range_match.start(), range_match.end(), ">=", True, lo))
+        candidates.append((range_match.start(), range_match.end(), "<=", True, hi))
+    for match in _AMOUNT_SUFFIX_RE.finditer(text):
+        if range_span is not None and range_span[0] <= match.start() < range_span[1]:
+            continue
+        candidates.append((
+            match.start(), match.end(),
+            ">=" if match.group("op") in ("以上", "及以上", "之上") else "<=",
+            True, match.group("num"),
+        ))
+    item_ops = {
+        ">": ">", "大于": ">", "超过": ">", "高于": ">", "多于": ">",
+        ">=": ">=", "大于等于": ">=", "不小于": ">=", "不少于": ">=", "不低于": ">=",
+        "<": "<", "小于": "<", "低于": "<", "不到": "<", "不足": "<",
+        "<=": "<=", "小于等于": "<=", "不超过": "<=", "不大于": "<=", "不多于": "<=",
+    }
+    for match in _AMOUNT_ITEM_RE.finditer(text):
+        if range_span is not None and range_span[0] <= match.start() < range_span[1]:
+            continue
+        candidates.append((
+            match.start(), match.end(), item_ops[match.group("op")],
+            bool(match.group("anchor")), match.group("num"),
+        ))
+
+    items: list[tuple[str, float]] = []
+    last_end: int | None = None
+    for start, end, op, anchored, token in sorted(candidates, key=lambda item: item[0]):
+        if not anchored and (
+            last_end is None or not _AMOUNT_CONJUNCTION_GAP.fullmatch(text[last_end:start])
+        ):
+            # 没有「金额」前缀的比较：只有紧跟一个已接受的比较（中间纯连接词）
+            # 才并入同一份金额条件，否则是句子别处的比较，不归金额管。
+            continue
+        value = token if isinstance(token, (int, float)) else _parse_amount_threshold_value(token)
+        if value is None:
+            return None
+        items.append((op, value))
+        last_end = end
+    return items or None
+
+
 def _amount_threshold_requirement(
     question: str, card: MetricCard,
-) -> tuple[str, str, float] | str | None:
-    """原话给退款笔数/金额卡加了单笔金额阈值时，返回 (列名, 比较符, 阈值)。
+) -> list[tuple[str, str, float]] | str | None:
+    """原话给退款笔数/金额卡加了单笔金额阈值时，返回 [(列名, 比较符, 阈值), …]。
 
     只对已证实的退款配对卡（refund_count / refund_amount）生效：它们的
     明细行金额列是 amount，「金额大于 N」就是 `amount > N` 的行级筛选。
     模型漏填阈值时 COUNT 照样语法正确、数字看着正常（返回无阈值的笔数），
     必须由代码补进受限参数；旧入口的模型 SQL 则由护栏核对谓词是否真的兑现。
-    返回**字符串**表示原话提到阈值但数值无法确定，调用方必须澄清且执行 0 次；
-    返回 None 表示原话没有阈值诉求。
+    区间与并列条件全部生效：每一项都是完整谓词，一项都不能丢。
+    返回**字符串**表示原话提到阈值但条件无法确定（数值不明、上下界矛盾），
+    调用方必须澄清且执行 0 次；返回 None 表示原话没有阈值诉求。
     """
     if (
         card.metric not in {"refund_count", "refund_amount"}
@@ -1046,25 +1152,50 @@ def _amount_threshold_requirement(
     text = (question or "").translate(_FULLWIDTH_TO_HALFWIDTH)
     if not _AMOUNT_COMPARISON_HINT_RE.search(text):
         return None
-    match = _AMOUNT_THRESHOLD_RE.search(text)
-    token = None
-    op = None
-    if match is not None:
-        token = match.group("num") or match.group("num2")
-        op = match.group("op") or match.group("op2")
-    value = _parse_amount_threshold_value(token) if token else None
-    if value is None or not math.isfinite(value):
+    items = _amount_threshold_items(text)
+    if items is None:
         return (
-            "原话提到单笔金额阈值（「金额大于…」），但阈值数值无法确定"
-            "（如「几万」「多少」这类不确定写法）。请给出具体金额后重试，"
-            "本次没有执行取数。"
+            "原话提到单笔金额阈值（「金额大于…」「金额在…到…之间」），"
+            "但阈值数值无法确定（如「几万」「多少」这类不确定写法）。"
+            "请给出具体金额后重试，本次没有执行取数。"
         )
-    op = ">=" if op in (">=", "不小于", "不少于", "不低于", "以上", "及以上", "之上") else ">"
-    if value.is_integer():
-        # 整数值保持 int：编译 SQL 与护栏片段都写成 10000，不会一边
-        # 10000 一边 10000.0 被 token 级核对误拦。
-        value = int(value)
-    return "amount", op, value
+    for _op, value in items:
+        if not math.isfinite(value):
+            return (
+                "原话里的单笔金额阈值数值无效，请给出具体金额后重试，"
+                "本次没有执行取数。"
+            )
+    bounds: dict[str, float] = {}
+    for op, value in items:
+        if op in (">", ">="):
+            bounds["lo"] = max(bounds.get("lo", float("-inf")), value)
+            bounds["lo_eq"] = op == ">="
+        else:
+            bounds["hi"] = min(bounds.get("hi", float("inf")), value)
+            bounds["hi_eq"] = op == "<="
+    if (
+        "lo" in bounds
+        and "hi" in bounds
+        and (
+            bounds["lo"] > bounds["hi"]
+            or (
+                bounds["lo"] == bounds["hi"]
+                and not (bounds.get("lo_eq") and bounds.get("hi_eq"))
+            )
+        )
+    ):
+        return (
+            "原话里的金额条件互相矛盾（下界大于上界，或边界相等但区间是开的），"
+            "没有任何金额能同时满足；请核对金额条件后重试，本次没有执行取数。"
+        )
+    result = []
+    for op, value in items:
+        if isinstance(value, float) and value.is_integer():
+            # 整数值保持 int：编译 SQL 与护栏片段都写成 10000，不会一边
+            # 10000 一边 10000.0 被 token 级核对误拦。
+            value = int(value)
+        result.append(("amount", op, value))
+    return result
 
 
 def _refund_pair_replacement(card: MetricCard, kb: MetricCatalog, want_metric: str) -> MetricCard | None:
@@ -1563,9 +1694,10 @@ class _QuerySpec:
     # 原话里明确的平台限定（列名, 取值）与排名 N。模型漏掉时要由代码补进
     # 受限参数或核对旧入口的 SQL（见 `_platform_requirement` / `_rank_sql_problem`）。
     required_platform: tuple[str, list[str]] | None = None
-    # 原话里明确的单笔金额阈值（列名, 比较符, 阈值）。对退款笔数/金额卡生效，
-    # 同样由代码补进受限参数 / 护栏核对旧入口 SQL（见 `_amount_threshold_requirement`）。
-    required_amount_filter: tuple[str, str, float] | None = None
+    # 原话里明确的单笔金额阈值 [(列名, 比较符, 阈值), …]。区间/并列条件会拆成
+    # 多项，对退款笔数/金额卡生效，同样由代码补进受限参数 / 护栏核对旧入口 SQL
+    # （见 `_amount_threshold_requirement`）。
+    required_amount_filter: list[tuple[str, str, float]] | None = None
     required_rank: int | None = None
     # None = 未明确方向，沿用普通 Top N 的降序；False = 用户明确升序/最低。
     required_rank_descending: bool | None = None
@@ -1862,14 +1994,15 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
                 )
                 if spec.required_platform else []
             ),
-            # 「金额大于 N」的阈值同理：旧入口的模型 SQL 漏写谓词时会静默
-            # 返回无阈值的笔数，护栏必须核对谓词真的兑现。
+            # 「金额大于 N」「金额在 3 到 10 之间」的阈值同理：旧入口的模型 SQL
+            # 漏写任何一个谓词都会静默换口径，护栏必须核对每一条谓词真的兑现。
             *(
-                [(
-                    f"{spec.required_amount_filter[0]} "
-                    f"{spec.required_amount_filter[1]} "
-                    f"{_decimal_threshold_text(spec.required_amount_filter[2])}"
-                )]
+                [
+                    (
+                        f"{column} {op} {_decimal_threshold_text(value)}"
+                    )
+                    for column, op, value in spec.required_amount_filter
+                ]
                 if spec.required_amount_filter else []
             ),
         ],
@@ -2681,6 +2814,26 @@ def _run_impl(
             intent = parse.reconcile_direct_time(question, intent, kb, today=today)
 
 
+        # **纯寒暄/收尾句不能落进指标聚合。** 「谢谢你，先这样」整句没有任何
+        # 取数依据，模型误判成指标查询时会给一个错误但可执行的指标槽位——执行
+        # 一条无关的 SUM 是最坏的那种"看着正常"的错误。与首步理解的强制分流
+        # 共用同一判据，已确认条件复跑（conditions 非空）不经过这里。
+        if conditions is None and parse._PLEASANTRY.fullmatch((question or "").strip()):
+            note("parse", "识别到寒暄/收尾，本轮不执行取数")
+            return _result(
+                ok=False,
+                question=question,
+                message=(
+                    "这句话看起来是寒暄或收尾，不像是要查数。"
+                    "需要查数的话可以说「近7天各产品的支付金额」这样的问法，"
+                    "也可以问某个指标的口径。"
+                ),
+                intent=intent,
+                steps=steps,
+                final_answer=True,
+                conversation_id=conversation.id if conversation else "",
+            )
+
         # **明细/导出类问法不能落进指标聚合。** 用户要的是「按表看原始行」
         # （导出全部订单信息 / 全部字段 / 原始记录），而模型可能把它映射成某个
         # 单表指标，执行一个函数正确、口径完全无关的 SUM。这种情况必须在执行前
@@ -2784,7 +2937,7 @@ def _run_impl(
         #   - 排名：确定 N 后强制 limit/排序；旧入口则核对生成的 SQL 真的兑现了。
         # 已确认的 conditions 是用户选定的存量参数，跳过这一段。
         required_platform: tuple[str, list[str]] | None = None
-        required_amount_filter: tuple[str, str, float] | None = None
+        required_amount_filter: list[tuple[str, str, float]] | None = None
         required_rank: int | None = None
         required_rank_descending: bool | None = None
         required_rank_column = ""
@@ -2941,16 +3094,19 @@ def _run_impl(
                     conversation_id=conversation.id if conversation else "",
                 )
             if amount_threshold is not None:
-                column, op, value = amount_threshold
                 required_amount_filter = amount_threshold
-                op_text = ">=" if op == ">=" else ">"
-                phrase = f"金额{op_text}{_decimal_threshold_text(value)}"
-                if phrase not in intent.filters:
-                    intent.filters.append(phrase)
+                for _column, op, value in amount_threshold:
+                    phrase = f"金额{op}{_decimal_threshold_text(value)}"
+                    if phrase not in intent.filters:
+                        intent.filters.append(phrase)
                 note(
                     "parse",
                     "原话明确限定单笔金额："
-                    f"{column} {op} {_decimal_threshold_text(value)}（已写入查询条件）",
+                    + " 且 ".join(
+                        f"{column} {op} {_decimal_threshold_text(value)}"
+                        for column, op, value in amount_threshold
+                    )
+                    + "（已写入查询条件）",
                 )
             product_values, product_error = _explicit_product_requirement(
                 question, card, kb, intent
@@ -4022,9 +4178,16 @@ def _ratio_hint(
                     # sum(分子)/sum(分母) 就是公式在区间分量聚合上的值。
                     return True, (next(iter(num_terms)), next(iter(den_terms)))
                 # 带系数/常数/多分量：整体值按公式在区间分量聚合上重算。
+                # 连同原样函数形状的节点一起给摘要层：`nullif(x, 0)` 摊平成
+                # 线性系数后会丢掉「整段 x 为 0 时给 NULL」的空值规则
+                # （Q4：`nullif(refund - payment, 0)` 整段相抵时是 NULL，
+                # 线性重算会给出 0），整体值必须按节点重算。
+                nodes = multitable.ratio_formula_nodes(expression)
                 return True, interpret.FormulaOverall(
                     numerator=tuple(sorted(num_terms.items())),
                     denominator=tuple(sorted(den_terms.items())),
+                    numerator_node=nodes[0] if nodes else None,
+                    denominator_node=nodes[1] if nodes else None,
                 )
         # 表达式拆不出可证明的形状：整体值不能按区间分量聚合重算，
         # 退成「逐行如下」，绝不给一个看着正常的假整体。

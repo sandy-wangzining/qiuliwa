@@ -2999,6 +2999,90 @@ def test_列出明细再统计_混合诉求澄清零执行(kind, out):
     assert "明细" in result.message, result.message
 
 
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_用明细表查金额_按聚合执行(kind, out):
+    """Q3：「用退款明细表查一下昨天的退款金额」——「明细表」在来源位置，
+    用户要的是该表上的金额聚合。执行 1 次返回 2.1396，不能按导出明细误拒。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "用退款明细表查一下昨天的退款金额",
+        llm=_PlanStub(
+            sql="SELECT sum(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert result.card.metric == "refund_amount"
+    assert result.result.rows[0][0] == pytest.approx(2.1396)
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "这个字段是不是不全，请导出一份2026年9月 l**********_p********_unified_"
+        "payment_transactions_payment_orders_summary_data_store 表中涉及 onerway "
+        "渠道完整字段的表格",
+        "帮我导出一份 luncharity_payments_details_records_transactions_orders_"
+        "summary_by_merchant_channel_platform_data_daily 表里 2026 年 8 月的所有数据",
+    ],
+    ids=["脱敏长表名", "长业务限定"],
+)
+def test_脱敏长表名导出_超90字符窗口仍拒答零执行(kind, question, out):
+    """Q3：脱敏长表名把「导出」和「完整字段/所有数据」拉开到 90 字符以上。
+    表名长度和业务限定不作为独立依据——只要导出动作与原始行对象同句出现，
+    就按明细导出拒答、执行 0 次，即使模型映射出可执行的指标槽位。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(
+            sql="SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "payment_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0, "脱敏长表名导出必须零执行"
+    assert "导出" in result.message and "指标" in result.message, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "谢谢你，先这样",
+        "好的，谢谢",
+        "好的谢谢，先这样吧",
+    ],
+)
+def test_闲聊收尾句_模型给指标槽位也零执行(kind, question, out):
+    """Q3：纯寒暄/收尾句整句没有任何取数依据，模型误判成指标查询、给出
+    错误但可执行的指标槽位时也必须零执行——执行一条无关的 SUM 是最坏的
+    那种"看着正常"的错误。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent={
+            "metric": "payment_amount", "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+        }),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0, "闲聊/收尾必须零执行"
+    assert "寒暄" in result.message, result.message
+
+
 @pytest.mark.parametrize(
     "question",
     [
@@ -3532,6 +3616,164 @@ def test_金额阈值_模型SQL漏谓词执行前拦下(out):
 
 
 # ---------------------------------------------------------------------------
+# Q1（本轮）：上界 / 区间 / 并列阈值 / 中文尾数 / 边界差异
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "needles", "want"),
+    [
+        # 上界：样本当天唯一退款 2.1396，小于 2 的笔数是 0，不是无阈值 1 笔。
+        ("昨天退款金额小于 2 的退款记录有多少条", ["amount < 2"], 0),
+        # 区间：在 3 到 10 之间按 >= 3 且 <= 10 落实，两个谓词缺一不可。
+        ("昨天退款金额在 3 到 10 之间的退款记录有多少条",
+         ["amount >= 3", "amount <= 10"], 0),
+        # 并列：大于 1 且小于 2 两个条件同时生效（SQL 只保留 > 1 时是 1 笔错数）。
+        ("昨天退款金额大于 1 且小于 2 的退款记录有多少条",
+         ["amount > 1", "amount < 2"], 0),
+        # 中文尾数：大于 1 万五 = 15000，不能因 `int("五")` 提前求值报错。
+        ("昨天退款金额大于 1 万五的退款记录有多少条", ["amount > 15000"], 0),
+    ],
+)
+def test_金额阈值_区间与上界完整进入查询(kind, question, needles, want, out):
+    """Q1：上界、区间、并列阈值与中文尾数全部由代码补进受限参数——
+    结构化编译路径的 SQL 必须带全部谓词，样本下笔数都是 0。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(sql=_REFUND_COUNT_THRESHOLD_SQL, intent=_REFUND_COUNT_INTENT),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_count", result.message
+    assert source.executions == 1
+    assert result.result.rows[0][0] == want, result.result.rows
+    for needle in needles:
+        assert needle in result.sql, result.sql
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_金额阈值_模型漏填区间上界由代码补齐(kind, out):
+    """Q1 模型漏填分支：问「大于1且小于2」但模型只填 amount > 1 时，
+    上界 < 2 由代码补进最终参数，SQL 两条谓词都在，不能只保留 > 1 返回 1 笔。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天退款金额大于 1 且小于 2 的退款记录有多少条",
+        llm=_PlanValueStub(
+            sql=_REFUND_COUNT_THRESHOLD_SQL,
+            intent=_REFUND_COUNT_INTENT,
+            plan={"filters": [{"column": "amount", "op": ">", "value": 1}]},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert "amount > 1" in result.sql, result.sql
+    assert "amount < 2" in result.sql, result.sql
+    assert result.result.rows[0][0] == 0, result.result.rows
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_金额阈值_模型填错区间上界按原话数值替换(kind, out):
+    """Q1 冲突核对分支：问「大于1且小于2」但模型把上界填成 amount < 50，
+    以原话数值为准替换成 < 2，不能按模型的错误上界执行。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天退款金额大于 1 且小于 2 的退款记录有多少条",
+        llm=_PlanValueStub(
+            sql=_REFUND_COUNT_THRESHOLD_SQL,
+            intent=_REFUND_COUNT_INTENT,
+            plan={"filters": [{"column": "amount", "op": "<", "value": 50}]},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert "amount < 50" not in result.sql, result.sql
+    assert "amount < 2" in result.sql, result.sql
+    assert "amount > 1" in result.sql, result.sql
+    assert result.result.rows[0][0] == 0, result.result.rows
+
+
+def test_金额阈值_旧入口区间漏一个谓词执行前拦下(out):
+    """Q1 旧入口护栏分支：模型 SQL 只带 amount > 1、漏掉 < 2 时护栏拦下、
+    执行 0 次——不能静默按单边条件取数。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天退款金额大于 1 且小于 2 的退款记录有多少条",
+        llm=_PlanStub(
+            sql="SELECT count(1) AS refund_count FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925' AND amount > 1",
+            intent=_REFUND_COUNT_INTENT,
+        ),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0, "区间只兑现一边谓词的 SQL 不能执行"
+
+
+def test_金额阈值_旧入口区间两个谓词都在执行(out):
+    """Q1 旧入口对照：模型 SQL 带全 amount > 1 AND amount < 2 时执行 1 次、
+    返回 0 条——与结构化编译路径同值。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天退款金额大于 1 且小于 2 的退款记录有多少条",
+        llm=_PlanStub(
+            sql="SELECT count(1) AS refund_count FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925' AND amount > 1 AND amount < 2",
+            intent=_REFUND_COUNT_INTENT,
+        ),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert result.result.rows[0][0] == 0, result.result.rows
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "needle", "want"),
+    [
+        # 边界差异：样本金额恰好 2.1396，< 与 <= 的答案必须不同。
+        ("昨天退款金额小于 2.1396 的退款记录有多少条", "amount < 2.1396", 0),
+        ("昨天退款金额小于等于 2.1396 的退款记录有多少条", "amount <= 2.1396", 1),
+        # 正向对照：大于 1 执行 1 次返回 1 笔，产品与日期条件不受影响。
+        ("昨天退款金额大于 1 的有多少笔", "amount > 1", 1),
+    ],
+)
+def test_金额阈值_边界与正向对照(kind, question, needle, want, out):
+    """Q1：金额恰好等于边界时 < 与 <= 答案不同；正向对照「大于 1」执行 1 次
+    返回 1 笔，谓词、产品（sitin）与日期（20260925）条件同时落实。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(sql=_REFUND_COUNT_THRESHOLD_SQL, intent=_REFUND_COUNT_INTENT),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_count", result.message
+    assert source.executions == 1
+    assert needle in result.sql, result.sql
+    assert "pt = '20260925'" in result.sql, result.sql
+    assert result.result.rows[0][0] == want, result.result.rows
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_金额阈值_上下界矛盾澄清零执行(kind, out):
+    """Q1：原话自己的条件互相矛盾（大于5且小于3）时明确澄清、执行 0 次。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天退款金额大于 5 且小于 3 的退款记录有多少条",
+        llm=_PlanStub(sql=_REFUND_COUNT_THRESHOLD_SQL, intent=_REFUND_COUNT_INTENT),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "金额" in (result.message or ""), result.message
+
+
+# ---------------------------------------------------------------------------
 # 最终验收回修：V1-1 阈值写法 / V2-1 金额卡阈值 / V2-2 原始行+聚合混合
 # ---------------------------------------------------------------------------
 
@@ -4009,6 +4251,10 @@ def test_覆盖到昨天的区间_开口后缀不改变窗口_直接入口执行
         # 未定义口径的时间词：直接入口与首步同判，不能取可解析前缀「上周」执行。
         ("上周末", "上周末"),
         ("上周末", "上周"),
+        # Q2：未定义词与可解析窗口并列（中间隔着「和」）也要整句拒绝，
+        # 不能把「上周末」摘成「上周」只答半句时间诉求。
+        ("中秋和上周末", "上周末"),
+        ("中秋和上周末", "上周"),
         # 单日 + 开口后缀仍无法确定窗口。
         ("今天以来", "今天以来"),
     ],
@@ -4106,6 +4352,10 @@ def _web_entry_run(question: str, slot: str, out) -> dict:
         ("去年以来退款金额有多少", "去年以来", ("reject", None), ""),
         ("上周末退款金额有多少", "上周末", ("reject", None), ""),
         ("今天以来退款金额有多少", "今天以来", ("reject", None), ""),
+        # Q2：未定义时间词（中秋）与可解析窗口（上周末→上周）并列时，
+        # 两入口同为澄清 0 执行，消息要点名未定义的时间词。
+        ("中秋和上周末的退款金额", "上周末", ("reject", None), "中秋"),
+        ("中秋和上周末的退款金额", "上周", ("reject", None), "中秋"),
         # 多窗口：两入口同为澄清 0 执行，直接入口的消息要点名多个窗口。
         ("上周和近7天退款金额有多少", "上周", ("reject", None), "多个时间窗口"),
         ("本月和上个月退款金额有多少", "本月", ("reject", None), "多个时间窗口"),

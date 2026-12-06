@@ -132,30 +132,36 @@ def _enforce_platform(plan: QueryPlan, column: str, values: list[str]) -> None:
     )
 
 
-def _enforce_amount_threshold(plan: QueryPlan, column: str, op: str, value: float) -> None:
-    """把原话里「金额大于 N」这类**明确的单笔金额阈值**写进受限参数。
+def _enforce_amount_threshold(
+    plan: QueryPlan, column: str, thresholds: list[tuple[str, float]]
+) -> None:
+    """把原话里「金额大于 N」「金额在 3 到 10 之间」这类**明确的单笔金额阈值**
+    逐条写进受限参数。
 
-    模型可能漏填（COUNT 会返回无阈值的笔数），也可能填成另一个数——与阈值
-    同方向的模型比较条件（`>` 与 `>=` 是同一方向的下界，`<` 与 `<=` 同理）
+    模型可能漏填（COUNT 会返回无阈值的笔数），也可能只填区间的一边——与每条
+    阈值同方向的模型比较条件（`>` 与 `>=` 是同一方向的下界，`<` 与 `<=` 同理）
     以原话数值为准**整体替换**。只删同比较符的话，「在10以上」+ 模型填
     `amount > 10` 会留下 `(amount > 10) AND (amount >= 10)`，把恰等于 10 的
-    边界行静默滤掉（COUNT 少算、SUM 少加）。同一列上的**其它**比较条件
-    （如「10 到 50 之间」的区间上界 `<` / `<=`）保留。模型已填对的阈值被
-    同值替换，不会被删掉或按截断值重写。
+    边界行静默滤掉（COUNT 少算、SUM 少加）。同一列上的**其它方向**比较条件
+    （区间上界对下界而言）由另一条阈值自己替换。模型已填对的阈值被同值替换，
+    不会被删掉或按截断值重写。区间（下界 + 上界）意味着两条阈值同时生效，
+    任何一条漏填都会被这里补齐。
     """
-    same_direction = (">", ">=") if op in (">", ">=") else ("<", "<=")
-    plan.filters = [
-        predicate for predicate in plan.filters
-        if not (predicate.column == column and predicate.op in same_direction)
-    ]
-    plan.filters.append(QueryFilter(column=column, op=op, value=value))
+    for op, _value in thresholds:
+        same_direction = (">", ">=") if op in (">", ">=") else ("<", "<=")
+        plan.filters = [
+            predicate for predicate in plan.filters
+            if not (predicate.column == column and predicate.op in same_direction)
+        ]
+    for op, value in thresholds:
+        plan.filters.append(QueryFilter(column=column, op=op, value=value))
 
 
 def compile_sql(
     question, ctx, intent, partition_clause, entity_filters, row_limit, llm, model, error_feedback="",
     *, table: TableSchema, previous_plan: QueryPlan | None = None,
     required_platform: tuple[str, list[str]] | None = None,
-    required_amount_filter: tuple[str, str, float] | None = None,
+    required_amount_filter: list[tuple[str, str, float]] | None = None,
     required_rank: int | None = None,
     required_rank_descending: bool | None = None,
     clear_rank: bool = False,
@@ -258,7 +264,8 @@ def compile_sql(
         _enforce_platform(plan, required_platform[0], required_platform[1])
     if required_amount_filter is not None:
         _enforce_amount_threshold(
-            plan, required_amount_filter[0], required_amount_filter[1], required_amount_filter[2]
+            plan, required_amount_filter[0][0],
+            [(op, value) for _, op, value in required_amount_filter],
         )
     if required_rank is not None:
         plan.limit = required_rank
@@ -289,12 +296,12 @@ def compile_sql(
         # 代码从原话解析出的单笔金额阈值（required_amount_filter）本身就是
         # 明确的行级明细筛选（「退款记录里金额大于10的退款金额合计」），
         # 不算模型把聚合条件误放成行级筛选；其余度量列比较照旧拦下。
-        # 同一阈值列上：同方向的下界（> / >=）已被 _enforce_amount_threshold
-        # 整体替换成代码解析值；能剩下的比较只有区间上界（< / <=，
-        # 「大于10且小于50」），属于同一原话的阈值诉求，一并豁免。
-        # 等值 / 不等值不是阈值语法的产物（阈值正则只产出 > / >=），照旧拦下。
+        # 同一阈值列上：与阈值同方向的比较（> / >= / < / <=）已被
+        # _enforce_amount_threshold 整体替换成代码解析值（区间两侧都落实）；
+        # 等值 / 不等值不是阈值语法的产物（阈值正则只产出 > / >= / < / <=），
+        # 照旧拦下。
         threshold_column = (
-            required_amount_filter[0] if required_amount_filter is not None else None
+            required_amount_filter[0][0] if required_amount_filter is not None else None
         )
         offending = [
             predicate for predicate in plan.filters

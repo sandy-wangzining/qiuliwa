@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from sqlglot import exp
+
 from src.llm import LLMClient
 from src.models import QueryResult
 
@@ -31,10 +33,17 @@ class FormulaOverall:
     每侧是 ((列名, 系数), …)，列名为空串表示常数项。整体 = 分子线性值 / 分母
     线性值（列缺失或分母为 0 时不给整体）。`pay * refund` 这类乘积形状到不了
     这里：线性形式拆不出来时 `_ratio_hint` 返回 None，摘要退成逐行与范围。
+
+    `numerator_node` / `denominator_node` 是公式两侧**原样函数形状**的 AST
+    （见 `multitable.ratio_formula_nodes`）。有节点时整体与单行分量都按节点
+    的 SQL 空值规则重算（`nullif(x, 0)` 在整段 x 为 0 时给 NULL）；没有节点
+    时退回线性重算。
     """
 
     numerator: tuple[tuple[str, float], ...]
     denominator: tuple[tuple[str, float], ...]
+    numerator_node: Any | None = None
+    denominator_node: Any | None = None
 
 
 def is_number(value: Any) -> bool:
@@ -208,6 +217,145 @@ def measure_and_label_columns(
     return measure, _dimension_columns(result, measure)
 
 
+def _ratio_part_labels(ratio_columns: tuple[str, str] | FormulaOverall) -> tuple[str, str]:
+    """分子/分母列的展示名：普通形态就是列名，线性形式按分量列拼。
+
+    有原样函数形状的节点时优先用公式文本（`2 * COALESCE(refund, 0)` 的值
+    是 2×refund，标成「refund」会让「= 60」读不通）。
+    """
+    if isinstance(ratio_columns, FormulaOverall):
+        if (
+            ratio_columns.numerator_node is not None
+            and ratio_columns.denominator_node is not None
+        ):
+            return (
+                ratio_columns.numerator_node.sql(),
+                ratio_columns.denominator_node.sql(),
+            )
+        numerator = "、".join(sorted({name for name, _ in ratio_columns.numerator if name}))
+        denominator = "、".join(sorted({name for name, _ in ratio_columns.denominator if name}))
+        return numerator or "分子", denominator or "分母"
+    return ratio_columns[0], ratio_columns[1]
+
+
+def _mul_scalar(node: exp.Mul) -> tuple[float, exp.Expression] | None:
+    """乘法里一侧是数字常量时返回 (常量, 另一侧)；否则 None。"""
+    if isinstance(node.this, exp.Literal) and not node.this.is_string:
+        return float(node.this.this), node.expression
+    if isinstance(node.expression, exp.Literal) and not node.expression.is_string:
+        return float(node.expression.this), node.this
+    return None
+
+
+def _eval_formula_node(node: Any, values: dict[str, float | None]) -> float | None:
+    """按 SQL 空值规则把公式节点套在「整段分量值 / 单行分量值」上求值。
+
+    `values` 是 列名(小写) → 该行分量值（单行）或行和（整段；整列全 NULL 时
+    该列为 None）。加/减/乘/除遇 NULL 传播 NULL；`coalesce(x, 0)` 兜底成 0；
+    `nullif(x, 0)` 在 x 为 NULL 或 0 时给 NULL——这正是「同一公式套在两个
+    整段分量上」时独立 SQL 的空值语义（Q4：整段 refund = payment 时
+    NULLIF(0, 0) = NULL，线性重算却会给出 0）。
+    """
+    if isinstance(node, exp.Paren):
+        return _eval_formula_node(node.this, values)
+    if isinstance(node, exp.Add):
+        left = _eval_formula_node(node.this, values)
+        right = _eval_formula_node(node.expression, values)
+        return None if left is None or right is None else left + right
+    if isinstance(node, exp.Sub):
+        left = _eval_formula_node(node.this, values)
+        right = _eval_formula_node(node.expression, values)
+        return None if left is None or right is None else left - right
+    if isinstance(node, exp.Neg):
+        value = _eval_formula_node(node.this, values)
+        return None if value is None else -value
+    if isinstance(node, exp.Mul):
+        pair = _mul_scalar(node)
+        if pair is None:
+            return None  # 非标量乘积形状到不了这里（解析层已限定）
+        scalar, other = pair
+        value = _eval_formula_node(other, values)
+        return None if value is None else scalar * value
+    if isinstance(node, exp.Div):
+        left = _eval_formula_node(node.this, values)
+        right = _eval_formula_node(node.expression, values)
+        if left is None or right is None or not right:
+            return None  # 除 0 / 除 NULL：SQL 里都是 NULL
+        return left / right
+    if isinstance(node, exp.Coalesce):
+        # 解析层只放行 `coalesce(x, 0)`（第二参为 0）与整体兜底
+        value = _eval_formula_node(node.this, values)
+        return 0.0 if value is None else value
+    if isinstance(node, exp.Nullif):
+        value = _eval_formula_node(node.this, values)
+        return None if value is None or value == 0 else value
+    if isinstance(node, exp.Column):
+        return values.get(node.name.lower())
+    if isinstance(node, exp.Literal) and not node.is_string:
+        return float(node.this)
+    return None
+
+
+def _single_row_ratio_parts(
+    result: QueryResult, ratio_columns: tuple[str, str] | FormulaOverall
+) -> tuple[float | None, str, float | None, str, bool, bool]:
+    """单行结果里比率两侧的分量值。
+
+    返回 (分子值, 分子标签, 分母值, 分母标签, 原始分子是否在场, 原始分母是否在场)。
+    分子缺失/分母缺失时对应值为 None；用 NULL 传播而不是跳行求和：haven 只有
+    退款 30、没有支付时，分子 30、分母 None——摘要要说「分母缺失、比率未定义」，
+    不能把整行说成没数据。
+
+    有原样公式节点时按公式的空值规则求值（`coalesce(refund, 0)` 会把缺失的
+    refund 兜成 0，`nullif(x, 0)` 会把相抵的 x 置成 NULL）。「值为 None」这时
+    有两种：分量列本身缺失，或公式把在场的分量置成了 NULL——后者靠最后的
+    原始在场标志区分，摘要说「按公式为 NULL」而不是「缺失」。
+    """
+    row = result.rows[0]
+    columns = list(result.columns)
+    if isinstance(ratio_columns, FormulaOverall):
+        def linear(terms: tuple[tuple[str, float], ...]) -> float | None:
+            total = 0.0
+            for column, coefficient in terms:
+                if not column:
+                    total += coefficient
+                    continue
+                if column not in columns:
+                    return None
+                value = row[columns.index(column)]
+                if value is None:
+                    return None
+                total += coefficient * float(value)
+            return total
+
+        raw_numerator = linear(ratio_columns.numerator)
+        raw_denominator = linear(ratio_columns.denominator)
+        if (
+            ratio_columns.numerator_node is not None
+            and ratio_columns.denominator_node is not None
+        ):
+            values = {
+                str(column).lower(): float(cell) if is_number(cell) else None
+                for column, cell in zip(columns, row, strict=False)
+            }
+            numerator = _eval_formula_node(ratio_columns.numerator_node, values)
+            denominator = _eval_formula_node(ratio_columns.denominator_node, values)
+        else:
+            numerator, denominator = raw_numerator, raw_denominator
+    else:
+        numerator_name, denominator_name = ratio_columns
+        numerator = None if numerator_name not in columns else row[columns.index(numerator_name)]
+        denominator = None if denominator_name not in columns else row[columns.index(denominator_name)]
+        numerator = None if numerator is None else float(numerator)
+        denominator = None if denominator is None else float(denominator)
+        raw_numerator, raw_denominator = numerator, denominator
+    numerator_label, denominator_label = _ratio_part_labels(ratio_columns)
+    return (
+        numerator, numerator_label, denominator, denominator_label,
+        raw_numerator is not None, raw_denominator is not None,
+    )
+
+
 def build_headline(
     result: QueryResult,
     definition: str,
@@ -242,18 +390,57 @@ def build_headline(
 
     if result.row_count == 1:
         partial = "（结果被截断，只取了前 1 行，不一定是全量）" if truncated else ""
+        metric_value = None if measure is None else result.rows[0][measure]
+        if is_ratio and ratio_columns is not None and metric_value is None:
+            # 单行比率但指标列是 NULL：不再笼统说「该条件下没有数据」——
+            # 按分量区分分母缺失（haven 只有退款 30）、分母为 0、分子缺失、
+            # 公式把在场的分量置成 NULL，把拿到的分量值留给用户对账。
+            numerator, num_label, denominator, den_label, raw_num, raw_den = (
+                _single_row_ratio_parts(result, ratio_columns)
+            )
+            if numerator is not None or denominator is not None:
+                if denominator is None:
+                    if raw_den:
+                        return (
+                            f"{definition}：{num_label} = {format_number(numerator)}，"
+                            f"分母（{den_label}）按公式为 NULL，比率未定义{partial}"
+                        )
+                    return (
+                        f"{definition}：{num_label} = {format_number(numerator)}，"
+                        f"分母（{den_label}）缺失，比率未定义{partial}"
+                    )
+                if numerator is None:
+                    if raw_num:
+                        return (
+                            f"{definition}：{den_label} = {format_number(denominator)}，"
+                            f"分子（{num_label}）按公式为 NULL，比率未定义{partial}"
+                        )
+                    return (
+                        f"{definition}：{den_label} = {format_number(denominator)}，"
+                        f"分子（{num_label}）缺失，比率未定义{partial}"
+                    )
+                if not denominator:
+                    return (
+                        f"{definition}：{num_label} = {format_number(numerator)}，"
+                        f"分母（{den_label}）为 0，比率未定义{partial}"
+                    )
+                return (
+                    f"{definition}：{num_label} = {format_number(numerator)}，"
+                    f"{den_label} = {format_number(denominator)}，"
+                    f"比率未定义（公式结果为 NULL）{partial}"
+                )
+            # 两侧分量都拿不到，退回下面的空值说明
         if measure is None:
             pairs = "｜".join(
                 f"{c} = {format_number(v)}" for c, v in zip(result.columns, result.rows[0], strict=False)
             )
             return f"{definition}：{pairs}{partial}"
-        value = result.rows[0][measure]
-        if value is None:
+        if metric_value is None:
             # 聚合 + 无命中数据时会返回**一行 NULL**（不是零行），以前这一格走
             # `format_number(None)` → 「（空）」，和真正的"零行"说法不一致，用户也
             # 分不清是"没数据"还是"算出来是空"。这里说清楚，且明确不是 0。
             return f"{definition}：该条件下没有数据（聚合值为空，不是 0）{partial}"
-        return f"{definition}：{format_number(value)}{partial}"
+        return f"{definition}：{format_number(metric_value)}{partial}"
 
     if measure is None:
         return f"{definition}：共 {result.row_count} 行"
@@ -273,7 +460,11 @@ def build_headline(
         # 认得出是比率但拿不到分子分母列（比如单表比率按维度拆过），
         # 那就干脆不给聚合值——总比给一个把比率加起来的假数强。
         # 明说一句为什么没有，免得用户以为是漏了
-        if overall is None:
+        if overall is _OVERALL_NULL:
+            # Q4：公式套在整段分量上算出 NULL（NULLIF 置空、分母缺失/为 0）。
+            # 这不是「没算」，是 SQL 的空值规则明说整体未定义——只给逐行。
+            middle = "整体未定义（整段分量套同一公式为 NULL），逐行如下"
+        elif overall is None:
             middle = "比率不跨行相加，逐行如下"
         elif truncated:
             # 只取到前 N 行时，sum(分子)/sum(分母) 只是这 N 行的比率，
@@ -317,6 +508,24 @@ def _linear_value(result: QueryResult, terms: tuple[tuple[str, float], ...]) -> 
     return total
 
 
+#: 整体值**算出来了、但按公式的空值规则是 NULL**（与「形状不可证、
+#: 拿不到整体」区分：后者连算都不能算，前者是 SQL 明说未定义）。
+_OVERALL_NULL = object()
+
+
+def _column_sums(result: QueryResult) -> dict[str, float | None]:
+    """数值列的行和；整列全 NULL（或整列缺失）时该列为 None——对应 SQL 里
+    SUM 空集 = NULL，而不是 0。"""
+    sums: dict[str, float | None] = {}
+    for index, column in enumerate(result.columns):
+        values = [row[index] for row in result.rows if row[index] is not None]
+        if values and all(is_number(value) for value in values):
+            sums[str(column).lower()] = _sum_values(values)
+        else:
+            sums[str(column).lower()] = None
+    return sums
+
+
 def _overall_ratio(
     result: QueryResult, ratio_columns: tuple[str, str] | FormulaOverall | None
 ) -> Any:
@@ -327,10 +536,26 @@ def _overall_ratio(
     组合卡的 `FormulaOverall` 两侧各自是线性形式：整体按公式在区间分量
     聚合上重算（`2 * refund / payment` 是 2×sum(refund)/sum(payment)，
     而不是把行值 0.2/0.4/1.2 相加）。
+
+    有原样公式节点时按节点的空值规则在**整段分量行和**上求值：Q4 的
+    `nullif(refund - payment, 0)` 整段 refund = payment 时给 NULL（返回
+    `_OVERALL_NULL`），线性重算会静默给出 0——两者不是同一个数。
     """
     if ratio_columns is None:
         return None
     if isinstance(ratio_columns, FormulaOverall):
+        if (
+            ratio_columns.numerator_node is not None
+            and ratio_columns.denominator_node is not None
+        ):
+            sums = _column_sums(result)
+            numerator = _eval_formula_node(ratio_columns.numerator_node, sums)
+            denominator = _eval_formula_node(ratio_columns.denominator_node, sums)
+            if numerator is None or denominator is None or not denominator:
+                # 公式在整段分量上算出 NULL（NULLIF 置空、除 0/除 NULL）：
+                # 与「形状不可证」不同，这里是 SQL 明说整体未定义。
+                return _OVERALL_NULL
+            return numerator / denominator
         numerator = _linear_value(result, ratio_columns.numerator)
         denominator = _linear_value(result, ratio_columns.denominator)
         if numerator is None or denominator is None or not denominator:
