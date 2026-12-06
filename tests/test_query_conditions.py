@@ -193,6 +193,36 @@ def test_platform_misclassified_as_app_is_corrected_from_explicit_question(kind,
     assert "platform = 'ios'" in result.sql
 
 
+def test_明确不要排名时清掉模型继续保留的LIMIT(tmp_path):
+    """追问说「不要排名了」时，模型即使仍给出 limit，也不能继续只给前 N 行。"""
+    conversation = Conversation()
+    first = pipeline.run(
+        "昨天各产品支付金额", structured=True,
+        llm=SemanticStub(
+            {"metric": "payment_amount", "time": {"expr": "昨天"}, "dimensions": ["产品"]},
+            {"limit": 2},
+        ),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY,
+        output_dir=tmp_path, conversation=conversation,
+    )
+    assert first.ok and "LIMIT 2" in first.sql, first.message
+
+    followup = pipeline.run(
+        "不要排名了，按产品看", structured=True,
+        llm=SemanticStub(
+            {
+                "is_followup": True, "time": {"expr": ""}, "dimensions": ["产品"],
+                "filters": None, "query_options_changed": True,
+            },
+            {"limit": 2},
+        ),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY,
+        output_dir=tmp_path, conversation=conversation,
+    )
+    assert followup.ok, followup.message
+    assert "LIMIT 2" not in followup.sql, followup.sql
+
+
 def test_time_followup_reuses_confirmed_filters_and_top_n(tmp_path):
     conversation = Conversation()
     conditions = QueryConditions(
@@ -1080,3 +1110,580 @@ def test_布尔筛选走完整条件编译产出可执行_sql(tmp_path):
         datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
     )
     assert result.ok and "is_new_user = 1)" in result.sql, result.message
+
+
+# ---------------------------------------------------------------------------
+# D 多表产品卡：网页首问、条件编辑复跑、追问与历史回放
+# ---------------------------------------------------------------------------
+
+_PRODUCT_REFERENCE_SQL = """
+SELECT app_name, sum(p) AS payment, sum(r) AS refund,
+       1.0 * coalesce(sum(r),0) / nullif(sum(p),0) AS refund_rate
+FROM (
+    SELECT app_name, amount AS p, NULL AS r FROM dwd_trade_payment_di
+    WHERE pt BETWEEN '20260919' AND '20260925'
+    UNION ALL
+    SELECT app_name, NULL AS p, amount AS r FROM dwd_trade_refund_di
+    WHERE pt BETWEEN '20260919' AND '20260925'
+) events
+GROUP BY app_name
+ORDER BY app_name
+"""
+
+
+def _product_slots(question):
+    """product_service 默认的槽位桩：问 haven 就带上实体，否则按产品分组。"""
+    if "haven" in question and "各产品" not in question:
+        return {"metric": "退款率", "entity": {"type": "app", "value": "haven"},
+                "time": {"expr": "近7天"}, "dimensions": []}
+    return {"metric": "退款率", "entity": None,
+            "time": {"expr": "近7天"}, "dimensions": ["产品"]}
+
+
+def _make_product_service(tmp_path, monkeypatch, slots=None):
+    """网页自然语言入口指向产品问法；已确认条件复跑时用 PresentationOnly。
+
+    `slots` 可替换槽位桩：模型漏填实体、净营收逐日等场景各传自己的槽位函数。
+    """
+    store = SqliteConversationStore(tmp_path / "api-history.db")
+    monkeypatch.setattr(web, "_conversations", store)
+    monkeypatch.setattr(web, "OUTPUT_DIR", tmp_path / "output")
+    monkeypatch.setattr(web, "_datasource", FixtureDataSource())
+    monkeypatch.setattr(web, "_owner_slots", {})
+    monkeypatch.setattr(web, "_ask_slots", threading.Semaphore(8))
+    monkeypatch.setattr(web, "get_settings", lambda: SimpleNamespace(
+        api_token="", api_tokens={"alice": "alice"}, datasource="fixture",
+        llm_api_key="yes", model_sql="stub",
+    ))
+    real_ask = agent.ask
+
+    def answer(question, **kwargs):
+        llm = kwargs.pop("llm", None)
+        if llm is None:
+            if kwargs.get("conditions") is not None:
+                # 已确认条件的复跑：意图、计划、SQL 都不许再交回模型。
+                llm = PresentationOnly()
+            else:
+                llm = SemanticStub((slots or _product_slots)(question))
+        return real_ask(question, today=TODAY, llm=llm, **kwargs)
+
+    monkeypatch.setattr(web.agent, "ask", answer)
+    return TestClient(web.app, headers={"X-QIULIWA-Token": "alice"})
+
+
+@pytest.fixture
+def product_service(tmp_path, monkeypatch):
+    return _make_product_service(tmp_path, monkeypatch)
+
+
+def _result_event(response):
+    assert response.status_code == 200, response.text
+    return next(
+        json.loads(line[6:]) for line in response.text.splitlines()
+        if line.startswith("data: ") and json.loads(line[6:]).get("type") == "result"
+    )
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_多表产品_网页首问对账(product_service, mode):
+    """D.1 首包只给 question 和 query_mode：结果与 B 的 9 键参考逐行一致。"""
+    client = product_service
+    response = client.post("/api/query", json={
+        "question": "近7天各产品的退款率", "query_mode": mode,
+    })
+    result = _result_event(response)
+    assert result["ok"], result["message"]
+    assert result["query_mode"] == mode
+    conditions = result["query_conditions"]
+    assert conditions["metric"] == "refund_rate"
+    assert conditions["dimensions"] == ["产品"]
+    data = result["data"]
+    assert data["row_count"] == 9
+    reference = FixtureDataSource().execute(_PRODUCT_REFERENCE_SQL)
+    columns = data["columns"]
+    actual = {row[columns.index("app_name")]: row[columns.index("refund_rate")]
+              for row in data["rows"]}
+    for row in reference.itertuples():
+        assert actual[row.app_name] == pytest.approx(row.refund_rate, rel=1e-9)
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_多表产品_条件编辑限定haven并拆到天_再恢复(product_service, mode):
+    """D.2 用返回的条件限定 haven、改成天 + 产品复跑，再恢复原条件回 9 行。"""
+    client = product_service
+    first = _result_event(client.post("/api/query", json={
+        "question": "近7天各产品的退款率", "query_mode": mode,
+    }))
+    assert first["ok"], first["message"]
+    conversation_id = first["conversation_id"]
+
+    conditions = first["query_conditions"]
+    conditions["entity"] = {"type": "app", "value": "haven"}
+    conditions["dimensions"] = ["天", "产品"]
+    edited = _result_event(client.post("/api/query", json={
+        "question": "按条件查询", "conversation_id": conversation_id,
+        "query_mode": mode, "conditions": conditions,
+    }))
+    assert edited["ok"], edited["message"]
+    reference = FixtureDataSource().execute("""
+        SELECT coalesce(t1.pt, t2.pt) AS stat_date, 'haven' AS app_name,
+               coalesce(t1.refund, 0) / t2.payment AS refund_rate
+        FROM (SELECT pt, sum(amount) AS refund FROM dwd_trade_refund_di
+              WHERE pt BETWEEN '20260919' AND '20260925' AND app_name='haven' GROUP BY pt) t1
+        FULL OUTER JOIN (SELECT pt, sum(amount) AS payment FROM dwd_trade_payment_di
+              WHERE pt BETWEEN '20260919' AND '20260925' AND app_name='haven' GROUP BY pt) t2
+        ON t1.pt = t2.pt
+        ORDER BY stat_date
+    """)
+    data = edited["data"]
+    columns = data["columns"]
+    assert data["row_count"] == len(reference)
+    assert "stat_date" in columns and "app_name" in columns
+    actual = {str(int(row[columns.index("stat_date")])): row[columns.index("refund_rate")]
+              for row in data["rows"]}
+    for row in reference.itertuples():
+        assert actual[str(int(row.stat_date))] == pytest.approx(row.refund_rate, rel=1e-9)
+    assert {row[columns.index("app_name")] for row in data["rows"]} == {"haven"}
+
+    # 恢复原条件（去掉实体、去掉天分组）：回到全部 9 行。
+    conditions["entity"] = None
+    conditions["dimensions"] = ["产品"]
+    restored = _result_event(client.post("/api/query", json={
+        "question": "按条件查询", "conversation_id": conversation_id,
+        "query_mode": mode, "conditions": conditions,
+    }))
+    assert restored["ok"], restored["message"]
+    assert restored["data"]["row_count"] == 9
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_多表产品_只限定haven不分组保留逐日(product_service, mode):
+    client = product_service
+    result = _result_event(client.post("/api/query", json={
+        "question": "近7天haven的退款率", "query_mode": mode,
+    }))
+    assert result["ok"], result["message"]
+    data = result["data"]
+    assert "pt" in data["columns"], "未请求时间分组时保留原日口径"
+    assert data["row_count"] == 7  # 近 7 天每天一行
+    assert result["query_conditions"]["entity"] == {"type": "app", "value": "haven"}
+
+
+def test_多表产品_追问只看haven继承上一轮时间(product_service):
+    client = product_service
+    first = _result_event(client.post("/api/query", json={
+        "question": "近7天各产品的退款率", "query_mode": "knowledge",
+    }))
+    assert first["ok"] and first["data"]["row_count"] == 9
+    followup = _result_event(client.post("/api/query", json={
+        "question": "那只看 haven 呢", "conversation_id": first["conversation_id"],
+        "query_mode": "knowledge",
+    }))
+    assert followup["ok"], followup["message"]
+    data = followup["data"]
+    assert "pt" in data["columns"], "追问去掉产品分组后回到逐日"
+    assert data["row_count"] == 7
+    reference = FixtureDataSource().execute(
+        "SELECT count(*) AS n FROM dwd_trade_payment_di "
+        "WHERE pt BETWEEN '20260919' AND '20260925' AND app_name='haven' GROUP BY pt"
+    )
+    assert data["row_count"] == len(reference)
+
+
+@pytest.fixture
+def product_service_miss(tmp_path, monkeypatch):
+    """模型漏填实体的网页入口：即使原话点名 haven，槽位里也不给实体。"""
+
+    def slots(question):
+        if "各产品" in question:
+            return {"metric": "退款率", "entity": None,
+                    "time": {"expr": "近7天"}, "dimensions": ["产品"]}
+        return {"metric": "退款率", "entity": None,
+                "time": {"expr": "近7天"}, "dimensions": []}
+
+    return _make_product_service(tmp_path, monkeypatch, slots=slots)
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_多表产品_模型漏掉明确产品_首问按字典补回(product_service_miss, mode):
+    """V1-1：模型槽位漏掉「只看 haven」，网页首问不能静默查全平台。
+
+    执行前用原话与业务字典核对，把明确点名的产品补进实体条件；
+    结果与独立 SQL 的 haven 逐日退款率逐行一致，SQL 两侧都带筛选。
+    """
+    client = product_service_miss
+    result = _result_event(client.post("/api/query", json={
+        "question": "近7天只看 haven 的退款率", "query_mode": mode,
+    }))
+    assert result["ok"], result["message"]
+    assert result["query_conditions"]["entity"] == {"type": "app", "value": "haven"}
+    assert "app_name = 'haven'" in result["sql"], "两侧都要带产品筛选"
+    data = result["data"]
+    assert "pt" in data["columns"] and data["row_count"] == 7
+    reference = FixtureDataSource().execute("""
+        SELECT coalesce(t1.pt, t2.pt) AS pt,
+               coalesce(t1.refund, 0) / t2.payment AS refund_rate
+        FROM (SELECT pt, sum(amount) AS refund FROM dwd_trade_refund_di
+              WHERE pt BETWEEN '20260919' AND '20260925' AND app_name='haven' GROUP BY pt) t1
+        FULL OUTER JOIN (SELECT pt, sum(amount) AS payment FROM dwd_trade_payment_di
+              WHERE pt BETWEEN '20260919' AND '20260925' AND app_name='haven' GROUP BY pt) t2
+        ON t1.pt = t2.pt
+    """)
+    columns = data["columns"]
+    actual = {str(int(row[columns.index("pt")])): row[columns.index("refund_rate")]
+              for row in data["rows"]}
+    for row in reference.itertuples():
+        assert actual[str(int(row.pt))] == pytest.approx(row.refund_rate, rel=1e-9)
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_多表产品_追问只看haven_模型漏填实体_按字典补回(product_service_miss, mode):
+    """V1-1 追问：「那只看 haven 呢」模型没填实体，同样按字典补回。"""
+    client = product_service_miss
+    first = _result_event(client.post("/api/query", json={
+        "question": "近7天各产品的退款率", "query_mode": mode,
+    }))
+    assert first["ok"] and first["data"]["row_count"] == 9
+    followup = _result_event(client.post("/api/query", json={
+        "question": "那只看 haven 呢", "conversation_id": first["conversation_id"],
+        "query_mode": mode,
+    }))
+    assert followup["ok"], followup["message"]
+    assert followup["query_conditions"]["entity"] == {"type": "app", "value": "haven"}
+    assert "app_name = 'haven'" in followup["sql"]
+    assert followup["data"]["row_count"] == 7
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        # 槽位桩漏掉实体（带「各产品」）与槽位已给 haven（不带「各产品」）两种：
+        # 负向语境在两条路径上都必须澄清，不能被集合相等分支放行。
+        "近7天各产品的退款率，排除 haven",
+        "近7天的退款率，排除 haven",
+        # 回修轮 2 补的常用否定措辞、括号包裹与英文否定词，两条槽位路径各验一遍。
+        "近7天各产品的退款率，筛选掉 haven",
+        "近7天的退款率，筛选掉 haven",
+        "近7天各产品的退款率，除了（haven）",
+        "近7天的退款率，除了（haven）",
+        "refund rate for the last 7 days except haven",
+        # 回修轮 4（V1-1 + V2-1）：上轮点名的删掉/拿掉/除掉/除开、
+        # 同类否定构词/省略式/词根与三路并入的移除/忽略等，同样两条槽位路径各验一遍。
+        "近7天各产品的退款率，删掉 haven",
+        "近7天的退款率，删掉 haven",
+        "近7天各产品的退款率，拿掉 haven",
+        "近7天的退款率，拿掉 haven",
+        "近7天各产品的退款率，除掉 haven",
+        "近7天的退款率，除掉 haven",
+        "近7天各产品的退款率，除开 haven",
+        "近7天的退款率，除开 haven",
+        "近7天各产品的退款率，除 haven 外",
+        "近7天的退款率，除 haven 外",
+        "近7天各产品的退款率，过滤掉 haven",
+        "近7天的退款率，过滤掉 haven",
+        "近7天各产品的退款率，跳过 haven",
+        "近7天的退款率，跳过 haven",
+        "近7天各产品的退款率，非 haven",
+        "近7天的退款率，非 haven",
+        "近7天各产品的退款率，不想要 haven",
+        "近7天的退款率，不想要 haven",
+        "近7天各产品的退款率，不需要 haven",
+        "近7天的退款率，不需要 haven",
+        "近7天各产品的退款率，不考虑 haven",
+        "近7天的退款率，不考虑 haven",
+        "近7天各产品的退款率，移除 haven",
+        "近7天的退款率，移除 haven",
+        "近7天各产品的退款率，忽略 haven",
+        "近7天的退款率，忽略 haven",
+        "refund rate for the last 7 days exclude haven",
+        "refund rate for the last 7 days omit haven",
+        "refund rate for the last 7 days skip haven",
+        "refund rate for the last 7 days other than haven",
+        "refund rate for the last 7 days apart from haven",
+        "refund rate for the last 7 days excepting haven",
+        "refund rate for the last 7 days not including haven",
+        "refund rate for the last 7 days besides haven",
+    ],
+)
+def test_多表产品_负向限定网页澄清且零执行(product_service, mode, question):
+    """待修 1（V1-1·否定式）网页入口：「排除 haven」及筛掉/except 等
+    常用否定措辞澄清、零执行，不得返回被排除产品的数字，
+    也不得把它反转成正向筛选。"""
+    client = product_service
+    result = _result_event(client.post("/api/query", json={
+        "question": question, "query_mode": mode,
+    }))
+    assert not result["ok"]
+    assert result.get("data") is None, "澄清轮不执行 SQL"
+    assert "haven" in result["message"] and "正向" in result["message"], result["message"]
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "refund rate for the last 7 days exclude haven",
+        "refund rate for the last 7 days omit haven",
+        "refund rate for the last 7 days skip haven",
+        "refund rate for the last 7 days other than haven",
+        "refund rate for the last 7 days apart from haven",
+        "refund rate for the last 7 days excepting haven",
+        "refund rate for the last 7 days not including haven",
+        "refund rate for the last 7 days besides haven",
+    ],
+)
+def test_多表产品_英文负向词根_模型漏填实体_网页澄清零执行(product_service_miss, mode, question):
+    """回修轮 4 并集回归：英文否定词根在「模型漏填实体」分支同样澄清零执行，
+    不得静默返回全平台 9 行。"""
+    client = product_service_miss
+    result = _result_event(client.post("/api/query", json={
+        "question": question, "query_mode": mode,
+    }))
+    assert not result["ok"]
+    assert result.get("data") is None, "澄清轮不执行 SQL"
+    assert "haven" in result["message"] and "正向" in result["message"], result["message"]
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "近7天只看（haven）退款率",
+        "近7天只要（haven）退款率",
+        "近7天仅限（haven）退款率",
+        "近7天筛选（haven）退款率",
+    ],
+)
+def test_多表产品_全角括号正向点名_网页补回实体(product_service_miss, mode, question):
+    """V3-1 网页入口：全角括号与半角括号同一口径，模型漏填实体时按字典
+    补回 haven 并两侧筛选，不能静默返回全平台。"""
+    client = product_service_miss
+    result = _result_event(client.post("/api/query", json={
+        "question": question, "query_mode": mode,
+    }))
+    assert result["ok"], result["message"]
+    assert result["query_conditions"]["entity"] == {"type": "app", "value": "haven"}
+    assert "app_name = 'haven'" in result["sql"], "两侧都要带产品筛选"
+    assert result["data"]["row_count"] == 7
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_多表产品_英文常用词无选择语境_网页返回全平台(product_service, mode):
+    """待修 2 网页入口：between 是介词不是产品，返回全平台 9 行产品拆分。"""
+    client = product_service
+    result = _result_event(client.post("/api/query", json={
+        "question": "refund rate for the last 7 days between apps", "query_mode": mode,
+    }))
+    assert result["ok"], result["message"]
+    assert result["data"]["row_count"] == 9
+    assert "app_name = 'between'" not in result["sql"]
+    assert result["query_conditions"]["entity"] is None
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_多表产品_编辑器label短语筛选_折叠并执行(product_service, mode):
+    """V3-4：编辑器用目录 label 渲染的「明细筛选：…」短语不是原始列名格式，
+    必须折叠进实体并照常执行，不能判成「未消费的额外筛选」而零执行。"""
+    client = product_service
+    catalog = client.get("/api/catalog", params={"query_mode": mode}).json()
+    metrics = {item["metric"]: item for item in catalog["metrics"]}
+    label = metrics["refund_rate"]["filter_options"][0]["label"]
+    result = _result_event(client.post("/api/query", json={
+        "question": "按条件查询", "query_mode": mode,
+        "conditions": {
+            "metric": "refund_rate", "time": "近7天", "dimensions": [],
+            "filters": [f"明细筛选：{label} = haven"],
+            "plan": {"filters": [{"column": "app_name", "op": "=", "value": "haven"}]},
+        },
+    }))
+    assert result["ok"], result["message"]
+    assert result["query_conditions"]["entity"] == {"type": "app", "value": "haven"}
+    assert result["query_conditions"]["plan"]["filters"] == [], "已折叠成实体，plan 不再留筛选"
+    assert "app_name = 'haven'" in result["sql"]
+    data = result["data"]
+    assert "pt" in data["columns"] and data["row_count"] == 7
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_多表产品_编辑器label短语in筛选_折叠并执行(product_service, mode):
+    """V3-4：in 值的短语是 JS 数组的逗号拼接（haven,sitin），不是 Python list 表示。"""
+    client = product_service
+    catalog = client.get("/api/catalog", params={"query_mode": mode}).json()
+    metrics = {item["metric"]: item for item in catalog["metrics"]}
+    label = metrics["refund_rate"]["filter_options"][0]["label"]
+    result = _result_event(client.post("/api/query", json={
+        "question": "按条件查询", "query_mode": mode,
+        "conditions": {
+            "metric": "refund_rate", "time": "近7天", "dimensions": [],
+            "filters": [f"明细筛选：{label} in haven,sitin"],
+            "plan": {"filters": [{"column": "app_name", "op": "in",
+                                  "value": ["haven", "sitin"]}]},
+        },
+    }))
+    assert result["ok"], result["message"]
+    assert result["query_conditions"]["entity"] == {"type": "app", "value": ["haven", "sitin"]}
+    assert "app_name IN ('haven', 'sitin')" in result["sql"]
+    assert result["data"]["row_count"] == 7
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_多表产品_逗号连接in标量值_pipeline折叠并执行(kind, tmp_path):
+    """V3-4 的 pipeline 入口：历史条件或手工提交可能把 in 值写成逗号连接的
+    单个字符串，折叠同样要把它们拆成规范产品集合。"""
+    source = FixtureDataSource()
+    label = next(
+        column.desc or column.name
+        for column in kind().match_metric("refund_rate").entity_columns
+        if column.name == "app_name"
+    )
+    result = pipeline.run(
+        "按条件查询",
+        conditions=QueryConditions(
+            metric="refund_rate", time="近7天", dimensions=[],
+            filters=[f"明细筛选：{label} in haven, sitin"],
+            plan={"filters": [{"column": "app_name", "op": "in", "value": "haven, sitin"}]},
+        ),
+        llm=PresentationOnly(), kb=kind(), datasource=source, today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert result.conditions.entity.value == ["haven", "sitin"]
+    assert "app_name IN ('haven', 'sitin')" in result.sql
+    assert result.result.row_count == 7
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_多表产品_历史回放同一结果(product_service, mode):
+    client = product_service
+    first = _result_event(client.post("/api/query", json={
+        "question": "近7天各产品的退款率", "query_mode": mode,
+    }))
+    assert first["ok"], first["message"]
+    conversation_id = first["conversation_id"]
+    history = client.get("/api/conversations/" + conversation_id).json()
+    assert history["query_mode"] == mode
+    conditions = history["messages"][-1]["meta"]["query_conditions"]
+    replayed = _result_event(client.post("/api/query", json={
+        "question": "按条件查询", "conversation_id": conversation_id,
+        "query_mode": mode, "conditions": conditions,
+    }))
+    assert replayed["ok"], replayed["message"]
+    assert replayed["data"]["rows"] == first["data"]["rows"]
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_多表产品_目录暴露产品筛选与受限粒度(product_service, mode):
+    client = product_service
+    catalog = client.get("/api/catalog", params={"query_mode": mode}).json()
+    metrics = {item["metric"]: item for item in catalog["metrics"]}
+    card = metrics["refund_rate"]
+    assert card["multi_table"] is True
+    options = {option["name"]: option for option in card["filter_options"]}
+    assert "app_name" in options, "双侧核对通过后目录只暴露 app_name 筛选"
+    assert options["app_name"]["label"], "筛选标签要用卡片声明的产品描述"
+    assert card["time_grains"] == ["天", "周", "月"]
+    assert card["filter_ops"] == ["=", "in"]
+    assert card["allow_having"] is False
+
+
+def test_目录粒度按卡片真实能力收窄(product_service):
+    """O3：目录下发的 time_grains 与卡片能力一致，不再让编辑器回退到全粒度。"""
+    catalog = product_service.get("/api/catalog", params={"query_mode": "ossie"}).json()
+    metrics = {item["metric"]: item for item in catalog["metrics"]}
+    assert metrics["refund_user_rate"]["time_grains"] == ["天"]
+    assert metrics["refund_rate"]["time_grains"] == ["天", "周", "月"]
+    assert metrics["dau"]["time_grains"] == ["天"]
+    assert metrics["payment_amount"]["time_grains"] is None
+
+
+@pytest.fixture
+def whole_period_service(tmp_path, monkeypatch):
+    """整段退款用户率拒答的网页入口（ossie 模式，refund_user_rate）。"""
+    store = SqliteConversationStore(tmp_path / "api-history.db")
+    monkeypatch.setattr(web, "_conversations", store)
+    monkeypatch.setattr(web, "OUTPUT_DIR", tmp_path / "output")
+    monkeypatch.setattr(web, "_datasource", FixtureDataSource())
+    monkeypatch.setattr(web, "_owner_slots", {})
+    monkeypatch.setattr(web, "_ask_slots", threading.Semaphore(8))
+    monkeypatch.setattr(web, "get_settings", lambda: SimpleNamespace(
+        api_token="", api_tokens={"alice": "alice"}, datasource="fixture",
+        llm_api_key="yes", model_sql="stub",
+    ))
+    real_ask = agent.ask
+
+    def answer(question, **kwargs):
+        llm = kwargs.pop("llm", None)
+        if llm is None:
+            dimensions = ["天"] if "按天" in question else []
+            llm = SemanticStub({
+                "metric": "退款用户率", "entity": None,
+                "time": {"expr": "2026年9月21日到2026年9月22日"},
+                "dimensions": dimensions,
+            })
+        return real_ask(question, today=TODAY, llm=llm, **kwargs)
+
+    monkeypatch.setattr(web.agent, "ask", answer)
+    return TestClient(web.app, headers={"X-QIULIWA-Token": "alice"})
+
+
+@pytest.mark.parametrize("question", [
+    "2026年9月21日到2026年9月22日，这段时间整体的退款用户率是多少",
+    "2026年9月21日到2026年9月22日，整体退款用户率（按天看）",
+])
+def test_多表产品_整段拒绝不下发条件_历史也无回放条件(whole_period_service, question):
+    """V2-1 / V2-2：拒答产物不带 query_conditions，历史里也不能还原出逐日条件。"""
+    client = whole_period_service
+    web._datasource.execute = lambda *args, **kwargs: pytest.fail("拒绝路径不该执行 SQL")
+    response = client.post("/api/query", json={
+        "question": question, "query_mode": "ossie",
+    })
+    result = _result_event(response)
+    assert result["ok"] is False, result["message"]
+    assert "只能逐日" in result["message"] and "整体" in result["message"], result["message"]
+    assert "query_conditions" not in result, "失败轮不下发可复跑条件"
+    assert not result.get("sql"), f"拒绝路径不该执行 SQL：{result.get('sql')!r}"
+
+    conversation_id = result["conversation_id"]
+    history = client.get("/api/conversations/" + conversation_id).json()
+    last = history["messages"][-1]
+    assert last["query_conditions"] is None, "失败轮不能从 intent 兜底还原条件"
+    assert last["meta"].get("query_conditions") is None, last["meta"]
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_多表产品_条件复跑_plan_unsupported拒绝零执行(product_service, mode):
+    """V3-2：plan.unsupported 必须在执行前拒绝，不能静默忽略成全量查询。"""
+    client = product_service
+    web._datasource.execute = lambda *args, **kwargs: pytest.fail("拒绝路径不该执行 SQL")
+    response = client.post("/api/query", json={
+        "question": "按条件查询", "query_mode": mode,
+        "conditions": {
+            "metric": "refund_rate", "time": "近7天", "dimensions": [],
+            "plan": {"unsupported": "模型没看懂渠道限定"},
+        },
+    })
+    result = _result_event(response)
+    assert result["ok"] is False
+    assert "未解析" in result["message"], result["message"]
+    assert not result.get("sql"), f"拒绝路径不该执行 SQL：{result.get('sql')!r}"
+    assert "query_conditions" not in result, "失败轮不下发可复跑条件"
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "ossie"])
+def test_多表产品_条件复跑_未消费筛选拒绝零执行(product_service, mode):
+    """V3-3：产品 plan 折叠不能吞掉 conditions.filters 的原文筛选。"""
+    client = product_service
+    web._datasource.execute = lambda *args, **kwargs: pytest.fail("拒绝路径不该执行 SQL")
+    response = client.post("/api/query", json={
+        "question": "按条件查询", "query_mode": mode,
+        "conditions": {
+            "metric": "refund_rate", "time": "近7天", "dimensions": [],
+            "filters": ["新用户"],
+            "plan": {"filters": [{"column": "app_name", "op": "=", "value": "haven"}]},
+        },
+    })
+    result = _result_event(response)
+    assert result["ok"] is False
+    assert "新用户" in result["message"], result["message"]
+    assert not result.get("sql"), f"拒绝路径不该执行 SQL：{result.get('sql')!r}"
+    assert "query_conditions" not in result, "失败轮不下发可复跑条件"

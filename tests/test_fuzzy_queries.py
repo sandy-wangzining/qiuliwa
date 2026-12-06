@@ -82,6 +82,48 @@ def test_total_amount_followup_keeps_previous_entity(kb):
     assert intent.entity.value == "haven"
 
 
+def test_仅清分组不丢实体也不丢无关筛选(kb):
+    """「那不分产品了」说的是不要分组，不是不要 haven 这个实体。
+
+    以前「不分」在 `_NO_ENTITY_MARKERS` 里，模型把 entity 留空时会被当成"用户不要
+    实体"——用户从「haven 各产品」退到「haven 合计」，拿到的却是全平台合计。
+    """
+    previous = Intent(
+        metric="payment_amount", entity=EntitySlot(type="app", value="haven"),
+        time=TimeSlot(expr="近7天"), dimensions=["产品"], filters=["新用户"],
+    )
+    llm = ParseReply(
+        {
+            "is_followup": True,
+            "metric": "payment_amount",
+            "entity": None,
+            "time": {"expr": ""},
+            "dimensions": [],
+            "filters": None,
+        }
+    )
+    intent, followup = parse_followup("那不分产品了", previous, llm, "stub", kb.cards)
+
+    assert followup
+    assert intent.entity is not None and intent.entity.value == "haven"
+    assert intent.dimensions == []
+    assert intent.filters == ["新用户"], "无关筛选要继续继承"
+    assert intent.time.expr == "近7天"
+
+
+def test_明确全平台时才清掉上一轮实体(kb):
+    previous = Intent(
+        metric="payment_amount", entity=EntitySlot(type="app", value="haven"),
+        time=TimeSlot(expr="近7天"), dimensions=["产品"],
+    )
+    for question in ("那全平台呢", "所有产品合起来呢", "全部应用一起看"):
+        llm = ParseReply(
+            {"is_followup": True, "entity": None, "dimensions": [], "time": {"expr": ""}}
+        )
+        intent, _ = parse_followup(question, previous, llm, "stub", kb.cards)
+        assert intent.entity is None, question
+
+
 @pytest.mark.parametrize("question", ["合起来呢", "这两个产品合起来呢"])
 def test_combining_groups_keeps_selected_products(kb, question):
     previous = Intent(

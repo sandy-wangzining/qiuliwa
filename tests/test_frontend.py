@@ -447,10 +447,12 @@ const build = new Function(
   ${grab(conditionsSource, 'fillConditionDimensions')}
   ${grab(conditionsSource, 'setConfirmedConditions')}
   ${grab(indexSource, 'refreshHistoryReplayNote')}
+  ${grab(indexSource, 'acceptTerminalConditions')}
   ${grab(indexSource, 'openConversation')}
   ${grab(indexSource, 'loadCatalog')}
   return {
-    openConversation, loadCatalog,
+    openConversation, loadCatalog, setConfirmedConditions, acceptTerminalConditions,
+    seq() { return selectionSeq; },
     respond(id, data) { responses[id] = data; },
     setCatalog(metrics) { catalogMetrics = metrics; },
     resolveCatalog(data) { catalogRequest.resolve({json: async () => data}); catalogRequest = null; },
@@ -626,6 +628,48 @@ async function check() {
   assert.ok(app.noteText().includes('已经没有'), '要说明目录不再提供该指标：' + app.noteText());
   assert.ok(!app.noteText().includes('没有保存完整的查询条件'),
     '条件并未丢失，不能误报：' + app.noteText());
+
+  // 13) 从旧历史进入新查询：同一会话收到新的有效终局并写入 query_conditions 后，
+  //     旧历史那轮「不能一键复跑」的提示必须同步撤掉（编辑器已可用）。
+  app.setCatalog([SINGLE]);
+  app.respond('old-then-new', history('old-then-new', [message({
+    query_conditions: {metric: 'payment_amount', time: '2026-09-25',
+      filters: ['产品=haven'], plan: null},
+  })]));
+  await app.openConversation('old-then-new');
+  assert.equal(app.notes().length, 1, '缺 plan 的旧单表轮先提示不能复跑');
+  app.setConfirmedConditions({metric: 'payment_amount', time: '2026-09-25',
+    dimensions: [], filters: [], plan: {filters: [], having: [], order_by: 'metric',
+      descending: null, limit: null}});
+  app.acceptTerminalConditions({metric: 'payment_amount', time: '2026-09-25',
+    filters: [], plan: {filters: [], having: [], order_by: 'metric', descending: null, limit: null}},
+    app.seq());
+  assert.equal(app.notes().length, 0, '新终局带回条件后要撤掉旧提示');
+  assert.equal(app.editorHidden(), false, '新终局的条件应让编辑器可用');
+
+  // 14) 重新打开旧历史：旧提示应当重新出现（不是被永久清掉）。
+  await app.openConversation('old-then-new');
+  assert.equal(app.notes().length, 1, '重新打开旧历史要恢复不能复跑的提示');
+
+  // 15) 切换会话后，旧 SSE 终局不能清掉当前会话的提示。
+  const staleSeq = app.seq();
+  app.respond('switched-old', history('switched-old', [message({
+    query_conditions: {metric: 'payment_amount', time: '2026-09-25',
+      filters: ['产品=haven'], plan: null},
+  })]));
+  await app.openConversation('switched-old');
+  assert.equal(app.notes().length, 1);
+  app.acceptTerminalConditions({metric: 'payment_amount', time: '2026-09-25',
+    filters: [], plan: {filters: [], having: [], order_by: 'metric', descending: null, limit: null}},
+    staleSeq);
+  assert.equal(app.notes().length, 1, '旧 SSE 终局不能清掉所选另一会话的提示');
+
+  // 16) 没有条件的终局（失败/知识回答）不能清掉旧提示。
+  const currentSeq = app.seq();
+  app.setConfirmedConditions(null);
+  await app.openConversation('switched-old');
+  app.acceptTerminalConditions(null, currentSeq);
+  assert.equal(app.notes().length, 1, '没有 query_conditions 的终局不该清提示');
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });
 """
@@ -650,5 +694,127 @@ def test_旧单表历史缺plan时提示不能一键复跑(tmp_path):
     )
     result = subprocess.run(
         [node, str(script)], capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+#: D.2 条件编辑器按多表产品卡能力受限：粒度只开放日 / 周 / 月，汇总筛选收起，
+#: 产品筛选只给等值与 in；无业务分组时条件条显示「按日」而不是「汇总」。
+_CONDITIONS_PRODUCT_PROBE = r"""
+const assert = require('node:assert/strict');
+function grab(source, name) {
+  const pattern = new RegExp('(?:^|\\n)(?:async )?function ' + name + '\\([\\s\\S]*?\\n\\}', 'm');
+  const match = source.match(pattern);
+  if (!match) throw new Error('missing function ' + name);
+  return match[0];
+}
+function element(tag) {
+  return {
+    tagName: (tag || 'div').toUpperCase(), className: '', id: '', textContent: '', innerHTML: '',
+    hidden: false, value: '', open: false, dataset: {}, style: {}, onclick: null, onchange: null,
+    children: [], selectedOptions: [], options: [],
+    classList: {toggle() {}},
+    appendChild(node) { this.children.push(node); },
+    removeAttribute() {}, setAttribute() {},
+    querySelectorAll() { return []; },
+    querySelector() { return element('button'); },
+    remove() {},
+  };
+}
+const children = [];
+const fields = new Map();
+function field(id) {
+  if (!fields.has(id)) fields.set(id, element('div'));
+  return fields.get(id);
+}
+const document = {
+  createElement(tag) { return element(tag); },
+  querySelector() { return null; },
+  body: {insertBefore() {}, firstChild: null},
+};
+const $ = id => field(id);
+const build = new Function('sourceConditions', 'field', 'children', 'document', '$', `
+  let catalogMetrics = [], catalogState = 'unknown';
+  const esc = String;
+  const updateComposer = () => {};
+  ${grab(conditionsSource, 'conditionMetric')}
+  ${grab(conditionsSource, 'conditionOptions')}
+  ${grab(conditionsSource, 'fillConditionDimensions')}
+  ${grab(conditionsSource, 'addConditionFilter')}
+  ${grab(conditionsSource, 'setConfirmedConditions')}
+  return {setCatalog: metrics => { catalogMetrics = metrics; }, setConfirmedConditions,
+          fillConditionDimensions, addConditionFilter};
+`);
+const app = build(conditionsSource, field, children, document, $);
+const PLAN = {filters: [], having: [], order_by: 'metric', descending: null, limit: null};
+const PRODUCT = {metric: 'refund_rate', label: '退款率', multi_table: true,
+  time_grains: ['天', '周', '月'], filter_ops: ['=', 'in'], allow_having: false,
+  filter_options: [{name: 'app_name', label: '产品', type: 'string'}], dimension_options: []};
+const SINGLE = {metric: 'payment_amount', label: '支付金额', multi_table: false};
+app.setCatalog([PRODUCT, SINGLE]);
+
+// 无业务分组的旧多表条件：条件条显示「按日」，不能显示成「汇总」。
+app.setConfirmedConditions({metric: 'refund_rate', time: '2026-09-25', dimensions: [], plan: PLAN});
+const daily = field('conditionSummary').textContent;
+assert.ok(daily.includes('按日'), '多表无分组要显示按日：' + daily);
+assert.ok(!daily.includes('汇总'), '多表无分组不能显示汇总：' + daily);
+
+// 产品分组在条件条里显示成「产品」。
+app.setConfirmedConditions({metric: 'refund_rate', time: '2026-09-25', dimensions: ['app_name'], plan: PLAN});
+assert.ok(field('conditionSummary').textContent.includes('产品'));
+
+// 粒度控件只开放日 / 周 / 月。
+app.setConfirmedConditions({metric: 'refund_rate', time: '2026-09-25', dimensions: [], plan: PLAN});
+const dims = field('conditionDimensions').innerHTML;
+for (const grain of ['按天', '按周', '按月']) {
+  assert.ok(dims.includes(grain), '缺 ' + grain + '：' + dims);
+}
+assert.ok(!dims.includes('按季'), '产品卡不该开放季粒度：' + dims);
+assert.ok(!dims.includes('按年'), '产品卡不该开放年粒度：' + dims);
+
+// 单表卡不受限：无分组显示「汇总」，粒度完整。
+app.setConfirmedConditions({metric: 'payment_amount', time: '2026-09-25', dimensions: [], plan: PLAN});
+assert.ok(field('conditionSummary').textContent.includes('汇总'));
+app.fillConditionDimensions([]);
+const singleDims = field('conditionDimensions').innerHTML;
+assert.ok(singleDims.includes('按季') && singleDims.includes('按年'), singleDims);
+
+// 筛选控件：多表产品卡收起汇总范围、操作符只剩 = / in。
+$('conditionMetric').value = 'refund_rate';
+app.addConditionFilter();
+const filtersField = field('conditionFilters');
+assert.equal(filtersField.children.length, 1, '应生成一条筛选行');
+const rowHtml = filtersField.children[0].innerHTML;
+assert.ok(rowHtml.includes('type="hidden"'), '产品卡不应提供汇总范围选择：' + rowHtml);
+assert.ok(!rowHtml.includes('aggregate'), '产品卡不应提供汇总范围选择：' + rowHtml);
+assert.ok(rowHtml.includes('value="in"'), '产品卡应保留 in 操作符：' + rowHtml);
+assert.ok(!rowHtml.includes('value="!="'), '产品卡不应提供 != 操作符：' + rowHtml);
+assert.ok(!rowHtml.includes('value="like"'), '产品卡不应提供 like 操作符：' + rowHtml);
+
+// 单表卡仍提供汇总范围与完整操作符。
+$('conditionMetric').value = 'payment_amount';
+app.addConditionFilter();
+assert.equal(filtersField.children.length, 2);
+const singleRowHtml = filtersField.children[1].innerHTML;
+assert.ok(singleRowHtml.includes('aggregate'), '单表卡要保留汇总值条件：' + singleRowHtml);
+assert.ok(singleRowHtml.includes('value="like"'), '单表卡要保留完整操作符：' + singleRowHtml);
+"""
+
+
+def test_条件编辑器按多表产品卡能力受限(tmp_path):
+    """D.2 前端控件：产品卡只开放日 / 周 / 月，收起汇总筛选与多余操作符，
+    无业务分组时条件条显示「按日」；单表卡不受影响。"""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("这台机器没装 node")
+    script = tmp_path / "conditions_product.js"
+    script.write_text(
+        "const conditionsSource = " + json.dumps(CONDITIONS.read_text(encoding="utf-8")) + ";\n"
+        + _CONDITIONS_PRODUCT_PROBE,
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [node, str(script)], capture_output=True, encoding="utf-8", errors="replace",
+        timeout=30, check=False,
     )
     assert result.returncode == 0, result.stderr

@@ -562,7 +562,7 @@ class OssieKnowledgeBase(MetricCatalog):
                 if not card.is_multi_table:
                     continue
                 try:
-                    problems = validate_card(card, validation_kb)
+                    problems = validate_card(card, validation_kb, include_references=False)
                 except KnowledgeBaseError as error:
                     raise ValueError(str(error)) from error
                 if problems:

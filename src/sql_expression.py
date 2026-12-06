@@ -15,7 +15,34 @@ def bare_measure(expression: str) -> str:
 
 
 @lru_cache(maxsize=2048)
-def parse_expression(text: str, *, field: bool = False, dialect: str = "hive") -> exp.Expression:
+def is_count_expression(expression: str) -> bool:
+    """聚合式是不是 `count(...)` 形状（`count(1)` / `count(*)` / `count(distinct …)`
+    都算**笔数**口径）。
+
+    别名契约纠正（`退款记录` → 笔数）在纠正前要拿它核对目标卡片：
+    用户明确问「退了多少钱」时，纠正目标是一张 count 卡就该让位，
+    名词出现在来源/上下文位置不能覆盖明确的金额诉求。
+    """
+    try:
+        tree = parse_expression(bare_measure(expression).strip(), allow_agg=True)
+    except ValueError:
+        return False
+    return isinstance(tree, exp.Count)
+
+
+def parse_expression(
+    text: str,
+    *,
+    field: bool = False,
+    dialect: str = "hive",
+    allow_agg: bool = False,
+) -> exp.Expression:
+    """解析受限标量表达式。
+
+    `allow_agg=True` 只用于**表达式之间的等价比较**（如组合卡分量与引用单表的
+    聚合式核对）：那里 `sum(amount) AS pay` 是合法输入；执行器本身仍不接受
+    聚合与别名，默认参数保持原语义。
+    """
     try:
         statements = sqlglot.parse(text, read=dialect)
     except (ParseError, TokenError) as error:
@@ -25,7 +52,7 @@ def parse_expression(text: str, *, field: bool = False, dialect: str = "hive") -
     tree = statements[0]
     if tree.find(exp.Query, exp.DDL, exp.DML, exp.Command, exp.Window, exp.Placeholder, exp.Parameter):
         raise ValueError("当前语义表达式不支持子查询、语句、窗口函数或参数占位符")
-    if isinstance(tree, exp.Alias) or tree.find(exp.Agg):
+    if not allow_agg and (isinstance(tree, exp.Alias) or tree.find(exp.Agg)):
         raise ValueError("当前执行器不支持表达式别名或 AGG")
     if field and tree.find(exp.AggFunc):
         raise ValueError("维度必须是行级表达式，不能包含聚合")

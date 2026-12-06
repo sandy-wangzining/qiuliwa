@@ -15,9 +15,18 @@ from pathlib import Path
 
 import pytest
 
-from src import pipeline
+from src import parse, pipeline
 from src.datasource import FixtureDataSource
+from src.harness.base import ToolContext
 from src.kb import KnowledgeBase
+from src.ossie import OssieKnowledgeBase
+from src.tools.query_metric import QueryMetricTool
+from tests.test_multitable_products import (
+    _avg_net_card,
+    _detail_product_card,
+    _trade_fixture,
+    _row,
+)
 
 TODAY = date(2026, 9, 26)  # 样例数据覆盖到 20260925
 
@@ -590,7 +599,8 @@ def test_多表指标不接受业务维度(kb, ds, out):
 
     assert not result.ok
     assert result.card is not None and result.card.metric == "refund_rate"
-    assert "不支持按「渠道」拆解" in result.message
+    # 本轮退款率开放了产品（app_name）；渠道仍是真正不支持的维度。
+    assert "不支持按 渠道 拆分" in result.message
     assert result.sql == "", "被拒的一轮不该生成 SQL"
 
 
@@ -1061,7 +1071,7 @@ def test_去重计数类的多表指标不能换粒度(kb, ds, out):
         compute=ComputeSpec(expression="entry / exposure"),
     )
 
-    reason = multitable.unsupported_grain_reason(card)
+    reason = multitable.unsupported_grain_reason(card, "week")
     assert "去重计数" in reason, reason
 
 
@@ -1600,3 +1610,2530 @@ def test_过去2月与过去30天在两窗之间确有分区时结果不同(tmp_
     assert thirty_days == pytest.approx(5.0)
     assert two_months != thirty_days, "两个窗口必须有可区分的数，否则这条验收没意义"
     assert "早于" in two_result.partition_note, "历史前缀裁剪要说明"
+
+
+# ---------------------------------------------------------------------------
+# 多表金额卡的产品分组 / 限定与去重卡的整体拒绝（设计 B / D / E）
+# ---------------------------------------------------------------------------
+
+_PRODUCT_INTENT = {
+    "metric": "退款率",
+    "entity": None,
+    "time": {"expr": "近7天"},
+    "dimensions": ["产品"],
+    "filters": [],
+}
+
+_PRODUCT_REFERENCE = """
+SELECT app_name, sum(p) AS payment, sum(r) AS refund,
+       1.0 * coalesce(sum(r),0) / nullif(sum(p),0) AS refund_rate
+FROM (
+    SELECT app_name, amount AS p, NULL AS r FROM dwd_trade_payment_di
+    WHERE pt BETWEEN '20260919' AND '20260925'
+    UNION ALL
+    SELECT app_name, NULL AS p, amount AS r FROM dwd_trade_refund_di
+    WHERE pt BETWEEN '20260919' AND '20260925'
+) events
+GROUP BY app_name
+ORDER BY app_name
+"""
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_近7天各产品退款率_自然语言对账(kind, ds, out):
+    """B 的自然语言入口：模型只给槽位，SQL 由代码按卡片声明拼装。"""
+    result = pipeline.run(
+        "近7天各产品的退款率是多少",
+        llm=StubLLM(intent=_PRODUCT_INTENT),
+        kb=kind(),
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    reference = ds.execute(_PRODUCT_REFERENCE)
+    assert result.result.row_count == 9 == len(reference)
+    columns = result.result.columns
+    rate_index = columns.index("refund_rate")
+    app_index = columns.index("app_name")
+    actual = {row[app_index]: row[rate_index] for row in result.result.rows}
+    for row in reference.itertuples():
+        assert actual[row.app_name] == pytest.approx(row.refund_rate, rel=1e-9)
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_近7天各产品净营收_自然语言对账(kind, ds, out):
+    result = pipeline.run(
+        "近7天各产品的净营收是多少",
+        llm=StubLLM(intent={"metric": "净营收", "entity": None,
+                            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": []}),
+        kb=kind(),
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    reference = ds.execute("""
+        SELECT app_name, coalesce(sum(p),0) - coalesce(sum(r),0) AS net_revenue
+        FROM (
+            SELECT app_name, amount AS p, NULL AS r FROM dwd_trade_payment_di
+            WHERE pt BETWEEN '20260919' AND '20260925'
+            UNION ALL
+            SELECT app_name, NULL AS p, amount AS r FROM dwd_trade_refund_di
+            WHERE pt BETWEEN '20260919' AND '20260925'
+        ) events
+        GROUP BY app_name
+    """)
+    assert result.result.row_count == 9 == len(reference)
+    columns = result.result.columns
+    actual = {row[columns.index("app_name")]: row[columns.index("net_revenue")]
+              for row in result.result.rows}
+    for row in reference.itertuples():
+        assert actual[row.app_name] == pytest.approx(row.net_revenue, abs=1e-6)
+
+
+def test_只看haven_不加产品分组_保留逐日口径(kb, ds, out):
+    """产品限定和产品分组是两件事：只限定 haven 仍按原日口径出一天一行。"""
+    result = pipeline.run(
+        "近7天haven的退款率",
+        llm=StubLLM(intent={"metric": "退款率", "entity": {"type": "app", "value": "haven"},
+                            "time": {"expr": "近7天"}, "dimensions": [], "filters": []}),
+        kb=kb,
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert "pt" in result.result.columns, "未请求时间分组时保留原日口径的 pt 列"
+    rows = result.result.rows
+    assert len(rows) == len(ds.execute(
+        "SELECT pt FROM dwd_trade_payment_di WHERE pt BETWEEN '20260919' AND '20260925'"
+        " AND app_name='haven' GROUP BY pt"
+    ))
+    # 每一行都只可能是 haven 的数据：直接对账逐日 haven 的退款率
+    reference = ds.execute("""
+        SELECT coalesce(t1.pt, t2.pt) AS pt,
+               coalesce(t1.refund, 0) / t2.payment AS refund_rate
+        FROM (SELECT pt, sum(amount) AS refund FROM dwd_trade_refund_di
+              WHERE pt BETWEEN '20260919' AND '20260925' AND app_name='haven' GROUP BY pt) t1
+        FULL OUTER JOIN (SELECT pt, sum(amount) AS payment FROM dwd_trade_payment_di
+              WHERE pt BETWEEN '20260919' AND '20260925' AND app_name='haven' GROUP BY pt) t2
+        ON t1.pt = t2.pt
+    """)
+    columns = result.result.columns
+    actual = {str(int(row[columns.index("pt")])): row[columns.index("refund_rate")]
+              for row in rows}
+    for row in reference.itertuples():
+        assert actual[str(int(row.pt))] == pytest.approx(row.refund_rate, rel=1e-9)
+
+
+def test_只看haven_并拆产品_只出haven一行(kb, ds, out):
+    result = pipeline.run(
+        "近7天haven的退款率",
+        llm=StubLLM(intent={"metric": "退款率", "entity": {"type": "app", "value": "haven"},
+                            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": []}),
+        kb=kb,
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result.row_count == 1
+    assert result.result.rows[0][result.result.columns.index("app_name")] == "haven"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_模型漏掉明确产品_按字典补回实体并只看haven(kind, ds, out):
+    """V1-1：原话「只看 haven」而模型槽位没带实体时，不能静默查全平台。
+
+    执行前用原话与业务字典核对，把明确点名的产品补进实体条件；
+    结果必须与独立 SQL 的 haven 逐日退款率逐行一致。
+    """
+    result = pipeline.run(
+        "近7天只看 haven 的退款率",
+        llm=StubLLM(intent={"metric": "退款率", "entity": None,
+                            "time": {"expr": "近7天"}, "dimensions": [], "filters": []}),
+        kb=kind(),
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert "app_name = 'haven'" in result.sql, "两侧都要带产品筛选"
+    columns = result.result.columns
+    assert "pt" in columns
+    assert result.result.row_count == 7
+    reference = ds.execute("""
+        SELECT coalesce(t1.pt, t2.pt) AS pt,
+               coalesce(t1.refund, 0) / t2.payment AS refund_rate
+        FROM (SELECT pt, sum(amount) AS refund FROM dwd_trade_refund_di
+              WHERE pt BETWEEN '20260919' AND '20260925' AND app_name='haven' GROUP BY pt) t1
+        FULL OUTER JOIN (SELECT pt, sum(amount) AS payment FROM dwd_trade_payment_di
+              WHERE pt BETWEEN '20260919' AND '20260925' AND app_name='haven' GROUP BY pt) t2
+        ON t1.pt = t2.pt
+    """)
+    actual = {str(int(row[columns.index("pt")])): row[columns.index("refund_rate")]
+              for row in result.result.rows}
+    for row in reference.itertuples():
+        assert actual[str(int(row.pt))] == pytest.approx(row.refund_rate, rel=1e-9)
+    # 补回的实体要落进可复跑条件，复跑时才能看到同一个口径。
+    assert result.conditions.entity.type == "app"
+    assert result.conditions.entity.value == "haven"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "近7天只看（haven）退款率",
+        "近7天只要（haven）退款率",
+        "近7天仅限（haven）退款率",
+        "近7天筛选（haven）退款率",
+    ],
+)
+def test_全角括号正向点名_模型漏填实体_按字典补回(kind, ds, out, question):
+    """V3-1：全角括号先归一成半角再判语境——「只看（haven）」在模型漏填实体时
+    必须像「只看 haven」一样补回实体并两侧筛选，不能静默查全平台。"""
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent={"metric": "退款率", "entity": None,
+                            "time": {"expr": "近7天"}, "dimensions": [], "filters": []}),
+        kb=kind(),
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert "app_name = 'haven'" in result.sql, "两侧都要带产品筛选"
+    assert result.result.row_count == 7
+    assert result.conditions.entity.type == "app"
+    assert result.conditions.entity.value == "haven"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_全角括号正向点名_槽位已给同一产品_不误报冲突(kind, ds, out):
+    """V3-1 槽位已给分支：原话「只看（haven）」与槽位 haven 是同一套限定，
+    括号归一化不能把它拆成两套报冲突，集合相等分支照常执行。"""
+    result = pipeline.run(
+        "近7天只看（haven）退款率",
+        llm=StubLLM(intent={"metric": "退款率", "entity": {"type": "app", "value": "haven"},
+                            "time": {"expr": "近7天"}, "dimensions": [], "filters": []}),
+        kb=kind(),
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result.row_count == 7
+    assert "app_name = 'haven'" in result.sql
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_追问只看haven_模型漏填实体_按字典补回(kind, ds, out):
+    """V1-1 追问：「那只看 haven 呢」模型没继承也没填实体，同样按字典补回。"""
+    from src.conversation import Conversation
+
+    conversation = Conversation()
+    first = pipeline.run(
+        "近7天各产品的退款率",
+        llm=StubLLM(intent={"metric": "退款率", "entity": None,
+                            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": []}),
+        kb=kind(), datasource=ds, today=TODAY, output_dir=out, conversation=conversation,
+    )
+    assert first.ok, first.message
+    followup = pipeline.run(
+        "那只看 haven 呢",
+        llm=StubLLM(intent={"metric": "退款率", "entity": None,
+                            "time": {"expr": "近7天"}, "dimensions": [], "filters": []}),
+        kb=kind(), datasource=ds, today=TODAY, output_dir=out, conversation=conversation,
+    )
+    assert followup.ok, followup.message
+    assert followup.result.row_count == 7
+    assert "app_name = 'haven'" in followup.sql
+    # 追问去掉产品分组后回到逐日：pt 逐行，补回的实体落进可复跑条件。
+    assert "pt" in followup.result.columns
+    assert followup.conditions.entity.type == "app"
+    assert followup.conditions.entity.value == "haven"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_模型给另一套产品与原话冲突_明确拒绝零执行(kind, ds, out):
+    """原话点名 haven、模型槽位却给 sitin：拒绝并说明两套限定，不猜不静默。"""
+    forbidden = lambda *args, **kwargs: pytest.fail("拒绝路径不该执行 SQL")  # noqa: E731
+    datasource = FixtureDataSource()
+    datasource.execute = forbidden
+    result = pipeline.run(
+        "近7天只看 haven 的退款率",
+        llm=StubLLM(intent={"metric": "退款率", "entity": {"type": "app", "value": "sitin"},
+                            "time": {"expr": "近7天"}, "dimensions": [], "filters": []}),
+        kb=kind(),
+        datasource=datasource,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert "两套不一致" in result.message and "haven" in result.message
+
+
+# ---------------------------------------------------------------------------
+# 超出本轮的维度与复杂参数：明确拒绝且零执行
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+@pytest.mark.parametrize(
+    "intent,needle",
+    [
+        ({"metric": "退款率", "entity": None, "time": {"expr": "近7天"},
+          "dimensions": ["渠道"], "filters": []}, "渠道"),
+        ({"metric": "退款率", "entity": {"type": "channel", "value": "google pay"},
+          "time": {"expr": "近7天"}, "dimensions": [], "filters": []}, "不支持"),
+        ({"metric": "退款率", "entity": {"type": "app", "value": "nope_app"},
+          "time": {"expr": "近7天"}, "dimensions": [], "filters": []}, "nope_app"),
+        ({"metric": "退款率", "entity": None, "time": {"expr": "近7天"},
+          "dimensions": ["天", "月"], "filters": []}, "多个不同的时间粒度"),
+    ],
+)
+def test_多表产品卡_不支持的维度或限定_零执行(kind, ds, out, intent, needle):
+    """被拒请求不得静默变成全量；execute 一旦被调用测试立刻失败。"""
+    datasource = FixtureDataSource()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(f"拒绝路径不能执行 SQL：{args[:1]}")
+
+    datasource.execute = forbidden
+    result = pipeline.run(
+        "各渠道的退款率",
+        llm=StubLLM(intent=intent),
+        kb=kind(),
+        datasource=datasource,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert needle in result.message, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "近7天各产品退款率，排除 haven",
+        "除了 haven，近7天各产品的退款率",
+        "近7天各产品的退款率，不含 haven",
+        "近7天各产品的退款率，剔除 haven",
+        # 回修轮 2 补的常用否定措辞：筛掉/筛选掉/不包括/除去/刨除/删除，
+        # 以及括号包裹的「除了（haven）」和英文 except/excluding/without。
+        "近7天各产品的退款率，筛选掉 haven",
+        "近7天各产品的退款率，筛掉 haven",
+        "近7天各产品的退款率，不包括 haven",
+        "近7天各产品的退款率，除去 haven",
+        "近7天各产品的退款率，刨除 haven",
+        "近7天各产品的退款率，删除 haven",
+        "近7天各产品的退款率，除了（haven）",
+        "refund rate for the last 7 days except haven",
+        "refund rate for the last 7 days excluding haven",
+        "refund rate for the last 7 days without haven",
+        # 回修轮 4（V1-1 + V2-1）：上轮点名的删掉/拿掉/除掉/除开，
+        # 同类否定构词/省略式/词根（除…外/过滤掉/跳过/非/exclude/omit/skip/
+        # other than/apart from/excepting），以及三路并入的
+        # 不想要/不需要/不考虑/移除/忽略/not including/besides。
+        "近7天各产品的退款率，删掉 haven",
+        "近7天各产品的退款率，拿掉 haven",
+        "近7天各产品的退款率，除掉 haven",
+        "近7天各产品的退款率，除开 haven",
+        "近7天各产品的退款率，除 haven 外",
+        "近7天各产品的退款率，过滤掉 haven",
+        "近7天各产品的退款率，跳过 haven",
+        "近7天各产品的退款率，非 haven",
+        "近7天各产品的退款率，不想要 haven",
+        "近7天各产品的退款率，不需要 haven",
+        "近7天各产品的退款率，不考虑 haven",
+        "近7天各产品的退款率，移除 haven",
+        "近7天各产品的退款率，忽略 haven",
+        "refund rate for the last 7 days exclude haven",
+        "refund rate for the last 7 days omit haven",
+        "refund rate for the last 7 days skip haven",
+        "refund rate for the last 7 days other than haven",
+        "refund rate for the last 7 days apart from haven",
+        "refund rate for the last 7 days excepting haven",
+        "refund rate for the last 7 days not including haven",
+        "refund rate for the last 7 days besides haven",
+    ],
+)
+def test_负向产品限定_澄清且零执行(kind, ds, out, question):
+    """待修 1（V1-1·否定式）：「排除/除了/不含/剔除」及筛掉、except 等
+    常用否定措辞都不是正向选择，执行前必须澄清且零执行，
+    绝不能反转成 `app_name = 'haven'` 静默错数。"""
+    datasource = FixtureDataSource()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(f"负向产品限定不能执行 SQL：{args[:1]}")
+
+    datasource.execute = forbidden
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent={"metric": "退款率", "entity": None,
+                            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": []}),
+        kb=kind(),
+        datasource=datasource,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert "haven" in result.message and "正向" in result.message, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "近7天各产品退款率，排除 haven",
+        "近7天各产品的退款率，筛选掉 haven",
+        # 回修轮 4 并集回归：槽位已给 haven 的分支也要把上轮点名的否定式
+        # 全部拦下——负向语境先于集合相等分支，绝不返回被排除的产品。
+        "近7天各产品的退款率，删掉 haven",
+        "近7天各产品的退款率，拿掉 haven",
+        "近7天各产品的退款率，除掉 haven",
+        "近7天各产品的退款率，除开 haven",
+        "近7天各产品的退款率，除 haven 外",
+        "近7天各产品的退款率，过滤掉 haven",
+        "近7天各产品的退款率，跳过 haven",
+        "近7天各产品的退款率，非 haven",
+        "近7天各产品的退款率，不想要 haven",
+        "近7天各产品的退款率，不需要 haven",
+        "近7天各产品的退款率，不考虑 haven",
+        "近7天各产品的退款率，移除 haven",
+        "近7天各产品的退款率，忽略 haven",
+        "refund rate for the last 7 days exclude haven",
+        "refund rate for the last 7 days omit haven",
+        "refund rate for the last 7 days skip haven",
+        "refund rate for the last 7 days other than haven",
+        "refund rate for the last 7 days apart from haven",
+        "refund rate for the last 7 days excepting haven",
+        "refund rate for the last 7 days not including haven",
+        "refund rate for the last 7 days besides haven",
+    ],
+)
+def test_负向产品限定_模型槽位已给该产品_同样拒绝(kind, ds, out, question):
+    """待修 1：原话是负向限定而模型槽位给了 entity=haven 时，
+    集合相等分支不能放行——负向语境必须照样澄清且零执行。"""
+    datasource = FixtureDataSource()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("负向产品限定不能执行 SQL")
+
+    datasource.execute = forbidden
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent={"metric": "退款率", "entity": {"type": "app", "value": "haven"},
+                            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": []}),
+        kb=kind(),
+        datasource=datasource,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert "haven" in result.message and "正向" in result.message, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "近7天各产品的退款率，haven 之前看过了，这次排除 haven",
+        "近7天各产品的退款率，haven 之前看过了，这次不要 haven",
+        "近7天各产品的退款率，之前看过 haven 的数据，这次除了 haven 都要",
+    ],
+)
+def test_前文提过再排除的产品_模型漏填实体_澄清且零执行(kind, ds, out, question):
+    """Q1：同一产品被多次提及（先中性提及、后明确排除）时，收集**全部**
+    匹配位置并逐个判定语境——首次匹配的中性提及不能掩盖后文的排除，
+    返回含 haven 的 9 行或只返回 haven 都是静默错数。"""
+    datasource = FixtureDataSource()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(f"后文排除的产品不能执行 SQL：{args[:1]}")
+
+    datasource.execute = forbidden
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent={"metric": "退款率", "entity": None,
+                            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": []}),
+        kb=kind(),
+        datasource=datasource,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert "haven" in result.message and "正向" in result.message, result.message
+    assert result.conditions is None, "失败轮不能留下可复跑成成功取数的条件"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_前文提过再排除的产品_槽位已给该产品_同样拒绝(kind, ds, out):
+    """Q1：负向语境先于实体集合相等分支——前文提及、后文排除的产品，
+    即使模型槽位已经带上，也必须澄清且零执行，不能静默只返回它。"""
+    datasource = FixtureDataSource()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("后文排除的产品不能执行 SQL")
+
+    datasource.execute = forbidden
+    result = pipeline.run(
+        "近7天各产品的退款率，haven 之前看过了，这次排除 haven",
+        llm=StubLLM(intent={"metric": "退款率", "entity": {"type": "app", "value": "haven"},
+                            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": []}),
+        kb=kind(),
+        datasource=datasource,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert "haven" in result.message and "正向" in result.message, result.message
+    assert result.conditions is None, "失败轮不能留下可复跑成成功取数的条件"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_前文提过这次只看的产品_补回实体只出该产品(kind, ds, out):
+    """Q1 正向对照：前文是中性提及、后文「这次只看 haven」——
+    全部位置按语境判定后补回实体，只出 haven 一行，不误伤正向选择。"""
+    result = pipeline.run(
+        "近7天各产品的退款率，haven 之前看过了，这次只看 haven",
+        llm=StubLLM(intent={"metric": "退款率", "entity": None,
+                            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": []}),
+        kb=kind(),
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result.row_count == 1, "正向点名只出 haven 一行"
+    assert result.result.rows[0][result.result.columns.index("app_name")] == "haven"
+    assert "app_name = 'haven'" in result.sql
+
+
+@pytest.fixture
+def q3_fixture(tmp_path):
+    """Q3：同一天两个产品各有同一个付费用户 u1；u1 在 haven 还有退款。"""
+    return _trade_fixture(
+        tmp_path,
+        payments=[
+            _row("u1", 1.0, "20260925", app="haven", pay_index=1),
+            _row("u1", 1.0, "20260925", app="sitin", pay_index=2),
+        ],
+        refunds=[_row("u1", 0.5, "20260925", app="haven", pay_index=1)],
+        ready={
+            "dwd_trade_payment_di": ["20260925"],
+            "dwd_trade_refund_di": ["20260925"],
+        },
+    )
+
+
+@pytest.fixture
+def avg_net_fixture(tmp_path):
+    """Q4：两天逐日值 180、80；行相加得 260，整段独立复算为 130——不是同一个数。"""
+    return _trade_fixture(
+        tmp_path,
+        payments=[
+            _row("u1", 200.0, "20260925", pay_index=1),
+            _row("u2", 100.0, "20260926", pay_index=1),
+        ],
+        refunds=[
+            _row("u3", 20.0, "20260925", pay_index=1),
+            _row("u4", 20.0, "20260926", pay_index=1),
+        ],
+        ready={
+            "dwd_trade_payment_di": ["20260925", "20260926"],
+            "dwd_trade_refund_di": ["20260925", "20260926"],
+        },
+    )
+
+
+def test_平均值组合卡_多行摘要不给合计(avg_net_fixture, out):
+    """Q4 全链路：平均支付金额减平均退款金额的日值 180、80——正文不得给
+    合计 260（整段独立复算不是 260），只给逐行、极值与范围说明。"""
+    kb = OssieKnowledgeBase()
+    kb.cards.append(_avg_net_card())
+    source = FixtureDataSource(fixture_dir=avg_net_fixture)
+    result = pipeline.run(
+        "2026年9月25日到26日平均净营收",
+        llm=StubLLM(intent={"metric": "avg_net_revenue", "entity": None,
+                            "time": {"expr": "2026-09-25 到 2026-09-26"},
+                            "dimensions": [], "filters": []}),
+        kb=kb,
+        datasource=source,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert "不能跨行相加" in result.message, result.message
+    assert "合计" not in result.message, result.message
+    assert "最高 180" in result.message and "最低 80" in result.message
+
+
+@pytest.fixture
+def q5_fixture(tmp_path):
+    """Q5：同产品同日的反例——付费用户 u1、退款用户 u2 不是同一个人。"""
+    return _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 1.0, "20260925", app="haven", pay_index=1)],
+        refunds=[_row("u2", 0.5, "20260925", app="haven", pay_index=1)],
+        ready={
+            "dwd_trade_payment_di": ["20260925"],
+            "dwd_trade_refund_di": ["20260925"],
+        },
+    )
+
+
+def test_明细产品卡_显式按天保留产品分组_自然语言入口(q3_fixture, out):
+    """Q3 全链路：pt + app_name 的明细去重卡显式按天，投影保留 app_name 与分量列，
+    付费人数不跨产品相加（u1 在两个产品各算 1 人），结果列含 stat_date。
+    走 Ossie 模式（卡片的 metric_ref=refund_uv 在 ossie/extra.yaml 定义）。"""
+    kb = OssieKnowledgeBase()
+    kb.cards.append(_detail_product_card())
+    source = FixtureDataSource(fixture_dir=q3_fixture)
+    result = pipeline.run(
+        "2026年9月25日明细关联退款用户率按天",
+        llm=StubLLM(intent={"metric": "detail_product_refund_rate", "entity": None,
+                            "time": {"expr": "2026-09-25"}, "dimensions": ["天"], "filters": []}),
+        kb=kb,
+        datasource=source,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    columns = result.result.columns
+    assert "stat_date" in columns and "app_name" in columns
+    rows = result.result.rows
+    assert len(rows) == 2
+    pay = {row[columns.index("app_name")]: row[columns.index("pay_uv")] for row in rows}
+    assert pay == {"haven": 1, "sitin": 1}, "同一用户跨两个产品不能加成 2"
+
+
+def test_明细产品卡_按产品分组_明确拒绝且零执行(q5_fixture, out):
+    """Q5 全链路：明细关联卡请求产品分组时，产品能力判定按关联策略拒绝，
+    执行 0 次、不产生可复跑条件。走 Ossie 模式（metric_ref=refund_uv 在
+    ossie/extra.yaml 定义）。"""
+    kb = OssieKnowledgeBase()
+    kb.cards.append(_detail_product_card())
+    datasource = FixtureDataSource(fixture_dir=q5_fixture)
+    calls = 0
+
+    def counting(sql, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError(f"明细关联卡的产品分组不能执行 SQL：{sql}")
+
+    datasource.execute = counting
+    result = pipeline.run(
+        "2026年9月25日明细关联退款用户率按产品",
+        llm=StubLLM(intent={"metric": "detail_product_refund_rate", "entity": None,
+                            "time": {"expr": "2026-09-25"}, "dimensions": ["产品"], "filters": []}),
+        kb=kb,
+        datasource=datasource,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert "关联键" in result.message, result.message
+    assert calls == 0
+    assert result.conditions is None, "失败轮不能留下可复跑成成功取数的条件"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "refund rate for the last 7 days between apps",
+        "refund rate season for the last 7 days",
+        "refund rate wave for the last 7 days",
+        "refund rate minutes for the last 7 days",
+    ],
+)
+def test_英文常用词不在选择语境_不当产品点名(kind, ds, out, question):
+    """待修 2：between/season/wave/minutes 在业务字典里，但没有正向选择语境
+    （只看/只要/X 的）时不算产品点名，返回全平台产品拆分；
+    不能把它们筛成 0 行「查不到数据」或静默返回单产品数字。"""
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent={"metric": "退款率", "entity": None,
+                            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": []}),
+        kb=kind(),
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result.row_count == 9, "没有产品限定时是全部 9 个产品的平台拆分"
+    for word in ("between", "season", "wave", "minutes"):
+        assert f"app_name = '{word}'" not in result.sql, result.sql
+    assert result.conditions.entity is None, "没有选择语境的普通提及不落实体条件"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_产品槽位大小写差异_按字典归一不误报冲突(kind, ds, out):
+    """待修 1 建议修法的一部分：原话 haven 与槽位「Haven」是同一产品，
+    集合比较按字典条目归一，不能因为大小写误报两套限定。"""
+    result = pipeline.run(
+        "近7天只看 haven 的退款率",
+        llm=StubLLM(intent={"metric": "退款率", "entity": {"type": "app", "value": "Haven"},
+                            "time": {"expr": "近7天"}, "dimensions": [], "filters": []}),
+        kb=kind(),
+        datasource=ds,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result.row_count == 7
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+@pytest.mark.parametrize(
+    "plan,needle",
+    [
+        ({"limit": 3}, "Top N"),
+        ({"order_by": "time"}, "排序"),
+        ({"having": [{"op": ">", "value": 0.01}]}, "汇总筛选"),
+        ({"filters": [{"column": "platform", "op": "=", "value": "ios"}]}, "产品"),
+        # V3-2：模型没解析出来的限定不能静默丢——执行一个没带它的查询就是换口径。
+        ({"unsupported": "模型没看懂渠道限定"}, "未解析"),
+    ],
+)
+def test_多表产品卡_复杂参数零执行(plan, needle, kind, out):
+    """条件编辑器送出的计划参数：产品限定以外的复杂参数明确拒绝且零执行。"""
+    from src.models import QueryConditions
+
+    datasource = FixtureDataSource()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("拒绝路径不能执行 SQL")
+
+    datasource.execute = forbidden
+    result = pipeline.run(
+        "按条件查询",
+        conditions=QueryConditions(
+            metric="refund_rate", time="近7天", dimensions=["产品"], plan=plan,
+        ),
+        kb=kind(),
+        datasource=datasource,
+        llm=StubLLM(),
+        today=TODAY,
+        output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert needle in result.message, result.message
+
+
+def test_多表产品卡_计划里的产品等值折叠成实体并执行(kb, ds, out):
+    """编辑器提交 `app_name =` 的 plan 与 entity 是同一个条件的两种入口。"""
+    from src.models import QueryConditions
+
+    result = pipeline.run(
+        "按条件查询",
+        conditions=QueryConditions(
+            metric="refund_rate", time="近7天", dimensions=["产品"],
+            plan={"filters": [{"column": "app_name", "op": "=", "value": "haven"}]},
+        ),
+        kb=kb,
+        datasource=ds,
+        llm=StubLLM(),
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result.row_count == 1
+    assert result.result.rows[0][result.result.columns.index("app_name")] == "haven"
+    assert result.conditions.entity is not None, "产品限定要归一存回 entity"
+    assert result.conditions.entity.value == "haven"
+    assert result.conditions.plan.filters == [], "折叠后 plan 不再保留明细筛选"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_多表产品卡_未消费的原文筛选拒绝零执行(kind, out):
+    """V3-3：plan 折叠不能吞掉 conditions.filters 里的原文筛选。
+
+    `to_intent()` 在 plan 有 filters 时用计划短语整体替换 conditions.filters；
+    折叠摘掉产品短语后，「新用户」这类原文筛选会静默消失、执行一个没带它的查询。
+    折叠前必须核对原始 conditions，任何未消费项都按多表筛选规则拒绝。
+    """
+    from src.models import QueryConditions
+
+    datasource = FixtureDataSource()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("未消费筛选必须在执行前拒绝")
+
+    datasource.execute = forbidden
+    result = pipeline.run(
+        "按条件查询",
+        conditions=QueryConditions(
+            metric="refund_rate", time="近7天", dimensions=[],
+            filters=["新用户"],
+            plan={"filters": [{"column": "app_name", "op": "=", "value": "haven"}]},
+        ),
+        kb=kind(),
+        datasource=datasource,
+        llm=StubLLM(),
+        today=TODAY,
+        output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert "新用户" in result.message, result.message
+    assert result.conditions is None, "失败轮不下发可复跑条件"
+
+
+def test_多表产品卡_自然语言排名拒绝零执行(kb, out):
+    """知识库自然语言首问的排名诉求走筛选原话拒绝，不静默变成全量。"""
+    datasource = FixtureDataSource()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("拒绝路径不能执行 SQL")
+
+    datasource.execute = forbidden
+    result = pipeline.run(
+        "近7天各产品的退款率排名前3",
+        llm=StubLLM(intent={**_PRODUCT_INTENT, "filters": ["排名前3"]}),
+        kb=kb,
+        datasource=datasource,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert "排名" in result.message, result.message
+
+
+def test_退款用户率_整体诉求拒绝_默认逐日可查(out):
+    """「这段时间整体退款用户率」不能被抹成默认日序列；明确拒绝且零执行。"""
+    datasource = FixtureDataSource()
+    intent = {"metric": "退款用户率", "entity": None,
+              "time": {"expr": "2026-09-21 到 2026-09-22"}, "dimensions": [], "filters": []}
+    real = FixtureDataSource()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("整段诉求拒绝路径不能执行 SQL")
+
+    datasource.execute = forbidden
+    result = pipeline.run(
+        "这两天整体的退款用户率是多少",
+        llm=StubLLM(intent=intent),
+        kb=OssieKnowledgeBase(),
+        datasource=datasource,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert "只能逐日" in result.message and "整体" in result.message, result.message
+    # V2-1：拒答不产出可按空维度一键复跑成日序列的条件。
+    assert result.conditions is None, result.conditions
+
+    # V2-2：模型把「这两天整体」带上「天」粒度时，同样要先按原话拒绝——
+    # 拒绝与否不能取决于模型漏没漏时间粒度。
+    day_intent = {**intent, "dimensions": ["天"]}
+    result = pipeline.run(
+        "这两天整体的退款用户率是多少",
+        llm=StubLLM(intent=day_intent),
+        kb=OssieKnowledgeBase(),
+        datasource=datasource,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert "只能逐日" in result.message and "整体" in result.message, result.message
+    assert result.conditions is None, result.conditions
+
+    # 同一区间不带「整体」：默认逐日两行。
+    daily = pipeline.run(
+        "这两天的退款用户率",
+        llm=StubLLM(intent=intent),
+        kb=OssieKnowledgeBase(),
+        datasource=real,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert daily.ok, daily.message
+    assert daily.result.row_count == 2
+
+
+# ---------------------------------------------------------------------------
+# E 知数脱敏问法：净营收逐日（合成 C 数据，两模式自然语言入口）
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def zhishu_fixture(tmp_path):
+    payments = [
+        _row("a1", 60, "20260531", app="A", pay_index=1),
+        _row("a2", 40, "20260531", app="A", pay_index=2),
+        _row("b1", 50, "20260531", app="B", pay_index=1),
+        _row("z1", 0, "20260531", app="Z", pay_index=1),
+        _row("a1", 20, "20260601", app="A", pay_index=3),
+        _row("b2", 10, "20260601", app="B", pay_index=2),
+    ]
+    refunds = [
+        _row("a3", 3, "20260531", app="A", pay_index=1),
+        _row("a4", 7, "20260531", app="A", pay_index=2),
+        _row("c1", 5, "20260531", app="C", pay_index=1),
+        _row("z2", 2, "20260531", app="Z", pay_index=1),
+    ]
+    ready = {
+        "dwd_trade_payment_di": ["20260531", "20260601"],
+        "dwd_trade_refund_di": ["20260531", "20260601"],
+    }
+    return _trade_fixture(tmp_path, payments, refunds, ready)
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_知数净营收逐日问法_自然语言对账(kind, zhishu_fixture, out):
+    """「5 月 31 日到 6 月 1 日，每天的净营收分别是多少？」→ 133、30。"""
+    source = FixtureDataSource(fixture_dir=zhishu_fixture)
+    result = pipeline.run(
+        "5月31日到6月1日，每天的净营收分别是多少？",
+        llm=StubLLM(intent={"metric": "净营收", "entity": None,
+                            "time": {"expr": "2026年5月31日到2026年6月1日"},
+                            "dimensions": ["天"], "filters": []}),
+        kb=kind(),
+        datasource=source,
+        today=TODAY,
+        output_dir=out,
+    )
+    assert result.ok, result.message
+    columns = result.result.columns
+    assert "stat_date" in columns, columns
+    actual = {str(int(row[columns.index("stat_date")])): float(row[columns.index("net_revenue")])
+              for row in result.result.rows}
+    assert actual == {"20260531": pytest.approx(133), "20260601": pytest.approx(30)}
+
+
+# ---------------------------------------------------------------------------
+# 第三轮非阻断残留：明细/导出拒答、时序产品点名、退款记录别名契约
+# ---------------------------------------------------------------------------
+
+
+class _CountingSource(FixtureDataSource):
+    """记录真实执行次数：拒答/澄清轮必须一次都不执行。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.executions = 0
+
+    def execute(self, sql, *args, **kwargs):
+        self.executions += 1
+        return super().execute(sql, *args, **kwargs)
+
+
+class _PlanStub(StubLLM):
+    """Ossie 编译路径需要受限参数；空计划表示没有额外筛选/排序。"""
+
+    def complete(self, system, user, **kwargs):
+        if "语义查询参数" in system:
+            return json.dumps({})
+        return super().complete(system, user, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "请从sitindw.dwd_trade_payment_di表中导出2026年9月的全部订单信息",
+        "帮我导出2026年8月的数据",
+        "把2026年8月的全部字段导出来",
+        "导出为excel",
+        "查一下上个月的退款明细",
+    ],
+)
+def test_明细导出问法_模型映射指标也拒答零执行(question, out):
+    """B-O1：即使用户问句被模型映射成单表指标，明细/导出类问法也不能执行聚合。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent={
+            "metric": "payment_amount", "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+        }),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0, "明细/导出类问法必须零执行"
+    assert "导出" in result.message and "指标" in result.message, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "current"),
+    [
+        ("近7天各产品的退款率，上次只看 haven，这次只看 sitin", "sitin"),
+        ("近7天各产品的退款率，上次看的是 haven，现在看 dora", "dora"),
+    ],
+)
+def test_时序产品点名_只承接当前小句(kind, question, current, out):
+    """B-O2A/B：「上次…这次…」只按当前小句过滤，不把过期产品并入结果。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent={
+            "metric": "退款率", "entity": None,
+            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": [],
+        }),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    columns = result.result.columns
+    apps = {row[columns.index("app_name")] for row in result.result.rows}
+    assert apps == {current}, apps
+    assert source.executions == 1
+    assert f"app_name = '{current}'" in result.sql
+    assert "app_name = 'haven'" not in result.sql, "过期产品不能带入本轮过滤"
+
+
+@pytest.mark.parametrize("entity_value", ["haven", ["haven", "sitin"]])
+def test_时序产品点名_历史槽位被当前选择覆盖(entity_value, out):
+    """R1-续：首步模型仍填过期小句里的产品（历史槽位）时，当前明确的选择
+    覆盖槽位——「上次只看 haven，这次只看 sitin」只查 sitin、执行 1 次。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "近7天各产品的退款率，上次只看 haven，这次只看 sitin",
+        llm=StubLLM(intent={
+            "metric": "退款率", "entity": {"type": "app", "value": entity_value},
+            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": [],
+        }),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    apps = _all_products_result(result)
+    assert apps == {"sitin"}, apps
+    assert source.executions == 1
+    assert "app_name = 'sitin'" in result.sql
+    assert "haven" not in result.sql, "历史槽位不能进入本轮过滤"
+
+
+@pytest.mark.parametrize("entity_value", ["wave", ["sitin", "wave"]])
+def test_时序产品点名_原话未知产品澄清零执行(entity_value, out):
+    """R1-续：模型带出原话里没出现过的产品时仍澄清、执行 0 次——历史槽位
+    可以覆盖，另有所指的产品不能静默放行。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "近7天各产品的退款率，上次只看 haven，这次只看 sitin",
+        llm=StubLLM(intent={
+            "metric": "退款率", "entity": {"type": "app", "value": entity_value},
+            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": [],
+        }),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "当前" in result.message, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_退款记录问法_按笔数指标执行并带标注(kind, out):
+    """C-5：退款记录 = 退款笔数（refund_count），不再被别名契约纠正成退款金额。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天一条退款记录都没有，正常吗？",
+        llm=_PlanStub(
+            sql="SELECT count(1) AS refund_count FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_count", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_count"
+    assert source.executions == 1
+    assert result.result.columns == ["refund_count"]
+    assert "退款笔数" in result.message, result.message
+    assert "退款金额" not in result.message, result.message
+
+
+def test_退款记录_模型选金额也按更长别名纠正(out):
+    """别名契约反向：模型把「退款记录」选成 refund_amount 时，长别名纠正到笔数。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天一条退款记录都没有，正常吗？",
+        llm=_PlanStub(
+            sql="SELECT count(1) AS refund_count FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_count"
+    assert any("别名契约" in step for step in result.steps), result.steps
+    assert source.executions == 1
+
+
+def test_退款金额问法_不被纠正成笔数(out):
+    """对照：「退款金额」命中的是金额卡自己的长别名，不能被反向纠正。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天的退款金额是多少",
+        llm=StubLLM(
+            sql="SELECT sum(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_amount"
+    assert not any("别名契约" in step for step in result.steps), result.steps
+
+
+def test_退款记录问法_模型写成金额SQL时执行前拦下(out):
+    """对照：模型把退款记录写成 sum(amount) 时，护栏拒绝且一次都不执行。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天一条退款记录都没有，正常吗？",
+        llm=StubLLM(
+            sql="SELECT sum(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_count", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0, "金额 SQL 不能冒充退款笔数执行"
+
+
+def test_退款记录_结构化条件路径按笔数执行(out):
+    """结构化 conditions 路径：refund_count 编译成 count(1)，执行 1 次。"""
+    from src.models import QueryConditions
+
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天一条退款记录都没有，正常吗？",
+        conditions=QueryConditions(metric="refund_count", time="昨天", plan={}),
+        llm=StubLLM(intent={"metric": "refund_count", "time": {"expr": "昨天"}}),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert result.result.columns == ["refund_count"]
+    assert "退款笔数" in result.message, result.message
+
+
+# ---------------------------------------------------------------------------
+# 第四轮 codex 复核回修：R1 全部产品覆盖、R2 明细表来源聚合、R4 截断确定性摘要、
+# R5 金额诉求不被「退款记录」名词覆盖
+# ---------------------------------------------------------------------------
+
+
+def _refund_rate_intent(entity=None):
+    return {
+        "metric": "退款率",
+        "entity": entity,
+        "time": {"expr": "近7天"},
+        "dimensions": ["产品"],
+        "filters": [],
+    }
+
+
+def _all_products_result(pipeline_result):
+    result = pipeline_result.result
+    columns = result.columns
+    return {row[columns.index("app_name")] for row in result.rows}
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize("entity_value", [None, "haven"], ids=["槽位漏填", "槽位带历史haven"])
+def test_历史产品限定_当前全部范围覆盖历史值(kind, entity_value, out):
+    """R1：当前小句明确「所有产品」时，模型槽位（含历史继承的 haven）不能把它
+    收窄成单产品；支付和退款两侧都不许出现 haven 等值，返回全部 9 个产品键。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "近7天各产品的退款率，上次只看 haven，这次看所有产品",
+        llm=StubLLM(intent=_refund_rate_intent(
+            None if entity_value is None else {"type": "app", "value": entity_value},
+        )),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    apps = _all_products_result(result)
+    assert len(apps) == 9, apps
+    assert source.executions == 1
+    assert "app_name = 'haven'" not in result.sql, "历史 haven 不能进入任何一侧 SQL"
+    assert "haven" not in result.sql, result.sql
+    assert any("全部产品" in step for step in result.steps), result.steps
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_历史排除_当前只看sitin_不因过期排除拒绝(kind, out):
+    """R1：过期小句里的「排除 haven」是历史口径，不能拦下当前明确的选择。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "近7天各产品的退款率，上次排除 haven，这次只看 sitin",
+        llm=StubLLM(intent=_refund_rate_intent()),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    apps = _all_products_result(result)
+    assert apps == {"sitin"}, apps
+    assert source.executions == 1
+    assert "app_name = 'sitin'" in result.sql
+    assert "haven" not in result.sql, "过期排除的产品不能带入本轮过滤"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_当前明确排除_时序问法仍拒绝零执行(kind, out):
+    """R1：当前小句里的明确排除仍是 Q1 口径——「这次排除 haven」拒绝且零执行。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "近7天各产品的退款率，haven 之前看过了，这次排除 haven",
+        llm=StubLLM(intent=_refund_rate_intent()),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "排除" in result.message and "haven" in result.message, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_取消筛选与当前点名冲突零执行(kind, out):
+    """R1：当前小句同时点名产品和取消筛选，两者冲突，澄清且零执行。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "近7天各产品的退款率，这次只看 sitin，取消产品筛选",
+        llm=StubLLM(intent=_refund_rate_intent()),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "冲突" in result.message and "sitin" in result.message, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "近7天各产品的退款率，上次只看 haven，这次平台不限",
+        "近7天按产品看 haven 的退款率，平台不限",
+    ],
+)
+def test_平台不限_不清掉产品限定(kind, question, out):
+    """R1 反向对照：裸「不限」带的是平台维度，不是取消产品筛选——
+    产品限定必须保留（haven），绝不放宽成全平台。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent=_refund_rate_intent(
+            {"type": "app", "value": "haven"} if "上次" in question else None,
+        )),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    apps = _all_products_result(result)
+    assert apps == {"haven"}, apps
+    assert source.executions == 1
+    assert "app_name = 'haven'" in result.sql
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "近7天各产品的退款率，这次不是所有产品都看",
+        "近7天各产品的退款率，上次只看 haven，这次不看所有产品",
+    ],
+)
+def test_否定全部产品_未给范围澄清零执行(kind, question, out):
+    """R1 反向对照：字面否定「所有产品」不是扩大范围；没给具体范围时
+    澄清且执行 0 次，不能静默查全平台。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent=_refund_rate_intent(
+            {"type": "app", "value": "haven"} if "上次" in question else None,
+        )),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "否定" in result.message or "无法确认" in result.message, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "entity_value"),
+    [
+        ("近7天各产品的退款率，这次不是所有产品都看，只看 sitin", None),
+        ("近7天各产品的退款率，这次不是所有产品都看，只看 sitin", "haven"),
+        ("近7天各产品的退款率，上次只看 haven，这次不是所有产品都看，只看 sitin", "haven"),
+    ],
+    ids=["槽位漏填", "槽位带haven", "历史haven"],
+)
+def test_否定全部_已点名产品按点名查(kind, question, entity_value, out):
+    """V1-2：否定全量 + 当前点名 sitin 时，否定句里的「所有产品」不是正向
+    取消筛选，不能和点名判冲突——只查 sitin、执行 1 次；槽位里的 haven
+    （含上一轮历史值）是已淘汰的值，不能进入本轮过滤。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent=_refund_rate_intent(
+            {"type": "app", "value": entity_value} if entity_value else None,
+        )),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    apps = _all_products_result(result)
+    assert apps == {"sitin"}, apps
+    assert source.executions == 1
+    assert "app_name = 'sitin'" in result.sql
+    assert "haven" not in result.sql, "槽位/历史里的 haven 不能进入本轮过滤"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_历史排除_当前只看sitin_历史槽位不拦(kind, out):
+    """R1-续：首步模型仍填过期排除的产品 haven 时，当前明确的选择覆盖
+    已淘汰的历史槽位——只查 sitin、执行 1 次。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "近7天各产品的退款率，上次排除 haven，这次只看 sitin",
+        llm=StubLLM(intent=_refund_rate_intent({"type": "app", "value": "haven"})),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    apps = _all_products_result(result)
+    assert apps == {"sitin"}, apps
+    assert source.executions == 1
+    assert "app_name = 'sitin'" in result.sql
+    assert "haven" not in result.sql, "已淘汰的历史槽位不能进入本轮过滤"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_明细表作来源_聚合统计照常执行(kind, out):
+    """R2：「请用退款明细表统计昨天的退款金额合计」要的是确定聚合，
+    「明细表」只是来源名词，不能在执行前被当成导出明细拒掉。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "请用退款明细表统计昨天的退款金额合计",
+        llm=_PlanStub(
+            sql="SELECT sum(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert result.card.metric == "refund_amount"
+    assert result.result.rows[0][0] == pytest.approx(2.1396)
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_查一下明细表金额合计_按聚合执行(kind, out):
+    """V3-2：「查一下退款明细表的退款金额合计」与「请用退款明细表统计…」
+    业务目的相同——要的是确定聚合，「明细表」只是来源名词，执行 1 次返回
+    2.1396，不能按导出明细误拒。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "查一下退款明细表的退款金额合计",
+        llm=_PlanStub(
+            sql="SELECT sum(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert result.card.metric == "refund_amount"
+    assert result.result.rows[0][0] == pytest.approx(2.1396)
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_统计退款明细行数_按笔数执行(kind, out):
+    """R2 对照：统计明细行数是 count 聚合，不是原始行导出。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "统计退款明细行数",
+        llm=_PlanStub(
+            sql="SELECT count(1) AS refund_count FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_count", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert result.card.metric == "refund_count"
+    assert result.result.rows[0][0] == 1
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_列出明细再统计_混合诉求澄清零执行(kind, out):
+    """R2-续：明确要列出原始行、又混着统计金额的混合诉求澄清、执行 0 次，
+    不能静默只交付聚合。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "请列出每条退款明细，再统计昨天的退款金额合计",
+        llm=StubLLM(intent={
+            "metric": "refund_amount", "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+        }),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0, "混合诉求必须澄清且零执行"
+    assert "明细" in result.message, result.message
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "导出原始退款明细",
+        "导出退款明细表并统计金额",
+    ],
+)
+def test_导出明细类问法_仍拒答零执行(question, out):
+    """R2 对照：导出措辞/混合诉求仍是导出请求，澄清且执行 0 次。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent={
+            "metric": "refund_amount", "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+        }),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0, "导出/混合明细诉求必须零执行"
+    assert "明细" in result.message, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "这个字段是不是不全，请导出一份2026年9月 "
+        "longtable_2026_09_payments_detail_data表中涉及onerway渠道完整字段的表格",
+        "这个字段是不是不全，请导出一份2026年9月25日 "
+        "longtable_2026_09_payments_detail_data表中涉及onerway渠道完整字段的表格",
+    ],
+    ids=["月份变体", "单日变体"],
+)
+def test_长表名导出问法_模型映射指标也拒答零执行(kind, question, out):
+    """V3-1：导出动词与「完整字段的表格」被长表名/业务限定拉开 60+ 字符时，
+    护栏同样识别成明细导出——即使模型映射出支付金额指标也拒答、执行 0 次、
+    不返回无关的聚合数。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(
+            sql="SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "payment_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0, "长表名导出问法必须零执行"
+    assert "明细" in result.message, result.message
+
+
+@pytest.fixture
+def three_product_fixture(tmp_path):
+    """同日 3 个产品：支付各 100，退款 10/20/60（整段退款率 90/300=0.3）。"""
+    payments = [
+        _row("pa", 100, "20260925", app="a", pay_index=1),
+        _row("pb", 100, "20260925", app="b", pay_index=2),
+        _row("pc", 100, "20260925", app="c", pay_index=3),
+    ]
+    refunds = [
+        _row("ra", 10, "20260925", app="a", pay_index=1),
+        _row("rb", 20, "20260925", app="b", pay_index=2),
+        _row("rc", 60, "20260925", app="c", pay_index=3),
+    ]
+    ready = {
+        "dwd_trade_payment_di": ["20260925"],
+        "dwd_trade_refund_di": ["20260925"],
+    }
+    return _trade_fixture(tmp_path, payments, refunds, ready)
+
+
+def _refund_rate_product_intent():
+    return {
+        "metric": "退款率",
+        "entity": None,
+        "time": {"expr": "昨天"},
+        "dimensions": ["产品"],
+        "filters": [],
+    }
+
+
+def test_截断结果_模型全量结论不进正文(three_product_fixture, out, monkeypatch):
+    """R4：行数截断后即使模型输出「全量退款率为 15%」这类虚假整体结论，
+    也复用确定性摘要——正文只描述已展示的行，模型解读不进入最终回答。"""
+    from src.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "row_limit", 2)
+    source = _CountingSource(fixture_dir=three_product_fixture)
+    result = pipeline.run(
+        "昨天各产品的退款率",
+        llm=StubLLM(
+            intent=_refund_rate_product_intent(),
+            answer="全量退款率为 15%。",
+        ),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result is not None and result.result.truncated
+    assert result.result.row_count == 2
+    assert "全量退款率" not in result.message, result.message
+    assert "已展示 2 行内" in result.message, result.message
+    assert "不是全量" in result.message, result.message
+
+
+def test_完整结果保留正常解读(three_product_fixture, out):
+    """R4 对照：没截断时模型解读照常进入正文，整体值按整段 sum/sum 给出。"""
+    source = _CountingSource(fixture_dir=three_product_fixture)
+    result = pipeline.run(
+        "昨天各产品的退款率",
+        llm=StubLLM(
+            intent=_refund_rate_product_intent(),
+            answer="三个产品里 c 的退款率最高。",
+        ),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result is not None and not result.result.truncated
+    assert "三个产品里 c 的退款率最高。" in result.message
+    assert "整体 0.3" in result.message, result.message
+
+
+def test_截断单行结果_明确不是全量(three_product_fixture, out, monkeypatch):
+    """R4 对照：命中上限且只取回 1 行时，首段同样标清不是全量。"""
+    from src.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "row_limit", 1)
+    source = _CountingSource(fixture_dir=three_product_fixture)
+    result = pipeline.run(
+        "昨天各产品的退款率",
+        llm=StubLLM(intent=_refund_rate_product_intent(), answer="这是全量。"),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result is not None and result.result.truncated
+    assert "这是全量。" not in result.message, result.message
+    assert "只取了前 1 行" in result.message, result.message
+
+
+def test_sql自带limit真顶到_首段同样标清不是全量(kb, ds, out):
+    """R4 兼容路径：模型 SQL 自带 LIMIT 且真顶到时，首段按截断口径写，
+    模型解读不进入正文（不能漏回「这是全量」这类结论）。"""
+    llm = StubLLM(
+        sql=CALL_BY_APP_SQL + "\nLIMIT 2",
+        intent={
+            "metric": "call_revenue",
+            "entity": None,
+            "time": {"expr": "昨天"},
+            "dimensions": ["app_name"],
+        },
+        answer="这是全量合计。",
+    )
+    result = pipeline.run(
+        "拆一下昨天各产品的通话收入", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
+    )
+    assert result.ok, result.message
+    assert result.result is not None and result.result.truncated
+    assert "这是全量合计。" not in result.message, result.message
+    assert "已展示 2 行合计" in result.message, result.message
+    assert "不是全量" in result.message, result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_退款记录作来源_明确金额诉求不被纠正成笔数(kind, out):
+    """R5：模型已正确识别 refund_amount 时，「退款记录」作为来源名词出现
+    不能覆盖「退了多少钱」的明确金额诉求——仍按金额执行，不是 1 笔。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天退款记录一共退了多少钱",
+        llm=_PlanStub(
+            sql="SELECT sum(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_amount"
+    assert source.executions == 1
+    assert result.result.rows[0][0] == pytest.approx(2.1396)
+    assert not any("别名契约" in step for step in result.steps), result.steps
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "昨天退款记录里的退款金额是多少",
+        "昨天退款明细里一共退了多少钱",
+    ],
+)
+def test_退款记录金额口径_对照问法返回金额(kind, question, out):
+    """R5 控制组：金额口径的相近问法都正确返回 2.1396。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(
+            sql="SELECT sum(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_amount"
+    assert result.result.rows[0][0] == pytest.approx(2.1396)
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_退款记录条数问法_仍按笔数执行(kind, out):
+    """R5 对照：明确问条数仍按笔数，金额口径不抢笔数口径。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天有多少条退款记录",
+        llm=_PlanStub(
+            sql="SELECT count(1) AS refund_count FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_count", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_count"
+    assert source.executions == 1
+    assert result.result.rows[0][0] == 1
+
+
+def test_退款记录金额问法_模型写成笔数SQL执行前拦下(out):
+    """R5 模型 SQL 兼容路径：指标选 refund_amount 但 SQL 写 count(1) 时，
+    度量表达式护栏在执行前拦下，不静默返回 1 笔冒充金额。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天退款记录一共退了多少钱",
+        llm=StubLLM(
+            sql="SELECT count(1) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0, "count(1) 不能冒充退款金额执行"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_退款记录金额问法_错误笔数槽位被确定性纠正(kind, out):
+    """R5-续：首步模型填 refund_count 时，明确金额诉求用同表金额卡确定性
+    纠正——仍执行金额口径、返回 2.1396，不返回 1 笔。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天退款记录一共退了多少钱",
+        llm=_PlanStub(
+            sql="SELECT sum(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_count", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_amount"
+    assert source.executions == 1
+    assert result.result.rows[0][0] == pytest.approx(2.1396)
+    assert any("纠正" in step for step in result.steps), result.steps
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_退款记录金额问法_错误笔数槽位配笔数SQL被护栏拦下(kind, out):
+    """R5-续 防误执行：槽位填 refund_count 且 SQL 写 count(1) 时，纠正后的
+    金额卡与 count SQL 度量不匹配，护栏在执行前拦下、执行 0 次。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "昨天退款记录一共退了多少钱",
+        llm=StubLLM(
+            sql="SELECT count(1) AS refund_count FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_count", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0, "笔数 SQL 不能冒充金额执行"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_行数问法_错误金额槽位被确定性纠正(kind, out):
+    """R5-续 对照：「统计退款明细行数」首步填 refund_amount 时，明确笔数
+    诉求用同表行数卡纠正——执行 count(1)、返回 1 笔。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "统计退款明细行数",
+        llm=_PlanStub(
+            sql="SELECT count(1) AS refund_count FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_count"
+    assert source.executions == 1
+    assert result.result.rows[0][0] == 1
+    assert any("纠正" in step for step in result.steps), result.steps
+
+
+# ---------------------------------------------------------------------------
+# 最终裁决回修：金额名词 + 裸「有多少」（V2-1 反方向残留 / V3-2，P1 错数）
+# ---------------------------------------------------------------------------
+
+
+_REFUND_AMOUNT_SQL = (
+    "SELECT sum(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+    "WHERE pt = '20260925'"
+)
+_REFUND_AMOUNT_WEEK_SQL = (
+    "SELECT sum(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+    "WHERE pt >= '20260919' AND pt <= '20260925'"
+)
+_REFUND_COUNT_SQL = (
+    "SELECT count(1) AS refund_count FROM sitindw.dwd_trade_refund_di "
+    "WHERE pt = '20260925'"
+)
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "time_expr", "sql", "want"),
+    [
+        ("昨天退款金额有多少", "昨天", _REFUND_AMOUNT_SQL, 2.1396),
+        ("昨天的退款金额有多少", "昨天", _REFUND_AMOUNT_SQL, 2.1396),
+        ("退款金额合计有多少", "昨天", _REFUND_AMOUNT_SQL, 2.1396),
+        ("退款总金额有多少", "昨天", _REFUND_AMOUNT_SQL, 2.1396),
+        ("总退款金额有多少", "昨天", _REFUND_AMOUNT_SQL, 2.1396),
+        ("昨天退款额有多少", "昨天", _REFUND_AMOUNT_SQL, 2.1396),
+        ("退款总额有多少", "昨天", _REFUND_AMOUNT_SQL, 2.1396),
+        ("近7天退款金额有多少", "近7天", _REFUND_AMOUNT_WEEK_SQL, 658.9036),
+    ],
+)
+def test_金额名词裸有多少_金额槽位按金额执行(kind, question, time_expr, sql, want, out):
+    """V2-1 反方向残留 / V3-2：金额名词紧贴「有多少」是金额诉求（金额名词是
+    疑问的对象，不是筛选词），模型已正确填 refund_amount 时不能被静默翻成
+    笔数卡——执行 1 次、返回金额（昨天 2.1396、近 7 天 658.9036）。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(
+            sql=sql,
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": time_expr}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_amount", result.message
+    assert source.executions == 1
+    assert result.result.rows[0][0] == pytest.approx(want), result.result.rows
+    assert not any("纠正" in step for step in result.steps), result.steps
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "time_expr", "want"),
+    [
+        ("昨天退款金额有多少", "昨天", 2.1396),
+        ("退款金额合计有多少", "昨天", 2.1396),
+        ("退款总金额有多少", "昨天", 2.1396),
+        ("昨天退款额有多少", "昨天", 2.1396),
+        ("退款总额有多少", "昨天", 2.1396),
+        ("近7天退款金额有多少", "近7天", 658.9036),
+    ],
+)
+def test_金额名词裸有多少_笔数槽位被确定性纠正为金额(kind, question, time_expr, want, out):
+    """V2-1 反方向残留 / V3-2 双槽位：模型误填 refund_count 时，金额名词紧贴
+    「有多少」仍按金额执行——同表金额卡确定性纠正，执行 1 次、返回金额，
+    不能交付笔数 1。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(
+            sql=_REFUND_COUNT_SQL,
+            intent={
+                "metric": "refund_count", "entity": None,
+                "time": {"expr": time_expr}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_amount", result.message
+    assert source.executions == 1
+    assert result.result.rows[0][0] == pytest.approx(want), result.result.rows
+    assert any("纠正" in step for step in result.steps), result.steps
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "metric_in", "sql"),
+    [
+        # 明确笔数诉求不被金额名词纠正——「多少条」是笔数诉求。
+        ("昨天有多少条退款记录", "refund_amount", _REFUND_AMOUNT_SQL),
+        # 裸「有多少」前面是「笔数」（不是金额名词）时仍是笔数诉求。
+        ("昨天退款笔数有多少", "refund_count", _REFUND_COUNT_SQL),
+    ],
+)
+def test_金额名词裸有多少_笔数问法不被纠正为金额(kind, question, metric_in, sql, out):
+    """V2-1/V3-2 对照：金额名词紧贴「有多少」的修复不能反噬明确的笔数问法——
+    「多少条」仍按笔数，「笔数+有多少」仍是笔数口径。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(
+            sql=sql,
+            intent={
+                "metric": metric_in, "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_count", result.message
+    assert source.executions == 1
+    assert result.result.rows[0][0] == 1, result.result.rows
+
+
+_REFUND_COUNT_THRESHOLD_SQL = (
+    "SELECT count(1) AS refund_count FROM sitindw.dwd_trade_refund_di "
+    "WHERE pt = '20260925' AND amount > 10"
+)
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "退款记录里金额大于10的有多少记录",
+        "退款金额大于10的退款记录有多少条",
+    ],
+)
+def test_金额阈值_笔数诉求不纠正且SQL带谓词返回0条(kind, question, out):
+    """V1-1：原话带单笔金额阈值、明确问记录条数时，笔数诉求优先（不被裸
+    「金额」纠正成金额卡），阈值由代码补进受限参数——SQL 带 amount>10 谓词、
+    返回 0 条。无阈值的 1 笔不是带阈值问法的正确结果。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(
+            sql=_REFUND_COUNT_THRESHOLD_SQL,
+            intent={
+                "metric": "refund_count", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_count"
+    assert source.executions == 1
+    assert result.result.rows[0][0] == 0, "带 amount>10 阈值的笔数是 0，不是无阈值 1 笔"
+    assert "amount > 10" in result.sql, result.sql
+    assert not any("纠正" in step for step in result.steps), result.steps
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_金额阈值_模型携带筛选同样带谓词返回0条(kind, out):
+    """V1-1 携带筛选对照：模型已填 amount > 10 时结果一致——执行 1 次、
+    返回 0 条、SQL 带谓词，不能退化成重试失败。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "退款记录里金额大于10的有多少记录",
+        llm=_PlanStub(
+            sql=_REFUND_COUNT_THRESHOLD_SQL,
+            intent={
+                "metric": "refund_count", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": ["amount > 10"],
+            },
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_count"
+    assert source.executions == 1
+    assert result.result.rows[0][0] == 0
+    assert "amount > 10" in result.sql, result.sql
+
+
+def test_金额阈值_模型SQL漏谓词执行前拦下(out):
+    """V1-1 防误执行：旧入口模型 SQL 漏写金额谓词时护栏拦下、执行 0 次——
+    不能静默返回无阈值的 1 笔冒充带阈值的答案。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "退款记录里金额大于10的有多少记录",
+        llm=_PlanStub(
+            sql="SELECT count(1) AS refund_count FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925'",
+            intent={
+                "metric": "refund_count", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0, "漏金额谓词的 COUNT 不能执行"
+
+
+# ---------------------------------------------------------------------------
+# 最终验收回修：V1-1 阈值写法 / V2-1 金额卡阈值 / V2-2 原始行+聚合混合
+# ---------------------------------------------------------------------------
+
+
+class _PlanValueStub(StubLLM):
+    """编译参数返回指定 plan（用于「模型已填阈值」对照）。"""
+
+    def __init__(self, sql, intent, plan):
+        super().__init__(sql=sql, intent=intent)
+        self.plan = plan
+
+    def complete(self, system, user, **kwargs):
+        if "语义查询参数" in system:
+            return json.dumps(self.plan, ensure_ascii=False)
+        return super().complete(system, user, **kwargs)
+
+
+_REFUND_COUNT_INTENT = {
+    "metric": "refund_count", "entity": None,
+    "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+}
+_REFUND_AMOUNT_INTENT = {
+    "metric": "refund_amount", "entity": None,
+    "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+}
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "op", "value"),
+    [
+        ("退款记录里金额大于十的有多少记录", ">", 10),
+        ("退款记录里金额在10以上的有多少记录", ">=", 10),
+        ("退款记录里金额大于一万的有多少记录", ">", 10000),
+        ("退款记录里金额大于1万的有多少记录", ">", 10000),
+        ("退款记录里金额大于10万的有多少记录", ">", 100000),
+        ("退款记录里金额大于十万的有多少记录", ">", 100000),
+        ("退款记录里金额大于1,000的有多少记录", ">", 1000),
+        ("退款记录里金额大于1.5万的有多少记录", ">", 15000),
+    ],
+)
+def test_金额阈值_单位与中文写法按原话数值解析(kind, question, op, value, out):
+    """V1-1（最终验收）：阈值支持万/千/百/亿、中文数字与千分位写法，SQL 按
+    原话数值兑现谓词——样本昨天唯一退款 2.1396，上述阈值下笔数都是 0，
+    不能返回无阈值的 1 笔，也不能把「1万」截成 amount > 1。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(sql=_REFUND_COUNT_THRESHOLD_SQL, intent=_REFUND_COUNT_INTENT),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_count"
+    assert source.executions == 1
+    assert result.result.rows[0][0] == 0, "带阈值的笔数是 0，不是无阈值 1 笔"
+    assert f"amount {op} {value}" in result.sql, result.sql
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "plan", "needle"),
+    [
+        ("退款记录里金额大于1万的有多少记录",
+         {"filters": [{"column": "amount", "op": ">", "value": 10000}]},
+         "amount > 10000"),
+        ("退款记录里金额大于1,000的有多少记录",
+         {"filters": [{"column": "amount", "op": ">", "value": 1000}]},
+         "amount > 1000"),
+    ],
+)
+def test_金额阈值_模型已填对的值不被截断重写(kind, question, plan, needle, out):
+    """V1-1 回归：模型已经正确给出 amount > 10000 / 1000 时，
+    `_enforce_amount_threshold` 不能把正确条件删掉按截断值重写。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanValueStub(sql=_REFUND_COUNT_THRESHOLD_SQL,
+                           intent=_REFUND_COUNT_INTENT, plan=plan),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert result.result.rows[0][0] == 0
+    assert needle in result.sql, result.sql
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_金额阈值_同一列其它比较条件保留(kind, out):
+    """V1-1：`_enforce_amount_threshold` 只替换与阈值同方向的条件——
+    「金额大于10且小于50」时模型填的区间上界（amount < 50）必须保留。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "退款记录里金额大于10且小于50的有多少记录",
+        llm=_PlanValueStub(
+            sql=_REFUND_COUNT_THRESHOLD_SQL,
+            intent=_REFUND_COUNT_INTENT,
+            plan={"filters": [
+                {"column": "amount", "op": ">", "value": 10},
+                {"column": "amount", "op": "<", "value": 50},
+            ]},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert "amount > 10" in result.sql, result.sql
+    assert "amount < 50" in result.sql, result.sql
+    assert result.result.rows[0][0] == 0
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "退款记录里金额大于几万的有多少记录",
+        "退款记录里金额在多少以上",
+    ],
+)
+def test_金额阈值_数值无法确定时澄清零执行(kind, question, out):
+    """V1-1：原话提到「金额+比较词」但数值无法确定（几万/多少）时，
+    不能执行无阈值查询把 1 笔当成带阈值的答案——澄清且执行 0 次。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(sql=_REFUND_COUNT_THRESHOLD_SQL, intent=_REFUND_COUNT_INTENT),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "金额" in (result.message or ""), result.message
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "metric", "rows"),
+    [
+        # 金额卡：SQL 必须带 amount > 10，样本唯一退款 2.1396 被滤掉，SUM 为 NULL。
+        ("退款记录里金额大于10的退款金额合计是多少", "refund_amount", [[None]]),
+        # 笔数卡：裸「有多少」是笔数诉求，不能把阈值定语「金额」当成金额诉求
+        # 纠正成金额卡；样本唯一退款 2.1396 被滤掉，COUNT 为 0。
+        ("退款记录中金额大于10的有多少", "refund_count", [[0]]),
+    ],
+)
+def test_金额卡阈值_谓词兑现返回空值(kind, question, metric, rows, out):
+    """V2-1：金额阈值分别落到 refund_amount / refund_count——SQL 必须带
+    amount > 10，样本唯一退款 2.1396 被滤掉，SUM 为 NULL、COUNT 为 0，
+    不能静默返回无阈值的 2.1396 或 1 笔。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(sql=_REFUND_COUNT_THRESHOLD_SQL, intent=_REFUND_COUNT_INTENT),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == metric, result.message
+    assert source.executions == 1
+    assert "amount > 10" in result.sql, result.sql
+    assert result.result.rows == rows, result.result.rows
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "把所有字段都列出来，再统计退款金额合计",
+        "请给我原始行，再统计昨天的退款金额合计",
+        "把全部数据都列出来，还要统计退款金额合计",
+    ],
+)
+def test_原始行加统计_混合诉求澄清零执行(kind, question, out):
+    """V2-2：「所有字段/原始行 + 统计」混合诉求必须澄清且执行 0 次，
+    不能只静默交付聚合结果。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(sql=_REFUND_COUNT_THRESHOLD_SQL, intent=_REFUND_AMOUNT_INTENT),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "明细" in (result.message or ""), result.message
+
+
+# ---------------------------------------------------------------------------
+# 最终验收回修：V1-1 残留（≥1e6 十进制字面量）/ V2-1 计数口径 / V2-2·V3-1 同方向替换
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "op", "literal"),
+    [
+        ("退款记录里金额大于100万的有多少记录", ">", "1000000"),
+        ("退款记录里金额大于一亿的有多少记录", ">", "100000000"),
+        ("退款记录里金额在100万以上的有多少记录", ">=", "1000000"),
+    ],
+)
+def test_金额阈值_大额写成十进制字面量(kind, question, op, literal, out):
+    """V1-1 残留：阈值 ≥1e6 时护栏片段必须写成十进制字面量（1000000），
+    不能是 :g 的 1e+06——后者与 SQL token 永不相等，两模式 0 执行、
+    用户只看到「SQL 校验未通过」。样本唯一退款 2.1396，这些阈值下笔数为 0。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=_PlanStub(sql=_REFUND_COUNT_THRESHOLD_SQL, intent=_REFUND_COUNT_INTENT),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert result.result.rows[0][0] == 0
+    assert f"amount {op} {literal}" in result.sql, result.sql
+
+
+def _refund_only_fixture(tmp_path, amounts):
+    """只有退款表的合成 fixture：amounts 里每个值一行 20260925 的退款。"""
+    return _trade_fixture(
+        tmp_path,
+        payments=[],
+        refunds=[
+            _row(f"u{index}", amount, "20260925")
+            for index, amount in enumerate(amounts, start=1)
+        ],
+        ready={
+            "dwd_trade_payment_di": ["20260925"],
+            "dwd_trade_refund_di": ["20260925"],
+        },
+    )
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_裸有多少_计数口径不被金额纠正(kind, tmp_path, out):
+    """V2-1：裸「有多少」是笔数诉求——50 元退款 fixture 上「金额大于10的
+    有多少」必须返回 COUNT=1，不能把阈值定语「金额」当成金额诉求、
+    把模型正确选的笔数卡纠正成金额卡（SUM=50 是错数）。"""
+    source = _CountingSource(fixture_dir=_refund_only_fixture(tmp_path, [50]))
+    result = pipeline.run(
+        "退款记录中金额大于10的有多少",
+        llm=_PlanStub(sql=_REFUND_COUNT_THRESHOLD_SQL, intent=_REFUND_COUNT_INTENT),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_count", result.message
+    assert source.executions == 1
+    assert result.result.rows[0][0] == 1
+    assert "amount > 10" in result.sql, result.sql
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "plan_filters", "needle", "expected"),
+    [
+        # 「在10以上」是 >= 10；模型填了同方向但比较符不同的 amount > 10，
+        # 必须整体替换，不能留下 (amount > 10) AND (amount >= 10) 把 10 滤掉。
+        ("退款记录里金额在10以上的有多少记录",
+         [{"column": "amount", "op": ">", "value": 10}], "amount >= 10", 4),
+        # 「大于10」是 > 10；模型填了更严的 >= 100，同方向下界整体替换，
+        # 20/50/100 三笔留下。
+        ("退款记录里金额大于10的有多少记录",
+         [{"column": "amount", "op": ">=", "value": 100}], "amount > 10", 3),
+    ],
+)
+def test_金额阈值_同方向不同比较符整体替换(kind, question, plan_filters, needle, expected, tmp_path, out):
+    """V2-2 / V3-1：模型填的同方向下界（比较符不同）必须整体替换成原话数值，
+    不能与代码谓词求交后静默少算（3 vs 4、1 vs 3）。"""
+    source = _CountingSource(fixture_dir=_refund_only_fixture(tmp_path, [10, 20, 50, 100]))
+    result = pipeline.run(
+        question,
+        llm=_PlanValueStub(
+            sql=_REFUND_COUNT_THRESHOLD_SQL,
+            intent=_REFUND_COUNT_INTENT,
+            plan={"filters": plan_filters},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert result.result.rows[0][0] == expected, result.result.rows
+    assert needle in result.sql, result.sql
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("question", "plan_filters", "amounts", "expected"),
+    [
+        # 恰 10 元一笔：在10以上 = >= 10，金额卡 SUM=10（模型填 > 10 被整体替换）。
+        ("退款记录里金额在10以上的退款金额合计",
+         [{"column": "amount", "op": ">", "value": 10}], [10], 10.0),
+        # 四值 fixture：大于10 + 模型 >= 100 被替换，SUM=20+50+100=170。
+        ("退款记录里金额大于10的退款金额合计",
+         [{"column": "amount", "op": ">=", "value": 100}], [10, 20, 50, 100], 170.0),
+        # 区间：大于10且小于50，模型上界 < 50 保留，SUM=20。
+        ("退款记录里金额大于10且小于50的退款金额合计",
+         [{"column": "amount", "op": ">", "value": 10},
+          {"column": "amount", "op": "<", "value": 50}], [10, 20, 50, 100], 20.0),
+    ],
+)
+def test_金额卡_同方向替换与区间上界执行(kind, question, plan_filters, amounts, expected, tmp_path, out):
+    """V2-2 / V3-1 金额卡：同方向下界替换后行级护栏必须豁免同一原话的阈值
+    诉求（含区间上界），执行 1 次并按完整条件求和——不能把可执行查询误拒成
+    0 执行。"""
+    source = _CountingSource(fixture_dir=_refund_only_fixture(tmp_path, amounts))
+    result = pipeline.run(
+        question,
+        llm=_PlanValueStub(
+            sql=_REFUND_COUNT_THRESHOLD_SQL,
+            intent=_REFUND_COUNT_INTENT,
+            plan={"filters": plan_filters},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_amount", result.message
+    assert source.executions == 1
+    assert result.result.rows[0][0] == pytest.approx(expected), result.result.rows
+
+
+# ---------------------------------------------------------------------------
+# V1-1 回修：直接入口的「原话区间 vs 过期时间槽」回归
+# ---------------------------------------------------------------------------
+# 飞书 legacy（structured=False）与直接 structured 入口都没有首步理解的
+# 「原话时间复核」——模型把「近7天」填成「昨天」时，以前会按过期槽位静默
+# 执行单日（2.1396 而非区间合计 658.9036）。修复后原话显式时间窗口为权威：
+# SQL 分区区间与合计值都按原话窗口执行；原话口径确定不了时 0 执行澄清。
+
+
+class _WindowStub(_PlanStub):
+    """V1-1 回归桩：intent 槽位固定「昨天」；knowledge 模式模型写 SQL 时
+    按 prompt 里的分区硬性约束照抄（真模型照抄问题日期会被既有护栏拦下）。"""
+
+    def __init__(self):
+        super().__init__(
+            sql="",
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        )
+
+    def complete(self, system, user, **kwargs):
+        if "硬性约束" in user:
+            constraint = re.search(r"pt >= '(\d{8})' AND pt <= '(\d{8})'", user)
+            if constraint:
+                self.calls += 1
+                return (
+                    "```sql\nSELECT sum(amount) AS refund_amount "
+                    "FROM sitindw.dwd_trade_refund_di "
+                    f"WHERE pt >= '{constraint.group(1)}' AND pt <= '{constraint.group(2)}'\n```"
+                )
+        return super().complete(system, user, **kwargs)
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize("structured", [False, True], ids=["lark-direct", "structured-direct"])
+@pytest.mark.parametrize(
+    ("phrase", "p_start", "p_end", "want"),
+    [
+        ("近7天", "20260919", "20260925", 658.9036),
+        ("近3天", "20260923", "20260925", 256.6442),
+        # 本月（0901..0930）被分区存在性钳制到 fixture 数据范围 0912..0925，
+        # 期望合计按执行区间计算。
+        ("本月", "20260912", "20260925", 1382.644),
+        ("上周", "20260914", "20260920", 687.4171),
+    ],
+)
+def test_原话区间时间覆盖过期槽位_直接入口(kind, structured, phrase, p_start, p_end, want, out):
+    """V1-1：原话「近7天/近N天/本月/上周」+ 槽位「昨天」必须按原话窗口执行。
+
+    断言 SQL 分区区间与区间合计值（不能只断言不报错），且不能退化成过期
+    槽位的单日分区。
+    """
+    source = _CountingSource()
+    result = pipeline.run(
+        f"{phrase}退款金额有多少",
+        llm=_WindowStub(),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=structured,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_amount", result.message
+    assert source.executions == 1
+    assert f"'{p_start}'" in result.sql and f"'{p_end}'" in result.sql, result.sql
+    assert "pt = '20260925'" not in result.sql, result.sql
+    assert result.result.rows[0][0] == pytest.approx(want), result.result.rows
+
+
+def test_原话近7天_模型SQL仍写单日_飞书入口被分区护栏拦截零执行(out):
+    """V1-1 第二层保险：分区口径修正为近 7 天后，模型照抄过期槽位写单日 SQL
+    的组合落到既有「SQL 分区与统计窗口不一致」护栏——0 次执行，而不是把
+    2.1396 当区间合计交付。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "近7天退款金额有多少",
+        llm=StubLLM(
+            sql=_REFUND_AMOUNT_SQL,
+            intent={
+                "metric": "refund_amount", "entity": None,
+                "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out, structured=False,
+    )
+    assert not result.ok, result.message
+    assert source.executions == 0, "单日 SQL 不能按过期槽位冒充区间合计"
+    assert "没有覆盖算出来的统计区间 20260919~20260925" in result.message, result.message
+
+
+# ---------------------------------------------------------------------------
+# V2-1 回修：开口后缀（以来）只对覆盖到昨天（range_end == T-1）的区间跳过
+# ---------------------------------------------------------------------------
+# 上一轮 `skip_open_suffix` 只判 is_range，把「上周以来/上个月以来/去年以来」
+# 静默收窄成「上周/上个月/去年」按封闭区间执行（上周以来 → 687.4171，而项目
+# 口径是起点到 T-1 = 0914~0925 = 1125.5101 或澄清 0 执行）。修复判据：
+# 仅当 resolve_time(span).range_end == T-1 时后缀不改变窗口（近7天/本周/本月/
+# 今年）；否则与网页首步一致地拒绝。同根并入：直接入口复用首步的未定义时间词
+# 护栏（「上周末」→ 上周）与多窗口护栏（「上周和近7天」不能只摘一个执行）。
+# 网页首步对「近7天以来」等 range_end==T-1 的问法仍为澄清（第 6 轮记录差异
+# O-6，非阻断）；直接入口执行的是与裸窗口完全相同的正确区间，绝不比裸窗口宽。
+
+
+class _SlotWindowStub(_WindowStub):
+    """V2-1 回归桩：intent 时间槽可参数化，覆盖「模型归一化成上周以来」与
+    「原样保留」两种槽位；SQL 仍按 prompt 分区约束照抄。"""
+
+    def __init__(self, slot: str):
+        super().__init__()
+        self.intent = {
+            "metric": "refund_amount", "entity": None,
+            "time": {"expr": slot}, "dimensions": [], "filters": [],
+        }
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("phrase", "slot", "p_start", "p_end", "want"),
+    [
+        # range_end == T-1：「以来」不改变窗口，按裸窗口执行并核对 SQL 区间与合计值。
+        ("近7天以来", "近7天以来", "20260919", "20260925", 658.9036),
+        ("近7天以来", "昨天", "20260919", "20260925", 658.9036),
+        ("本周以来", "本周以来", "20260921", "20260925", 438.093),
+        # 本月/今年/最近一个月 起点早于 fixture 表史，被分区存在性钳制到 0912。
+        ("本月以来", "本月以来", "20260912", "20260925", 1382.644),
+        ("今年以来", "今年以来", "20260912", "20260925", 1382.644),
+        ("今年以来", "昨天", "20260912", "20260925", 1382.644),
+        ("最近一个月以来", "昨天", "20260912", "20260925", 1382.644),
+    ],
+)
+def test_覆盖到昨天的区间_开口后缀不改变窗口_直接入口执行(kind, phrase, slot, p_start, p_end, want, out):
+    """V2-1：range_end == T-1 的区间（近7天/本周/本月/今年）后面的「以来」
+    不改变可执行窗口，跳过开口后缀护栏、按裸窗口执行——不能退化成过期槽位
+    的单日分区。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        f"{phrase}退款金额有多少",
+        llm=_SlotWindowStub(slot),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=False,
+    )
+    assert result.ok, result.message
+    assert result.card.metric == "refund_amount", result.message
+    assert source.executions == 1
+    assert f"'{p_start}'" in result.sql and f"'{p_end}'" in result.sql, result.sql
+    assert "pt = '20260925'" not in result.sql, result.sql
+    assert result.result.rows[0][0] == pytest.approx(want), result.result.rows
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+@pytest.mark.parametrize(
+    ("phrase", "slot"),
+    [
+        # range_end < T-1：「以来」要的是起点到 T-1，服务端读不全就必须澄清 0 执行，
+        # 绝不能把「上周以来」静默收窄成「上周」按封闭区间执行。
+        ("上周以来", "上周以来"),
+        ("上周以来", "昨天"),
+        ("上个月以来", "上个月以来"),
+        ("上季度以来", "上季度以来"),
+        ("去年以来", "去年以来"),
+        # 未定义口径的时间词：直接入口与首步同判，不能取可解析前缀「上周」执行。
+        ("上周末", "上周末"),
+        ("上周末", "上周"),
+        # 单日 + 开口后缀仍无法确定窗口。
+        ("今天以来", "今天以来"),
+    ],
+)
+def test_过去封闭区间_开口后缀不跳过_直接入口澄清零执行(kind, phrase, slot, out):
+    """V2-1：range_end < T-1 的区间（上周/上个月/上季度/去年）与未定义口径
+    时间词（上周末）在直接入口澄清且 0 执行，与网页首步同判。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        f"{phrase}退款金额有多少",
+        llm=_SlotWindowStub(slot),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=False,
+    )
+    assert not result.ok, result.message
+    assert source.executions == 0, result.message
+    assert "时间" in result.message, result.message
+
+
+class _EntrySlotStub(StubLLM):
+    """首步理解 + 取数 SQL 桩：request_type=data、退款金额、时间槽取 slot。"""
+
+    def __init__(self, slot: str):
+        super().__init__(sql="", intent={}, answer="退款金额是这个数。")
+        self.slot = slot
+
+    def complete(self, system: str, user: str, *, model: str, max_tokens: int = 2000) -> str:
+        self.prompts.append(user)
+        if "解析器" in system:
+            return json.dumps(
+                {
+                    "request_type": "data",
+                    "metric": "退款金额",
+                    "entity": {"type": "none", "value": ""},
+                    "time": {"expr": self.slot, "status": "explicit",
+                             "fragment": self.slot},
+                    "dimensions": [], "filters": [], "attribution": False,
+                    "knowledge": {"kind": "", "target": ""}, "reply": "",
+                },
+                ensure_ascii=False,
+            )
+        if "语义查询参数" in system:
+            return "{}"
+        if "可视化专家" in system or "数据分析师" in system:
+            return StubLLM.complete(self, system, user, model=model, max_tokens=max_tokens)
+        found = re.search(r"pt >= '(\d{8})' AND pt <= '(\d{8})'", user)
+        if found:
+            self.calls += 1
+            return (
+                "```sql\nSELECT sum(amount) AS refund_amount "
+                "FROM sitindw.dwd_trade_refund_di "
+                f"WHERE pt >= '{found.group(1)}' AND pt <= '{found.group(2)}'\n```"
+            )
+        self.calls += 1
+        return (
+            "```sql\nSELECT sum(amount) AS refund_amount "
+            "FROM sitindw.dwd_trade_refund_di WHERE pt = '20260925'\n```"
+        )
+
+
+def _web_entry_run(question: str, slot: str, out) -> dict:
+    """网页入口实际链路：parse.understand + QueryMetricTool（pre_intent）。"""
+    kb = KnowledgeBase()
+    llm = _EntrySlotStub(slot)
+    try:
+        understanding = parse.understand(question, llm=llm, model="m", kb=kb, today=TODAY)
+    except parse.UnderstandingError as error:
+        return {"ok": False, "exec": 0, "value": None, "message": str(error)}
+    source = _CountingSource()
+    ctx = ToolContext(
+        kb=kb, datasource=source, llm=llm, today=TODAY, output_dir=out,
+        parsed_intent=understanding.intent,
+        parsed_is_followup=understanding.is_followup, structured=True,
+    )
+    result = QueryMetricTool().run({"question": question}, ctx)
+    pr = result.raw
+    return {
+        "ok": bool(pr.ok),
+        "exec": source.executions,
+        "value": float(pr.result.rows[0][0]) if pr.ok and pr.result else None,
+        "message": pr.message,
+    }
+
+
+@pytest.mark.parametrize(
+    ("question", "slot", "expect", "needle"),
+    [
+        # 裸窗口：两入口执行同一窗口、同一合计值。
+        ("上周退款金额有多少", "上周", ("exec", 687.4171), ""),
+        ("近7天退款金额有多少", "昨天", ("exec", 658.9036), ""),
+        # 过去封闭区间 + 以来 / 未定义时间词 / 单日 + 以来：两入口同为澄清 0 执行。
+        ("上周以来退款金额有多少", "上周以来", ("reject", None), ""),
+        ("上周以来退款金额有多少", "昨天", ("reject", None), ""),
+        ("上个月以来退款金额有多少", "上个月以来", ("reject", None), ""),
+        ("上季度以来退款金额有多少", "上季度以来", ("reject", None), ""),
+        ("去年以来退款金额有多少", "去年以来", ("reject", None), ""),
+        ("上周末退款金额有多少", "上周末", ("reject", None), ""),
+        ("今天以来退款金额有多少", "今天以来", ("reject", None), ""),
+        # 多窗口：两入口同为澄清 0 执行，直接入口的消息要点名多个窗口。
+        ("上周和近7天退款金额有多少", "上周", ("reject", None), "多个时间窗口"),
+        ("本月和上个月退款金额有多少", "本月", ("reject", None), "多个时间窗口"),
+        ("昨天和前天退款金额有多少", "昨天", ("reject", None), "多个时间窗口"),
+    ],
+)
+def test_两入口同判_直接入口不比网页入口更宽(question, slot, expect, needle, out):
+    """V2-1 收敛回归：直接 pipeline.run 与网页 parse.understand 对同一批问句
+    必须同判——执行同值（executions 与合计值都一致）或同为澄清 0 执行。"""
+    source = _CountingSource()
+    direct = pipeline.run(
+        question,
+        llm=_SlotWindowStub(slot),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+        structured=False,
+    )
+    web = _web_entry_run(question, slot, out)
+    mode, want = expect
+    if mode == "exec":
+        assert direct.ok, direct.message
+        assert web["ok"], web["message"]
+        assert source.executions == web["exec"] == 1
+        assert direct.result.rows[0][0] == pytest.approx(want), direct.result.rows
+        assert web["value"] == pytest.approx(want), web
+    else:
+        assert not direct.ok, direct.message
+        assert source.executions == 0, direct.message
+        assert not web["ok"], web["message"]
+        assert web["exec"] == 0, web
+    if needle:
+        assert needle in direct.message, direct.message

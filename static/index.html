@@ -551,6 +551,16 @@ function refreshHistoryReplayNote() {
   historyReplayNote.textContent = text;
 }
 
+// 当前会话收到**新的有效终局**并写入了可复跑条件：旧历史那一轮留下的
+// 「不能一键复跑」提示不再成立，必须同步撤掉——否则编辑器已经可用，提示还挂着。
+// `turnSeq` 是发起这次提问时的选择序号：用户已经切到别的会话时，这条旧 SSE
+// 终局不能清掉当前会话的提示。
+function acceptTerminalConditions(conditions, turnSeq) {
+  if (!conditions || turnSeq !== selectionSeq) return;
+  lastHistoryMessage = null;
+  refreshHistoryReplayNote();
+}
+
 async function openConversation(id) {
   const seq = ++selectionSeq;
   // **先把在途的流掐掉**（和 `startNew` 一样）。不掐的话，它的 `result` 事件回来会把
@@ -1212,6 +1222,9 @@ async function send(conditions = null) {
           gotResult = true;
           if (evt.conversation_id) { conversationId = evt.conversation_id; markActive(conversationId); }
           setConfirmedConditions(evt.query_conditions || null);
+          // 新终局带回了可复跑条件：旧历史那轮「不能一键复跑」的提示要同步撤掉。
+          // 用 mySeq 判归属，避免旧 SSE 终局清掉用户已经切换到的另一会话的提示。
+          acceptTerminalConditions(evt.query_conditions || null, mySeq);
           card.finishTools();
           if (!evt.ok) {
             // 失败终局也要带上落库降级：这一轮本来就不会出现在历史里。

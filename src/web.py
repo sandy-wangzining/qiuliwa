@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from src import agent, chart, pipeline
+from src import agent, chart, multitable, pipeline
 from src.catalog import KnowledgeBaseError, MetricCatalog, QueryMode
 from src.config import OUTPUT_DIR, STATIC_DIR, get_settings
 from src.conversation import Conversation
@@ -644,6 +644,24 @@ async def catalog(query_mode: QueryMode = "knowledge") -> dict:
     metrics = []
     for card in knowledge.cards:
         label = card.aliases[0] if card.aliases else card.metric
+        product = multitable.product_capability(card, knowledge)
+        filter_options = [] if card.is_multi_table else [
+            {"name": column.name, "label": column.comment or column.name, "type": column.type}
+            for column in filter_columns(card, knowledge.table(card.source_table)).values()
+        ]
+        if product.enabled:
+            label_text = next(
+                (column.desc or column.name for column in card.entity_columns
+                 if column.name == multitable.PRODUCT_DIMENSION),
+                multitable.PRODUCT_DIMENSION,
+            )
+            filter_options = [
+                {
+                    "name": multitable.PRODUCT_DIMENSION,
+                    "label": label_text,
+                    "type": "string",
+                }
+            ]
         metrics.append(
             {
                 "name": card.qualified,
@@ -652,15 +670,24 @@ async def catalog(query_mode: QueryMode = "knowledge") -> dict:
                 "definition": card.definition,
                 "source_table": card.source_table,
                 "dimensions": [column.desc or column.name for column in card.entity_columns],
-                "dimension_options": [
-                    {"name": column.name, "label": column.desc or column.name}
-                    for column in card.entity_columns
-                ],
+                # 目录与实际查询共用同一份能力判定：多表只把**分组路径可用**的
+                # 产品维度列进维度控件，明细关联卡（分组被限）不露出不可用的选项。
+                "dimension_options": (
+                    [
+                        {"name": column.name, "label": column.desc or column.name}
+                        for column in card.entity_columns
+                    ]
+                    if not card.is_multi_table or product.group_enabled
+                    else []
+                ),
                 "multi_table": card.is_multi_table,
-                "filter_options": [] if card.is_multi_table else [
-                    {"name": column.name, "label": column.comment or column.name, "type": column.type}
-                    for column in filter_columns(card, knowledge.table(card.source_table)).values()
-                ],
+                "filter_options": filter_options,
+                # 编辑器按能力限制粒度与操作符：粒度按卡片真实支持能力收窄
+                # （只支持逐日就只给天，产品卡分组不可用时也不展示周/月），
+                # 汇总筛选/排序/Top N 不支持，产品筛选只接受等值与 in。
+                "time_grains": multitable.catalog_time_grains(card, knowledge),
+                "filter_ops": ["=", "in"] if product.enabled else None,
+                "allow_having": not card.is_multi_table,
                 "refresh": card.refresh,
                 "owner": card.owner,
                 "example_date": _datasource.sample_date(card.tables) if isinstance(

@@ -453,7 +453,14 @@ def _direct_query(
     if getattr(raw, "data_only", False):
         logger.info("快路径发现这一轮其实是归因，交给循环 keyword=fast_path_handover")
         return None
-    if not result.ok and raw is not None and getattr(raw, "card", None) is None and ctx.conditions is None:
+    if getattr(raw, "final_answer", False):
+        # **执行前就拒绝的澄清**（并列多指标 / 平台条件无法确认 / 排名无法兑现）：
+        # 没有卡片不等于"没定位到指标"，交给循环只会让模型换个说法再问一遍。
+        logger.info("快路径在执行前已给出明确澄清，不再交给循环 keyword=fast_path_clarified")
+    elif (
+        not result.ok and raw is not None and getattr(raw, "card", None) is None
+        and ctx.conditions is None
+    ):
         logger.info("快路径没能定位到指标卡片，交给循环重新分流 keyword=fast_path_handover")
         return None
     metrics.update(loop.budget_metrics(budget))

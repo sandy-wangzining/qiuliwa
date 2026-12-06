@@ -241,18 +241,21 @@ def _normalize_dimension(dim: str, card: MetricCard) -> str:
 
 
 def build_multi_context(
-    card: MetricCard, kb: MetricCatalog, time_grains: list[str] | None = None
+    card: MetricCard,
+    kb: MetricCatalog,
+    time_grains: list[str] | None = None,
+    dimensions: list[str] | None = None,
 ) -> RetrievalContext:
     """多表指标的上下文。
 
     和单表最大的不同是**产出维度不由用户决定**，而是关联规则决定的：
-    关联必须按 keys 对齐，凭空少一个维度就对不上了。所以维度直接取卡片的声明，
-    没有「用户要求拆什么维度」这一步。
+    关联必须按 keys 对齐，凭空少一个维度就对不上了。所以默认维度直接取卡片的
+    声明；本轮批准的产品分组由调用方显式传入（不改共享卡对象的 join.keys）。
 
     字段清单给的是所有分量表的并集——SQL 虽然是代码拼的，但解读和图表
     仍然要知道这些字段是什么意思。
     """
-    dimensions = multitable.output_dimensions(card)
+    resolved = list(dimensions) if dimensions is not None else multitable.output_dimensions(card)
     blocks = [
         f"-- {table}\n{kb.table(table).render_columns()}" for table in card.tables
     ]
@@ -260,7 +263,7 @@ def build_multi_context(
         card=card,
         table=" + ".join(card.tables),
         columns_text="\n".join(blocks),
-        dimensions=dimensions,
+        dimensions=resolved,
         extra_tables=card.tables[1:],
         time_grains=list(time_grains or []),
     )

@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from src.entity import filter_fragments
 from src.guard import required_filter_fragments
 from src.llm import complete_json
-from src.models import ColumnSchema, MetricCard, QueryPlan, TableSchema
+from src.models import ColumnSchema, MetricCard, QueryFilter, QueryPlan, TableSchema
 from src.partition import render_card_filters, time_grain_sql
 from src.sql_expression import bare_measure, parse_expression
 
@@ -85,11 +85,88 @@ def filter_columns(card: MetricCard, table: TableSchema) -> dict[str, ColumnSche
     return {name: column for name, column in columns.items() if name not in blocked}
 
 
+def _enforce_platform(plan: QueryPlan, column: str, values: list[str]) -> None:
+    """把原话里「只看 iOS」这类**明确的平台条件**写进受限参数。
+
+    只处理等值 / IN：模型自己写了平台条件时，集合不一致就替换成用户明确要求的集合
+    （用户说「只看 iOS」时不能返回 iOS+unknown）；完全不相交则说明模型理解成了
+    另一个平台，属于矛盾，直接拒绝，不执行 SQL。
+    """
+    required = {str(value).strip().lower() for value in values if str(value).strip()}
+    if not required:
+        return
+    equality = [
+        predicate for predicate in plan.filters
+        if predicate.column == column and predicate.op in ("=", "in")
+    ]
+    existing: set[str] = set()
+    for predicate in equality:
+        raw = predicate.value if isinstance(predicate.value, list) else [predicate.value]
+        existing |= {str(value).strip().lower() for value in raw if value is not None}
+    if existing and not (existing & required):
+        raise ValueError(
+            f"原话明确要求只看平台「{'、'.join(values)}」，但查询参数里的平台条件是"
+            f"「{'、'.join(sorted(existing))}」，两者矛盾；请修正平台条件后再执行"
+        )
+    # 去掉模型的平台等值条件，统一换成用户原话要求的精确集合
+    plan.filters = [
+        predicate for predicate in plan.filters
+        if not (predicate.column == column and predicate.op in ("=", "in"))
+    ]
+    for predicate in plan.filters:
+        if predicate.column != column or predicate.op not in ("!=", "not in"):
+            continue
+        raw = predicate.value if isinstance(predicate.value, list) else [predicate.value]
+        excluded = {str(value).strip().lower() for value in raw if value is not None}
+        if required & excluded:
+            raise ValueError(
+                f"原话明确要求只看平台「{'、'.join(values)}」，但查询参数里又排除了其中"
+                f"的取值；两者矛盾，请修正后再执行"
+            )
+    plan.filters.append(
+        QueryFilter(
+            column=column,
+            op="in" if len(values) > 1 else "=",
+            value=list(values) if len(values) > 1 else values[0],
+        )
+    )
+
+
+def _enforce_amount_threshold(plan: QueryPlan, column: str, op: str, value: float) -> None:
+    """把原话里「金额大于 N」这类**明确的单笔金额阈值**写进受限参数。
+
+    模型可能漏填（COUNT 会返回无阈值的笔数），也可能填成另一个数——与阈值
+    同方向的模型比较条件（`>` 与 `>=` 是同一方向的下界，`<` 与 `<=` 同理）
+    以原话数值为准**整体替换**。只删同比较符的话，「在10以上」+ 模型填
+    `amount > 10` 会留下 `(amount > 10) AND (amount >= 10)`，把恰等于 10 的
+    边界行静默滤掉（COUNT 少算、SUM 少加）。同一列上的**其它**比较条件
+    （如「10 到 50 之间」的区间上界 `<` / `<=`）保留。模型已填对的阈值被
+    同值替换，不会被删掉或按截断值重写。
+    """
+    same_direction = (">", ">=") if op in (">", ">=") else ("<", "<=")
+    plan.filters = [
+        predicate for predicate in plan.filters
+        if not (predicate.column == column and predicate.op in same_direction)
+    ]
+    plan.filters.append(QueryFilter(column=column, op=op, value=value))
+
+
 def compile_sql(
     question, ctx, intent, partition_clause, entity_filters, row_limit, llm, model, error_feedback="",
     *, table: TableSchema, previous_plan: QueryPlan | None = None,
+    required_platform: tuple[str, list[str]] | None = None,
+    required_amount_filter: tuple[str, str, float] | None = None,
+    required_rank: int | None = None,
+    required_rank_descending: bool | None = None,
+    clear_rank: bool = False,
 ):
-    """模型返回受限参数；表、字段、聚合、分区和 SQL 结构均取自已验证的语义声明。"""
+    """模型返回受限参数；表、字段、聚合、分区和 SQL 结构均取自已验证的语义声明。
+
+    `required_platform` / `required_rank` 是**原话里明确的条件**，在模型参数之后
+    确定性地补齐：模型漏掉平台筛选时不能静默查所有平台，漏掉/写错前 N 名时也不能
+    把全量或错误排名当成用户答案。`required_amount_filter` 同理：漏掉单笔金额阈值
+    时 COUNT 会静默返回无阈值的笔数。
+    """
     dimension_expressions = {
         column.name: column.expression
         for column in ctx.card.entity_columns if column.expression
@@ -174,6 +251,22 @@ def compile_sql(
         raise ValueError("查询参数不符合受限查询结构，请明确筛选条件后重试") from error
     if plan.unsupported:
         raise ValueError("需要明确查询条件：" + plan.unsupported)
+    # **原话里明确的条件按代码补**：模型漏掉平台筛选 / 前 N 名时，它的参数照样
+    # 能编译出语法正确的 SQL，只是数字回答的是另一个问题。补在最前面，
+    # 后面所有一致性检查看到的都是**最终要执行的那份参数**。
+    if required_platform is not None:
+        _enforce_platform(plan, required_platform[0], required_platform[1])
+    if required_amount_filter is not None:
+        _enforce_amount_threshold(
+            plan, required_amount_filter[0], required_amount_filter[1], required_amount_filter[2]
+        )
+    if required_rank is not None:
+        plan.limit = required_rank
+        plan.order_by = "metric"
+        # 用户明确说「升序 / 最低」时不能强制降序；没有方向词才沿用普通 Top N 的降序。
+        plan.descending = True if required_rank_descending is None else required_rank_descending
+    elif clear_rank:
+        plan.limit = None
     # 首轮解析可能漏掉单笔条件；仅在原话明确且计划只含度量比较时补回声明。
     if (
         row_level and not any(_ROW_LEVEL_HINT.search(item) for item in intent.filters) and plan.filters
@@ -193,9 +286,23 @@ def compile_sql(
     if plan.order_by == "dimension" and not ctx.dimensions:
         raise ValueError("按维度排序需要先选择产品、平台等业务维度")
     if not row_level:
+        # 代码从原话解析出的单笔金额阈值（required_amount_filter）本身就是
+        # 明确的行级明细筛选（「退款记录里金额大于10的退款金额合计」），
+        # 不算模型把聚合条件误放成行级筛选；其余度量列比较照旧拦下。
+        # 同一阈值列上：同方向的下界（> / >=）已被 _enforce_amount_threshold
+        # 整体替换成代码解析值；能剩下的比较只有区间上界（< / <=，
+        # 「大于10且小于50」），属于同一原话的阈值诉求，一并豁免。
+        # 等值 / 不等值不是阈值语法的产物（阈值正则只产出 > / >=），照旧拦下。
+        threshold_column = (
+            required_amount_filter[0] if required_amount_filter is not None else None
+        )
         offending = [
             predicate for predicate in plan.filters
             if predicate.column in measure_columns and predicate.op in _MEASURE_COMPARISON_OPS
+            and not (
+                predicate.column == threshold_column
+                and predicate.op in (">", ">=", "<", "<=")
+            )
         ]
         if offending:
             correction = json.dumps(

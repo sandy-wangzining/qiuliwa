@@ -25,7 +25,9 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import logging
+import math
 import re
 import secrets
 import time
@@ -36,10 +38,17 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from src import attribution, generate, interpret, multitable, notify, parse, retrieve
+from src import attribution, generate, interpret, multitable, notify, parse, retrieve, sql_expression
 from src import chart as chart_mod
 from src.budgeted_llm import ModelCallCancelled, ModelDeadlineExceeded, with_budget
-from src.catalog import KnowledgeBaseError, MetricCatalog, MetricNotRecorded, name_boundary_re
+from src.catalog import (
+    KnowledgeBaseError,
+    MetricCatalog,
+    MetricNotRecorded,
+    load_entities,
+    name_boundary_re,
+    normalize_name,
+)
 from src.config import OUTPUT_DIR, get_settings
 from src.conversation import Conversation
 from src.datasource import BudgetedDataSource, DataSource, QueryCancelled, build_datasource, to_query_result
@@ -61,7 +70,8 @@ from src.harness.metrics import (
 from src.kb import KnowledgeBase
 from src.llm import LLMClient, build_llm, public_error_text
 from src.models import (
-    EntityColumn, Intent, MetricCard, QueryConditions, QueryPlan, QueryRecord, QueryResult, TimeSlot,
+    EntityColumn, EntitySlot, Intent, MetricCard, QueryConditions, QueryFilter, QueryPlan,
+    QueryRecord, QueryResult, TimeSlot,
 )
 from src.partition import (
     GRAIN_LABELS,
@@ -78,6 +88,737 @@ logger = logging.getLogger(__name__)
 # 问句里出现这些字，说明用户要的**就是减法口径**（净营收、扣掉退款）——
 # 这时模型选"净"类卡片是对的，不要再去纠正它
 _SUBTRACTION_MARKERS = ("净", "扣", "减", "去掉", "剔除", "刨", "不含", "排除", "除去")
+
+#: 并列枚举的连接词。只有两个**独立指标**之间出现它，才说明用户一次要多个指标。
+_PARALLEL_WORDS = re.compile(r"(?:和|与|及|以及|、|跟|同|还有|并且|同时)")
+
+#: 「只看 / 仅 iOS」这类**明确的平台限定**。普通「按平台看」只是分组，不在这里。
+_PLATFORM_FOCUS = re.compile(
+    r"只看|仅看|只要|只统计|仅统计|只查|仅查|只留|仅留|只限|仅限|限定(?:为|在|于)?|"
+    r"(?<!不)仅(?=\s*(?:平台\s*(?:为|是)?\s*)?(?:ios|android|苹果|安卓))",
+    re.IGNORECASE,
+)
+_PLATFORM_TOKEN = re.compile(r"ios|android|苹果(?:端)?|安卓(?:端)?", re.IGNORECASE)
+_PLATFORM_VALUE = {
+    "ios": "ios", "android": "android",
+    "苹果": "ios", "苹果端": "ios", "安卓": "android", "安卓端": "android",
+}
+_PLATFORM_FILLER = ("限定为", "限定在", "平台", "为", "是", "在", "于", "端", "的")
+_PLATFORM_CONNECTORS = ("以及", "和", "与", "及", "或", "、", "/", ",", "，")
+
+
+def _metrics_in_text(question: str, kb: MetricCatalog) -> tuple[str, list[tuple[int, int, MetricCard]]]:
+    """原话里命中的指标卡，**按最长别名优先且互不重叠**。
+
+    「净营收」「通话收入」这类长别名会先占住位置，短别名（「营收」「收入」）不再
+    重复命中——否则一句单指标问题会被误判成两个指标。返回 (归一化文本, 命中列表)。
+    """
+    haystack = normalize_name(question)
+    matches: list[tuple[int, int, int, MetricCard]] = []
+    for card in kb.cards:
+        for alias in [card.metric, *card.aliases]:
+            needle = normalize_name(alias)
+            if not needle:
+                continue
+            for found in name_boundary_re(needle).finditer(haystack):
+                matches.append((found.end() - found.start(), found.start(), found.end(), card))
+    matches.sort(key=lambda item: (-item[0], item[1]))
+    occupied: list[tuple[int, int]] = []
+    chosen: list[tuple[int, int, MetricCard]] = []
+    for _length, start, end, card in matches:
+        if any(start < other_end and end > other_start for other_start, other_end in occupied):
+            continue
+        occupied.append((start, end))
+        chosen.append((start, end, card))
+    chosen.sort(key=lambda item: item[0])
+    hits: list[tuple[int, int, MetricCard]] = []
+    seen: set[str] = set()
+    for start, end, card in chosen:
+        if card.metric in seen:
+            continue
+        seen.add(card.metric)
+        hits.append((start, end, card))
+    return haystack, hits
+
+
+def _parallel_metrics(question: str, kb: MetricCatalog) -> list[MetricCard]:
+    """明确并列要求多个**独立指标**时，返回识别到的卡片；否则空列表。
+
+    只看原话 + 当前模式的卡片/别名：用户说「支付金额和退款金额分别是多少」时，
+    执行链路一次只能交付一个指标，必须在执行前说清并列出识别到的指标。
+    """
+    haystack, hits = _metrics_in_text(question, kb)
+    if len(hits) < 2:
+        return []
+    involved: list[MetricCard] = []
+    for (_start, end, card), (next_start, _next_end, next_card) in itertools.pairwise(hits):
+        gap = haystack[end:next_start]
+        if len(gap) > 24 or re.search(r"[。；;！!？?]", gap):
+            continue
+        if not _PARALLEL_WORDS.search(gap):
+            continue
+        for item in (card, next_card):
+            if item not in involved:
+                involved.append(item)
+    return involved
+
+
+#: 明细/导出类问法：要的是「按表看原始行」，不是指标聚合。模型偶尔会把
+#: 「导出…全部订单信息」映射成某个单表指标并执行一个无关的 SUM——那个数
+#: 看着正常，却完全不是用户要的东西。这里做确定性识别，在执行前拒答。
+#: 动词与名词组的间隔按同一小句放宽：长表名/业务限定会把「导出」和
+#: 「完整字段的表格」拉开到 60 字符以上，固定 30 字符窗口会漏掉这种
+#: 同形态导出问法（实测执行了无关的支付金额聚合）。
+_EXPORT_DETAIL_RE = re.compile(
+    r"(?:导出|下载|导一份|导成|导为|拉取|拉一份)[^。；;！!？?\n]{0,90}?"
+    r"(?:明细|记录|订单|字段|全部信息|全部字段|全部数据|所有信息|所有字段|所有数据|"
+    r"原始|表格|excel|csv|数据)",
+    re.IGNORECASE,
+)
+#: 聚合诉求里混进的**原始行动词诉求**：「列出每条退款明细，再统计金额合计」
+#: 是混合请求，必须澄清、零执行，不能只静默交付聚合结果。
+_ROW_LISTING_RE = re.compile(
+    r"(?:列出|列一下|给我列出)[^。；;！!？?\n]{0,12}?(?:明细|记录|字段|订单|数据)|"
+    r"(?:每条|每一条|逐行)[^。；;！!？?\n]{0,10}?(?:明细|记录|字段|订单)",
+    re.IGNORECASE,
+)
+_RAW_ROW_NOUN_RE = re.compile(
+    r"(?:全部|所有)(?:的)?(?:字段|信息|数据|订单|记录)|"
+    r"原始(?:数据|记录)|"
+    r"明细(?:数据|记录|列表|表)|"
+    r"明细\s*$",
+    re.IGNORECASE,
+)
+#: 聚合诉求里混进的**原始行诉求**（不依赖动词位置）：「把所有字段都列出来，
+#: 再统计金额合计」「请给我原始行，再统计退款金额合计」是混合请求，必须澄清、
+#: 零执行，不能只静默交付聚合。「明细表」这类来源名词不算原始行诉求
+#: （「请用退款明细表统计…」照常聚合），所以这里不含「明细」。
+_RAW_ROW_MIX_RE = re.compile(
+    r"(?:所有|全部|完整)(?:的)?(?:字段|信息|数据|内容)|"
+    r"原始(?:行|数据|记录|明细)|返回原始",
+    re.IGNORECASE,
+)
+_DETAIL_VERB_RE = re.compile(
+    r"(?:查|看|列出|列一下|给我|要|拿|获取|导|下载|拉|发)(?:一下)?"
+    r"[^，。；;！!？?\n]{0,8}?明细",
+    re.IGNORECASE,
+)
+# 聚合诉求：「请用退款明细表统计昨天的退款金额合计」要的是确定聚合
+# （退款金额合计），「明细表」只是来源名词——不能按导出明细拒掉。
+# 只认明确的「聚合动词 + 度量对象」组合；「查一下上个月的退款明细」没有
+# 这两个要素，仍是原始行诉求。导出类（导出/下载 + 明细…）不经过这里，
+# 那种措辞就是导出请求，混合说法也先澄清、执行 0 次。
+_AGGREGATE_VERB_RE = re.compile(
+    r"统计|合计|汇总|求和|加总|计算|算一下|算算|算一算|一共|总共|总计|求一下",
+)
+_AGGREGATE_MEASURE_RE = re.compile(
+    r"金额|总额|总金额|退款额|行数|笔数|条数|数量|个数|多少钱|多少条|多少笔|"
+    r"多少单|多少行|多少个|收入|营收|退款率|人数|多少\s*$",
+)
+
+
+def _raw_detail_request(question: str) -> bool:
+    """原话是不是在要「按表导出的明细 / 全部字段 / 原始记录」。
+
+    只认明确的原始行诉求；「近7天各产品的退款率」这类聚合问法、以及卡片
+    别名里带「明细关联」的指标名都不命中。「明细表/明细」作为**来源名词**
+    出现、且原话有明确聚合诉求（「统计…金额合计」「…明细行数」）时也不是
+    导出——要的是那个聚合结果，不是原始行。明确「列出/查每条明细」这类
+    **原始行动词诉求**优先：即使同句混着「统计金额」，也是混合诉求，
+    澄清且执行 0 次，不静默只交付聚合。
+    """
+    text = question or ""
+    if _EXPORT_DETAIL_RE.search(text):
+        # 导出/下载措辞本身就是导出请求；即使混着「统计金额」也先澄清（执行 0 次）。
+        return True
+    if _AGGREGATE_VERB_RE.search(text) and _AGGREGATE_MEASURE_RE.search(text):
+        # 明确的聚合诉求优先于「明细表」这类来源名词，不能让它在执行前被误拒；
+        # 但同句还带明确原始行诉求（「列出每条…明细」「把所有字段都列出来」
+        # 「请给我原始行」）是混合诉求，澄清、零执行，不能只静默交付聚合。
+        return bool(_ROW_LISTING_RE.search(text) or _RAW_ROW_MIX_RE.search(text))
+    if _DETAIL_VERB_RE.search(text):
+        # 「列出每条退款明细，再统计金额合计」：明确要原始行，混合诉求澄清、零执行。
+        return True
+    return bool(_RAW_ROW_NOUN_RE.search(text))
+
+
+def _platform_values_after(text: str) -> list[str]:
+    """从「只看」之后读平台取值（`平台为ios和安卓` / `iOS的支付金额`）。"""
+    values: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char.isspace() or char in "：:":
+            index += 1
+            continue
+        if char in "。.；;！!？?":
+            break
+        moved = False
+        for word in _PLATFORM_FILLER:
+            if text.startswith(word, index):
+                index += len(word)
+                moved = True
+                break
+        if moved:
+            continue
+        token = _PLATFORM_TOKEN.match(text, index)
+        if token is not None:
+            values.append(_PLATFORM_VALUE[token.group(0).lower()])
+            index = token.end()
+            continue
+        for word in _PLATFORM_CONNECTORS:
+            if text.startswith(word, index):
+                index += len(word)
+                moved = True
+                break
+        if moved:
+            continue
+        break
+    return values
+
+
+def _platform_field(card: MetricCard, kb: MetricCatalog) -> tuple[str, set[str]] | None:
+    """当前卡片/表声明的平台字段及取值。没有平台字段返回 None。"""
+    for column in card.entity_columns:
+        text = f"{column.name} {column.desc} {' '.join(map(str, column.values))}".lower()
+        if column.name.lower() in ("platform", "os") or "平台" in text:
+            allowed = {str(value).strip().lower() for value in column.values}
+            if not allowed:
+                allowed = {token for token in ("ios", "android") if token in text}
+            return column.name, allowed
+    if card.is_multi_table:
+        return None
+    try:
+        schema = kb.table(card.source_table)
+    except KnowledgeBaseError:
+        return None
+    for column in schema.columns:
+        text = f"{column.name} {column.comment}".lower()
+        if column.name.lower() in ("platform", "os") or "平台" in text:
+            allowed = {token for token in ("ios", "android") if token in text}
+            return column.name, allowed
+    return None
+
+
+def _platform_requirement(
+    question: str, card: MetricCard, kb: MetricCatalog
+) -> tuple[tuple[str, list[str]] | None, str]:
+    """原话明确「只看 iOS / 仅安卓」时，返回 (平台字段, 取值)；无法确认时返回原因。
+
+    普通「按平台看」不触发（那只是分组）；模型既没写进筛选、计划又为空时，
+    代码不能静默查所有平台。
+    """
+    values: list[str] = []
+    for match in _PLATFORM_FOCUS.finditer(question or ""):
+        values.extend(_platform_values_after((question or "")[match.end() :]))
+    if not values:
+        return None, ""
+    values = list(dict.fromkeys(values))
+    field = _platform_field(card, kb)
+    if field is None:
+        return None, (
+            f"你明确要求只看「{'、'.join(values)}」，但指标「{card.metric}」没有声明可用的"
+            f"平台字段，无法确认这个筛选；请去掉平台限定，或换一个带平台维度的指标。"
+        )
+    column, allowed = field
+    if not allowed:
+        return None, (
+            f"指标「{card.metric}」的平台字段没有声明取值，无法确认"
+            f"「只看{'、'.join(values)}」是否成立；请先让口径 owner 补全平台取值。"
+        )
+    unsupported = [value for value in values if value not in allowed]
+    if unsupported:
+        return None, (
+            f"指标「{card.metric}」的平台字段只声明了「{'、'.join(sorted(allowed))}」，"
+            f"无法按「只看{'、'.join(unsupported)}」筛选；请确认平台取值后重试。"
+        )
+    return (column, values), ""
+
+
+# 全角→半角一对一归一化（括号、字母、数字、全角标点都在同一段映射里），
+# 索引不变；极性与实体点名扫描先归一化再做，输入法括号/全角字母不再影响判定。
+_FULLWIDTH_TO_HALFWIDTH = str.maketrans(
+    "".join(chr(code) for code in range(0xFF01, 0xFF5F)),
+    "".join(chr(code) for code in range(0x21, 0x7F)),
+)
+# 负向产品限定措辞：按构词语素原则判定而不是逐词枚举——「不 X」前缀、
+# X除/X掉/X开/跳过等排除语素组合都属于排除口径。命中即不承接（澄清、零执行），
+# 绝不反转成正向过滤。「筛选」是正向词，「筛掉/筛选掉」必须先整词判负，
+# 不能被子串命中误判成只看该产品。裸「除/非」（省略式「除 X 外」）不放在
+# 这个正则里判——prefix 截止到产品词之前，后行断言 `(?=[A-Za-z])` 永远
+# 看不到产品首字符（「除haven」「非haven」因此漏判），改由 _tail_negative
+# 按 token 扫描 tail 末尾字符、越过 prefix 看 gap 判定。
+_NEGATIVE_CN_RE = re.compile(
+    r"不(?:看|要|查|含|包含|包括|考虑|需要|想要|算)|"
+    r"(?:排|删|刨|剔|去|移|清)除|"
+    r"(?:删|拿|去|筛|刨|剔|丢|移|划)掉|筛(?:选)?掉|过滤掉|"
+    r"除(?:了|去|掉|开|外)|"
+    r"跳(?:过|掉|开)|忽略|"
+    r"(?:之|以)外"
+)
+#: 裸「除/非」与产品词之间的「空白」统一按 Unicode 空白语义判定
+#: （str.isspace 与正则 \s 同一口径）：全角空格 U+3000、不换行空格 U+00A0、
+#: 宽窄空格 U+2002–U+2009、行/段分隔符 U+2028/U+2029、\f\v\r 都由该语义覆盖，
+#: 不手写个别码点。U+200B 零宽空格不是 Unicode 空白（isspace 为 False），
+#: 但复制粘贴的文本里实测会出现，单独并入同一判定。
+def _is_bare_gap_space(char: str) -> bool:
+    return char.isspace() or char == "\u200b"
+
+
+#: 与空白同等待遇的间隙字符：左括号与小句断点（换行已在空白语义里）。
+_BARE_GAP_PUNCT = "(，。,…;；?!"
+# 裸「除/非」出现在**非 tail 末尾**位置时，保留旧的后行断言口径（标记后面
+# 紧跟空白或拉丁字母才算排除），不因本轮 tail 扫描改判别的词；空白部分
+# 统一为 \s（Unicode 空白语义）+ 零宽空格，与 _is_bare_gap_space 同一口径。
+_BARE_LOOKAHEAD_RE = re.compile(r"[除非](?=[\s\u200b]|[A-Za-z])")
+
+
+def _strip_bare_gap(text: str) -> str:
+    """去掉两端的空白（Unicode 语义 + 零宽空格）与间隙标点，用于 gap 判定。"""
+    start, end = 0, len(text)
+    while start < end and (
+        _is_bare_gap_space(text[start]) or text[start] in _BARE_GAP_PUNCT
+    ):
+        start += 1
+    while end > start and (
+        _is_bare_gap_space(text[end - 1]) or text[end - 1] in _BARE_GAP_PUNCT
+    ):
+        end -= 1
+    return text[start:end]
+#: 英文负向措辞按词根/同义介词整词匹配，避免误伤字典里的英文常用词
+#: （between/season/wave/minutes）。exclude 系、omit 系、skip 系、
+#: except/excepting、other than、apart from、not including、besides 都是排除口径。
+_NEGATIVE_EN_RE = re.compile(
+    r"\b(?:exclud(?:e|es|ed|ing)?|omit(?:s|ted|ting)?|skip(?:s|ped|ping)?|"
+    r"except(?:ing|ed|s)?|without|besides|not)\b"
+    r"|\bother\s+than\b|\bapart\s+from\b|\bnot\s+including\b"
+)
+# 正向产品选择措辞：只有这些语境下的字典命中才算「原话点名了产品」。
+_POSITIVE_PRODUCT_MARKERS = (
+    "只看", "只要", "只查", "就看", "就查", "仅看", "仅查", "仅限", "限定",
+    "筛选", "单看", "单独看",
+)
+# 小句边界：语境判断只在本小句内进行——「排除 haven，只看 sitin」里上一小句的
+# 否定词不能污染 sitin 的语境。全角括号已在 _mention_polarity 里先归一成半角，
+# 所以这里不把括号当断点：「只看（haven）」与「只看(haven)」同一口径。
+_CLAUSE_BREAKS_BEFORE = "。，,；;？！!?\n"
+_CLAUSE_BREAKS_AFTER = "。，,；;？！!?\n"
+
+#: 「上次…这次…」「看的是…现在看…」这类时序对比。当前小句里点名的产品才是
+#: 本轮限定；过期小句里的产品不能带进来（否则「上次 haven，这次 sitin」会
+#: 变成两个产品的并集，或者「看的是 haven，现在看 dora」整句不识别）。
+_TEMPORAL_CURRENT_RE = re.compile(r"这次|现在|如今|目前|当前|这回|这一轮|这一次|今次")
+_TEMPORAL_STALE_RE = re.compile(r"上次|上回|之前|以前|原来|原先|此前|上一轮|上一次")
+
+
+def _temporal_current_start(text: str) -> int | None:
+    """时序对比里「当前」小句的起点；不是时序对比就返回 None。
+
+    只有同时出现当前时点词与过期时点词（或「看的是」这种回指）才算时序对比，
+    普通「现在看各产品的退款率」不改变原有产品点名规则。
+    """
+    matches = list(_TEMPORAL_CURRENT_RE.finditer(text))
+    if not matches:
+        return None
+    if not _TEMPORAL_STALE_RE.search(text) and "看的是" not in text:
+        return None
+    return matches[-1].start()
+
+
+def _tail_negative(tail: str, gap: str = "") -> bool:
+    """归一化后按 token 扫描判定 tail 末尾的负向语境。
+
+    tail 末尾的完整词是负向语素组合（排除/除了/筛掉…）或英文词根
+    （exclude/omit/…）即负向；裸「除/非」单字结尾时，还要看它与产品词
+    之间的 gap 是否只有空白/左括号/小句断点——紧贴产品词才算省略式
+    「除 X 外」，不能把「非常/除以/除法」这类构词误判成排除。
+    空白按 _is_bare_gap_space 的 Unicode 语义 + 零宽空格判定。
+    """
+    stripped = _strip_bare_gap(tail)
+    if not stripped:
+        return False
+    cn = _NEGATIVE_CN_RE.search(stripped)
+    if cn is not None and cn.end() == len(stripped):
+        return True
+    en = _NEGATIVE_EN_RE.search(stripped)
+    if en is not None and en.end() == len(stripped):
+        return True
+    if stripped.endswith(("除", "非")):
+        return not _strip_bare_gap(gap)
+    return False
+
+
+def _mention_polarity(text: str, start: int, end: int) -> str:
+    """产品词在它所在小句里是正向选择、负向排除，还是普通提及。
+
+    「只看 haven」正向；「排除 haven」「筛选掉 haven」「except haven」负向；
+    「refund rate between apps」里的 between 只是介词，没有选择语境——
+    返回空串表示这次命中不构成产品点名。词典里的英文常用词
+    （between/season/wave/minutes…）只有靠这种语境判断才不会在介词/量词
+    位置被误当产品筛成 0 行或冒充单产品。
+
+    判定前先把全角字符一对一归一成半角（括号/字母/标点，索引不变），
+    所以「除（haven）」「非（haven）」与 ASCII 写法同一口径；裸「除/非」
+    紧贴产品词按 token 扫描 tail 末尾字符判定，不再依赖看不到产品首字符的
+    后行断言。
+    """
+    text = text.translate(_FULLWIDTH_TO_HALFWIDTH)
+    prefix = text[max(0, start - 20):start]
+    cuts = [prefix.rfind(character) for character in _CLAUSE_BREAKS_BEFORE]
+    cut = max(cuts)
+    if cut >= 0:
+        # 「除了，haven」「只看，haven」这类标点把语境词与产品隔开时，断点前
+        # 紧邻的语境词仍属本产品：负向、正向对称回判，不能因为被标点切掉就
+        # 判成普通提及。
+        tail = prefix[:cut].rstrip()
+        if _tail_negative(tail, prefix[cut:]):
+            return "negative"
+        if tail.endswith(_POSITIVE_PRODUCT_MARKERS):
+            return "positive"
+        prefix = prefix[cut + 1:]
+    suffix = text[end:end + 12]
+    cuts = [
+        index for index in (suffix.find(character) for character in _CLAUSE_BREAKS_AFTER)
+        if index >= 0
+    ]
+    if cuts:
+        suffix = suffix[:min(cuts)]
+    if _NEGATIVE_CN_RE.search(prefix) or _NEGATIVE_CN_RE.search(suffix):
+        return "negative"
+    if _NEGATIVE_EN_RE.search(prefix) or _NEGATIVE_EN_RE.search(suffix):
+        return "negative"
+    if _BARE_LOOKAHEAD_RE.search(prefix) or _BARE_LOOKAHEAD_RE.search(suffix):
+        return "negative"
+    if _tail_negative(prefix):
+        return "negative"
+    if any(marker in prefix for marker in _POSITIVE_PRODUCT_MARKERS):
+        return "positive"
+    if "的" in suffix:
+        return "positive"
+    return ""
+
+
+def _canonical_app_name(kb: MetricCatalog, value: object) -> str:
+    """把实体槽位值归一到字典条目名：原话「haven」与槽位「Haven」是同一个产品，
+    不能因为大小写差异误报冲突。与后续实体解析（src/entity.py）用同一份字典。
+    """
+    try:
+        return kb.resolve_entity("app", str(value).strip()).key.lower()
+    except KnowledgeBaseError:
+        return str(value).strip().lower()
+
+
+#: 明确要求「全部产品 / 取消产品筛选」的措辞。只有这些才算取消限定——
+#: 「近7天各产品的退款率」里的「各产品」是分组，不是取消筛选，
+#: 未识别的说法不能一律当全量。
+_PRODUCT_CANCEL_RE = re.compile(
+    r"所有(?:的)?(?:产品|应用|app\b)|全部(?:的)?(?:产品|应用|app\b)|"
+    r"不限(?:定|制)?(?:产品|应用|app\b)|"
+    r"取消产品筛选|去掉产品筛选|清除产品筛选|撤销产品筛选|"
+    r"不(?:要|做|设)产品筛选",
+    re.IGNORECASE,
+)
+#: 对「全部产品」的字面否定：「这次不是所有产品都看 / 不看所有产品」。
+#: 它既不是取消产品筛选，也不是点名某个产品——否定全部又没给范围时澄清。
+_NEGATED_ALL_PRODUCTS_RE = re.compile(
+    r"不(?:是|看|查|要|含)(?:所有|全部)(?:的)?(?:产品|应用|app\b)|"
+    r"并非(?:所有|全部)(?:的)?(?:产品|应用|app\b)|"
+    r"(?:所有|全部)(?:产品|应用|app\b)(?:都)?不(?:看|要|查)",
+    re.IGNORECASE,
+)
+
+
+def _explicit_all_products(text: str, temporal_start: int | None) -> bool:
+    """当前小句里明确要求「所有产品 / 取消产品筛选」。
+
+    只认**正向明确**且带产品名词的措辞：裸「不限」不命中（「平台不限」是平台
+    限定，不能因此放宽产品筛选）。时序对比（「上次…这次…」）时只看当前小句：
+    「上次看了所有产品，这次只看 haven」的「所有产品」在过期小句里，不算取消
+    本轮的产品限定。
+    """
+    for match in _PRODUCT_CANCEL_RE.finditer(text):
+        if temporal_start is None or match.start() >= temporal_start:
+            return True
+    return False
+
+
+def _explicit_negated_all(text: str, temporal_start: int | None) -> bool:
+    """当前小句里字面否定了「所有产品 / 全部产品」且没给具体范围。"""
+    for match in _NEGATED_ALL_PRODUCTS_RE.finditer(text):
+        if temporal_start is None or match.start() >= temporal_start:
+            return True
+    return False
+
+
+def _explicit_product_requirement(
+    question: str, card: MetricCard, kb: MetricCatalog, intent: Intent,
+) -> tuple[list[str] | None, str]:
+    """原话点名了产品、模型的槽位却没带上时，按业务字典补回实体；冲突返回原因。
+
+    模型漏掉「只看 haven」里的产品限定时，编译出来的 SQL 照样语法正确、数字
+    看着正常，只是覆盖面是全平台——界面上完全看不出这不是用户要的数。所以像
+    平台限定一样，执行前用原话与业务字典核对。两个方向都只认**有语境的**点名：
+
+    - 正向选择语境（「只看/只要 haven」「haven 的…」）才补成规范 entity；
+      介词或普通提及（「refund rate between apps」里的 between）不命中，
+      照常返回全平台结果——否则字典里的英文常用词会被筛成 0 行或冒充单产品。
+    - 负向措辞（排除/除了/不含/剔除…）不是正向选择，本轮不承接：明确澄清
+      且零执行，绝不反转成 `app_name = 'haven'`。
+    - 卡片没有（或没通过）产品维度核对时同样不能静默：原话明确点名了产品、
+      这张卡却按产品筛不了，按设计 §4 在执行前澄清/拒绝且零执行，不能把
+      全平台数当成「只看 haven」的答案。此时不分槽位漏填还是已给——
+      先认出原话点名，两分支同一拒绝。
+
+    时序对比（「上次…这次…」）按当前小句判定：
+
+    - **负向限定只看当前小句**。「上次排除 haven，这次只看 sitin」的「排除
+      haven」是历史口径，不能拦下当前明确的选择；「这次排除 haven」仍在当前
+      小句，照常拒绝且零执行。
+    - **当前小句明确「所有产品 / 取消产品筛选」时**，覆盖模型槽位与历史继承：
+      清掉实体按全部产品查（模型已有上轮 haven 也不能把它带回来）。同时出现
+      当前点名或当前排除时是冲突，澄清且零执行——不把所有未识别说法当全量。
+
+    模型槽位已带实体时不再补，但两套限定必须一致（按字典条目归一后比较），
+    不一致明确拒绝。已确认的 conditions 不经过这里（存量参数为准）。
+    """
+    if not card.is_multi_table:
+        return None, ""
+    support = multitable.product_capability(card, kb)
+    text = (question or "").lower().translate(_FULLWIDTH_TO_HALFWIDTH)
+    temporal_start = _temporal_current_start(text)
+    mentioned: list[str] = []
+    current_mentioned: list[str] = []
+    negative: list[str] = []
+    mentioned_anywhere: set[str] = set()
+    _, entries = load_entities("app")
+    for entry in entries:
+        # 同一产品可能被多次提及（「haven 之前看过了，这次排除 haven」）：
+        # 只取首次匹配会把后文的明确排除丢掉，静默返回被排除的产品。收集**全部**
+        # 匹配位置、逐个按各自小句语境判定；任何一次明确排除都整句澄清、零执行，
+        # 正负冲突也随同澄清（负向语境优先于正向补回）。
+        positions: set[tuple[int, int]] = set()
+        for term in {entry.key.lower(), str(entry.value or "").lower()}:
+            if not term:
+                continue
+            positions.update(
+                (match.start(), match.end())
+                for match in name_boundary_re(term).finditer(text)
+            )
+        for start, end in positions:
+            mentioned_anywhere.add(entry.key)
+            polarity = _mention_polarity(text, start, end)
+            in_current_clause = temporal_start is None or start >= temporal_start
+            if polarity == "negative" and in_current_clause:
+                # 过期小句里的排除是历史口径（「上次排除 haven」），不拦截当前选择。
+                negative.append(entry.key)
+            elif temporal_start is not None and in_current_clause:
+                # 当前小句里的产品（「现在看 dora」「这次 sitin」）不一定带
+                # 「只看」这类标记，但时序对比已经说明它是本轮的选择。
+                current_mentioned.append(entry.key)
+            elif polarity == "positive":
+                mentioned.append(entry.key)
+    if temporal_start is not None and current_mentioned:
+        # 过期小句里的产品不并入本轮实体；只承接当前点名。
+        mentioned = current_mentioned
+    negated_all = _explicit_negated_all(text, temporal_start)
+    if negated_all:
+        # 「这次不是所有产品都看 / 不看所有产品」：字面否定不是扩大范围。
+        # 没给具体范围就澄清、零执行；当前小句另行点名产品时按点名走——
+        # 否定句里的「所有产品」也不是正向取消筛选，不能拿去和点名判冲突。
+        current_selection = current_mentioned if temporal_start is not None else mentioned
+        if not current_selection:
+            return None, (
+                "原话否定了「所有产品/全部产品」但没有给出要查的具体范围，"
+                "无法确认按什么产品查；请直接说明要查哪些产品（例如「只看 sitin」），"
+                "本次没有执行取数。"
+            )
+    if not negated_all and _explicit_all_products(text, temporal_start):
+        # 冲突检查只看**当轮**的点名与排除：时序对比时过期小句里的 haven 是
+        # 历史口径（「上次只看 haven，这次看所有产品」的 haven 不构成矛盾），
+        # 不能把明确的全部范围拒成「矛盾」。当前小句同时点名/排除才算冲突。
+        current_selection = current_mentioned if temporal_start is not None else mentioned
+        if negative:
+            negative = list(dict.fromkeys(negative))
+            return None, (
+                "这句话一边对产品用「排除/不要/除了/不含/剔除」这类负向限定"
+                f"（{'、'.join(negative)}），一边又说全部产品/取消产品筛选，"
+                "两者冲突，无法确认要按什么范围查；请只保留一种说法，本次没有执行取数。"
+            )
+        if current_selection:
+            return None, (
+                "这句话既点名了产品"
+                f"「{'、'.join(dict.fromkeys(current_selection))}」，"
+                "又说全部产品/取消产品筛选，两者冲突，无法确认要按什么范围查；"
+                "请只保留一种说法，本次没有执行取数。"
+            )
+        # 明确「所有产品/取消产品筛选」：模型槽位（含上一轮继承的实体）和
+        # 历史产品限定都不能覆盖当前明确的全部范围。清掉实体按全部产品查，
+        # 顺手摘掉计划里带进来的产品筛选（同样属于历史/模型值，不是本轮提交）。
+        if intent.plan and intent.plan.filters:
+            intent.plan.filters = [
+                item for item in intent.plan.filters
+                if str(item.column).strip().lower() != multitable.PRODUCT_DIMENSION
+            ]
+        intent.entity = None
+        return [], ""
+    if negative:
+        negative = list(dict.fromkeys(negative))
+        return None, (
+            f"原话对产品「{'、'.join(negative)}」用了「排除/不要/除了/不含/剔除」"
+            "这类负向限定；本轮只接受正向产品选择，无法承接，也没有执行取数。"
+            "请直接说明要看哪些产品，例如「只看 sitin」。"
+        )
+    if not mentioned:
+        return None, ""
+    if not support.enabled:
+        if support.declared:
+            reason = f"产品维度声明未通过核对：{support.reason}"
+        else:
+            reason = "没有声明可用的产品维度（app_name）"
+        return None, (
+            f"原话点名了产品「{'、'.join(mentioned)}」，但指标「{card.metric}」"
+            f"{reason}，无法按产品筛选；请去掉产品限定，或换一张带产品维度的指标。"
+        )
+    mentioned = list(dict.fromkeys(mentioned))
+    entity = intent.entity
+    if entity is not None and entity.value:
+        if (entity.type or "app").strip().lower() != "app":
+            return None, (
+                f"原话点名了产品「{'、'.join(mentioned)}」，但解析到的实体是"
+                f"「{entity.type}」类型，两者对不上；请重新说明要按哪个产品查。"
+            )
+        values = entity.value if isinstance(entity.value, list) else [entity.value]
+        current = [_canonical_app_name(kb, value) for value in values if str(value).strip()]
+        if set(current) != set(mentioned):
+            if negated_all:
+                # 否定全量且原话点名了具体范围时，点名的产品就是本轮权威范围：
+                # 槽位（含上一轮继承的历史值）覆盖成原话点名——「这次不是所有
+                # 产品都看，只看 sitin」首步还填 haven 是已淘汰的槽位，不能拦下
+                # 当前明确的选择。
+                intent.entity = EntitySlot(
+                    type="app", value=mentioned[0] if len(mentioned) == 1 else mentioned
+                )
+                return mentioned, ""
+            if temporal_start is not None and current_mentioned:
+                # 模型槽位只带原话里出现过的产品时（过期小句的历史值/当前点名），
+                # 当前明确的选择覆盖槽位——「上次排除 haven，这次只看 sitin」首步
+                # 还填 haven 是已淘汰的历史槽位，不能拦下当前选择。带出原话
+                # **未知**的产品才说明模型另有所指，澄清且零执行。
+                if set(current) <= mentioned_anywhere:
+                    intent.entity = EntitySlot(
+                        type="app", value=mentioned[0] if len(mentioned) == 1 else mentioned
+                    )
+                    return mentioned, ""
+                return None, (
+                    "这句话用「上次…这次/现在…」给了两套产品限定：已识别的是"
+                    f"「{'、'.join(current)}」，当前点名的是「{'、'.join(mentioned)}」。"
+                    "过期小句里的产品不会带入本轮，请只保留当前这一套产品限定。"
+                )
+            return None, (
+                "同一句话给两套不一致的产品限定：已识别的是"
+                f"「{'、'.join(current)}」，原话点名的是「{'、'.join(mentioned)}」。"
+                "请只保留一套。"
+            )
+        return None, ""
+    intent.entity = EntitySlot(
+        type="app", value=mentioned[0] if len(mentioned) == 1 else mentioned
+    )
+    return mentioned, ""
+
+
+def _dimension_mentioned(question: str, hint: str, card: MetricCard) -> bool:
+    """这个分组维度在原话/卡片声明里有没有依据（排名对象与分组一致性核对用）。
+
+    模型会把与排名对象无关的分组也填进 `dimensions`（「前2名产品」却给「渠道」）。
+    先按用户原话找；模型若填的是字段名，再用卡片声明的字段名 / 同义词 / 描述首段
+    复核。返回 False 表示原话没有任何依据，可以按误填处理。
+    """
+    text = (question or "").lower()
+    if not text:
+        return False
+    candidates = [hint]
+    column = next(
+        (c for c in card.entity_columns if c.name.lower() == (hint or "").strip().lower()),
+        None,
+    )
+    if column is not None:
+        candidates.extend([column.name, *column.synonyms])
+        if column.desc:
+            candidates.append(column.desc.split("：", 1)[0])
+    for term in candidates:
+        term = (term or "").strip().lower()
+        if not term:
+            continue
+        if re.fullmatch(r"[a-z0-9_]+", term):
+            if name_boundary_re(term).search(text):
+                return True
+        elif term in text:
+            return True
+    return False
+
+
+def _rank_sql_problem(sql: str, required: int, measure_name: str, descending: bool) -> str:
+    """旧入口的 SQL 是否兑现了「前 N 名」：LIMIT N + 按**指标**指定方向排序。"""
+    masked = mask_literals(sql)
+    limit = re.search(r"\blimit\s+(\d+)", masked, re.IGNORECASE)
+    if limit is None:
+        return (
+            f"原话要求「前 {required} 名」，SQL 里没有 LIMIT {required}；"
+            f"请按指标{'降序' if descending else '升序'}排列并限制 {required} 行"
+        )
+    if int(limit.group(1)) != required:
+        return (
+            f"原话要求「前 {required} 名」，SQL 的 LIMIT 却是 {limit.group(1)}；"
+            f"请把 LIMIT 改成 {required}"
+        )
+    order = re.search(
+        r"\border\s+by\b(.*?)(?:\blimit\b|;|$)", masked, re.IGNORECASE | re.DOTALL
+    )
+    direction = "desc" if descending else "asc"
+    label = "降序" if descending else "升序"
+    if order is None or not re.search(rf"\b{direction}\b", order.group(1), re.IGNORECASE):
+        return (
+            f"原话要求「前 {required} 名」，SQL 必须按指标{label}"
+            f"（ORDER BY … {direction.upper()}）；请补上排序"
+        )
+    if measure_name and not name_boundary_re(measure_name).search(order.group(1).lower()):
+        return (
+            f"原话要求「前 {required} 名」，SQL 的 ORDER BY 必须按指标列 "
+            f"「{measure_name}」{label}，不能按维度或时间排序"
+        )
+    return ""
+
+
+def _rank_group_problem(sql: str, rank_column: str, card: MetricCard) -> str:
+    """旧入口的 SQL 分组是否与**单一排名对象**一致。
+
+    「前2名产品」只能按产品分组。SQL 里多出一个业务分组（模型的误填，例如渠道）时，
+    `GROUP BY channel, app_name` 取到的是组合排名的前 2 行——数字看着正常，却不是
+    用户要的产品前 2 名。这是 O5 在旧入口上的同一种错数，必须在执行前拦下。
+    """
+    masked = mask_literals(sql)
+    group = re.search(
+        r"\bgroup\s+by\b(.*?)(?:\bhaving\b|\border\s+by\b|\blimit\b|;|$)",
+        masked, re.IGNORECASE | re.DOTALL,
+    )
+    if group is None or not name_boundary_re(rank_column).search(group.group(1).lower()):
+        return (
+            f"原话的排名对象是「{rank_column}」，SQL 必须按这一列分组排名；"
+            f"请补上 GROUP BY {rank_column}"
+        )
+    others = [
+        column.name for column in card.entity_columns
+        if column.name != rank_column
+        and name_boundary_re(column.name).search(group.group(1).lower())
+    ]
+    if others:
+        return (
+            f"原话的排名对象只有一个（{rank_column}），SQL 却还按 "
+            f"{'、'.join(others)} 分组；组合分组取到的「前 N 名」不是该对象的排名，"
+            f"请只按 {rank_column} 分组"
+        )
+    return ""
+
 
 Emitter = Callable[[str, str], None]
 Approver = Callable[[str], bool]  # (sql) -> 是否执行。给命令行"先看 SQL 再执行"用
@@ -117,8 +858,244 @@ def _slot_summary(intent: Intent) -> str:
     return "，".join(parts)
 
 
-def _recheck_metric_by_alias(card: MetricCard, question: str, kb: MetricCatalog, note) -> MetricCard:
+def _longest_alias_hit(card: MetricCard, text: str) -> int:
+    """卡片在问句里命中的**最长**别名长度（归一化后）。
+
+    别名有重叠（`退款` 与 `退款记录`）时，更长的那条更具体；模型选到短别名
+    所属的卡、而问句里有另一张卡的长别名命中时，按契约应该纠正到更具体的那张。
+    """
+    haystack = normalize_name(text)
+    best = 0
+    for alias in [card.metric, *card.aliases]:
+        needle = normalize_name(alias)
+        if needle and needle in haystack:
+            best = max(best, len(needle))
+    return best
+
+
+#: 明确的金额诉求：「退了多少钱 / 金额合计 / 总额」等。别名契约纠正前要拿它
+#: 对照——「退款记录」这类名词出现在来源/上下文位置时，不能覆盖用户明确的
+#: 金额度量诉求（「昨天退款记录一共退了多少钱」要的是金额，不是笔数）。
+#: 「金额」本身只是度量名词（「退款金额」是金额卡的名字），**不带诉求后缀
+#: 就不算金额诉求**：尾组必须是必选的——之前写成可选的，裸「金额」也会命中，
+#: 于是「退款记录里金额大于10的有多少」里的阈值定语被当成金额诉求，
+#: 把模型正确选的笔数卡静默纠正成金额卡（COUNT=1 变 SUM=50，错数）。
+_MONEY_REQUEST_RE = re.compile(
+    r"多少(?:钱|金额|美元|美金|块钱)|金额(?:合计|总共|一共|总和|是多少|多少|为多少)"
+    r"|总额|总金额|总退款|退款总额|退了(?:多少)?钱|一共退了",
+)
+#: 明确的笔数诉求：「多少条 / 几笔 / 行数 / 条数」等。对称护栏——「统计退款
+#: 明细行数」里「退款」是金额卡的短别名，但用户明确要的是行数（笔数口径），
+#: 不能用来源名词把正确的笔数选择纠正成金额。注意「一条退款记录都没有」里
+#: 的「一条」不是这里的诉求标记，那类问法仍走既有的长别名纠正。
+#: 裸「有多少」（后面没有名词）也是笔数诉求——「金额大于10的有多少」问的是
+#: 条数，不是金额；但「有多少钱 / 有多少金额」仍属金额诉求（否定环视）。
+_COUNT_REQUEST_RE = re.compile(
+    r"多少(?:条|笔|单|行|个|次|记录)|几(?:条|笔|单|行|个|次|记录)|条数|笔数|单数|行数|"
+    r"记录数|数量|个数|有多少(?!钱|金额|美元|美金|块钱)",
+)
+#: 金额名词紧贴「有多少」（「退款金额有多少」「退款总额有多少」）是金额诉求——
+#: 金额名词是疑问的对象，不是筛选词。中间只允许「合计/总共/一共/总和」这类
+#: 总括词；「金额大于10的有多少」里金额后面跟比较词，「有多少」问的是条数，
+#: 不在这里命中。后缀「多少钱/多少金额」已由 `_MONEY_REQUEST_RE` 的否定环视
+#: 覆盖，这里只管前置名词。
+_MONEY_NOUN_BARE_HOW_MANY_RE = re.compile(
+    r"(?:金额|总额|总金额|退款额)(?:合计|总共|一共|总和)?有多少",
+)
+#: `_COUNT_REQUEST_RE` 去掉裸「有多少」的版本：金额名词紧贴「有多少」时，
+#: 那处「有多少」改判金额，「多少条/几笔」等明确笔数标记仍各自生效。
+_EXPLICIT_COUNT_REQUEST_RE = re.compile(
+    r"多少(?:条|笔|单|行|个|次|记录)|几(?:条|笔|单|行|个|次|记录)|条数|笔数|单数|行数|"
+    r"记录数|数量|个数",
+)
+
+
+def _money_count_signals(text: str) -> tuple[bool, bool]:
+    """同一句话里的 (金额诉求, 笔数诉求)，两处信号由同一套规则判定。
+
+    金额名词紧贴「有多少」（「退款金额有多少」）算金额诉求，该处「有多少」
+    不再算笔数诉求；「金额大于10的有多少」里金额是筛选词、不紧贴，「有多少」
+    仍算笔数诉求。两诉求由不同标记分别触发时可能同时为真（「退款金额有多少条」），
+    调用方在无法判定时澄清且执行 0 次。
+    """
+    money_request = bool(_MONEY_REQUEST_RE.search(text))
+    if _MONEY_NOUN_BARE_HOW_MANY_RE.search(text):
+        return True, bool(_EXPLICIT_COUNT_REQUEST_RE.search(text))
+    return money_request, bool(_COUNT_REQUEST_RE.search(text))
+
+
+#: 单笔金额阈值：「退款记录里金额大于10的有多少记录」。金额在这里是明细行筛选，
+#: 不是度量诉求——模型漏填阈值时 COUNT 会返回无阈值的笔数，看着正常但数不对，
+#: 必须由代码补进受限参数或核对旧入口 SQL 真的兑现了谓词。阈值支持纯数字、
+#: 千分位（10,000）、万/亿单位（1万、1.5万）与中文数字（十、一万、十万）
+#: 等常见写法；「金额+比较词」出现但数值无法确定时，调用方澄清且执行 0 次。
+_AMOUNT_THRESHOLD_RE = re.compile(
+    r"金额\s*(?P<op>>=|>|大于|超过|高于|多于|不小于|不少于|不低于)"
+    r"\s*(?P<num>[0-9零一二两三四五六七八九十百千万亿,.\s]+)"
+    r"|金额\s*在\s*(?P<num2>[0-9零一二两三四五六七八九十百千万亿,.\s]+?)"
+    r"\s*(?P<op2>以上|及以上|之上)"
+)
+#: 「金额+比较词」出现但后面没有能解析的数值（「金额大于几万」「金额在多少以上」）——
+#: 阈值没法兑现时宁可澄清，也不能执行无阈值查询把 1 笔当成带阈值的答案。
+_AMOUNT_COMPARISON_HINT_RE = re.compile(
+    r"金额\s*(?:大于|超过|高于|多于|不小于|不少于|不低于|>=|>)"
+    r"|金额\s*在[^。；;！!？?\n]{0,6}?(?:以上|及以上|之上)"
+)
+_CN_DIGITS = {
+    "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CN_SMALL_UNITS = {"十": 10, "百": 100, "千": 1000}
+_CN_BIG_UNITS = {"万": 10000, "亿": 100000000}
+
+
+def _parse_cn_integer(token: str) -> float | None:
+    """解析中文整数：「十」=10、「一万」=10000、「十万」=100000、
+    「一万五」=15000（万后无单位的单个数字是千位口语）、「一万零五」=10005。
+    无法解析返回 None。"""
+    total = 0.0
+    section = 0.0
+    pending = 0.0
+    seen_digit = False
+    zero_after_big = False
+    for char in token:
+        if char == "零":
+            # 「零」在数字表里但语义是占位：不能进 pending（否则「一万零五」
+            # 会走千位口语分支变成 15000）。
+            if total:
+                zero_after_big = True
+            pending = 0.0
+        elif char in _CN_DIGITS:
+            pending = float(_CN_DIGITS[char])
+            seen_digit = True
+        elif char in _CN_SMALL_UNITS:
+            section += (pending or 1.0) * _CN_SMALL_UNITS[char]
+            pending = 0.0
+        elif char in _CN_BIG_UNITS:
+            total += (section + pending) * _CN_BIG_UNITS[char]
+            section = 0.0
+            pending = 0.0
+        else:
+            return None
+    if not seen_digit and not section and not total:
+        return None
+    if section == 0 and pending and total and not zero_after_big:
+        return total + pending * 1000
+    return total + section + pending
+
+
+def _parse_amount_threshold_value(token: str) -> float | None:
+    """把阈值写法解析成数值：1万→10000、10,000→10000、一万→10000、十→10。"""
+    token = token.strip().replace(" ", "")
+    if not token:
+        return None
+    ascii_match = re.fullmatch(
+        r"(?P<int>\d[\d,]*)(?P<frac>\.\d+)?(?P<unit>[万亿])?"
+        r"(?P<tail>[0-9零一二两三四五六七八九])?",
+        token,
+    )
+    if ascii_match:
+        digits = ascii_match.group("int").replace(",", "")
+        if not re.fullmatch(r"\d+", digits):
+            return None
+        value = float(digits) + (
+            float(ascii_match.group("frac")) if ascii_match.group("frac") else 0.0
+        )
+        unit = ascii_match.group("unit")
+        if unit:
+            value *= 10000 if unit == "万" else 100000000
+        tail = ascii_match.group("tail")
+        if tail:
+            # 「1万5」=15000：万后无单位的单个数字是千位口语。
+            value += _CN_DIGITS.get(tail, int(tail)) * (1000 if unit == "万" else 10000000)
+        return value
+    return _parse_cn_integer(token)
+
+
+def _decimal_threshold_text(value) -> str:
+    """阈值写成 SQL 十进制字面量的形态（整数不带小数点、不进科学计数法）。
+
+    `:g` 会把 1000000 写成 `1e+06`，与 SQL 里按原话数值写出的 `1000000`
+    对不上——护栏片段 token 级核对永不匹配，「金额大于100万」两模式 0 执行、
+    用户看到的却是「SQL 校验未通过」。小数用最短往返十进制（repr）。
+    """
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, int):
+        return str(value)
+    return repr(float(value))
+
+
+def _amount_threshold_requirement(
+    question: str, card: MetricCard,
+) -> tuple[str, str, float] | str | None:
+    """原话给退款笔数/金额卡加了单笔金额阈值时，返回 (列名, 比较符, 阈值)。
+
+    只对已证实的退款配对卡（refund_count / refund_amount）生效：它们的
+    明细行金额列是 amount，「金额大于 N」就是 `amount > N` 的行级筛选。
+    模型漏填阈值时 COUNT 照样语法正确、数字看着正常（返回无阈值的笔数），
+    必须由代码补进受限参数；旧入口的模型 SQL 则由护栏核对谓词是否真的兑现。
+    返回**字符串**表示原话提到阈值但数值无法确定，调用方必须澄清且执行 0 次；
+    返回 None 表示原话没有阈值诉求。
+    """
+    if (
+        card.metric not in {"refund_count", "refund_amount"}
+        or card.source_table.replace("`", "").lower() != "sitindw.dwd_trade_refund_di"
+    ):
+        return None
+    text = (question or "").translate(_FULLWIDTH_TO_HALFWIDTH)
+    if not _AMOUNT_COMPARISON_HINT_RE.search(text):
+        return None
+    match = _AMOUNT_THRESHOLD_RE.search(text)
+    token = None
+    op = None
+    if match is not None:
+        token = match.group("num") or match.group("num2")
+        op = match.group("op") or match.group("op2")
+    value = _parse_amount_threshold_value(token) if token else None
+    if value is None or not math.isfinite(value):
+        return (
+            "原话提到单笔金额阈值（「金额大于…」），但阈值数值无法确定"
+            "（如「几万」「多少」这类不确定写法）。请给出具体金额后重试，"
+            "本次没有执行取数。"
+        )
+    op = ">=" if op in (">=", "不小于", "不少于", "不低于", "以上", "及以上", "之上") else ">"
+    if value.is_integer():
+        # 整数值保持 int：编译 SQL 与护栏片段都写成 10000，不会一边
+        # 10000 一边 10000.0 被 token 级核对误拦。
+        value = int(value)
+    return "amount", op, value
+
+
+def _refund_pair_replacement(card: MetricCard, kb: MetricCatalog, want_metric: str) -> MetricCard | None:
+    """确定性金额/笔数纠错的目标卡——**只认已证实的退款配对**。
+
+    原卡与目标卡都必须是确切 canonical id（refund_count / refund_amount），
+    目标卡还要核对 `replacement.metric` 等于目标 id：目录缺卡时 `match_metric`
+    可能按别名模糊命中别的卡，不能把纠错落错对象。表名核对保留。
+    同表 SUM 并不自动代表货币（`sum(if(status='PAID',1,0))` 是通话订单数），
+    非 COUNT 也不意味着金额；其他自定义退款卡沿用既有别名路径。
+    """
+    if card.source_table.replace("`", "").lower() != "sitindw.dwd_trade_refund_di":
+        return None
+    try:
+        replacement = kb.match_metric(want_metric)
+    except KnowledgeBaseError:
+        return None
+    if (
+        replacement.metric != want_metric
+        or replacement.source_table.replace("`", "").lower() != "sitindw.dwd_trade_refund_di"
+    ):
+        return None
+    return replacement
+
+
+def _recheck_metric_by_alias(
+    card: MetricCard, question: str, kb: MetricCatalog, note,
+) -> tuple[MetricCard, str]:
     """按**别名契约**复核模型选的指标，必要时纠正（并把纠正写进过程）。
+
+    返回 (卡片, 错误信息)；错误非空时调用方必须澄清且执行 0 次。
 
     别名清单就是契约——[1] 步把别名喂给模型，就是为了让它把口语归一化到指标名。
     但模型偶尔会选错，而**错的答案是看着正常的**：实测「2026年每个月的总收入」
@@ -126,25 +1103,89 @@ def _recheck_metric_by_alias(card: MetricCard, question: str, kb: MetricCatalog,
     扣了退款）。后者数字合理、界面无异常，用户分不出答错了。
 
     判据（只在证据一边倒时才动手）：
-      - 模型选的卡片在问句里**一个别名都没命中**
       - 问句里**没有**"净/扣/减"这类减法标记（否则模型选净类是对的）
-      - 另一张卡片有别名命中 → 按契约纠正到它
-    三条缺一条就不插手：宁可让用户看到模型的原选择，也不做半信半疑的改写。
+      - 另一张卡片有**更长**的别名命中（`退款记录` 比 `退款` 更具体），
+        且模型选的卡片命中的最长别名更短 → 按契约纠正到更具体的那张
+      - **明确金额/笔数诉求与所选卡片口径不符时**，只对已证实的退款配对
+        （canonical id 恰为 refund_count / refund_amount）做确定性纠正——
+        「退款记录一共退了多少钱」首步填成 refund_count 也按金额执行；
+        金额名词紧贴「有多少」（「退款金额有多少」）是金额诉求而不是笔数，
+        「金额大于10的有多少」里金额是筛选词、仍按笔数；确定不了时澄清且
+        执行 0 次。原话同时问条数时笔数诉求优先（金额只是
+        筛选/上下文，不改交付金额）。其他表与自定义退款卡不参与确定性纠错
+        （同表 SUM 不自动代表货币、非 COUNT 也不意味着金额），保留既有
+        别名契约与调用行为
+    长度打平或模型选的卡同样具体时不插手：宁可让用户看到模型的原选择，
+    也不做半信半疑的改写。
     """
     text = (question or "").strip()
-    if not text or kb.matches_any_alias(card, text):
-        return card
+    if not text:
+        return card, ""
     if any(marker in text for marker in _SUBTRACTION_MARKERS):
-        return card
+        return card, ""
+    money_request, count_request = _money_count_signals(text)
+    if money_request and not count_request and card.metric == "refund_count":
+        # 明确问金额、原卡就是退款笔数卡：同业务同口径的金额卡确定性纠正。
+        # 金额只是筛选/上下文、原话明确问多少条时不在这里纠（count_request 分支）。
+        replacement = _refund_pair_replacement(card, kb, "refund_amount")
+        if replacement is not None:
+            note(
+                "retrieve",
+                f"原话明确问金额，模型选了笔数卡「{card.metric}」，"
+                f"按同表金额卡纠正为「{replacement.metric}」",
+            )
+            logger.info(
+                "明确金额诉求纠正笔数卡 was=%s now=%s question=%r",
+                card.metric, replacement.metric, text[:60],
+            )
+            return replacement, ""
+        return card, (
+            f"原话明确在问「退了多少钱/金额」，解析到的却是笔数口径「{card.metric}」，"
+            "也没有能唯一确定的金额卡；请重新说明要查金额还是笔数，"
+            "本次没有执行取数。"
+        )
+    if count_request and card.metric == "refund_amount":
+        # 明确问条数/行数、原卡就是退款金额卡：同业务同口径的笔数卡纠正。
+        replacement = _refund_pair_replacement(card, kb, "refund_count")
+        if replacement is not None:
+            note(
+                "retrieve",
+                f"原话明确问笔数，模型选了金额卡「{card.metric}」，"
+                f"按同表笔数卡纠正为「{replacement.metric}」",
+            )
+            logger.info(
+                "明确笔数诉求纠正金额卡 was=%s now=%s question=%r",
+                card.metric, replacement.metric, text[:60],
+            )
+            return replacement, ""
+        return card, (
+            f"原话明确在问「多少条/行数/笔数」，解析到的却是金额口径「{card.metric}」，"
+            "也没有能唯一确定的笔数卡；请重新说明要查金额还是笔数，"
+            "本次没有执行取数。"
+        )
     hit = kb.match_by_alias_in_text(text)
     if hit is None or hit.metric == card.metric:
-        return card
+        return card, ""
+    money_request, count_request = _money_count_signals(text)
+    if money_request and sql_expression.is_count_expression(
+        hit.compute.expression
+    ):
+        # 纠正目标是笔数卡、原话明确问金额：名词不能覆盖金额诉求。
+        return card, ""
+    if count_request and sql_expression.is_count_expression(
+        card.compute.expression
+    ):
+        # 模型已选笔数卡、原话明确问条数/行数：来源名词里的「退款」短别名
+        # 不能把正确的笔数选择纠正成金额。
+        return card, ""
+    if _longest_alias_hit(card, text) >= _longest_alias_hit(hit, text):
+        return card, ""
     note(
         "retrieve",
         f"模型选的是「{card.metric}」，但问句里命中的别名属于「{hit.metric}」，按别名契约纠正",
     )
     logger.info("按别名契约纠正指标 was=%s now=%s question=%r", card.metric, hit.metric, text[:60])
-    return hit
+    return hit, ""
 
 
 def _reuses_account_level(conversation: Conversation) -> bool:
@@ -238,6 +1279,10 @@ class PipelineResult:
     # 查询记录照样要进对账区。
     attribution: bool = False
     conditions: QueryConditions | None = None
+    #: 这条产物就是给用户的**最终答复**，快路径不要把它交回循环。
+    #: 用于"执行前就拒绝"的澄清（并列指标 / 平台条件矛盾 / 排名无法兑现）：
+    #: 它们没有卡片、没有 SQL，但也不该被当成"没定位到卡片"再让循环重问一遍。
+    final_answer: bool = False
 
 
 def _noop(step: str, message: str) -> None:
@@ -446,7 +1491,9 @@ class QueryMetricTool:
             pre_intent=pre_intent,
             pre_is_followup=pre_is_followup,
         )
-        if result.intent and result.card and not result.attribution:
+        # 失败轮不下发可复跑条件：拒答本身已经是答案，把它的槽位合成 conditions
+        # 会制造「一键复跑成另一种结果」的旁路（整段拒答 → 复跑成逐日序列）。
+        if result.ok and result.intent and result.card and not result.attribution:
             result.conditions = QueryConditions.from_intent(result.intent)
         # **这一条产物是不是"归因轮里的查询"，在这里一处标完。**
         # 判据是三个来源取或——少任何一个都会漏掉一条边：
@@ -496,6 +1543,8 @@ class _QuerySpec:
     grain_aliases: list[str]
     allowed: list[str]
     row_limit: int
+    # 多表产品路径本次的分组列（空串 = 按卡片的原关联键）。
+    group_dimension: str = ""
     # 归因切片：SQL 由代码按卡片声明拼好，不需要模型生成。
     # 空串表示"没拼出来"，退回让模型生成——能力不降级，只是多花一次 LLM 调用。
     slice_sql: str = ""
@@ -511,6 +1560,18 @@ class _QuerySpec:
     deadline: float = 0.0
     structured: bool = False
     previous_plan: QueryPlan | None = None
+    # 原话里明确的平台限定（列名, 取值）与排名 N。模型漏掉时要由代码补进
+    # 受限参数或核对旧入口的 SQL（见 `_platform_requirement` / `_rank_sql_problem`）。
+    required_platform: tuple[str, list[str]] | None = None
+    # 原话里明确的单笔金额阈值（列名, 比较符, 阈值）。对退款笔数/金额卡生效，
+    # 同样由代码补进受限参数 / 护栏核对旧入口 SQL（见 `_amount_threshold_requirement`）。
+    required_amount_filter: tuple[str, str, float] | None = None
+    required_rank: int | None = None
+    # None = 未明确方向，沿用普通 Top N 的降序；False = 用户明确升序/最低。
+    required_rank_descending: bool | None = None
+    # 原话点名的排名对象解析出的列；旧入口用它核对 SQL 的分组是否与排名对象一致。
+    required_rank_column: str = ""
+    clear_rank: bool = False
 
 
 @dataclass
@@ -650,6 +1711,7 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     card = spec.card
     note = spec.note
     structured = spec.kb.mode != "knowledge" or getattr(spec, "structured", False)
+    assembled: multitable.AssembledSql | None = None
     if card.is_multi_table:
         # 多表指标的 SQL 由代码按卡片的关联规则拼，不给模型插手的机会——
         # 关联键漏一个、左右表调个顺序，数字就虚高几倍而界面看不出来。
@@ -662,7 +1724,18 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
             )
         else:
             note("generate", "按指标卡片的关联规则拼装 SQL…")
-        sql = multitable.build_sql(card, spec.partition_clause, spec.kb, time_grain=grain)
+        try:
+            assembled = multitable.build_multi(
+                card,
+                spec.partition_clause,
+                spec.kb,
+                time_grain=grain,
+                group_dimension=spec.group_dimension,
+                side_filters=entity_filter_fragments(spec.entity_filters),
+            )
+        except ValueError as error:
+            return _Outcome(fatal=str(error))
+        sql = assembled.sql
     elif spec.slice_sql:
         # 归因切片的形状是完全确定的（卡片声明的口径 × 时间粒度 × 维度），
         # 由代码拼：模型少一次写 SQL 的机会，就少一处"WHERE 多一句、聚合换个写法"
@@ -677,6 +1750,11 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
                 spec.row_limit, spec.llm, get_settings().model_sql, error_feedback=spec.error_feedback,
                 table=spec.kb.table(spec.ctx.table),
                 previous_plan=spec.previous_plan,
+                required_platform=spec.required_platform,
+                required_amount_filter=spec.required_amount_filter,
+                required_rank=spec.required_rank,
+                required_rank_descending=spec.required_rank_descending,
+                clear_rank=spec.clear_rank,
             )
         except ValueError as error:
             if spec.intent.plan is not None:
@@ -713,6 +1791,22 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         )
         note("guard", reason)
         return _Outcome(sql=sql, error_feedback=reason)
+    # **原话里的排名必须在真正执行的 SQL 上兑现**：代码编译的那条已经由受限参数
+    # 保证；旧入口由模型直接写 SQL，漏写 LIMIT 或写成另一个 N 时不能把全量/错误
+    # 排名当成用户答案。返回给模型重写，重试仍失败就如实报错（不执行全量）。
+    if spec.required_rank is not None:
+        rank_problem = _rank_sql_problem(
+            sql, spec.required_rank, card.metric,
+            True if spec.required_rank_descending is None else spec.required_rank_descending,
+        )
+        if rank_problem:
+            note("guard", f"排名条件未兑现：{rank_problem}")
+            return _Outcome(sql=sql, error_feedback=rank_problem)
+        if spec.required_rank_column:
+            group_problem = _rank_group_problem(sql, spec.required_rank_column, card)
+            if group_problem:
+                note("guard", f"排名分组与排名对象不一致：{group_problem}")
+                return _Outcome(sql=sql, error_feedback=group_problem)
     # 模型**自己写的** LIMIT 要在补兜底之前取出来（见 `_Outcome.written_limit` 的说明）
     written_limit = _written_limit(sql, spec.row_limit)
     # LIMIT 兜底放在**校验之前**：护栏必须校验"真正要执行的那一条"。
@@ -720,6 +1814,32 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     # ——一个隐形的后置改写通道。目前它只动 LIMIT，风险低，但这条不变量一旦破了，
     # 以后任何后置改写都会绕过护栏而没人发现。
     sql = ensure_limit(sql, spec.row_limit, spec.partition_key)
+    # **时间粒度义务放在真正聚合的那层。** 产品路径把 GROUP BY 下推到各分量子查询，
+    # 最终组装语句外层没有 GROUP BY；只按最外层核会把一条正确的 SQL 误拦。
+    # 所以先逐分量按「单表严格档」核对分区、该侧过滤、粒度表达式和**完整分组键**，
+    # 再核对最终组装语句的表、投影、范围与 JOIN 形状（后者仍走拼装档）。
+    for layer in (assembled.layers if assembled is not None else ()):
+        layer_check = check_sql(
+            layer.sql,
+            spec.allowed,
+            partition_key=spec.partition_key,
+            required_filters=[
+                *layer.filters,
+                *entity_filter_fragments(spec.entity_filters),
+            ],
+            partition_range=(spec.p_start, spec.p_end),
+            required_expressions=list(layer.time_expressions),
+            required_group_by=list(layer.group_by),
+            provenance="model",
+        )
+        if not layer_check.ok:
+            return _Outcome(
+                sql=sql,
+                fatal=(
+                    f"按卡片拼出来的分量 SQL 没过护栏（分量 {layer.key}），"
+                    f"这多半是卡片写错了：\n{layer_check.reason}\n\n分量 SQL：\n{layer.sql}"
+                ),
+            )
     # 所有单表查询都严格校验；多表分量的过滤各不相同，使用专门的拼装校验。
     verdict = check_sql(
         sql,
@@ -734,6 +1854,24 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         required_filters=[
             *multitable.declared_filters(card, spec.partition_clause),
             *entity_filter_fragments(spec.entity_filters),
+            # 「只看 iOS」是用户明确条件，不是卡片口径：模型/编译结果都必须真的
+            # 落到 WHERE 里，不能静默改回全平台。
+            *(
+                entity_filter_fragments(
+                    {spec.required_platform[0]: spec.required_platform[1]}
+                )
+                if spec.required_platform else []
+            ),
+            # 「金额大于 N」的阈值同理：旧入口的模型 SQL 漏写谓词时会静默
+            # 返回无阈值的笔数，护栏必须核对谓词真的兑现。
+            *(
+                [(
+                    f"{spec.required_amount_filter[0]} "
+                    f"{spec.required_amount_filter[1]} "
+                    f"{_decimal_threshold_text(spec.required_amount_filter[2])}"
+                )]
+                if spec.required_amount_filter else []
+            ),
         ],
         # 度量表达式也必须对上：`sum(amount)` 被写成 `sum(amount)*100`、`sum(distinct amount)`、
         # `count(amount)`、换个字段，别名却还叫 payment_amount——**这是此前完全没有的一层**，
@@ -742,10 +1880,21 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         # `compute.expression` 不同形，对它核会误拦，所以跳过。
         required_measure="" if card.is_multi_table else card.compute.expression,
         # 时间粒度也必须真的落进 SQL：模型漏写、或自己换成 date_format，
-        # 分出来的粒度就不是用户要的，而 SQL 照样跑得通、数字看着正常
-        required_expressions=spec.time_expressions,
+        # 分出来的粒度就不是用户要的，而 SQL 照样跑得通、数字看着正常。
+        # 产品路径的粒度义务已在上面的分量层核过，这里不再要求最外层有它；
+        # 显式按天是代码投影（外层无 GROUP BY，日期列改名 stat_date），
+        # 分组义务同样不适用，结果层的分组列核对（_missing_group_columns）兜底。
+        required_expressions=(
+            []
+            if assembled is not None and (assembled.layers or assembled.projected_day)
+            else spec.time_expressions
+        ),
         # 代码算好的区间，用来核对 SQL 没把范围写飞（写 20200101 会扫两年）
         partition_range=(spec.p_start, spec.p_end),
+        # 最终 JOIN 的 ON 键集合与方向必须和卡片关联规则一致：
+        # 少一个关联键，两侧按更粗的键对齐，同一用户被重复计数而界面正常。
+        required_join_on=assembled.join_on if assembled is not None else None,
+        required_join_type=assembled.join_type if assembled is not None else None,
         provenance="assembled" if card.is_multi_table else "model",
     )
     if not verdict.ok:
@@ -915,6 +2064,22 @@ def _date_anchored_card(card) -> bool:
     filters = list(card.required_filters)
     filters.extend(item for component in card.components for item in component.filters)
     return any("{date" in str(item) for item in filters)
+
+
+def _wants_whole_period(question: str) -> bool:
+    """原话是不是明确要“整段合成一个数”。
+
+    逐日去重类卡片在跨天时只能给日序列；把日值加起来得到的不是整段真值。
+    模型有时会把“这段时间整体退款用户率”抹成默认日序列——那样用户会看到
+    一串日值，却以为自己拿到了区间汇总。所以先按原话识别整段诉求，再拒绝。
+    """
+    return bool(
+        re.search(
+            r"整体|合计|合起来|合并成|总(共|计|和)|一个数|单个值|整段|整段区间|全区间",
+            question or "",
+            re.IGNORECASE,
+        )
+    )
 
 
 def _date_anchored_message(card, *, attribution: bool) -> str:
@@ -1508,6 +2673,63 @@ def _run_impl(
                 question, llm, settings.model_parse or settings.model_sql, kb.cards, today=today
             )
 
+        if conditions is None and pre_intent is None:
+            # 直接入口（飞书 legacy 等）没有首步理解那道「原话时间复核」：
+            # 模型把「近7天」填成「昨天」时会按过期槽位静默执行单日，区间合计
+            # 只剩一天。这里与 `parse._validate_entry_time` 的 explicit 分支对齐——
+            # 原话时间优先，确定不了口径就 0 执行澄清，绝不静默换窗口。
+            intent = parse.reconcile_direct_time(question, intent, kb, today=today)
+
+
+        # **明细/导出类问法不能落进指标聚合。** 用户要的是「按表看原始行」
+        # （导出全部订单信息 / 全部字段 / 原始记录），而模型可能把它映射成某个
+        # 单表指标，执行一个函数正确、口径完全无关的 SUM。这种情况必须在执行前
+        # 确定性拒答；结果页的 CSV 导出只导出本次查询的聚合结果，不是按表导明细。
+        if conditions is None and _raw_detail_request(question):
+            note("parse", "识别到明细/导出类问法，本轮不执行指标聚合")
+            return _result(
+                ok=False,
+                question=question,
+                message=(
+                    "这句话要的是按表导出的明细数据（如全部订单信息、全部字段、"
+                    "原始记录），不是在查某个指标。本项目只能按指标卡片做聚合查询，"
+                    "结果页可以导出本次查询的 CSV；不能按任意表导出明细行。"
+                    "请改成指标问法（例如「昨天支付金额是多少」），"
+                    "或到数据平台用 SQL 导出。"
+                ),
+                intent=intent,
+                steps=steps,
+                final_answer=True,
+                conversation_id=conversation.id if conversation else "",
+            )
+
+        # **多个独立指标不能在一条查询里悄悄只答一个。** 原话用「和/与/、」并列
+        # 点名了两张卡片（「支付金额和退款金额分别是多少」）时，模型往往只给一个
+        # metric（甚至一个都不给）；执行链路一次只交付一个指标，必须说清并列出
+        # 识别到的指标，执行 0 次 SQL（见 `_parallel_metrics` 的最长别名匹配）。
+        if conditions is None:
+            parallel = _parallel_metrics(question, kb)
+            if parallel:
+                labels = "、".join(
+                    f"「{card.aliases[0] if card.aliases else card.metric}」"
+                    f"（{card.metric}）"
+                    for card in parallel
+                )
+                note("parse", "识别到多个独立指标，本轮不执行取数")
+                return _result(
+                    ok=False,
+                    question=question,
+                    message=(
+                        f"这句话同时要查 {len(parallel)} 个独立指标：{labels}。"
+                        f"一次查询只能交付一个指标，所以这次没有执行取数。"
+                        f"请分开提问，例如每次只问其中一个指标；"
+                        f"也可以用条件编辑器选择指标后分别查询。"
+                    ),
+                    intent=intent,
+                    steps=steps,
+                    final_answer=True,
+                    conversation_id=conversation.id if conversation else "",
+                )
         if "metric" in intent.missing:
             # 归因类问题（"分析下什么原因"）压根没说指标时，给一句**能照着说的话**。
             # 以前这里只有取数版的引导，而归因的上下文完全不同——用户上一轮刚看过
@@ -1534,7 +2756,18 @@ def _run_impl(
         # 别名契约复核：模型偶尔会把「总收入」选成「净营收」——那个数看着完全正常，
         # 用户分不出来。证据一边倒时才纠正，并写进过程里（可审计）
         if conditions is None:
-            card = _recheck_metric_by_alias(card, question, kb, note)
+            card, alias_error = _recheck_metric_by_alias(card, question, kb, note)
+            if alias_error:
+                return _result(
+                    ok=False,
+                    question=question,
+                    card=card,
+                    intent=intent,
+                    steps=steps,
+                    final_answer=True,
+                    message=alias_error,
+                    conversation_id=conversation.id if conversation else "",
+                )
         # **纠正要写回意图**：下一轮追问继承的是 `Turn.intent`，而 `Turn.metric`
         # 用的是 `card.metric`——只改卡片不改意图的话，两者会不一致，用户接着问
         # 「分析下什么原因」时继承到的是**没纠正的那个指标**。
@@ -1543,6 +2776,198 @@ def _run_impl(
         # 用户看到的是一句"这次没做归因"。
         if card.metric and card.metric != intent.metric:
             intent.metric = card.metric
+
+        # ---- [2.5] 原话里**明确的**平台限定 / 排名 ----
+        # 模型漏掉这些条件时，编译出来的 SQL 照样语法正确、数字看着正常，只是覆盖面
+        # 完全不同（全平台 / 全量）。这里在执行之前用原话与卡片声明核对：
+        #   - 平台：能确定就补进筛选和受限参数；无法确定就提示，不补任何未确认条件。
+        #   - 排名：确定 N 后强制 limit/排序；旧入口则核对生成的 SQL 真的兑现了。
+        # 已确认的 conditions 是用户选定的存量参数，跳过这一段。
+        required_platform: tuple[str, list[str]] | None = None
+        required_amount_filter: tuple[str, str, float] | None = None
+        required_rank: int | None = None
+        required_rank_descending: bool | None = None
+        required_rank_column = ""
+        clear_rank = False
+        if conditions is None:
+            clear_rank = parse.clears_rank(question)
+            rank_n = parse.explicit_rank(question)
+            if rank_n is not None:
+                direction = parse.rank_direction(question)
+                if direction == "conflict":
+                    return _result(
+                        ok=False, question=question, card=card, intent=intent, steps=steps,
+                        final_answer=True,
+                        message=(
+                            f"这句话的排名方向同时出现了升序和降序，无法确认要取"
+                            f"「前 {rank_n} 名」里的哪一端；请只保留一个方向"
+                            f"（如「升序前{rank_n}名」或「前{rank_n}名」）。"
+                        ),
+                    )
+                # 用户明确说「升序 / 最低 / 从低到高」时按指标升序；没给方向或
+                # 「最高/最多」才沿用普通 Top N 的降序。
+                required_rank_descending = direction != "asc"
+                if rank_n > settings.row_limit:
+                    return _result(
+                        ok=False, question=question, card=card, intent=intent, steps=steps,
+                        final_answer=True,
+                        message=(
+                            f"原话要求的「前 {rank_n} 名」超过了默认安全行数上限 "
+                            f"{settings.row_limit}，无法确认能完整给出这个排名；"
+                            f"请把 N 调小，或先加筛选缩小范围。"
+                        ),
+                    )
+                if intent.attribution or attribution_mode:
+                    return _result(
+                        ok=False, question=question, card=card, intent=intent, steps=steps,
+                        final_answer=True,
+                        message=(
+                            f"归因分析暂不支持「前 {rank_n} 名」这类排名限定；"
+                            f"请先按排名查一次数，再对这一期问原因。"
+                        ),
+                    )
+                if not card.is_multi_table:
+                    word = parse.rank_dimension_word(question)
+                    if word:
+                        try:
+                            resolved = retrieve.resolve_dimensions(card, [word], kb)
+                        except KnowledgeBaseError as error:
+                            return _result(
+                                ok=False, question=question, card=card, intent=intent,
+                                steps=steps, final_answer=True,
+                                message=f"排名条件无法确认：{error}",
+                            )
+                        try:
+                            existing_dimensions = retrieve.resolve_dimensions(
+                                card, intent.dimensions, kb
+                            ).columns
+                        except KnowledgeBaseError:
+                            existing_dimensions = []
+                        rank_columns = resolved.columns
+                        required_rank_column = rank_columns[0] if rank_columns else ""
+                        business_hints = [
+                            dimension for dimension in intent.dimensions
+                            if not retrieve.normalize_time_grain(dimension)
+                        ]
+                        # **单一明确排名对象必须就是最终分组**：模型偶尔会误填一个
+                        # 与排名对象无关的分组（「前2名产品」却给「渠道」）。直接追加
+                        # 会让 SQL 按 (渠道, 产品) 组合排名——「前2名」看到的不是
+                        # 产品前 2 名，数字看着正常却不是用户要的答案。
+                        extras = [
+                            column for column in existing_dimensions
+                            if column not in rank_columns
+                        ]
+                        if rank_columns and extras:
+                            extra_hints = [
+                                hint
+                                for hint, column in zip(
+                                    business_hints, existing_dimensions, strict=False
+                                )
+                                if column in extras
+                            ]
+                            if any(
+                                _dimension_mentioned(question, hint, card)
+                                for hint in extra_hints
+                            ):
+                                return _result(
+                                    ok=False, question=question, card=card, intent=intent,
+                                    steps=steps, final_answer=True,
+                                    message=(
+                                        f"这句话同时要求按「{'、'.join(extra_hints)}」分组、"
+                                        f"又按「{word}」取前 {rank_n} 名；一条 SQL 只能按"
+                                        f"一组维度排名，无法确认是「{word}」整体前 {rank_n} 名"
+                                        f"还是每个分组内各取前 {rank_n} 名。"
+                                        f"请只保留一个分组或排名对象。"
+                                    ),
+                                )
+                            # 原话没提这些分组：按模型误填处理，丢掉它们，只保留
+                            # 排名对象（时间粒度照旧保留），保证分组与排名对象一致。
+                            intent.dimensions = [
+                                dimension for dimension in intent.dimensions
+                                if retrieve.normalize_time_grain(dimension)
+                            ]
+                            existing_dimensions = [
+                                column for column in existing_dimensions
+                                if column in rank_columns
+                            ]
+                        # 已经是同一个物理列（用户说「产品」，意图里也是「产品」）时
+                        # 不能再追加一次，否则 GROUP BY app_name, app_name 会重复分组。
+                        if rank_columns and rank_columns[0] not in existing_dimensions:
+                            intent.dimensions.append(word)
+                    business = [
+                        dimension for dimension in intent.dimensions
+                        if not retrieve.normalize_time_grain(dimension)
+                    ]
+                    if word and not business:
+                        return _result(
+                            ok=False, question=question, card=card, intent=intent,
+                            steps=steps, final_answer=True,
+                            message=(
+                                f"要按「前 {rank_n} 名」排名，需要先说明按哪个业务维度"
+                                f"（如产品、平台、渠道）；当前指标无法把「{word}」当成可拆维度。"
+                            ),
+                        )
+                    if not word and not intent.dimensions:
+                        return _result(
+                            ok=False, question=question, card=card, intent=intent,
+                            steps=steps, final_answer=True,
+                            message=(
+                                f"要按「前 {rank_n} 名」排名，需要先说明按哪个维度"
+                                f"（如「前{rank_n}名产品」或「按天前{rank_n}名」）。"
+                            ),
+                        )
+                required_rank = rank_n
+            platform_requirement, platform_error = _platform_requirement(question, card, kb)
+            if platform_error:
+                return _result(
+                    ok=False, question=question, card=card, intent=intent, steps=steps,
+                    final_answer=True, message=platform_error,
+                )
+            required_platform = platform_requirement
+            if required_platform is not None:
+                column, values = required_platform
+                phrase = f"平台为{'或'.join(values)}"
+                if phrase not in intent.filters:
+                    intent.filters.append(phrase)
+                note(
+                    "parse",
+                    f"原话明确限定平台：{column} = {'、'.join(values)}（已写入查询条件）",
+                )
+            amount_threshold = _amount_threshold_requirement(question, card)
+            if isinstance(amount_threshold, str):
+                return _result(
+                    ok=False, question=question, card=card, intent=intent, steps=steps,
+                    final_answer=True, message=amount_threshold,
+                    conversation_id=conversation.id if conversation else "",
+                )
+            if amount_threshold is not None:
+                column, op, value = amount_threshold
+                required_amount_filter = amount_threshold
+                op_text = ">=" if op == ">=" else ">"
+                phrase = f"金额{op_text}{_decimal_threshold_text(value)}"
+                if phrase not in intent.filters:
+                    intent.filters.append(phrase)
+                note(
+                    "parse",
+                    "原话明确限定单笔金额："
+                    f"{column} {op} {_decimal_threshold_text(value)}（已写入查询条件）",
+                )
+            product_values, product_error = _explicit_product_requirement(
+                question, card, kb, intent
+            )
+            if product_error:
+                return _result(
+                    ok=False, question=question, card=card, intent=intent, steps=steps,
+                    final_answer=True, message=product_error,
+                )
+            if product_values is not None:
+                if product_values:
+                    note(
+                        "parse",
+                        f"原话明确点名产品：{'、'.join(product_values)}（已补进实体条件）",
+                    )
+                else:
+                    note("parse", "原话明确要求全部产品（取消产品筛选），已去掉产品限定")
         if (
             card.metric in {"ug_spend", "ug_roas"}
             and card.source_table.split(".")[-1] == "dws_ug_level_stat_di"
@@ -1582,17 +3007,44 @@ def _run_impl(
         if card.is_multi_table and intent.plan and (
             intent.plan.filters or intent.plan.having or intent.plan.limit is not None
             or intent.plan.order_by != "metric" or intent.plan.descending is not None
+            or intent.plan.unsupported
         ):
-            return _result(
-                ok=False, question=question, card=card, intent=intent, steps=steps,
-                message="该多表指标暂不支持附加筛选、排序或 Top N，请清除这些条件后重试。",
-            )
+            # 产品限定（`app_name =` / `in`）是可折叠的受限参数：编辑器把产品选择
+            # 放在 entity 里，而 QueryPlan 里也可能带同一条。先归一成规范产品集合，
+            # 存回 entity，再从 plan 里摘掉；其余参数（HAVING、排序、Top N、
+            # 其他列、unsupported）一律明确拒绝，不静默忽略。
+            # 折叠前先核对原始 conditions：`to_intent()` 在 plan 有 filters 时用计划
+            # 短语整体替换 conditions.filters，折叠会把这些短语摘掉——原文筛选若
+            # 不是 plan 渲染出来的短语，就会在折叠后被静默吞掉（执行一个没带该
+            # 筛选的查询）。任何未消费项都按多表筛选的同一规则拒绝。
+            if conditions is not None and conditions.filters:
+                rendered = {
+                    phrase
+                    for item in intent.plan.filters
+                    for phrase in _plan_filter_phrases(item, _product_filter_label(card))
+                }
+                leftover = [
+                    phrase for phrase in conditions.filters if phrase.strip() not in rendered
+                ]
+                if leftover:
+                    return _result(
+                        ok=False, question=question, card=card, intent=intent, steps=steps,
+                        message="本次包含额外筛选：" + "、".join(leftover)
+                        + "。多表指标和归因暂不支持这些筛选，请去掉筛选或查询对应的单表指标。",
+                    )
+            plan_problem = _fold_product_plan(intent, card, kb)
+            if plan_problem:
+                return _result(
+                    ok=False, question=question, card=card, intent=intent, steps=steps,
+                    message=plan_problem,
+                )
         if intent.filters and (card.is_multi_table or intent.attribution or attribution_mode):
             return _result(
                 ok=False, question=question, card=card, intent=intent, steps=steps,
                 message="本次包含额外筛选：" + "、".join(intent.filters)
                 + "。多表指标和归因暂不支持这些筛选，请去掉筛选或查询对应的单表指标。",
             )
+        ctx_group_dimension = ""
         if card.is_multi_table:
             # 多表指标的产出维度由关联规则决定，不接用户指定的维度——
             # 关联必须按 keys 对齐，凭空少一个维度就跟另一边对不上了。
@@ -1611,39 +3063,81 @@ def _run_impl(
                 )
             dimensions = multitable.output_dimensions(card)
             source_note = " + ".join(card.tables)
-            # 业务维度（渠道、产品…）拆不了：多表 SQL 按卡片声明的关联键对齐，
-            # 少一个维度两边就对不上。**必须明确拒绝**——静默忽略的话，
-            # 「各渠道的退款率」会拿到一个看着正常的总量，解读还会把它说成
-            # "只有一个渠道/产品"（实测），用户分不出这不是他问的拆解。
-            business_dimensions = [
-                dimension
-                for dimension in intent.dimensions
-                if not retrieve.normalize_time_grain(dimension)
-            ]
-            if business_dimensions:
+            support = multitable.product_capability(card, kb)
+            # 时间粒度与业务维度分开：时间粒度作用在分区列上，业务维度必须双侧
+            # 核对通过才能用。只开放产品（app_name），其他维度（渠道、平台…）
+            # 仍明确拒绝——静默忽略会让「各渠道的退款率」拿到一个总量，
+            # 解读还会把它说成"只有一个渠道"，用户分不出这不是他问的拆解。
+            business_dimensions: list[str] = []
+            grains: list[str] = []
+            for dimension in intent.dimensions:
+                grain = retrieve.normalize_time_grain(dimension)
+                if grain:
+                    if grain not in grains:
+                        grains.append(grain)
+                elif dimension.strip():
+                    business_dimensions.append(dimension)
+            if len(grains) > 1:
                 return _result(
                     ok=False,
                     question=question,
                     message=(
-                        f"「{card.qualified}」是多表指标，SQL 按卡片声明的关联键拼装，"
-                        f"不支持按「{'、'.join(business_dimensions)}」拆解。"
-                        "可以按天 / 周 / 月等时间粒度看，"
-                        "或换一张支持该维度的单表指标。"
+                        f"这一句同时要求了多个不同的时间粒度（{'、'.join(grains)}），"
+                        f"无法合成为同一张结果；请每次只保留一个粒度再查。"
                     ),
                     card=card,
                     intent=intent,
                     steps=steps,
                 )
+            group_dimension = ""
+            if business_dimensions:
+                if not support.group_enabled:
+                    return _result(
+                        ok=False,
+                        question=question,
+                        message=(
+                            f"「{card.qualified}」是多表指标，SQL 按卡片声明的关联键拼装，"
+                            f"不支持按「{'、'.join(business_dimensions)}」拆解。"
+                            + (
+                                f"产品拆分当前不可用：{support.group_reason}。"
+                                if support.declared else
+                                "可以按天 / 周 / 月等时间粒度看，或换一张支持该维度的单表指标。"
+                            )
+                        ),
+                        card=card,
+                        intent=intent,
+                        steps=steps,
+                    )
+                try:
+                    columns = retrieve.resolve_dimensions(
+                        card, business_dimensions, kb
+                    ).columns
+                except KnowledgeBaseError as error:
+                    return _result(
+                        ok=False, question=question, message=str(error), card=card,
+                        intent=intent, steps=steps,
+                    )
+                if columns != [multitable.PRODUCT_DIMENSION]:
+                    return _result(
+                        ok=False,
+                        question=question,
+                        message=(
+                            f"「{card.qualified}」本轮只开放按产品（{multitable.PRODUCT_DIMENSION}）"
+                            f"拆解，收到的是「{'、'.join(business_dimensions)}」。"
+                        ),
+                        card=card,
+                        intent=intent,
+                        steps=steps,
+                    )
+                group_dimension = multitable.PRODUCT_DIMENSION
+                # 产品路径的行键由本次目标键决定（时间粒度别名 + 产品）；
+                # 不再要求裸 pt，否则无时间分组的产品行会被判“缺分组列”。
+                dimensions = [group_dimension]
             # 用户要按月/按年时：求和类卡片可以在代码拼出来的 SQL 外面再汇总一层
             # （月度比率 = sum(分子)/sum(分母)，这才是对的）；去重计数类不行——
             # 把"每天的去重人数"加总毫无意义，那种情况明确说不支持。
-            grains = [
-                grain
-                for grain in (retrieve.normalize_time_grain(d) for d in intent.dimensions)
-                if grain
-            ]
-            if grains:
-                reason = multitable.unsupported_grain_reason(card)
+            for grain in grains:
+                reason = multitable.unsupported_grain_reason(card, grain)
                 if reason:
                     return _result(
                         ok=False,
@@ -1653,7 +3147,24 @@ def _run_impl(
                         intent=intent,
                         steps=steps,
                     )
-            ctx = retrieve.build_multi_context(card, kb, time_grains=grains)
+                if group_dimension and grain not in multitable.PRODUCT_TIME_GRAINS:
+                    return _result(
+                        ok=False,
+                        question=question,
+                        message=(
+                            f"「{card.qualified}」按产品拆分时只支持日 / 周 / 月粒度，"
+                            f"本轮的「{GRAIN_LABELS.get(grain, grain)}」组合超出了已批准范围。"
+                            f"请只保留产品分组，或改成日 / 周 / 月再看。"
+                        ),
+                        card=card,
+                        intent=intent,
+                        steps=steps,
+                    )
+            ctx = retrieve.build_multi_context(
+                card, kb, time_grains=grains, dimensions=dimensions
+            )
+            # 供 SQL 拼装：产品分组键存在 ctx 里，别改共享卡对象的 join.keys。
+            ctx_group_dimension = group_dimension
         else:
             resolved = _resolve_followup_dimensions(intent, card, kb, is_followup, previous, note)
             dimensions = resolved.columns
@@ -1837,6 +3348,30 @@ def _run_impl(
                 intent=intent,
                 steps=steps,
             )
+        # ③ 不可二次汇总的分量：跨多天默认只能给逐日。原话明确要“整段/整体”时，
+        #    不能把它抹成日序列再当作回答——用户要的是区间汇总，而整段去重值
+        #    需要在原始明细上重新去重。判据只看原话，不看模型给出的时间粒度：
+        #    模型漏给或给「天」都不能改变「整体」是一个不能交付的区间汇总。
+        if (
+            conditions is None
+            and p_start != p_end
+            and card.is_multi_table
+            and not ctx_group_dimension
+            and multitable.non_additive_components(card)
+            and _wants_whole_period(question)
+        ):
+            return _result(
+                ok=False,
+                question=question,
+                message=(
+                    multitable.unsupported_grain_reason(card, "month")
+                    + "。要连续看可以按天分组，每天的（退款用户数 / 付费用户数）结果是可对账的；"
+                    "区间整体值需要另走原始明细重算，本轮没有这条编译路径"
+                ),
+                card=card,
+                intent=intent,
+                steps=steps,
+            )
         # 时间粒度（按月/按年…）的表达式由代码算好，交给模型照抄、护栏再核对一遍。
         # 单表才算：多表的粒度由关联规则决定（上面已经拦掉了）。
         time_expressions = [
@@ -1890,6 +3425,7 @@ def _run_impl(
                     dimensions=dimensions,
                     time_expressions=time_expressions,
                     grain_aliases=grain_aliases,
+                    group_dimension=ctx_group_dimension,
                     allowed=allowed,
                     row_limit=row_limit,
                     attempt=attempt,
@@ -1903,6 +3439,12 @@ def _run_impl(
                         previous.plan
                         if is_followup and previous and previous.metric == intent.metric else None
                     ),
+                    required_platform=required_platform,
+                    required_amount_filter=required_amount_filter,
+                    required_rank=required_rank,
+                    required_rank_descending=required_rank_descending,
+                    required_rank_column=required_rank_column,
+                    clear_rank=clear_rank,
                 )
             )
             sql = outcome.sql
@@ -2125,6 +3667,132 @@ def _run_impl(
         return _result(ok=False, question=question, message=str(e), intent=intent, card=card, steps=steps)
 
 
+def _plan_filter_phrases(item: QueryFilter, label: str = "") -> set[str]:
+    """`QueryConditions.to_intent` 与前端编辑器对同一个 plan 筛选的所有渲染形式。
+
+    服务端 `to_intent` 用原始列名 + Python 值表示（`['haven', 'sitin']`）；前端
+    `readConditionEditor` 用目录 label（如「产品名称（App）…」）+ JS 数组的逗号
+    拼接（`haven,sitin`）。两种都是「已落实的同一个条件」的显示文字，折叠和
+    「未消费筛选」核对只认一种就会把合法复跑判成额外筛选而零执行。
+    """
+    columns = {item.column}
+    if label:
+        columns.add(label)
+    values: set[str] = set()
+    if isinstance(item.value, list):
+        values.add("[" + ", ".join(repr(value) for value in item.value) + "]")
+        values.add(",".join(str(value) for value in item.value))
+        values.add(", ".join(str(value) for value in item.value))
+    elif item.value is not None:
+        values.add(str(item.value))
+    if not values:
+        values.add("")
+    return {
+        f"明细筛选：{column} {item.op}" + (f" {value}" if value else "")
+        for column in columns
+        for value in values
+    }
+
+
+def _product_filter_label(card: MetricCard) -> str:
+    """编辑器目录里产品列的显示文字（与 `web.catalog` 的 filter_options 同一份逻辑）。"""
+    for column in card.entity_columns:
+        if column.name == multitable.PRODUCT_DIMENSION:
+            return column.desc or column.name
+    return multitable.PRODUCT_DIMENSION
+
+
+def _fold_product_plan(intent: Intent, card: MetricCard, kb: MetricCatalog) -> str:
+    """把多表 plan 里的产品限定折叠成规范 entity；返回拒绝原因（空串 = 已折叠）。
+
+    只接受**单个** `app_name =` 或 `app_name in (...)`：它和自然语言实体是同一个
+    条件的两种入口，必须归一成同一份规范产品集合存回 entity。冲突、不认识的值、
+    空集合、多个条件，以及 HAVING / 排序 / Top N / 其他列 / unsupported 都明确
+    拒绝——静默忽略会让“只看 haven”变成全平台，而界面完全正常。
+    """
+    plan = intent.plan
+    if plan is None:
+        return ""
+    if (
+        plan.having
+        or plan.limit is not None
+        or plan.order_by != "metric"
+        or plan.descending is not None
+    ):
+        return "该多表指标暂不支持汇总筛选、排序或 Top N，请清除这些条件后重试。"
+    if plan.unsupported:
+        # 模型没看懂的那部分限定同样不能静默丢：用户要的可能是渠道/平台限定，
+        # 执行一个没带它的查询就是把「各渠道的退款率」换成总量回答。
+        return (
+            "该多表指标暂不支持这条计划里的限定条件"
+            f"（未解析的部分：{plan.unsupported}），请去掉后重试。"
+        )
+    if not plan.filters:
+        return ""
+    support = multitable.product_capability(card, kb)
+    if not support.enabled:
+        return (
+            "该多表指标暂不支持附加筛选，请清除这些条件后重试。"
+            + (f"产品拆分当前不可用：{support.reason}。" if support.declared else "")
+        )
+    if len(plan.filters) > 1:
+        return "该多表指标只支持一个产品限定条件，请合并成一个等值或 in 条件。"
+    item = plan.filters[0]
+    if item.column.lower() != multitable.PRODUCT_DIMENSION or item.op not in ("=", "in"):
+        return (
+            f"该多表指标只支持按产品（{multitable.PRODUCT_DIMENSION}）等值或 in 限定，"
+            f"收到的是「{item.column} {item.op}」。"
+        )
+    raw: list[str] = []
+    parts = item.value if isinstance(item.value, list) else [item.value]
+    for part in parts:
+        if part is None:
+            continue
+        # 编辑器给 in 传列表，但历史条件或手工提交可能是逗号连接的单个字符串；
+        # 产品取值本身是 slug，不含逗号，拆开不会误伤。
+        for value in re.split(r"[,，、]", str(part)):
+            value = value.strip()
+            if value:
+                raw.append(value)
+    if not raw:
+        return "产品限定不能是空集合，请明确要查哪个产品。"
+    values: list[str] = []
+    for value in raw:
+        try:
+            entry = kb.resolve_entity("app", value)
+        except KnowledgeBaseError:
+            return f"不认识的产品「{value}」，请用实体字典里的产品名。"
+        filters = entry.as_filter(default_column=multitable.PRODUCT_DIMENSION)
+        values.append(str(filters.get(multitable.PRODUCT_DIMENSION, "")))
+    values = [value for value in dict.fromkeys(values) if value]
+    if not values:
+        return "产品限定解析后是空集合，请明确要查哪个产品。"
+    if intent.entity is not None and intent.entity.value:
+        try:
+            existing = resolve_entity(intent.entity, kb)
+        except KnowledgeBaseError as error:
+            return str(error)
+        current = existing.get(multitable.PRODUCT_DIMENSION, [])
+        current = [current] if isinstance(current, str) else list(current)
+        if {str(value) for value in current} != set(values):
+            return (
+                "同一句话给两套不一致的产品限定：实体选择的是"
+                f"「{'、'.join(map(str, current))}」，查询参数给的是「{'、'.join(values)}」。"
+                "请只保留一套。"
+            )
+    intent.entity = EntitySlot(
+        type="app", value=values[0] if len(values) == 1 else values
+    )
+    # `QueryConditions.to_intent` 会把 plan.filters 渲染成「明细筛选：…」短语放进
+    # intent.filters；已折叠成 entity 的那条要一起摘掉，否则下面「多表指标不支持
+    # 附加筛选」的通用拒绝会拦下这次**本来合法**的复跑。编辑器提交的短语用目录
+    # label、逗号拼接的 in 值，与服务端渲染不是同一种文字，两种都按同一套渲染集合对摘。
+    folded = _plan_filter_phrases(item, _product_filter_label(card))
+    intent.filters = [phrase for phrase in intent.filters if phrase.strip() not in folded]
+    plan.filters = []
+    return ""
+
+
 def _entity_filter_error(filters: dict[str, str | list[str]], card: MetricCard, kb: MetricCatalog) -> str:
     """实体过滤落不到这张卡片上时，给一句人话；能落上返回空字符串。
 
@@ -2136,8 +3804,11 @@ def _entity_filter_error(filters: dict[str, str | list[str]], card: MetricCard, 
     conditions = "、".join(f"{col} = '{value}'" for col, value in filters.items())
 
     if card.is_multi_table:
-        # 多表卡片的 SQL 由 multitable.build_sql 拼装，它不认识实体过滤——
-        # 静默丢掉就等于换了个口径回答
+        # 多表卡片的 SQL 由 multitable 拼装。本轮只开放经过双侧核对的产品维度；
+        # 其余实体（渠道、平台）仍然落不下来——静默丢掉就等于换了个口径回答。
+        support = multitable.product_capability(card, kb)
+        if support.enabled and set(filters) <= {multitable.PRODUCT_DIMENSION}:
+            return ""
         return (
             f"「{card.metric}」是多表指标，不支持按实体过滤，"
             f"所以给不了「{conditions}」的数据。请去掉实体条件，或换一张单表指标"
@@ -2190,6 +3861,46 @@ def _interpret_answer(
     "模型解读 → 代码拼的数字摘要 → 一句如实说明"。
     """
     is_distinct_count = _is_distinct_count_card(card)
+    # 汇总许可与 SQL 层读同一判定（multitable.metric_row_additivity）：
+    # 普通 SUM 可以给合计；平均值、去重计数、比率等不可加度量只给逐行、
+    # 极值与范围说明。常规解读、确定性摘要与降级分支共用同一个 can_sum。
+    can_sum, _sum_reason = multitable.metric_row_additivity(card)
+    if result.truncated:
+        # **截断结果不交给模型解读**。提示词约束挡不住「全量退款率为 15%」这类
+        # 虚假整体结论——模型（含桩和弱模型）照样会把已展示行的数写成全量。
+        # 复用确定性摘要：正文只描述已展示的行，任何解读都进不了最终回答。
+        note("interpret", "结果被截断，使用确定性摘要（不交给模型解读）")
+        return interpret.build_headline(
+            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
+            is_distinct_count=is_distinct_count, can_sum=can_sum, truncated=True,
+        )
+    # 不可二次汇总的多行结果（逐日去重人数等）**不交给模型解读**：
+    # 模型很容易把“逐日相加”或“取平均”写成一个看着正常的整体值，而
+    # 降级分支以前也会走同一个 build_headline。这里只用确定性摘要：
+    # 日值、行数、最高/最低，并明确不给整体。
+    if card.is_multi_table and result.row_count > 1 and multitable.non_additive_components(card):
+        note("interpret", "分量不可跨组相加，使用确定性逐行摘要")
+        return interpret.build_headline(
+            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
+            is_distinct_count=is_distinct_count, can_sum=can_sum, truncated=result.truncated,
+        )
+    if card.is_multi_table and result.row_count > 1 and ratio[0] and ratio[1] is None:
+        # 组合卡比率整体值无法证明（公式拆不出安全形状）：模型解读会把行值
+        # 相加/取平均写成假整体，复用确定性摘要保证正文只给逐行与极值。
+        note("interpret", "比率整体值无法证明，使用确定性逐行摘要")
+        return interpret.build_headline(
+            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
+            is_distinct_count=is_distinct_count, can_sum=can_sum, truncated=result.truncated,
+        )
+    if card.is_multi_table and result.row_count > 1 and not can_sum:
+        # 非比率公式不可跨行相加（`pay * refund` 这类非线性形状）：行和不是
+        # 整体，模型解读照样会写出「整个区间合计 9000」这类假结论——同样
+        # 只用确定性摘要。已证实的金额/线性公式与标准比率仍保留正常解读。
+        note("interpret", "公式不可跨行相加，使用确定性逐行摘要")
+        return interpret.build_headline(
+            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
+            is_distinct_count=is_distinct_count, can_sum=can_sum, truncated=result.truncated,
+        )
     try:
         text = interpret.interpret(
             question,
@@ -2203,6 +3914,8 @@ def _interpret_answer(
             is_ratio=ratio[0],
             ratio_columns=ratio[1],
             is_distinct_count=is_distinct_count,
+            can_sum=can_sum,
+            truncated=result.truncated,
         )
         note("interpret", "解读完成")
         return text
@@ -2212,7 +3925,7 @@ def _interpret_answer(
     try:
         return interpret.build_headline(
             result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
-            is_distinct_count=is_distinct_count,
+            is_distinct_count=is_distinct_count, can_sum=can_sum, truncated=result.truncated,
         )
     except Exception as fallback_error:  # noqa: BLE001
         # 连"只给数字"都失败了。**数必须交付**：这里是最后一道，
@@ -2251,14 +3964,21 @@ def _chart_option(
         return None
 
 
-def _ratio_hint(card: MetricCard, result: QueryResult) -> tuple[bool, tuple[str, str] | None]:
+def _ratio_hint(
+    card: MetricCard, result: QueryResult,
+) -> tuple[bool, tuple[str, str] | interpret.FormulaOverall | None]:
     """这个度量是不是比率？是的话能不能算出有意义的整体值？
 
-    返回 (是不是比率, 分子分母列)。表达式的写法千差万别：
+    返回 (是不是比率, 整体值说明)。表达式的写法千差万别：
     `refund / payment` 的分子分母就是结果里的列，能算 sum(分子)/sum(分母)；
     而 `sum(revenue) / nullif(sum(spend), 0) AS ug_roas` 的分子分母是聚合式子，
     结果里只有一列 roas。两种都**是**比率，都不能跨行相加——
     区别只是后者算不出整体值，那就退成"逐行如下"。
+
+    多表组合卡按**声明的公式**拆：两侧各自要能拆成「系数 × 分量 + 常数」的
+    线性形式（`2 * coalesce(refund, 0) / nullif(payment, 0)` 整体是
+    2×sum(refund)/sum(payment)，不是把行值 0.2/0.4/1.2 相加）；拆不出来
+    （嵌套除号、两侧乘积等）就无法证明整体可算，退成逐行与范围。
     """
     expression = card.compute.expression
     is_ratio = card.compute.is_ratio
@@ -2273,21 +3993,42 @@ def _ratio_hint(card: MetricCard, result: QueryResult) -> tuple[bool, tuple[str,
         # 两者会不一致（同一个人两天都活跃时尤其明显），而那个数看着完全正常。
         # 拿不到真正的全区间分子分母，就退成「逐行如下」，不给假整体值。
         return True, None
+    if card.is_multi_table and multitable.non_additive_components(card):
+        # 关联阶段已经是预聚合，但分量本身不可二次求和（count(distinct)、
+        # sum(distinct)、平均值等）。这时“按天相加”与“整段重算”同样不一致，
+        # 不能因为 pre_aggregate=True 就给整体值。
+        return True, None
     numerator, _, denominator = (part.strip() for part in expression.partition("/"))
     if card.is_multi_table:
         # 多表卡片的分子/分母是分量 key，结果里一定有这两列；表达式可能套了
-        # coalesce（如 refund_rate 的 `coalesce(refund, 0) / payment`），不能只做
-        # 字符串相等匹配，否则会把「能算整体值」误判成「算不出」。
+        # coalesce / nullif / 系数（如 `2 * coalesce(refund, 0) / nullif(payment, 0)`），
+        # 不能只做字符串匹配，否则会把整体值按错公式算出来。
         known = [component.key for component in card.components]
-        num_keys = [key for key in known if re.search(rf"\b{re.escape(key)}\b", numerator)]
-        den_keys = [key for key in known if re.search(rf"\b{re.escape(key)}\b", denominator)]
-        if (
-            len(num_keys) == 1
-            and len(den_keys) == 1
-            and num_keys[0] in result.columns
-            and den_keys[0] in result.columns
-        ):
-            return True, (num_keys[0], den_keys[0])
+        forms = multitable.ratio_linear_forms(expression, set(known))
+        if forms is not None:
+            num_terms, den_terms = forms
+            columns = set(result.columns)
+            keys = {key for key in (*num_terms, *den_terms) if key}
+            if all(key in columns for key in keys):
+                if (
+                    len(num_terms) == 1
+                    and len(den_terms) == 1
+                    and "" not in num_terms
+                    and "" not in den_terms
+                    and next(iter(num_terms.values())) == 1.0
+                    and next(iter(den_terms.values())) == 1.0
+                ):
+                    # 两边都是单分量且系数为 1：老形态 (分子列, 分母列)，
+                    # sum(分子)/sum(分母) 就是公式在区间分量聚合上的值。
+                    return True, (next(iter(num_terms)), next(iter(den_terms)))
+                # 带系数/常数/多分量：整体值按公式在区间分量聚合上重算。
+                return True, interpret.FormulaOverall(
+                    numerator=tuple(sorted(num_terms.items())),
+                    denominator=tuple(sorted(den_terms.items())),
+                )
+        # 表达式拆不出可证明的形状：整体值不能按区间分量聚合重算，
+        # 退成「逐行如下」，绝不给一个看着正常的假整体。
+        return True, None
     if numerator in result.columns and denominator in result.columns:
         return True, (numerator, denominator)
     return True, None

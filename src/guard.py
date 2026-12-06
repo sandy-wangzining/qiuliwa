@@ -38,16 +38,24 @@ MaxCompute 按扫描量计费，被绕过的代价是真金白银，所以这一
   7. 卡片声明的口径过滤不能漏（`status = 'PAID'`、`level = 'account'`）      [row_filter]
   8. **口径义务必须在每个顶层析取分支里各自成立**（`NOT status=…`、`(A OR B)`）[row_filter]
   9. 代码算好的时间粒度表达式必须是 `GROUP BY` 的**一等分组项**              [group_by]
- 10. **度量表达式必须与卡片声明的口径一致**（禁 `*100`/`distinct`/换字段）   [measure]
- 11. 禁止查询隐私字段（手机号 / 邮箱）                                     [结构]
- 12. 禁止从 ADS / AL 层取数（取数只走 DWD / DWS）                          [结构]
- 13. 引用的表必须都在知识库白名单内（防编表名）                             [结构]
- 14. 多表时**每张表都要有分区过滤**（JOIN 的第二张表漏了就是全分区扫描）      [partition]
+ 10. 多表分量层的 GROUP BY 键集合必须与本层期望**完全一致**                  [group_by]
+     （多一个键粒度变细、少一个键分量错聚合）
+ 11. 最终 JOIN 的 ON 键集合与方向必须与卡片关联规则一致                       [结构]
+     （少一个关联键，同一用户被重复计数）
+ 12. **度量表达式必须与卡片声明的口径一致**（禁 `*100`/`distinct`/换字段）   [measure]
+ 13. 禁止查询隐私字段（手机号 / 邮箱）                                     [结构]
+ 14. 禁止从 ADS / AL 层取数（取数只走 DWD / DWS）                          [结构]
+ 15. 引用的表必须都在知识库白名单内（防编表名）                             [结构]
+ 16. 多表时**每张表都要有分区过滤**（JOIN 的第二张表漏了就是全分区扫描）      [partition]
 """
 
 from __future__ import annotations
 
 import re
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import ParseError, TokenError
 
 from src.models import GuardResult
 
@@ -829,6 +837,91 @@ def _check_required_expressions(
                 f"`{expression}`。粒度由**最细的那个键**决定：这样分组的结果是"
                 f"每个分区一行，不是你要的那一档——数字看着正常，粒度却是错的。"
                 f"请去掉 `{partition_key}`"
+            )
+    return ""
+
+
+def _check_group_by_exact(sql: str, expected: list[str]) -> str:
+    """分量层的 GROUP BY 键集合必须与本层期望**完全一致**。
+
+    期望键由生成器按卡片关联规则算好（时间粒度表达式 + 分组维度）。
+    只查"期望键在场"挡不住多一个键（粒度变细）或少一个键（分量错聚合）：
+    产品分组里把 `GROUP BY stat_date, app_name` 改成 `GROUP BY stat_date`
+    后，两侧各自把产品加总、同一用户被重复计数，SQL 照样跑通。
+    """
+    group_by = _group_by_list(sql)
+    if group_by is None:
+        return f"本层 SQL 里没有 GROUP BY，但要求按「{'、'.join(expected)}」分组。"
+    actual = {_norm_atom(_strip_alias(item)) for item in group_by}
+    wanted = {_norm_atom(_strip_alias(item)) for item in expected}
+    if actual == wanted:
+        return ""
+    missing = sorted(item for item in expected if _norm_atom(_strip_alias(item)) not in actual)
+    extra = sorted(item for item in group_by if _norm_atom(_strip_alias(item)) not in wanted)
+    parts: list[str] = []
+    if missing:
+        parts.append(f"缺分组键 {'、'.join(missing)}")
+    if extra:
+        parts.append(f"多出分组键 {'、'.join(extra)}")
+    return (
+        f"GROUP BY 的分组键与本层要求不一致（{'；'.join(parts)}），"
+        f"要求是「{'、'.join(expected)}」。多一个键粒度变细、少一个键分量错聚合"
+    )
+
+
+def _check_join_shape(
+    sql: str, expected_on: tuple[str, ...], expected_type: str
+) -> str:
+    """最终 JOIN 的 ON 键集合与方向必须和卡片关联规则一致。
+
+    关联键是口径的一部分：ON 里少一个 user_id，两侧就按更粗的键对齐，
+    同一用户被重复计数而界面完全正常（0% 静默变 100%）。用解析出的 JOIN
+    结构核对（任意派生表深度）：每个 JOIN 的 ON 键集合 == 期望集合，
+    JOIN 方向（left / inner / full）一致。任一侧解析失败都报错，不放行。
+    """
+    if not expected_on:
+        return ""
+    try:
+        tree = sqlglot.parse_one(sql, read="hive")
+    except (ParseError, TokenError) as error:
+        return f"拼装 SQL 无法解析，无法核对 JOIN 键：{error}"
+    joins = list(tree.find_all(exp.Join))
+    if not joins:
+        return (
+            f"拼装 SQL 里没有 JOIN，但卡片关联规则要求 {expected_type} join 于"
+            f"「{'、'.join(expected_on)}」。"
+        )
+    sides = {
+        "left": ("LEFT",),
+        "inner": ("", "INNER"),  # sqlglot 对裸 JOIN 给空 side
+        "full": ("FULL",),
+    }.get(expected_type)
+    for join in joins:
+        if sides is not None and join.side not in sides:
+            return (
+                f"JOIN 方向与卡片声明不一致：期望 {expected_type} join，"
+                f"SQL 里是 {join.side or 'inner'} join。"
+                f"左右表顺序是口径的一部分，换方向数字就变了"
+            )
+        on = join.args.get("on")
+        if on is None:
+            return f"JOIN 没有 ON 条件，期望按键「{'、'.join(expected_on)}」对齐。"
+        names = {
+            condition.expression.name
+            for condition in on.find_all(exp.EQ)
+            if isinstance(condition.expression, exp.Column)
+        }
+        if names != set(expected_on):
+            missing = sorted(set(expected_on) - names)
+            extra = sorted(names - set(expected_on))
+            parts: list[str] = []
+            if missing:
+                parts.append(f"缺关联键 {'、'.join(missing)}")
+            if extra:
+                parts.append(f"多出关联键 {'、'.join(extra)}")
+            return (
+                f"JOIN 的 ON 键与卡片关联规则不一致（{'；'.join(parts)}），"
+                f"要求是「{'、'.join(expected_on)}」。少一个关联键，同一用户会被重复计数"
             )
     return ""
 
@@ -1960,14 +2053,21 @@ def check_sql(
     required_expressions: list[str] | None = None,
     required_measure: str = "",
     provenance: str = "model",
+    required_group_by: list[str] | None = None,
+    required_join_on: tuple[str, ...] | None = None,
+    required_join_type: str | None = None,
 ) -> GuardResult:
-    """十五类检查（见模块文档的清单）。allowed_tables 用小写裸表名（不含 project.schema 前缀）。
+    """十六类检查（见模块文档的清单）。allowed_tables 用小写裸表名（不含 project.schema 前缀）。
 
     四个 obligation 参数说的是"这条 SQL 必须满足什么"：
       `partition_range`      —— 分区区间必须和代码算出来的一致（写宽多花钱、写窄数字偏小）
       `required_filters`     —— 卡片声明的口径过滤
       `required_expressions` —— 代码算好的时间粒度表达式（必须是 GROUP BY 的一等分组项）
       `required_measure`     —— 卡片的度量表达式（`sum(amount) AS payment_amount` 那一截）
+
+    `required_group_by` / `required_join_on` / `required_join_type` 是多表拼装的
+    结构义务：分量层的完整分组键集合、最终 JOIN 的 ON 键集合与方向。缺省时
+    不检查（单表模型 SQL 没有这些结构）。
 
     `provenance` 决定**严格档**开不开：
       `"model"`     —— 单表取数，包括代码拼装。分区与口径两个义务要**在每个顶层析取
@@ -2108,6 +2208,19 @@ def check_sql(
     )
     if expression_reason:
         return GuardResult(ok=False, reason=expression_reason)
+
+    # 多表拼装的结构义务：分量层 GROUP BY 键集合、最终 JOIN 键与方向。
+    # 篡改这两处的 SQL 在执行前就被拦下——生成器、护栏和结果校验读同一份约束。
+    if required_group_by:
+        group_by_reason = _check_group_by_exact(literal_sql, required_group_by)
+        if group_by_reason:
+            return GuardResult(ok=False, reason=group_by_reason)
+    if required_join_on:
+        join_reason = _check_join_shape(
+            literal_sql, required_join_on, required_join_type or ""
+        )
+        if join_reason:
+            return GuardResult(ok=False, reason=join_reason)
 
     # 单表就去表限定前缀：`sum(t.amount)` 与 `sum(amount)` 是同一个度量（见 `_check_measure`）
     measure_reason = _check_measure(

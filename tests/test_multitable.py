@@ -34,6 +34,67 @@ def refund_rate(kb):
 # ---------------------------------------------------------------------------
 
 
+def test_等价比较_只规范标识符与语法():
+    """Q2：表达式等价只规范可安全规范的标识符/函数大小写、空白与输出别名；
+    字符串字面量按实际字符比较。"""
+    assert multitable.equivalent_sql("SUM(amount)", "sum(amount)")
+    assert multitable.equivalent_sql("sum(amount) AS payment_amount", "SUM(amount)")
+    assert multitable.equivalent_sql("PAY_SOURCE = 'ios'", "pay_source = 'ios'")
+    assert multitable.equivalent_sql("count(distinct user_id)", "count(DISTINCT user_id)")
+    assert multitable.equivalent_sql("sum( amount )", "sum(amount)")
+
+
+def test_等价比较_字面量大小写与内嵌空白有业务含义():
+    assert not multitable.equivalent_sql("pay_source = 'IOS'", "pay_source = 'ios'")
+    assert not multitable.equivalent_sql("pay_source = 'a b'", "pay_source = 'a  b'")
+    assert not multitable.equivalent_sql(
+        "pay_source = 'IOS' AND platform = 'ios'", "pay_source = 'ios' AND platform = 'IOS'"
+    )
+
+
+def test_等价比较_解析失败宁可报差异():
+    assert not multitable.equivalent_sql("sum(amount) over (order by pt)", "sum(amount)")
+    assert not multitable.equivalent_sql("sum(amount", "sum(amount)")
+    assert not multitable.equivalent_sql("sum(amount)", "avg(amount)")
+
+
+def test_等价比较_布尔字面量保留真值():
+    """Q2 复验：TRUE/FALSE 的布尔值参与比较（过滤漂移必须查得出）。"""
+    assert not multitable.equivalent_sql("is_new_user = TRUE", "is_new_user = FALSE")
+    assert multitable.equivalent_sql("is_new_user = TRUE", "is_new_user = true")
+
+
+def test_等价比较_字面量类型参与比较():
+    """Q2 复验：字符串与数值字面量不同（`'1'` ≠ `1`）。"""
+    assert not multitable.equivalent_sql("x = '1'", "x = 1")
+
+
+def test_等价比较_cast目标类型参与比较():
+    """Q2 复验：`cast(amount as bigint)` 与 `cast(amount as double)` 是不同
+    口径（2.1396 的整数/小数不同）——AST 的全部语义参数都要参与比较。"""
+    assert not multitable.equivalent_sql(
+        "sum(cast(amount as bigint))", "sum(cast(amount as double))"
+    )
+    assert multitable.equivalent_sql(
+        "sum(CAST(amount AS bigint))", "sum(cast(amount as bigint))"
+    )
+
+
+def test_等价比较_匿名函数名参与比较():
+    """Q2 复验：不同的 Anonymous 函数不等，同名大小写仍等。"""
+    assert not multitable.equivalent_sql("foo(amount)", "bar(amount)")
+    assert multitable.equivalent_sql("foo(amount)", "FOO(amount)")
+
+
+def test_等价过滤清单_条数与顺序是口径的一部分():
+    assert multitable._equivalent_filters(["platform = 'ios'"], ["platform = 'ios'"])
+    assert not multitable._equivalent_filters(["platform = 'IOS'"], ["platform = 'ios'"])
+    assert not multitable._equivalent_filters(
+        ["a = 'x'", "b = 'y'"], ["b = 'y'", "a = 'x'"]
+    )
+    assert not multitable._equivalent_filters(["a = 'x'"], ["a = 'x'", "b = 'y'"])
+
+
 def test_退款率是多表卡片(refund_rate):
     assert refund_rate.is_multi_table
     assert len(refund_rate.components) == 2
@@ -327,6 +388,121 @@ def _detail_card(kb: KnowledgeBase) -> MetricCard:
         owner="test",
         caveats=["测试卡片"],
     )
+
+
+# ---------------------------------------------------------------------------
+# 批次 3：分量 GROUP BY 与最终 JOIN 键的护栏校验（篡改在执行前失败）
+# ---------------------------------------------------------------------------
+
+
+def test_分量层_删掉产品分组键_护栏在执行前拦下(kb):
+    """分量层 GROUP BY 删掉产品键（`GROUP BY pt, app_name` → `GROUP BY pt`）：
+    两侧各自把产品加总、同一用户被重复计数，SQL 照样跑通——护栏必须在执行前拦下。"""
+    card = kb.match_metric("退款率")
+    clause = "pt >= '20260919' AND pt <= '20260925'"
+    assembled = multitable.build_multi(
+        card, clause, kb, group_dimension="app_name", time_grain="day"
+    )
+    layer = assembled.layers[0]
+    tampered = layer.sql.replace("GROUP BY pt, app_name", "GROUP BY pt")
+    assert tampered != layer.sql
+    verdict = check_sql(
+        tampered,
+        {"dwd_trade_refund_di", "dwd_trade_payment_di"},
+        partition_key="pt",
+        required_filters=list(layer.filters),
+        partition_range=("20260919", "20260925"),
+        required_expressions=list(layer.time_expressions),
+        required_group_by=list(layer.group_by),
+        provenance="model",
+    )
+    assert not verdict.ok, verdict.reason
+    assert "分组键" in verdict.reason and "app_name" in verdict.reason
+
+
+def test_分量层_多出分组键_护栏同样拦下(kb):
+    """分组键多一个（粒度变细）同样是口径漂移：护栏要求键集合完全一致。"""
+    card = kb.match_metric("退款率")
+    clause = "pt >= '20260919' AND pt <= '20260925'"
+    assembled = multitable.build_multi(
+        card, clause, kb, group_dimension="app_name", time_grain="day"
+    )
+    layer = assembled.layers[0]
+    tampered = layer.sql.replace(
+        "GROUP BY pt, app_name", "GROUP BY pt, app_name, platform"
+    )
+    verdict = check_sql(
+        tampered,
+        {"dwd_trade_refund_di", "dwd_trade_payment_di"},
+        partition_key="pt",
+        required_filters=list(layer.filters),
+        partition_range=("20260919", "20260925"),
+        required_expressions=list(layer.time_expressions),
+        required_group_by=list(layer.group_by),
+        provenance="model",
+    )
+    assert not verdict.ok and "多出分组键" in verdict.reason, verdict.reason
+
+
+def test_最终组装_删掉user_id关联键_护栏在执行前拦下(kb):
+    """最终 JOIN 的 ON 里删掉 user_id：两侧按更粗的键对齐，同一用户被重复计数
+    （Q5 的 0% → 100% 就是这类错误）——护栏必须在执行前拦下。"""
+    card = _detail_card(kb)
+    clause = "pt >= '20260925' AND pt <= '20260925'"
+    assembled = multitable.build_multi(card, clause, kb)
+    assert assembled.join_on == ("pt", "user_id")
+    tampered = assembled.sql.replace("AND t1.user_id = t2.user_id", "")
+    assert tampered != assembled.sql
+    verdict = check_sql(
+        tampered,
+        {"dwd_trade_payment_di"},
+        partition_key="pt",
+        required_filters=multitable.declared_filters(card, clause),
+        partition_range=("20260925", "20260925"),
+        required_join_on=assembled.join_on,
+        required_join_type=assembled.join_type,
+        provenance="assembled",
+    )
+    assert not verdict.ok, verdict.reason
+    assert "关联键" in verdict.reason and "user_id" in verdict.reason
+
+
+def test_最终组装_join方向被篡改_护栏在执行前拦下(kb):
+    """JOIN 方向是口径的一部分（左表恒定第一个分量）：LEFT 改成 FULL 也必须拦下。"""
+    card = _detail_card(kb)
+    clause = "pt >= '20260925' AND pt <= '20260925'"
+    assembled = multitable.build_multi(card, clause, kb)
+    tampered = assembled.sql.replace("LEFT JOIN", "FULL OUTER JOIN", 1)
+    assert tampered != assembled.sql
+    verdict = check_sql(
+        tampered,
+        {"dwd_trade_payment_di"},
+        partition_key="pt",
+        required_filters=multitable.declared_filters(card, clause),
+        partition_range=("20260925", "20260925"),
+        required_join_on=assembled.join_on,
+        required_join_type=assembled.join_type,
+        provenance="assembled",
+    )
+    assert not verdict.ok and "方向" in verdict.reason, verdict.reason
+
+
+def test_最终组装_未篡改的拼装通过join键核对(kb):
+    """对照：生成器拼出的原始 SQL 通过同样的 JOIN 键义务（不误拦）。"""
+    card = _detail_card(kb)
+    clause = "pt >= '20260925' AND pt <= '20260925'"
+    assembled = multitable.build_multi(card, clause, kb)
+    verdict = check_sql(
+        assembled.sql,
+        {"dwd_trade_payment_di"},
+        partition_key="pt",
+        required_filters=multitable.declared_filters(card, clause),
+        partition_range=("20260925", "20260925"),
+        required_join_on=assembled.join_on,
+        required_join_type=assembled.join_type,
+        provenance="assembled",
+    )
+    assert verdict.ok, verdict.reason
 
 
 # ---------------------------------------------------------------------------

@@ -7,8 +7,11 @@ function conditionOptions() {
 }
 
 function fillConditionDimensions(selected) {
-  const options = [...((conditionMetric() || {}).dimension_options || []),
-    ...['天', '周', '月', '季', '年'].map(label => ({name: label, label: '按' + label}))];
+  const metric = conditionMetric() || {};
+  // 目录按卡片真实能力下发 time_grains（只支持逐日就只给「天」）；没下发的沿用完整粒度。
+  const grains = metric.time_grains || ['天', '周', '月', '季', '年'];
+  const options = [...(metric.dimension_options || []),
+    ...grains.map(label => ({name: label, label: '按' + label}))];
   for (const name of selected) {
     if (!options.some(option => option.name === name)) options.push({name, label: name});
   }
@@ -19,35 +22,41 @@ function fillConditionDimensions(selected) {
 function addConditionFilter(item = null, aggregate = false) {
   const row = document.createElement('div');
   row.className = 'condition-filter';
+  const metric = conditionMetric() || {};
   const options = [...conditionOptions()];
   if (item && item.column && !options.some(option => option.name === item.column)) {
     options.push({name: item.column, label: item.column});
   }
-  row.innerHTML = '<select aria-label="筛选范围" data-field="scope"><option value="row">明细条件</option>' +
-    '<option value="aggregate">汇总值条件</option></select><select aria-label="筛选字段" data-field="column">' +
+  // 多表产品卡只接受产品等值 / in，且不支持汇总筛选。
+  const ops = metric.filter_ops || ['=', '!=', '>', '>=', '<', '<=', 'in', 'not in', 'like', 'is null', 'is not null'];
+  const scope = metric.allow_having === false
+    ? '<input type="hidden" data-field="scope" value="row">'
+    : '<select aria-label="筛选范围" data-field="scope"><option value="row">明细条件</option>' +
+      '<option value="aggregate">汇总值条件</option></select>';
+  row.innerHTML = scope + '<select aria-label="筛选字段" data-field="column">' +
     options.map(option => '<option value="' + esc(option.name) + '">' + esc(option.label.slice(0, 60)) +
       '</option>').join('') + '</select><select aria-label="比较方式" data-field="op">' +
-    ['=', '!=', '>', '>=', '<', '<=', 'in', 'not in', 'like', 'is null', 'is not null'].map(op =>
-      '<option value="' + esc(op) + '">' + esc(op) + '</option>').join('') +
+    ops.map(op => '<option value="' + esc(op) + '">' + esc(op) + '</option>').join('') +
     '</select><input data-field="value" aria-label="筛选值" maxlength="1000" placeholder="多个值用逗号分隔">' +
     '<button type="button" aria-label="移除此筛选">移除</button>';
   const field = key => row.querySelector('[data-field="' + key + '"]');
-  field('scope').value = aggregate ? 'aggregate' : 'row';
+  const scopeField = field('scope');
+  if (scopeField && scopeField.tagName === 'SELECT') scopeField.value = aggregate ? 'aggregate' : 'row';
   if (item) {
     if (item.column) field('column').value = item.column;
     field('op').value = item.op;
     field('value').value = Array.isArray(item.value) ? item.value.join(', ') : (item.value == null ? '' : String(item.value));
   }
   function update() {
-    const aggregate = field('scope').value === 'aggregate';
+    const aggregate = !!scopeField && scopeField.tagName === 'SELECT' && scopeField.value === 'aggregate';
     field('column').hidden = aggregate;
     for (const option of field('op').options) {
       option.disabled = aggregate && !['=', '!=', '>', '>=', '<', '<='].includes(option.value);
     }
-    if (field('op').selectedOptions[0].disabled) field('op').value = '=';
+    if (field('op').selectedOptions[0] && field('op').selectedOptions[0].disabled) field('op').value = '=';
     field('value').disabled = ['is null', 'is not null'].includes(field('op').value);
   }
-  field('scope').onchange = update;
+  if (scopeField && scopeField.tagName === 'SELECT') scopeField.onchange = update;
   field('op').onchange = update;
   row.querySelector('button').onclick = () => row.remove();
   $('conditionFilters').appendChild(row);
@@ -78,7 +87,10 @@ function setConfirmedConditions(conditions) {
   (plan.filters || []).forEach(filter => addConditionFilter(filter));
   (plan.having || []).forEach(filter => addConditionFilter(filter, true));
   $('conditionSummary').textContent = [metric ? metric.label : conditions.metric, conditions.time,
-    $('conditionEntities').value || '全部对象', (conditions.dimensions || []).join('、') || '汇总',
+    $('conditionEntities').value || '全部对象',
+    (conditions.dimensions || []).length
+      ? (conditions.dimensions || []).map(name => name === 'app_name' ? '产品' : name).join('、')
+      : (metric && metric.multi_table ? '按日' : '汇总'),
     (conditions.filters || []).join('；')].filter(Boolean).join(' · ');
   $('conditionError').hidden = true;
   updateComposer();
