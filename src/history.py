@@ -171,6 +171,10 @@ def _row_conditions(row: sqlite3.Row) -> tuple[dict[str, Any] | None, bool]:
         return conditions, False
     if not (row["metric"] or row["metric_name"]):
         return None, False
+    # 失败轮不能从 intent 兜底还原条件：整段拒答这类轮次一旦还原出逐日条件，
+    # 历史里就能「一键复跑」出与拒答相反的结果。失败轮自己就是答案，不给条件。
+    if not row["ok"]:
+        return None, False
     try:
         intent = Intent.model_validate(json.loads(row["intent_json"] or "{}"))
     except Exception:  # noqa: BLE001 — 坏 intent 不该让会话打不开，按"条件丢失"处理

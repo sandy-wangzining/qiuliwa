@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -21,6 +22,19 @@ from src.llm import LLMClient
 from src.models import QueryResult
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class FormulaOverall:
+    """组合卡整体值的重算说明：公式两侧在区间分量聚合上的线性形式。
+
+    每侧是 ((列名, 系数), …)，列名为空串表示常数项。整体 = 分子线性值 / 分母
+    线性值（列缺失或分母为 0 时不给整体）。`pay * refund` 这类乘积形状到不了
+    这里：线性形式拆不出来时 `_ratio_hint` 返回 None，摘要退成逐行与范围。
+    """
+
+    numerator: tuple[tuple[str, float], ...]
+    denominator: tuple[tuple[str, float], ...]
 
 
 def is_number(value: Any) -> bool:
@@ -199,9 +213,11 @@ def build_headline(
     definition: str,
     measure_name: str = "",
     is_ratio: bool = False,
-    ratio_columns: tuple[str, str] | None = None,
+    ratio_columns: tuple[str, str] | FormulaOverall | None = None,
     *,
     is_distinct_count: bool = False,
+    can_sum: bool = True,
+    truncated: bool = False,
 ) -> str:
     """用代码拼出回答里的数字部分——不让模型经手。
 
@@ -209,9 +225,15 @@ def build_headline(
 
     `is_ratio` 标记这个度量是不是比率。比率**不能跨行相加**：「近 7 天退款率」
     把 7 天的比率加起来得到 0.0212，是个没有任何含义的数，而它看着很正常。
-    `ratio_columns` 是能拿到分子分母列时的（分子列, 分母列），
-    用来算真正有意义的整体值 sum(分子)/sum(分母)。
+    `ratio_columns` 是能拿到分子分母列时的 (分子列, 分母列)，用来算真正有意义的
+    整体值 sum(分子)/sum(分母)；组合卡带系数/常数时是 `FormulaOverall`，按公式在
+    区间分量聚合上重算。
     `is_distinct_count` 表示每组独立去重，跨组求和会重复计数。
+    `can_sum=False` 表示本次结果的度量**不许可跨行求和**（平均值、去重计数等
+    不可加指标，由调用方按与 SQL 层同一判定传入）：只给各行、极值与范围说明，
+    不给「合计」——常规解读与降级路径必须传同一个值。
+    `truncated=True` 表示结果只取了前 N 行（顶到行数上限，或 SQL 自带 LIMIT）：
+    首段必须说清「只针对已展示的行」，禁止把样本算出来的数称作全量整体/合计。
     """
     if result.row_count == 0:
         return f"{definition}：查不到数据"
@@ -219,18 +241,19 @@ def build_headline(
     measure = _measure_column(result, measure_name)
 
     if result.row_count == 1:
+        partial = "（结果被截断，只取了前 1 行，不一定是全量）" if truncated else ""
         if measure is None:
             pairs = "｜".join(
                 f"{c} = {format_number(v)}" for c, v in zip(result.columns, result.rows[0], strict=False)
             )
-            return f"{definition}：{pairs}"
+            return f"{definition}：{pairs}{partial}"
         value = result.rows[0][measure]
         if value is None:
             # 聚合 + 无命中数据时会返回**一行 NULL**（不是零行），以前这一格走
             # `format_number(None)` → 「（空）」，和真正的"零行"说法不一致，用户也
             # 分不清是"没数据"还是"算出来是空"。这里说清楚，且明确不是 0。
-            return f"{definition}：该条件下没有数据（聚合值为空，不是 0）"
-        return f"{definition}：{format_number(value)}"
+            return f"{definition}：该条件下没有数据（聚合值为空，不是 0）{partial}"
+        return f"{definition}：{format_number(value)}{partial}"
 
     if measure is None:
         return f"{definition}：共 {result.row_count} 行"
@@ -243,19 +266,32 @@ def build_headline(
     top = max(present, key=lambda r: r[measure])
     low = min(present, key=lambda r: r[measure])
     dims = _dimension_columns(result, measure)
+    partial = "（结果被截断，只针对已展示的行，不是全量）" if truncated else ""
 
     if is_ratio:
         overall = _overall_ratio(result, ratio_columns)
         # 认得出是比率但拿不到分子分母列（比如单表比率按维度拆过），
         # 那就干脆不给聚合值——总比给一个把比率加起来的假数强。
         # 明说一句为什么没有，免得用户以为是漏了
-        middle = (
-            f"整体 {format_number(overall)}"
-            if overall is not None
-            else "比率不跨行相加，逐行如下"
-        )
+        if overall is None:
+            middle = "比率不跨行相加，逐行如下"
+        elif truncated:
+            # 只取到前 N 行时，sum(分子)/sum(分母) 只是这 N 行的比率，
+            # 不能叫「整体」——全量里还有没取回的行。
+            middle = f"已展示 {result.row_count} 行内的比率 {format_number(overall)}{partial}"
+        else:
+            middle = f"整体 {format_number(overall)}"
     elif is_distinct_count:
-        middle = "各组独立去重，整体去重数需汇总查询"
+        middle = f"各组独立去重，整体去重数需汇总查询{partial}"
+    elif not can_sum:
+        # 不可加指标的多行值（平均值、去重计数、比率之外的其他不可加形状）：
+        # 只给逐行值、极值与范围说明，绝不把各行加起来冒充整体。
+        middle = f"该指标不能跨行相加，逐行如下{partial}"
+    elif truncated:
+        middle = (
+            f"已展示 {result.row_count} 行合计 "
+            f"{format_number(_sum_values([r[measure] for r in present]))}{partial}"
+        )
     else:
         middle = f"合计 {format_number(_sum_values([r[measure] for r in present]))}"
 
@@ -266,14 +302,40 @@ def build_headline(
     )
 
 
-def _overall_ratio(result: QueryResult, ratio_columns: tuple[str, str] | None) -> Any:
+def _linear_value(result: QueryResult, terms: tuple[tuple[str, float], ...]) -> float | None:
+    """线性形式在区间分量聚合上的值：常数项 + Σ 系数 × 该列的行和。列缺失返回 None。"""
+    columns = list(result.columns)
+    total = 0.0
+    for column, coefficient in terms:
+        if not column:
+            total += coefficient
+            continue
+        if column not in columns:
+            return None
+        index = columns.index(column)
+        total += coefficient * float(_sum_values([row[index] for row in result.rows]))
+    return total
+
+
+def _overall_ratio(
+    result: QueryResult, ratio_columns: tuple[str, str] | FormulaOverall | None
+) -> Any:
     """整体比率 = sum(分子) / sum(分母)。
 
     这是唯一有意义的跨行聚合方式：它等价于按分母加权的平均，
     而不是各行比率的算术平均（那样会被小额行的极端比率带偏）。
+    组合卡的 `FormulaOverall` 两侧各自是线性形式：整体按公式在区间分量
+    聚合上重算（`2 * refund / payment` 是 2×sum(refund)/sum(payment)，
+    而不是把行值 0.2/0.4/1.2 相加）。
     """
-    if not ratio_columns:
+    if ratio_columns is None:
         return None
+    if isinstance(ratio_columns, FormulaOverall):
+        numerator = _linear_value(result, ratio_columns.numerator)
+        denominator = _linear_value(result, ratio_columns.denominator)
+        if numerator is None or denominator is None or not denominator:
+            return None
+        return numerator / denominator
     numerator_name, denominator_name = ratio_columns
     columns = list(result.columns)
     if numerator_name not in columns or denominator_name not in columns:
@@ -309,13 +371,21 @@ def interpret(
     max_rows: int = 50,
     measure_name: str = "",
     is_ratio: bool = False,
-    ratio_columns: tuple[str, str] | None = None,
+    ratio_columns: tuple[str, str] | FormulaOverall | None = None,
     *,
     is_distinct_count: bool = False,
+    can_sum: bool = True,
+    truncated: bool = False,
 ) -> str:
-    """最终回答 = 代码给的数字 + 模型的解读。"""
+    """最终回答 = 代码给的数字 + 模型的解读。
+
+    `can_sum=False` 时数字摘要与模型解读用同一规则：不写任何合计/整体，
+    解读提示里也明确禁止模型跨行相加。
+    `truncated=True` 时首段只描述已展示的行，解读提示禁止把样本说成全量。
+    """
     headline = build_headline(
-        result, definition, measure_name, is_ratio, ratio_columns, is_distinct_count=is_distinct_count,
+        result, definition, measure_name, is_ratio, ratio_columns,
+        is_distinct_count=is_distinct_count, can_sum=can_sum, truncated=truncated,
     )
 
     rows = result.rows[:max_rows]
@@ -327,8 +397,15 @@ def interpret(
     prompt = PROMPT.format(
         question=question, definition=definition, row_count=result.row_count, data="\n".join(lines),
     )
+    if truncated:
+        prompt += (
+            f"\n- 结果被截断，只取了前 {result.row_count} 行：上面的数字只针对已展示的行，"
+            "不是全量。不要把已展示行的值说成全量结论。"
+        )
     if is_distinct_count and result.row_count > 1:
         prompt += "\n- 各组独立去重。只比较各组结果，不能相加或推算整体去重数。"
+    if not can_sum and result.row_count > 1:
+        prompt += "\n- 这些行的数值不能跨行相加（合计没有意义）。只比较各行的值，不要写合计或整体。"
     commentary = llm.complete(SYSTEM, prompt, model=model, max_tokens=800).strip()
     logger.info("解读完成 chars=%d", len(commentary))
     return f"{headline}\n\n{commentary}"

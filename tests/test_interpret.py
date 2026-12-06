@@ -297,6 +297,22 @@ def test_非比率指标仍然给合计():
     assert "合计 30.5" in text
 
 
+def test_不可加度量多行_不给合计只给逐行与极值():
+    """Q4：平均支付金额减平均退款金额的日值为 180、80——合计 260 是错数
+    （整段独立复算不是 260）。can_sum=False 时只给各行、极值与范围说明。"""
+    result = _result(["pt", "avg_net"], [["d1", 180.0], ["d2", 80.0]])
+    text = build_headline(result, "平均净营收", "avg_net", can_sum=False)
+    assert "合计" not in text
+    assert "不能跨行相加" in text and "逐行如下" in text
+    assert "最高 180" in text and "最低 80" in text, "极值（范围说明）仍然要给出"
+
+
+def test_不可加度量_单行照常给实际值():
+    result = _result(["pt", "avg_net"], [["d1", 180.0]])
+    text = build_headline(result, "平均净营收", "avg_net", can_sum=False)
+    assert "180" in text and "不能跨行相加" not in text
+
+
 def test_分母为零不给比率():
     """0 是个看着合理的值，但这里根本算不出比率。"""
     result = _result(

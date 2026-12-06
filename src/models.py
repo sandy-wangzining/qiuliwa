@@ -156,6 +156,10 @@ class MetricComponent(BaseModel):
     table: str
     value: str  # 聚合表达式，如 sum(amount)、count(distinct uid)
     filters: list[str] = Field(default_factory=list)
+    # 本模式下**单表指标卡片**的规范 ID。写了它，组合卡的分量口径就不是自己
+    # 再抄一遍，而是引用那张单表卡：服务端会核对来源表、聚合表达式、固定过滤和
+    # 分区声明，任一处漂移都拒绝执行组合查询。产品维度只在两边都能核对上时才开放。
+    metric_ref: str = ""
 
     @field_validator("key")
     @classmethod

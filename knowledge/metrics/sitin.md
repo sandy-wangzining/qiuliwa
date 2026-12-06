@@ -214,7 +214,7 @@ where {partition}
 
 ```yaml
 metric: refund_count
-aliases: [退款笔数, 退款次数, 退单数, 退款订单数]
+aliases: [退款笔数, 退款次数, 退单数, 退款订单数, 退款记录, 退款记录数, 退款条数]
 domain: sitin
 definition: 当日发生的退款笔数（按退款明细行计数）
 source_table: sitindw.dwd_trade_refund_di
@@ -236,6 +236,7 @@ owner: 待口径 owner 确认
 #### 口径
 
 一条退款记录一行，所以 count(1) 就是笔数。
+「退款记录」「退款记录数」「退款条数」都属于这张卡，不是退款金额（refund_amount）——问「有没有退款记录」时不能拿金额代答。
 兄弟表达：退款金额 = sum(amount)（refund_amount）， 退款用户数 = count(distinct user_id)——但 Android 通知源的 user_id 可能为空， 那个数会偏小，别拿它当权威。
 
 #### 上游
@@ -267,10 +268,12 @@ domain: sitin
 definition: 当日退款金额 / 当日支付金额（同日口径，美元）
 components:
 - key: refund
+  metric_ref: refund_amount
   table: sitindw.dwd_trade_refund_di
   value: sum(amount)
   filters: []
 - key: payment
+  metric_ref: payment_amount
   table: sitindw.dwd_trade_payment_di
   value: sum(amount)
   filters: []
@@ -281,6 +284,8 @@ join:
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: 'coalesce(refund, 0) / payment'}
+entity_columns:
+- {name: app_name, desc: 产品名称（App）；两侧都按 dim_pub_app_df 映射后对齐，无匹配为 unknown, synonyms: [产品, 应用, app, 产品名称]}
 required_filters: []
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
@@ -331,10 +336,12 @@ domain: sitin
 definition: 当日支付金额减去当日退款金额（美元），不扣渠道抽成
 components:
 - key: pay
+  metric_ref: payment_amount
   table: sitindw.dwd_trade_payment_di
   value: sum(amount)
   filters: []
 - key: refund
+  metric_ref: refund_amount
   table: sitindw.dwd_trade_refund_di
   value: sum(amount)
   filters: []
@@ -345,6 +352,8 @@ join:
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: 'coalesce(pay, 0) - coalesce(refund, 0)'}
+entity_columns:
+- {name: app_name, desc: 产品名称（App）；两侧都按 dim_pub_app_df 映射后对齐，无匹配为 unknown, synonyms: [产品, 应用, app, 产品名称]}
 required_filters: []
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认

@@ -8139,6 +8139,9 @@ metrics:
     - 退款次数
     - 退单数
     - 退款订单数
+    - 退款记录
+    - 退款记录数
+    - 退款条数
   expression:
     dialects:
     - dialect: DATABRICKS
@@ -8173,22 +8176,7 @@ metrics:
       expression: coalesce(sum(dwd_trade_refund_di.amount), 0) / sum(dwd_trade_payment_di.amount)
   custom_extensions:
   - vendor_name: QIULIWA
-    data: '{"domain": "sitin", "components": [{"key": "refund", "table": "sitindw.dwd_trade_refund_di", "value":
-      "sum(amount)", "filters": []}, {"key": "payment", "table": "sitindw.dwd_trade_payment_di", "value": "sum(amount)",
-      "filters": []}], "join": {"type": "full", "pre_aggregate": true, "keys": ["pt"], "extra_keys": []}, "layer":
-      "DWD", "partition": {"key": "pt", "format": "yyyymmdd", "timezone": "America/New_York"}, "entity_columns":
-      [], "rolling_window": false, "required_filters": [], "reference_sql": "SELECT coalesce(t1.pt, t2.pt) AS pt,\n       coalesce(t1.refund,
-      0) AS refund,\n       t2.payment,\n       coalesce(t1.refund, 0) / t2.payment AS refund_rate\nFROM (SELECT
-      pt, sum(amount) AS refund\n   FROM sitindw.dwd_trade_refund_di WHERE {partition}\n   GROUP BY pt) t1\nFULL
-      OUTER JOIN (SELECT pt, sum(amount) AS payment\n   FROM sitindw.dwd_trade_payment_di WHERE {partition}\n   GROUP
-      BY pt) t2 ON t1.pt = t2.pt", "upstream": "dwd_trade_refund_di 与 dwd_trade_payment_di 都是交易域的明细表， 分区对齐（同为美东
-      T-1 产出），所以可以按 pt 直接关联。", "refresh": "每日产出 T-1", "owner": "待口径 owner 确认", "caveats": ["**这是同日口径，不是同批订单口径。**
-      今天的退款里包含昨天甚至上个月下单的订单，分子分母不是同一批订单", "分子为零要兜底：某天没有退款时 `refund` 是 NULL，不 `coalesce` 会得到 NULL；正确的退款率是 0%。", "按天/月/维度汇总时，退款率要用
-      `sum(refund) / sum(payment)` 重算，不能把每天的退款率平均；卡片的多表拼装已经按这个规则做", "分母（当日支付金额）为 0 时结果是 null，不是 0——没有支付就没有退款率可言。
-      **这里和 ads_commercialization_di 不一致**：那张报表的兜底策略是「营收为 0 就给 0」，本卡片给 null。 0% 是个看着完全合理的值，而「那天没支付」和「退款率 0%」是两件事",
-      "`required_filters` 为空不是漏写：两张表都是全量明细，没有需要锁定的口径过滤", "退款金额是正数，所以退款率一般是正数；如果看到负数说明上游口径变了"], "compute_note": "同日口径：分子是当天发生的退款（按退款发生日归集，不是原订单日），
-      分母是当天发生的支付。两张表的分区都按美东切。\n分子要 `coalesce(refund, 0)`：某天没有退款时退款子查询不产出行，FULL JOIN 后 refund 为 NULL；不兜底会把「0% 退款」变成
-      NULL。\n如果要算「某天支付的钱最终被退了多少」，那要把退款表往后看分区、 并按 order_id 关联原订单——是另一个口径，不能拿这张卡片的结果当它用。", "is_ratio": null}'
+    data: '{"domain": "sitin", "components": [{"key": "refund", "table": "sitindw.dwd_trade_refund_di", "value": "sum(amount)", "filters": [], "metric_ref": "refund_amount"}, {"key": "payment", "table": "sitindw.dwd_trade_payment_di", "value": "sum(amount)", "filters": [], "metric_ref": "payment_amount"}], "join": {"type": "full", "pre_aggregate": true, "keys": ["pt"], "extra_keys": []}, "layer": "DWD", "partition": {"key": "pt", "format": "yyyymmdd", "timezone": "America/New_York"}, "entity_columns": [{"name": "app_name", "desc": "产品名称（App）；两侧都按 dim_pub_app_df 映射后对齐，无匹配为 unknown", "synonyms": ["产品", "应用", "app", "产品名称"], "values": []}], "rolling_window": false, "required_filters": [], "reference_sql": "SELECT coalesce(t1.pt, t2.pt) AS pt,\n       coalesce(t1.refund, 0) AS refund,\n       t2.payment,\n       coalesce(t1.refund, 0) / t2.payment AS refund_rate\nFROM (SELECT pt, sum(amount) AS refund\n   FROM sitindw.dwd_trade_refund_di WHERE {partition}\n   GROUP BY pt) t1\nFULL OUTER JOIN (SELECT pt, sum(amount) AS payment\n   FROM sitindw.dwd_trade_payment_di WHERE {partition}\n   GROUP BY pt) t2 ON t1.pt = t2.pt", "upstream": "dwd_trade_refund_di 与 dwd_trade_payment_di 都是交易域的明细表， 分区对齐（同为美东 T-1 产出），所以可以按 pt 直接关联。", "refresh": "每日产出 T-1", "owner": "待口径 owner 确认", "caveats": ["**这是同日口径，不是同批订单口径。** 今天的退款里包含昨天甚至上个月下单的订单，分子分母不是同一批订单", "分子为零要兜底：某天没有退款时 `refund` 是 NULL，不 `coalesce` 会得到 NULL；正确的退款率是 0%。", "按天/月/维度汇总时，退款率要用 `sum(refund) / sum(payment)` 重算，不能把每天的退款率平均；卡片的多表拼装已经按这个规则做", "分母（当日支付金额）为 0 时结果是 null，不是 0——没有支付就没有退款率可言。 **这里和 ads_commercialization_di 不一致**：那张报表的兜底策略是「营收为 0 就给 0」，本卡片给 null。 0% 是个看着完全合理的值，而「那天没支付」和「退款率 0%」是两件事", "`required_filters` 为空不是漏写：两张表都是全量明细，没有需要锁定的口径过滤", "退款金额是正数，所以退款率一般是正数；如果看到负数说明上游口径变了"], "compute_note": "同日口径：分子是当天发生的退款（按退款发生日归集，不是原订单日）， 分母是当天发生的支付。两张表的分区都按美东切。\n分子要 `coalesce(refund, 0)`：某天没有退款时退款子查询不产出行，FULL JOIN 后 refund 为 NULL；不兜底会把「0% 退款」变成 NULL。\n如果要算「某天支付的钱最终被退了多少」，那要把退款表往后看分区、 并按 order_id 关联原订单——是另一个口径，不能拿这张卡片的结果当它用。", "is_ratio": null}'
 - name: net_revenue
   description: 当日支付金额减去当日退款金额（美元），不扣渠道抽成
   ai_context:
@@ -8204,21 +8192,7 @@ metrics:
       expression: coalesce(sum(dwd_trade_payment_di.amount), 0) - coalesce(sum(dwd_trade_refund_di.amount), 0)
   custom_extensions:
   - vendor_name: QIULIWA
-    data: '{"domain": "sitin", "components": [{"key": "pay", "table": "sitindw.dwd_trade_payment_di", "value": "sum(amount)",
-      "filters": []}, {"key": "refund", "table": "sitindw.dwd_trade_refund_di", "value": "sum(amount)", "filters":
-      []}], "join": {"type": "full", "pre_aggregate": true, "keys": ["pt"], "extra_keys": []}, "layer": "DWD", "partition":
-      {"key": "pt", "format": "yyyymmdd", "timezone": "America/New_York"}, "entity_columns": [], "rolling_window":
-      false, "required_filters": [], "reference_sql": "SELECT coalesce(t1.pt, t2.pt) AS pt,\n       coalesce(t1.pay,
-      0) AS pay,\n       coalesce(t2.refund, 0) AS refund,\n       coalesce(t1.pay, 0) - coalesce(t2.refund, 0)
-      AS net_revenue\nFROM (SELECT pt, sum(amount) AS pay\n   FROM sitindw.dwd_trade_payment_di WHERE {partition}\n   GROUP
-      BY pt) t1\nFULL OUTER JOIN (SELECT pt, sum(amount) AS refund\n   FROM sitindw.dwd_trade_refund_di WHERE {partition}\n   GROUP
-      BY pt) t2 ON t1.pt = t2.pt", "upstream": "两边都是交易域 DWD 明细，分区对齐（同为美东 T-1 产出），按 pt 关联。\n与 ads_core_index_di 的
-      net_amount 是同一个口径（那边叫\"净营收\"）。", "refresh": "每日产出 T-1", "owner": "待口径 owner 确认", "caveats": ["**分子分母不同批订单**：今天的退款里包含更早下单的订单，所以净营收不是「今天这批订单的净额」。同日口径，看趋势可以，别当批次核算",
-      "**没扣渠道抽成**。 真实到手还要减 fee_amount（按 channel 关联 dim_trade_fee_rate_df 的费率），那是另一个口径", "两侧都要 coalesce：退款表某天无数据时按
-      0，支付表某天无数据时也按 0；如果两侧都查不到，查询结果仍是空集（会报「查不到数据」而不是 0）", "与 ads_commercialization_di 的 net_amount 不同：那边还减了抽成（营收
-      - 抽成 - 退款），本卡片只减退款"], "compute_note": "**两侧都要 coalesce**：某天没有支付时，支付那一侧的子查询不产出行，FULL JOIN 后 `pay` 是 NULL；只给
-      `refund` 套 coalesce 会得到 `NULL - 数字 = NULL`。正确写法是 `coalesce(pay, 0) - coalesce(refund, 0)`。\n注意这是毛净额（营收减退款），**没有扣渠道抽成**；\n要扣抽成的口径是「预计到账」，那需要按
-      channel 关联 dim_trade_fee_rate_df。", "is_ratio": null}'
+    data: '{"domain": "sitin", "components": [{"key": "pay", "table": "sitindw.dwd_trade_payment_di", "value": "sum(amount)", "filters": [], "metric_ref": "payment_amount"}, {"key": "refund", "table": "sitindw.dwd_trade_refund_di", "value": "sum(amount)", "filters": [], "metric_ref": "refund_amount"}], "join": {"type": "full", "pre_aggregate": true, "keys": ["pt"], "extra_keys": []}, "layer": "DWD", "partition": {"key": "pt", "format": "yyyymmdd", "timezone": "America/New_York"}, "entity_columns": [{"name": "app_name", "desc": "产品名称（App）；两侧都按 dim_pub_app_df 映射后对齐，无匹配为 unknown", "synonyms": ["产品", "应用", "app", "产品名称"], "values": []}], "rolling_window": false, "required_filters": [], "reference_sql": "SELECT coalesce(t1.pt, t2.pt) AS pt,\n       coalesce(t1.pay, 0) AS pay,\n       coalesce(t2.refund, 0) AS refund,\n       coalesce(t1.pay, 0) - coalesce(t2.refund, 0) AS net_revenue\nFROM (SELECT pt, sum(amount) AS pay\n   FROM sitindw.dwd_trade_payment_di WHERE {partition}\n   GROUP BY pt) t1\nFULL OUTER JOIN (SELECT pt, sum(amount) AS refund\n   FROM sitindw.dwd_trade_refund_di WHERE {partition}\n   GROUP BY pt) t2 ON t1.pt = t2.pt", "upstream": "两边都是交易域 DWD 明细，分区对齐（同为美东 T-1 产出），按 pt 关联。\n与 ads_core_index_di 的 net_amount 是同一个口径（那边叫\"净营收\"）。", "refresh": "每日产出 T-1", "owner": "待口径 owner 确认", "caveats": ["**分子分母不同批订单**：今天的退款里包含更早下单的订单，所以净营收不是「今天这批订单的净额」。同日口径，看趋势可以，别当批次核算", "**没扣渠道抽成**。 真实到手还要减 fee_amount（按 channel 关联 dim_trade_fee_rate_df 的费率），那是另一个口径", "两侧都要 coalesce：退款表某天无数据时按 0，支付表某天无数据时也按 0；如果两侧都查不到，查询结果仍是空集（会报「查不到数据」而不是 0）", "与 ads_commercialization_di 的 net_amount 不同：那边还减了抽成（营收 - 抽成 - 退款），本卡片只减退款"], "compute_note": "**两侧都要 coalesce**：某天没有支付时，支付那一侧的子查询不产出行，FULL JOIN 后 `pay` 是 NULL；只给 `refund` 套 coalesce 会得到 `NULL - 数字 = NULL`。正确写法是 `coalesce(pay, 0) - coalesce(refund, 0)`。\n注意这是毛净额（营收减退款），**没有扣渠道抽成**；\n要扣抽成的口径是「预计到账」，那需要按 channel 关联 dim_trade_fee_rate_df。", "is_ratio": null}'
 - name: clink_settlement_net
   description: 当日交易的 Clink 结算净额（结算币种，含支付、退款、拒付），已扣渠道费与保证金
   ai_context:

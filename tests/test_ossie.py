@@ -595,3 +595,342 @@ def test_两种模式的共用指标保持相同口径():
         "这些指标的口径过滤两边不一致：\n" + "\n".join(filter_diff)
         + "\n先导出候选模型到 output/，核对后再同步两份定义"
     )
+
+
+# ---------------------------------------------------------------------------
+# F 模型与发布前回归：导出快照、无引用旧模型与单侧失配负例
+# ---------------------------------------------------------------------------
+
+
+def _export_snapshot(tmp_path):
+    from src.kb import KnowledgeBase as MarkdownKB
+    from src.ossie import export_model
+
+    path = tmp_path / "exported.yaml"
+    export_model(MarkdownKB(), path)
+    return path
+
+
+def _product_reference(source):
+    return source.execute("""
+        SELECT app_name, sum(p) AS payment, sum(r) AS refund,
+               1.0 * coalesce(sum(r),0) / nullif(sum(p),0) AS refund_rate
+        FROM (
+            SELECT app_name, amount AS p, NULL AS r FROM dwd_trade_payment_di
+            WHERE pt BETWEEN '20260919' AND '20260925'
+            UNION ALL
+            SELECT app_name, NULL AS p, amount AS r FROM dwd_trade_refund_di
+            WHERE pt BETWEEN '20260919' AND '20260925'
+        ) events
+        GROUP BY app_name
+        ORDER BY app_name
+    """)
+
+
+def test_export_model_reloads_and_executes_product_path(tmp_path):
+    """B 在 `export_model` 再加载的 Ossie 模型上执行：引用、别名与 9 键对账。"""
+    model = OssieKnowledgeBase(_export_snapshot(tmp_path))
+    source = FixtureDataSource()
+    result = pipeline.run(
+        "近7天各产品的退款率",
+        llm=SemanticStub({"metric": "退款率", "time": {"expr": "近7天"}, "dimensions": ["产品"]}),
+        kb=model, datasource=source, today=TODAY, output_dir=tmp_path / "out",
+    )
+    assert result.ok, result.message
+    assert [component.key for component in result.card.components] == ["refund", "payment"]
+    assert result.card.entity_columns[0].name == "app_name"
+    reference = _product_reference(source)
+    assert result.result.row_count == 9 == len(reference)
+    columns = result.result.columns
+    actual = {row[columns.index("app_name")]: row[columns.index("refund_rate")]
+              for row in result.result.rows}
+    for row in reference.itertuples():
+        assert actual[row.app_name] == pytest.approx(row.refund_rate, rel=1e-9)
+
+
+def test_export_model_without_product_declaration_keeps_old_capabilities(tmp_path):
+    """临时去掉新引用与产品声明后：旧模型能加载，逐日能查，产品查询明确拒绝。"""
+    path = _export_snapshot(tmp_path)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for metric in document["metrics"]:
+        if metric["name"] not in ("refund_rate", "net_revenue"):
+            continue
+        extension = next(
+            item["data"] for item in metric["nonportable_extensions"]
+            if item["vendor_name"] == "QIULIWA"
+        )
+        for component in extension["components"]:
+            component.pop("metric_ref", None)
+        extension["entity_columns"] = []
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    model = OssieKnowledgeBase(path)
+    source = FixtureDataSource()
+
+    # 逐日金额照常可查。
+    daily = pipeline.run(
+        "近7天的退款率",
+        llm=SemanticStub({"metric": "退款率", "time": {"expr": "近7天"}, "dimensions": []}),
+        kb=model, datasource=source, today=TODAY, output_dir=tmp_path / "daily",
+    )
+    assert daily.ok, daily.message
+    assert "pt" in daily.result.columns and daily.result.row_count == 7
+
+    # 产品分组被拒绝，且不执行 SQL。
+    datasource = FixtureDataSource()
+    datasource.execute = lambda *args, **kwargs: pytest.fail("未声明产品能力的旧模型不能执行产品 SQL")
+    refused = pipeline.run(
+        "近7天各产品的退款率",
+        llm=SemanticStub({"metric": "退款率", "time": {"expr": "近7天"}, "dimensions": ["产品"]}),
+        kb=model, datasource=datasource, today=TODAY, output_dir=tmp_path / "refused",
+    )
+    assert not refused.ok and refused.result is None, refused.message
+    assert "产品" in refused.message
+
+
+def test_export_model_with_overlay_rejects_cross_day_dedup_sum(tmp_path):
+    """旧日去重卡（overlay 的 refund_user_rate）跨日不能求和，逐日仍可查。"""
+    import shutil
+
+    path = _export_snapshot(tmp_path)
+    shutil.copy(ossie.MODEL_PATH.with_name("extra.yaml"), tmp_path / "extra.yaml")
+    model = OssieKnowledgeBase(path)
+    source = FixtureDataSource()
+
+    intent = {"metric": "退款用户率", "time": {"expr": "2026-09-21 到 2026-09-22"}, "dimensions": []}
+    daily = pipeline.run(
+        "这两天的退款用户率", llm=SemanticStub(intent), kb=model, datasource=source,
+        today=TODAY, output_dir=tmp_path / "daily",
+    )
+    assert daily.ok, daily.message
+    assert daily.result.row_count == 2, "默认逐日两行"
+
+    refused = pipeline.run(
+        "这两天的退款用户率按周看", llm=SemanticStub({**intent, "dimensions": ["周"]}),
+        kb=model, datasource=source, today=TODAY, output_dir=tmp_path / "refused",
+    )
+    assert not refused.ok and refused.result is None, refused.message
+    assert "只能逐日" in refused.message
+
+
+def test_one_sided_product_declaration_blocks_combo_but_not_single_card(tmp_path):
+    """引用单表的一侧缺 app_name 声明：组合产品查询拒绝，独立单表仍照常。
+
+    单表的可拆维度由「指标声明 + 数据集维度继承」两路合并，负例要把两处的
+    app_name 都去掉，模拟上游单表真的没有这个维度。
+    """
+    path = _export_snapshot(tmp_path)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for dataset in document["datasets"]:
+        if dataset["name"] != "dwd_trade_refund_di":
+            continue
+        extension = next(
+            item["data"] for item in dataset["nonportable_extensions"]
+            if item["vendor_name"] == "QIULIWA"
+        )
+        extension["query_dimensions"] = [
+            name for name in extension.get("query_dimensions", []) if name != "app_name"
+        ]
+    for metric in document["metrics"]:
+        if metric["name"] != "refund_amount":
+            continue
+        extension = next(
+            item["data"] for item in metric["nonportable_extensions"]
+            if item["vendor_name"] == "QIULIWA"
+        )
+        extension["entity_columns"] = [
+            column for column in extension.get("entity_columns", [])
+            if column.get("name") != "app_name"
+        ]
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    model = OssieKnowledgeBase(path)
+    source = FixtureDataSource()
+
+    assert "app_name" not in [column.name for column in model.match_metric("refund_amount").entity_columns]
+    support = __import__("src.multitable", fromlist=["product_capability"]).product_capability(
+        model.match_metric("退款率"), model
+    )
+    assert not support.enabled
+    assert any("没有声明" in problem or "app_name" in problem for problem in support.problems)
+
+    datasource = FixtureDataSource()
+    datasource.execute = lambda *args, **kwargs: pytest.fail("失配组合不能执行 SQL")
+    refused = pipeline.run(
+        "近7天各产品的退款率",
+        llm=SemanticStub({"metric": "退款率", "time": {"expr": "近7天"}, "dimensions": ["产品"]}),
+        kb=model, datasource=datasource, today=TODAY, output_dir=tmp_path / "refused",
+    )
+    assert not refused.ok and refused.result is None, refused.message
+
+    single = pipeline.run(
+        "昨天的退款金额", llm=SemanticStub({"metric": "退款金额", "time": {"expr": "昨天"}}),
+        kb=model, datasource=source, today=TODAY, output_dir=tmp_path / "single",
+    )
+    assert single.ok, single.message
+    assert single.result.row_count == 1
+
+
+def _drifted_snapshot(tmp_path, *, mutate):
+    """按 mutate 改坏导出模型里的 refund_rate 组合声明，返回改后路径。"""
+    path = _export_snapshot(tmp_path)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for metric in document["metrics"]:
+        if metric["name"] != "refund_rate":
+            continue
+        extension = next(
+            item["data"] for item in metric["nonportable_extensions"]
+            if item["vendor_name"] == "QIULIWA"
+        )
+        mutate(extension["components"])
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    return path
+
+
+def test_expression_drift_blocks_combo_but_not_single_card(tmp_path):
+    """设计 F：引用单表的定义改成其他计算列（聚合式漂移）——组合产品查询拒绝。
+
+    改的是组合卡引用的 refund_amount 定义（sum → avg）：组合卡分量声明不变，
+    模型能加载；双侧核对报聚合式不一致，组合查询拒绝且零执行。独立单表
+    refund_amount 仍遵循自身（漂移后的）模型照常执行。
+    """
+    path = _export_snapshot(tmp_path)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for metric in document["metrics"]:
+        if metric["name"] != "refund_amount":
+            continue
+        metric["expression"]["dialects"][0]["expression"] = "avg(dwd_trade_refund_di.amount)"
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    model = OssieKnowledgeBase(path)
+    support = __import__("src.multitable", fromlist=["product_capability"]).product_capability(
+        model.match_metric("退款率"), model
+    )
+    assert not support.enabled
+    assert any("聚合式" in problem for problem in support.problems), support.problems
+
+    datasource = FixtureDataSource()
+    datasource.execute = lambda *args, **kwargs: pytest.fail("表达式漂移的组合不能执行 SQL")
+    refused = pipeline.run(
+        "近7天各产品的退款率",
+        llm=SemanticStub({"metric": "退款率", "time": {"expr": "近7天"}, "dimensions": ["产品"]}),
+        kb=model, datasource=datasource, today=TODAY, output_dir=tmp_path / "refused",
+    )
+    assert not refused.ok and refused.result is None, refused.message
+    assert "聚合式" in refused.message
+
+    source = FixtureDataSource()
+    single = pipeline.run(
+        "昨天的退款金额", llm=SemanticStub({"metric": "退款金额", "time": {"expr": "昨天"}}),
+        kb=model, datasource=source, today=TODAY, output_dir=tmp_path / "single",
+    )
+    assert single.ok, single.message
+    assert single.result.row_count == 1
+
+
+def test_fixed_filter_drift_blocks_combo_but_not_single_card(tmp_path):
+    """设计 F：分量固定过滤与引用单表 required_filters 不一致（漂移）——拒绝组合查询。"""
+    path = _drifted_snapshot(
+        tmp_path,
+        mutate=lambda components: components[0].update(filters=["platform = 'ios'"]),
+    )
+    model = OssieKnowledgeBase(path)
+    support = __import__("src.multitable", fromlist=["product_capability"]).product_capability(
+        model.match_metric("退款率"), model
+    )
+    assert not support.enabled
+    assert any("固定过滤" in problem for problem in support.problems), support.problems
+
+    datasource = FixtureDataSource()
+    datasource.execute = lambda *args, **kwargs: pytest.fail("固定过滤漂移的组合不能执行 SQL")
+    refused = pipeline.run(
+        "近7天各产品的退款率",
+        llm=SemanticStub({"metric": "退款率", "time": {"expr": "近7天"}, "dimensions": ["产品"]}),
+        kb=model, datasource=datasource, today=TODAY, output_dir=tmp_path / "refused",
+    )
+    assert not refused.ok and refused.result is None, refused.message
+    assert "固定过滤" in refused.message
+
+    source = FixtureDataSource()
+    single = pipeline.run(
+        "昨天的退款金额", llm=SemanticStub({"metric": "退款金额", "time": {"expr": "昨天"}}),
+        kb=model, datasource=source, today=TODAY, output_dir=tmp_path / "single",
+    )
+    assert single.ok, single.message
+    assert single.result.row_count == 1
+
+
+def test_fixed_filter_literal_case_drift_blocks_combo_but_not_single_card(tmp_path):
+    """Q2：引用单表写 `pay_source = 'ios'`、组合分量写 `'IOS'`——字符串大小写是
+    业务差异（渠道值是大小写敏感的），旧实现整串小写会把它们判成一致而放行；
+    组合查询必须拒绝且零执行，独立单表仍按自身模型照常执行。"""
+    path = _export_snapshot(tmp_path)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for metric in document["metrics"]:
+        extension = next(
+            item["data"] for item in metric["nonportable_extensions"]
+            if item["vendor_name"] == "QIULIWA"
+        )
+        if metric["name"] == "refund_amount":
+            extension["required_filters"] = ["pay_source = 'ios'"]
+        if metric["name"] == "refund_rate":
+            for component in extension["components"]:
+                if component["key"] == "refund":
+                    component["filters"] = ["pay_source = 'IOS'"]
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    model = OssieKnowledgeBase(path)
+    support = __import__("src.multitable", fromlist=["product_capability"]).product_capability(
+        model.match_metric("退款率"), model
+    )
+    assert not support.enabled
+    assert any("固定过滤" in problem for problem in support.problems), support.problems
+
+    datasource = FixtureDataSource()
+    datasource.execute = lambda *args, **kwargs: pytest.fail("字面量大小写差异的组合不能执行 SQL")
+    refused = pipeline.run(
+        "近7天各产品的退款率",
+        llm=SemanticStub({"metric": "退款率", "time": {"expr": "近7天"}, "dimensions": ["产品"]}),
+        kb=model, datasource=datasource, today=TODAY, output_dir=tmp_path / "refused",
+    )
+    assert not refused.ok and refused.result is None, refused.message
+    assert "固定过滤" in refused.message
+
+    source = FixtureDataSource()
+    single = pipeline.run(
+        "昨天的退款金额", llm=SemanticStub({"metric": "退款金额", "time": {"expr": "昨天"}}),
+        kb=model, datasource=source, today=TODAY, output_dir=tmp_path / "single",
+    )
+    assert single.ok, single.message
+    assert single.result.row_count == 1, "独立单表仍按自身（ios）模型执行，不受组合拒绝影响"
+
+
+def test_measure_case_only_diff_keeps_combo_enabled(tmp_path):
+    """Q2 通过对照：引用单表的聚合式 `SUM(amount)` 与组合分量的 `sum(amount)`
+    只是函数大小写差异——AST 比较判等价，组合产品查询照常执行，
+    9 键与标准基准一致。（组件 value 直接改会在加载期被表达式重写校验拦下，
+    大小写漂移按设计 F 从引用侧注入。）"""
+    path = _export_snapshot(tmp_path)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for metric in document["metrics"]:
+        if metric["name"] == "refund_amount":
+            metric["expression"]["dialects"][0]["expression"] = (
+                "SUM(dwd_trade_refund_di.amount)"
+            )
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    model = OssieKnowledgeBase(path)
+    support = __import__("src.multitable", fromlist=["product_capability"]).product_capability(
+        model.match_metric("退款率"), model
+    )
+    assert support.enabled, support.problems
+
+    source = FixtureDataSource()
+    result = pipeline.run(
+        "近7天各产品的退款率",
+        llm=SemanticStub({"metric": "退款率", "time": {"expr": "近7天"}, "dimensions": ["产品"]}),
+        kb=model, datasource=source, today=TODAY, output_dir=tmp_path / "out",
+    )
+    assert result.ok, result.message
+    reference = _product_reference(source)
+    assert result.result.row_count == 9 == len(reference)
+    columns = result.result.columns
+    actual = {row[columns.index("app_name")]: row[columns.index("refund_rate")]
+              for row in result.result.rows}
+    for row in reference.itertuples():
+        assert actual[row.app_name] == pytest.approx(row.refund_rate, rel=1e-9)

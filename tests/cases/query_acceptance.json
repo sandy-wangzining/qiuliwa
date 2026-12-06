@@ -300,17 +300,202 @@
     {
       "id": "unsupported_multitable_dimension",
       "source": "existing_multitable_boundary",
-      "question": "{date}各产品的退款率",
+      "question": "{date}各渠道的退款率",
       "metric": "refund_rate",
       "expect": "refuse",
       "conditions": {
         "metric": "refund_rate",
         "time": "{date}",
         "dimensions": [
-          "产品"
+          "渠道"
         ],
         "plan": {}
       }
+    },
+    {
+      "id": "multitable_products",
+      "source": "multitable_product_20261205",
+      "question": "{start7}到{date}各产品的退款率",
+      "metric": "refund_rate",
+      "conditions": {
+        "metric": "refund_rate",
+        "time": "{start7} 到 {date}",
+        "dimensions": [
+          "产品"
+        ],
+        "plan": {}
+      },
+      "reference": "SELECT coalesce(t1.app_name, t2.app_name) AS app_name, coalesce(t1.refund, 0) / t2.payment AS refund_rate FROM (SELECT app_name, sum(amount) AS refund FROM dwd_trade_refund_di WHERE pt>='{start_pt}' AND pt<='{pt}' GROUP BY app_name) t1 FULL OUTER JOIN (SELECT app_name, sum(amount) AS payment FROM dwd_trade_payment_di WHERE pt>='{start_pt}' AND pt<='{pt}' GROUP BY app_name) t2 ON t1.app_name = t2.app_name ORDER BY coalesce(t1.app_name, t2.app_name)"
+    },
+    {
+      "id": "multitable_net_revenue_products",
+      "source": "multitable_product_20261205",
+      "question": "{start7}到{date}各产品的净营收",
+      "metric": "net_revenue",
+      "conditions": {
+        "metric": "net_revenue",
+        "time": "{start7} 到 {date}",
+        "dimensions": [
+          "产品"
+        ],
+        "plan": {}
+      },
+      "reference": "SELECT coalesce(t1.app_name, t2.app_name) AS app_name, coalesce(t1.pay, 0) - coalesce(t2.refund, 0) AS net_revenue FROM (SELECT app_name, sum(amount) AS pay FROM dwd_trade_payment_di WHERE pt>='{start_pt}' AND pt<='{pt}' GROUP BY app_name) t1 FULL OUTER JOIN (SELECT app_name, sum(amount) AS refund FROM dwd_trade_refund_di WHERE pt>='{start_pt}' AND pt<='{pt}' GROUP BY app_name) t2 ON t1.app_name = t2.app_name ORDER BY coalesce(t1.app_name, t2.app_name)"
+    },
+    {
+      "id": "yesterday_refund_total",
+      "source": "zhishu_desensitized_20261205",
+      "question": "昨天退款了多少钱？",
+      "metric": "refund_amount",
+      "conditions": {
+        "metric": "refund_amount",
+        "time": "昨天",
+        "plan": {}
+      },
+      "reference": "SELECT sum(amount) AS refund_amount FROM dwd_trade_refund_di WHERE pt='20260925'"
+    },
+    {
+      "id": "apple_pay_channel_refund",
+      "source": "zhishu_desensitized_20261205",
+      "question": "2026年9月21日，只看 apple pay 渠道的退款金额",
+      "metric": "refund_amount",
+      "conditions": {
+        "metric": "refund_amount",
+        "time": "2026-09-21",
+        "plan": {
+          "filters": [
+            {
+              "column": "channel",
+              "op": "=",
+              "value": "apple pay"
+            }
+          ]
+        }
+      },
+      "reference": "SELECT sum(amount) AS refund_amount FROM dwd_trade_refund_di WHERE pt='20260921' AND channel='apple pay'"
+    },
+    {
+      "id": "yesterday_payment_total",
+      "source": "zhishu_desensitized_20261205",
+      "question": "昨天一共支付了多少钱？",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "昨天",
+        "plan": {}
+      },
+      "reference": "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='20260925'"
+    },
+    {
+      "id": "dwbot_yesterday_revenue_20260913",
+      "source": "dwbot_replay_20261205",
+      "question": "昨天收入是多少",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "昨天",
+        "plan": {}
+      },
+      "reference": "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt='{pt}'"
+    },
+    {
+      "id": "dwbot_yesterday_refund_20261005",
+      "source": "dwbot_replay_20261205",
+      "question": "昨天的退款是多少",
+      "metric": "refund_amount",
+      "conditions": {
+        "metric": "refund_amount",
+        "time": "昨天",
+        "plan": {}
+      },
+      "reference": "SELECT sum(amount) AS refund_amount FROM dwd_trade_refund_di WHERE pt='{pt}'"
+    },
+    {
+      "id": "dwbot_yesterday_no_refund_20261005",
+      "source": "dwbot_replay_20261205",
+      "question": "昨天一条退款记录都没有，正常吗？",
+      "metric": "refund_count",
+      "conditions": {
+        "metric": "refund_count",
+        "time": "昨天",
+        "plan": {}
+      },
+      "reference": "SELECT count(1) AS refund_count FROM dwd_trade_refund_di WHERE pt='{pt}'"
+    },
+    {
+      "id": "dwbot_weekly_net_daily_20261030",
+      "source": "dwbot_replay_20261205",
+      "question": "最近一周的每日净收入都是多少",
+      "metric": "net_revenue",
+      "conditions": {
+        "metric": "net_revenue",
+        "time": "{start7} 到 {date}",
+        "dimensions": [
+          "天"
+        ],
+        "plan": {}
+      },
+      "reference": "SELECT coalesce(t1.pt, t2.pt) AS stat_date, coalesce(t1.pay, 0) - coalesce(t2.refund, 0) AS net_revenue FROM (SELECT pt, sum(amount) AS pay FROM dwd_trade_payment_di WHERE pt>='{start_pt}' AND pt<='{pt}' GROUP BY pt) t1 FULL OUTER JOIN (SELECT pt, sum(amount) AS refund FROM dwd_trade_refund_di WHERE pt>='{start_pt}' AND pt<='{pt}' GROUP BY pt) t2 ON t1.pt = t2.pt"
+    },
+    {
+      "id": "dwbot_recent_revenue_20260923",
+      "source": "dwbot_replay_20261205",
+      "question": "最近的收入情况如何？",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "{start7} 到 {date}",
+        "dimensions": [
+          "天"
+        ],
+        "plan": {}
+      },
+      "reference": "SELECT pt AS stat_date, sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt>='{start_pt}' AND pt<='{pt}' GROUP BY pt"
+    },
+    {
+      "id": "dwbot_monthly_daily_revenue_20260913",
+      "source": "dwbot_replay_20261205",
+      "question": "最近一个月以来，每天的收入情况怎么样？",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "最近30天",
+        "dimensions": [
+          "天"
+        ],
+        "plan": {}
+      },
+      "reference": "SELECT pt AS stat_date, sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt>='20260912' AND pt<='20260925' GROUP BY pt"
+    },
+    {
+      "id": "dwbot_60d_revenue_20260917",
+      "source": "dwbot_replay_20261205",
+      "question": "把最近60天的收入数据列出来，并且绘制曲线图展示",
+      "metric": "payment_amount",
+      "conditions": {
+        "metric": "payment_amount",
+        "time": "最近60天",
+        "dimensions": [
+          "天"
+        ],
+        "plan": {}
+      },
+      "reference": "SELECT pt AS stat_date, sum(amount) AS payment_amount FROM dwd_trade_payment_di WHERE pt>='20260912' AND pt<='20260925' GROUP BY pt"
+    },
+    {
+      "id": "dwbot_refund_by_source_20261005",
+      "source": "dwbot_replay_20261205",
+      "question": "ios，andriod和unified最近30天的退款金额数据给我列出来",
+      "metric": "refund_amount",
+      "conditions": {
+        "metric": "refund_amount",
+        "time": "最近30天",
+        "dimensions": [
+          "支付来源"
+        ],
+        "plan": {}
+      },
+      "reference": "SELECT pay_source, sum(amount) AS refund_amount FROM dwd_trade_refund_di WHERE pt>='20260912' AND pt<='20260925' GROUP BY pay_source"
     }
   ]
 }

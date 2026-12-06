@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 
 from src.llm import LLMClient, complete_json
 from src.models import EntitySlot, Intent, TimeSlot
@@ -652,6 +652,10 @@ _WINDOW_CONNECTIVE_GAP = re.compile(
 _ENTRY_BRACKET_PAIR = re.compile(r"[（(][^（）()]*[）)]")
 #: 「含 / 不含当天」这类注记里的「当天」不是独立窗口。
 _WINDOW_ANNOTATION_GAP = re.compile(r"^[\s，,。.；;：:、含不的及]*$")
+#: 时间片段结尾的噪声字符（标点/空白/「的」）：「过去2月的通话收入」里
+#: 「2月的」只是「过去2月」加了一个「的」——做「谁包含谁」的比较时结尾噪声
+#: 不算长度，否则它会被当成第二个时间窗口而误拒。
+_TIME_TRAIL_NOISE = re.compile(r"[\s，。,.；;、!?！？：:…⋯\"'“”‘’「」『』（）()的]+$")
 #: 时间片段前面的不确定/只有上界限定：服务端没把它算进片段时，不能从片段直接放行。
 _ENTRY_PREFIX_GUARD = re.compile(
     r"(?:截止(?:到|日期|时间|日)?(?:是|为|：|:)?|截至|大概|大约|约|约莫|差不多)"
@@ -895,14 +899,24 @@ def _time_windows(question: str, today: date) -> list[tuple[str, int, int]]:
         found = _longest_parseable(masked, start, today)
         if found is not None:
             spans.append((masked[found[0] : found[1]], found[0], found[1]))
+
+    def _noise_trimmed(span: tuple[str, int, int]) -> tuple[int, int]:
+        """片段结尾的噪声字符不算进「谁包含谁」的比较（见 `_TIME_TRAIL_NOISE`）。"""
+        match = _TIME_TRAIL_NOISE.search(span[0])
+        if match:
+            return span[1], span[1] + match.start()
+        return span[1], span[2]
+
+    trimmed = {id(span): _noise_trimmed(span) for span in spans}
     windows = [
         span
         for span in sorted(spans, key=lambda item: item[1])
         if not any(
             other is not span
-            and other[1] <= span[1]
-            and other[2] >= span[2]
-            and (other[2] - other[1]) > (span[2] - span[1])
+            and trimmed[id(other)][0] <= trimmed[id(span)][0]
+            and trimmed[id(other)][1] >= trimmed[id(span)][1]
+            and (trimmed[id(other)][1] - trimmed[id(other)][0])
+            > (trimmed[id(span)][1] - trimmed[id(span)][0])
             for other in spans
         )
     ]
@@ -967,7 +981,9 @@ def _locate_flattened(question: str, fragment: str) -> tuple[int, int] | None:
     return mapping[found], mapping[found + len(target) - 1] + 1
 
 
-def _guard_span_context(question: str, start: int, end: int, today: date) -> None:
+def _guard_span_context(
+    question: str, start: int, end: int, today: date, *, skip_open_suffix: bool = False
+) -> None:
     """时间片段前后还有没读懂的限定/尾部时，不能拿片段直接执行。"""
     span = question[start:end]
     before, after = question[:start], question[end:]
@@ -1002,15 +1018,16 @@ def _guard_span_context(question: str, start: int, end: int, today: date) -> Non
     suffix = _ENTRY_SUFFIX_GUARD.search(after)
     if not suffix:
         return
-    # **开放区间优先**：`9月1日下午起` 的第一个匹配词是「下午」，但整条尾巴
-    # 表达的是「从起点到昨天」；先按完整尾巴判，别把开口区间说成单日修饰。
-    if _ENTRY_OPEN_SUFFIX.search(after[:16]):
-        raise UnderstandingError(
-            f"时间「{span}」像是以某天为起点的开口区间，但没能完整读懂；"
-            f"请写成「2026-09-01 以来」这样的完整表达，或写明起止日期"
-        )
     token = suffix.group(0).strip()
-    if _ENTRY_OPEN_SUFFIX.search(token):
+    if _ENTRY_OPEN_SUFFIX.search(after[:16]) or _ENTRY_OPEN_SUFFIX.search(token):
+        # **开放区间优先**：`9月1日下午起` 的第一个匹配词是「下午」，但整条尾巴
+        # 表达的是「从起点到昨天」；先按完整尾巴判，别把开口区间说成单日修饰。
+        #
+        # 区间片段后面的开口后缀（「今年以来」「最近一个月以来」）不改变可执行
+        # 窗口——数据只到昨天，区间本身已经覆盖；只有**单日**片段被开口后缀
+        # 扩展时（「今天以来」）才无法确定窗口，仍要拒绝。
+        if skip_open_suffix:
+            return
         raise UnderstandingError(
             f"时间「{span}」像是以某天为起点的开口区间，但没能完整读懂；"
             f"请写成「2026-09-01 以来」这样的完整表达，或写明起止日期"
@@ -1382,6 +1399,57 @@ def _validate_entry_time(
     except ValueError as error:
         raise UnderstandingError(str(error)) from error
     return "explicit", text, text
+
+
+def reconcile_direct_time(question: str, intent: Intent, kb, today: date | None = None) -> Intent:
+    """直接入口（`pipeline.run`，无 conditions / pre_intent）的问句时间权威复核。
+
+    网页/CLI 首步由 `_validate_entry_time` 以原话时间片段为准、覆盖模型槽位；
+    直接入口（飞书 legacy 等）只有 `parse_intent` / `parse_followup` 的槽位——
+    模型把「近7天」填成「昨天」时会静默按过期槽位执行单日。这里只做与首步
+    explicit 分支一致的**权威覆盖**：原话里有服务端能解析的时间片段就以原话
+    为准；原话没有可解析片段时槽位怎么来的就怎么用（默认/继承/下游澄清）。
+    """
+    anchor = _prepare_entry_today(today, kb, intent)
+    # 与首步同判的护栏：多窗口问句（「上周和近7天」）不能只摘一个可解析片段
+    # 静默执行另一个窗口——首步对这类是澄清 0 执行，直接入口不能比首步更宽。
+    if not _SPLIT_RELATIVE_BASE.search(question or ""):
+        windows = _time_windows(question, anchor)
+        if len(windows) >= 2:
+            raise UnderstandingError(_windows_detail(question, windows))
+    span = _server_time_span(question, anchor)
+    if span is None:
+        return intent
+    # 可解析片段只是旁边一个未定义口径时间词的一部分（「上周末」→「上周」、
+    # 「大前天」→「前天」、「9月末」→「9月」）时，不能摘出片段覆盖槽位——
+    # 首步对这类说法按原词拒绝（`_UNRESOLVED_TIME_WORD`），直接入口同判。
+    # 只在片段与未定义词重叠时拒绝：「这两天」没有可解析片段，仍沿用模型槽位。
+    unknown = _UNRESOLVED_TIME_WORD.search(question or "")
+    if unknown and unknown.start() <= span[2] and span[1] <= unknown.end():
+        raise UnderstandingError(
+            f"没看懂时间「{unknown.group(0)}」：这类说法还没有确定的取值口径，"
+            f"无法可靠落到具体分区；请写明具体日期或滚动窗口"
+            f"（如「2026-10-01 到 2026-10-07」、「近7天」）。"
+        )
+    text = span[0]
+    slot = resolve_time(text, today=anchor)
+    # 片段前后的限定与首步一致地拒绝：只摘到旁边能解析的一部分就覆盖槽位，
+    # 等于把另一个口径静默塞回执行。区间片段后的开口后缀（「今年以来」）只有
+    # 在该区间确实覆盖到昨天（range_end == T-1：近7天/本周/本月/今年）时才
+    # 跳过——「以来」对这类窗口不改变任何一天；上周/上个月/上季度/去年 的
+    # 末端在昨天之前，「以来」要的是起点到昨天，跳过后缀等于把它们静默收窄
+    # 成过去的封闭区间（上周以来 → 上周），必须像首步一样拒绝。
+    _guard_span_context(
+        question, span[1], span[2], anchor,
+        skip_open_suffix=bool(
+            slot.is_range and slot.range_end == (anchor - timedelta(days=1)).isoformat()
+        ),
+    )
+    if _time_key(text) == _time_key(intent.time.expr):
+        return intent
+    # 以原话为准：覆盖模型的槽位，禁止按过期/缺省槽位静默降级成另一个窗口。
+    intent.time = TimeSlot(expr=text, status="explicit", fragment=text)
+    return intent
 
 
 def _build_understanding(

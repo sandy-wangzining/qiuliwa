@@ -18,10 +18,82 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+
+from sqlglot import exp
 
 from src.catalog import MetricCatalog
 from src.models import MetricCard, MetricComponent
 from src.partition import render_card_filters, time_grain_sql
+from src.sql_expression import _IDENTIFIER, bare_measure, parse_expression
+
+# 本轮开放的产品维度。它必须是**两侧来源表都有的物理字符串列**，
+# 且组合卡与引用的单表卡都显式声明，才允许用它分组或筛选。
+PRODUCT_DIMENSION = "app_name"
+# 只在产品组合下开放的时间粒度：日、周、月。季/年仍可纯按时间看，
+# 但和产品组合时的周期去重/重算路径不在本轮交付范围。
+PRODUCT_TIME_GRAINS = frozenset({"day", "week", "month"})
+
+_STRING_TYPES = frozenset({"string", "varchar", "char"})
+
+
+@dataclass(frozen=True)
+class ProductSupport:
+    """组合卡能不能按产品分组/筛选，以及为什么不能。
+
+    `problems` 是**双侧核对**失败（引用漂移、缺声明等）：会连默认查询一起
+    拦住（validate_card 把它并入卡片问题）。
+    `group_problems` 是**分组路径**的限制（如明细关联卡的两侧独立聚合编译器
+    未实现）：默认口径仍可查，只是按产品拆解在执行前明确拒绝。
+    """
+
+    declared: bool = False
+    problems: tuple[str, ...] = ()
+    group_problems: tuple[str, ...] = ()
+
+    @property
+    def enabled(self) -> bool:
+        return self.declared and not self.problems
+
+    @property
+    def group_enabled(self) -> bool:
+        return self.enabled and not self.group_problems
+
+    @property
+    def reason(self) -> str:
+        return "；".join(self.problems)
+
+    @property
+    def group_reason(self) -> str:
+        return "；".join([*self.problems, *self.group_problems])
+
+
+@dataclass(frozen=True)
+class ComponentLayer:
+    """组合 SQL 里**真正聚合的那个分量查询**，供护栏逐层核对。"""
+
+    key: str
+    sql: str
+    filters: tuple[str, ...] = ()
+    time_expressions: tuple[str, ...] = ()
+    # 本层 GROUP BY 的**完整**目标键（时间粒度表达式 + 分组维度）：
+    # 护栏要求分组键集合与之一致——多一个键粒度变细、少一个键分量错聚合。
+    group_by: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AssembledSql:
+    """组合卡拼装结果：完整 SQL + 各分量层（旧形状没有层）。"""
+
+    sql: str
+    layers: tuple[ComponentLayer, ...] = ()
+    # 显式按天时 SQL 是**投影**（外层无 GROUP BY，日期列改名 stat_date），
+    # 护栏对它的时间粒度义务（GROUP BY 一等分组项）不适用。
+    projected_day: bool = False
+    # 最终 JOIN 的期望形状：护栏核对 ON 键集合与方向（少一个关联键，
+    # 同一用户被重复计数而界面完全正常——这是最贵的那类错误）。
+    join_on: tuple[str, ...] = ()
+    join_type: str = ""
 
 # 分量在 SQL 里的表别名：t1、t2……
 _ALIAS = "t{}"
@@ -56,12 +128,466 @@ def output_dimensions(card: MetricCard) -> list[str]:
     return [key for key in join.keys if key not in join.extra_keys]
 
 
+def _normalized_equivalent_tree(node: exp.Expression) -> exp.Expression:
+    """规范可安全规范的部分后返回**副本**：顶层输出别名解包、已声明的普通标识符
+    （含表限定与引号标记）与 Anonymous 函数名统一小写。
+
+    其余语义参数全部保留，靠 sqlglot 节点自身的结构相等比较：字面量类型与字符
+    （`'1'` ≠ `1`、`'IOS'` ≠ `'ios'`）、CAST 目标类型（bigint ≠ double）、
+    函数名（不同 Anonymous 函数 ≠）、布尔值（TRUE ≠ FALSE）都参与比较——
+    逐类型手工列举必然漏项（此前通用分支丢 `Boolean.this` 与 `Literal.is_string`，
+    把过滤漂移判成一致）。
+    """
+    tree = node.copy()
+    if isinstance(tree, exp.Alias):
+        return _normalized_equivalent_tree(tree.this)
+    for column in tree.find_all(exp.Column):
+        for part in column.parts:
+            if isinstance(part, exp.Identifier) and _IDENTIFIER.fullmatch(part.name):
+                part.set("this", part.name.lower())
+                part.set("quoted", False)
+    for function in tree.find_all(exp.Anonymous):
+        if isinstance(function.this, str) and _IDENTIFIER.fullmatch(function.this):
+            function.set("this", function.this.lower())
+    return tree
+
+
+def equivalent_sql(left: str, right: str) -> bool:
+    """两个受限 SQL 表达式在语法上是否等价（解析成 AST 再比较）。
+
+    只规范**可安全规范的**标识符与语法：标识符大小写（`PAY_SOURCE` 与 `pay_source`
+    是同一列）、函数名大小写（`SUM` 与 `sum` 是同一聚合）、空白和输出别名
+    （`sum(amount) AS pay` 与 `sum(amount)` 是同一个聚合式）。
+    字符串字面量按解析后的**实际字符与类型**比较——大小写、内嵌空白、转义都有
+    业务含义（`pay_source = 'IOS'` 与 `'ios'` 是两个口径，旧实现的整串小写会把它们
+    判成一致而放行一个错的组合）。CAST 目标类型、函数名、布尔值同样按节点本身
+    比较（`cast(amount as bigint)` ≠ `cast(amount as double)`、`TRUE` ≠ `FALSE`）。
+    任一侧解析失败都返回 False：宁可报差异拒绝组合查询，也不做会误判一致的
+    字符串近似比较。
+    """
+    try:
+        left_tree = parse_expression(left, allow_agg=True)
+        right_tree = parse_expression(right, allow_agg=True)
+    except ValueError:
+        return False
+    return _normalized_equivalent_tree(left_tree) == _normalized_equivalent_tree(right_tree)
+
+
+def _equivalent_filters(left: list[str], right: list[str]) -> bool:
+    """固定过滤清单按 AST 逐条等价。条数与顺序即口径的一部分，与旧实现一致。"""
+    return len(left) == len(right) and all(
+        equivalent_sql(a, b) for a, b in zip(left, right, strict=True)
+    )
+
+
+def expression_additivity(expression: str) -> tuple[bool, str]:
+    """一个聚合表达式能不能跨不相交分组做二次求和（共享判定）。
+
+    只认两种**可证明可加**的形状：
+      - 普通顶层 `SUM(物理列)`；
+      - 无条件的 `COUNT(1)` / `COUNT(*)`——它们数的是行，互斥分区上的行数
+        直接相加就是总数。
+
+    其余形状（条件求和、coalesce 包裹、带distinct、多个列运算、平均值、
+    `COUNT(物理列)` 等未证实的计数）一律不证可加。宁可对一张可加的卡
+    保守地只给逐日，也不能给一个看着正常的错数。
+    """
+    text = bare_measure(expression).strip()
+    try:
+        tree = parse_expression(text, allow_agg=True)
+    except ValueError:
+        return False, f"聚合式 `{text}` 不是可验证的受限表达式"
+    if isinstance(tree, exp.Count) and not tree.find(exp.Distinct):
+        if isinstance(tree.this, exp.Star):
+            return True, ""
+        # `count(1)` 是行数；字符串字面量或别的列不在这里放行。
+        if (
+            isinstance(tree.this, exp.Literal)
+            and not tree.this.is_string
+            and str(tree.this.this).strip() == "1"
+        ):
+            return True, ""
+        return False, f"聚合式 `{text}` 不是可验证的计数（只认 count(1)/count(*)）"
+    if not isinstance(tree, exp.Sum):
+        shape = type(tree).__name__.lower()
+        return False, f"聚合式 `{text}` 不是普通求和（{shape}）"
+    if tree.find(exp.Distinct):
+        return False, f"聚合式 `{text}` 带 DISTINCT，不能跨组相加"
+    if not isinstance(tree.this, exp.Column):
+        return False, f"聚合式 `{text}` 不是对物理列的普通求和"
+    return True, ""
+
+
+def component_additivity(component: MetricComponent) -> tuple[bool, str]:
+    """分量能不能跨不相交分组做二次求和。
+
+    这是**关联阶段之外**的一层判定：即使 `pre_aggregate=True` 已经先聚合再关联，
+    聚合表达式本身也可能不可加（`count(distinct user_id)`、`sum(distinct x)`、
+    平均值等）。把每天的去重人数加总成一周，得到的是「按天相加的人数」，
+    而正确值要在原始明细里重新去重——两者不一样，后者才是口径。
+    """
+    addable, reason = expression_additivity(component.value)
+    if addable:
+        return True, ""
+    return False, f"分量 {component.key} 的{reason}"
+
+
+def metric_row_additivity(card: MetricCard) -> tuple[bool, str]:
+    """卡片度量的**多行结果**能不能跨行求和（摘要与 SQL 层读同一判定）。
+
+    比率走 sum(分子)/sum(分母)、去重计数各自独立，这里只管普通度量：
+    多表看全部分量（与 `_build_product_core` 等编译器共用 `non_additive_components`），
+    单表看 compute.expression。摘要只有在能证明可加时才给「合计」。
+    """
+    if card.is_multi_table:
+        problems = non_additive_components(card)
+        if problems:
+            return False, "；".join(reason for _, reason in problems)
+        expression = bare_measure(card.compute.expression).strip()
+        is_ratio = card.compute.is_ratio
+        if is_ratio is None:
+            is_ratio = "/" in expression
+        if is_ratio:
+            # 比率整体值走 _ratio_hint 的 sum(分子)/sum(分母)（拿不到就逐行），
+            # 这里只判普通度量的行和。声明 is_ratio=False 的卡即使含「/」也按
+            # 普通度量走线性判定，不能靠字符串里的斜杠直接批准行和。
+            return True, ""
+        keys = {component.key for component in card.components}
+        form = linear_component_form(expression, keys)
+        if form is None:
+            return False, (
+                f"公式 `{expression}` 不是线性形式，行值不能跨行相加；"
+                f"整体需按公式在整段分量上重算，摘要只给逐行与范围"
+            )
+        terms, unsafe = form
+        if terms.get("", 0.0) != 0.0:
+            # 带非零常数项：每行都减同一个常数，行和 = 公式在分量聚合上的值
+            # − 常数 × (行数 − 1)，两者不等（`pay + 2 * refund - 3` 三行合计
+            # 471，整段套公式是 477）。不证可加，只给逐行与范围。
+            return False, (
+                f"公式 `{expression}` 带非零常数项，行和与整段套公式不一致，"
+                f"不能跨行相加；摘要只给逐行与范围"
+            )
+        if unsafe:
+            # 全外关联下支付独有键会留下 NULL 分量：没被直接 coalesce(·, 0)
+            # 兜底的每次出现（裸引用、nullif 包装、整体兜底的内部分量）都会
+            # 让行值丢掉或扩散，行和与整段套公式不一致（`payment + refund`
+            # 两行 110/NULL 行和 110，整段是 210）。不证 NULL 安全，只给逐行。
+            return False, (
+                f"公式 `{expression}` 的分量 {'、'.join(sorted(unsafe))} 存在没有"
+                f"直接 coalesce(·, 0) 兜底的引用（裸引用/nullif/整体兜底），"
+                f"NULL 行的行值会丢掉或扩散，行和与整段套公式不一致；摘要只给逐行与范围"
+            )
+        return True, ""
+    addable, reason = expression_additivity(card.compute.expression)
+    if addable:
+        return True, ""
+    return False, f"度量表达式 `{card.compute.expression}` 不能跨行相加：{reason}"
+
+
+class _UnsupportedForm(Exception):
+    """表达式形状不在「系数 × 分量 + 常数」的安全范围内。"""
+
+
+def _literal_float(node: exp.Literal) -> float:
+    try:
+        return float(node.this)
+    except (TypeError, ValueError):
+        raise _UnsupportedForm from None
+
+
+def _is_zero_literal(node: exp.Expression) -> bool:
+    return isinstance(node, exp.Literal) and not node.is_string and _literal_float(node) == 0.0
+
+
+def _scalar_operand(node: exp.Mul) -> tuple[float | None, exp.Expression | None]:
+    """乘法里一侧是数字常量时返回 (常量, 另一侧)；否则 (None, None)。"""
+    if isinstance(node.this, exp.Literal) and not node.this.is_string:
+        return _literal_float(node.this), node.expression
+    if isinstance(node.expression, exp.Literal) and not node.expression.is_string:
+        return _literal_float(node.expression), node.this
+    return None, None
+
+
+def _walk_linear_form(
+    node: exp.Expression,
+    sign: float,
+    keys: set[str] | None,
+    terms: dict[str, float],
+    unsafe: set[str] | None = None,
+) -> None:
+    """把 AST 节点按线性形式折算进 terms（{分量 key: 系数, "": 常数}）。
+
+    只认 Add/Sub/Mul(数字常量)/Div(数字常量)/Neg/括号、`coalesce(x, 0)` /
+    `nullif(x, 0)` 零兜底、分量 key 列和数字字面量；其余形状
+    （其它函数、两列相乘、嵌套除号、case 等）抛 `_UnsupportedForm`——
+    这些形状的行和与「公式套在整段分量聚合上」不相等，不能证明整体可算。
+
+    NULL 安全按**每一次出现**独立判定，只认直接 `coalesce(分量, 0)` 一种保护：
+    - 裸引用（`payment + refund`、`… + refund` 的第三个加项）：NULL 行的行值
+      要么整行丢掉要么扩散，行和 ≠ 整段套公式；
+    - `nullif(分量, 0)` **不是**保护——它自己会引入 NULL（分量为 0 或 NULL
+      都是 NULL），行和同样不可证；
+    - `coalesce(复合式, 0)` 整体兜底不保护内部分量。
+    不安全的每次出现都进 `unsafe` 集合；只有它为空才允许普通行和。
+    """
+    if isinstance(node, exp.Paren):
+        _walk_linear_form(node.this, sign, keys, terms, unsafe)
+        return
+    if isinstance(node, exp.Add):
+        _walk_linear_form(node.this, sign, keys, terms, unsafe)
+        _walk_linear_form(node.expression, sign, keys, terms, unsafe)
+        return
+    if isinstance(node, exp.Sub):
+        _walk_linear_form(node.this, sign, keys, terms, unsafe)
+        _walk_linear_form(node.expression, -sign, keys, terms, unsafe)
+        return
+    if isinstance(node, exp.Neg):
+        _walk_linear_form(node.this, -sign, keys, terms, unsafe)
+        return
+    if isinstance(node, exp.Mul):
+        scalar, other = _scalar_operand(node)
+        if scalar is None or other is None:
+            raise _UnsupportedForm
+        _walk_linear_form(other, sign * scalar, keys, terms, unsafe)
+        return
+    if isinstance(node, exp.Div):
+        if isinstance(node.expression, exp.Literal) and not node.expression.is_string:
+            _walk_linear_form(node.this, sign / _literal_float(node.expression), keys, terms, unsafe)
+            return
+        raise _UnsupportedForm
+    if isinstance(node, exp.Coalesce):
+        # `coalesce(x, 0)` 的零兜底不改变线性形状；只认「一个参数 + 第二参为 0」。
+        # sqlglot 里 `this` 是第一个参数，其余在 `expressions` 里。
+        if len(node.expressions) == 1 and _is_zero_literal(node.expressions[0]):
+            if isinstance(node.this, exp.Column):
+                # 直接 `coalesce(分量, 0)`：唯一被认作 NULL 安全的行和形态。
+                name = node.this.name.lower()
+                if keys is not None and name not in keys:
+                    raise _UnsupportedForm
+                terms[name] = terms.get(name, 0.0) + sign
+                return
+            # 整体兜底（coalesce(复合式, 0)）不是分量级保护，内部分量按裸引用计。
+            _walk_linear_form(node.this, sign, keys, terms, unsafe)
+            return
+        raise _UnsupportedForm
+    if isinstance(node, exp.Nullif):
+        # `nullif(x, 0)`：二元函数，第二参在 `expression` 里。它自己会引入
+        # NULL（x 为 0 或 NULL 时），**不**是行和意义上的保护。
+        if _is_zero_literal(node.expression):
+            _walk_linear_form(node.this, sign, keys, terms, unsafe)
+            return
+        raise _UnsupportedForm
+    if isinstance(node, exp.Column):
+        name = node.name.lower()
+        if keys is not None and name not in keys:
+            raise _UnsupportedForm
+        terms[name] = terms.get(name, 0.0) + sign
+        if unsafe is not None:
+            unsafe.add(name)
+        return
+    if isinstance(node, exp.Literal) and not node.is_string:
+        terms[""] = terms.get("", 0.0) + sign * _literal_float(node)
+        return
+    raise _UnsupportedForm
+
+
+def linear_component_form(
+    expression: str, component_keys: set[str] | None = None,
+) -> tuple[dict[str, float], set[str]] | None:
+    """表达式能否拆成「系数 × 分量 + 常数」的线性形式；不能返回 None。
+
+    返回 (系数表, 不安全分量集合)：`unsafe` 收集每一处**没有直接
+    `coalesce(分量, 0)` 兜底**的分量出现（含裸引用与 nullif 包装）。这是组合卡
+    「行值能不能直接相加」的共享判定：线性、无常数、全部分量出现都 NULL 安全时，
+    行和才等于公式套在整段分量聚合上的值；`pay * refund` 这类乘积形状两者不等，
+    无法证明整体可算，只能展示逐行与范围。
+    """
+    try:
+        tree = parse_expression(bare_measure(expression).strip())
+    except ValueError:
+        return None
+    terms: dict[str, float] = {}
+    unsafe: set[str] = set()
+    try:
+        _walk_linear_form(tree, 1.0, component_keys, terms, unsafe)
+    except _UnsupportedForm:
+        return None
+    return terms, unsafe
+
+
+def ratio_linear_forms(
+    expression: str, component_keys: set[str]
+) -> tuple[dict[str, float], dict[str, float]] | None:
+    """比率表达式两侧能否各自拆成线性形式；返回 (分子, 分母)，不能返回 None。
+
+    顶层必须是 `A / B`，或数字常量 × `(A / B)`（系数并入分子）。除号只允许
+    出现在最外层：嵌套除号（`a / (b / c)`）或两侧带其它函数/乘积形状时，
+    整体值不能按「区间分量聚合套公式」证明，退成逐行展示。
+    """
+    try:
+        tree = parse_expression(bare_measure(expression).strip())
+    except ValueError:
+        return None
+    coefficient = 1.0
+    if isinstance(tree, exp.Paren):
+        tree = tree.this
+    numerator: dict[str, float] = {}
+    denominator: dict[str, float] = {}
+    try:
+        if isinstance(tree, exp.Div):
+            numerator_node, denominator_node = tree.this, tree.expression
+        elif isinstance(tree, exp.Mul):
+            scalar, other = _scalar_operand(tree)
+            if other is not None and isinstance(other, exp.Paren):
+                other = other.this
+            if scalar is None or not isinstance(other, exp.Div):
+                return None
+            coefficient = scalar
+            numerator_node, denominator_node = other.this, other.expression
+        else:
+            return None
+        _walk_linear_form(numerator_node, 1.0, component_keys, numerator)
+        _walk_linear_form(denominator_node, 1.0, component_keys, denominator)
+    except _UnsupportedForm:
+        return None
+    if coefficient != 1.0:
+        numerator = {key: value * coefficient for key, value in numerator.items()}
+    return numerator, denominator
+
+
+def non_additive_components(card: MetricCard) -> list[tuple[str, str]]:
+    """卡片的不可加分量清单 [(key, 原因)]。空列表表示全部可二次求和。"""
+    problems: list[tuple[str, str]] = []
+    for component in card.components:
+        addable, reason = component_additivity(component)
+        if not addable:
+            problems.append((component.key, reason))
+    return problems
+
+
+def _string_column(schema, column: str) -> bool:
+    for item in getattr(schema, "columns", []) or []:
+        if item.name.lower() == column.lower():
+            return str(item.type).split("<", 1)[0].strip().lower() in _STRING_TYPES
+    return False
+
+
+def product_capability(card: MetricCard, kb: MetricCatalog) -> ProductSupport:
+    """组合卡按产品取数的能力（声明并双侧核对通过才开放）。
+
+    只有两种信号都具备才进入核对：分量写了 `metric_ref`，或组合卡显式把
+    `app_name` 写进了 entity_columns。旧的无引用卡不反向猜测指标，保持原能力。
+    核对失败时**只禁用产品路径**，其他单表仍可加载和执行；查询层会把
+    具体差异说给人看，不静默退回一个别的口径。
+    """
+    if not card.is_multi_table:
+        return ProductSupport()
+    declared = any(component.metric_ref for component in card.components) or any(
+        column.name == PRODUCT_DIMENSION for column in card.entity_columns
+    )
+    if not declared:
+        return ProductSupport()
+
+    problems: list[str] = []
+    group_problems: list[str] = []
+    combined = next(
+        (column for column in card.entity_columns if column.name == PRODUCT_DIMENSION), None
+    )
+    if combined is None:
+        problems.append(f"组合卡没有在 entity_columns 声明 {PRODUCT_DIMENSION}")
+    elif combined.expression:
+        problems.append(f"组合卡的 {PRODUCT_DIMENSION} 必须是物理列，不能是计算维度")
+
+    # 产品分组走「两侧先按目标键聚合、再按完整共享键关联」的编译器，它只对
+    # **可独立聚合**的组合卡成立（pre_aggregate=true）。明细关联卡先按业务键
+    # （含 user_id 等 extra_keys）对齐再去重计数：按产品分组会把两侧各自聚合、
+    # 丢掉关联键，同一用户在产品间被重复计数（0% 能静默变成 100%）。
+    # 对应编译路径未实现前，明确拒绝而不是换一个口径执行——但这只是**分组**
+    # 限制：默认的明细关联口径不受影响（见 ProductSupport 的说明）。
+    if not card.join.pre_aggregate:
+        group_problems.append(
+            f"组合卡是明细关联（pre_aggregate=false，关联键含 "
+            f"{'、'.join(card.join.extra_keys) or '无 extra_keys'}），"
+            f"产品分组会丢掉关联键、把两侧各自聚合，同一用户会被重复计数；"
+            f"当前只支持预聚合组合卡按产品查询"
+        )
+
+    for component in card.components:
+        if not component.metric_ref:
+            problems.append(f"分量 {component.key} 缺少 metric_ref，无法确认口径来源")
+            continue
+        try:
+            source = kb.match_metric(component.metric_ref)
+        except Exception:  # noqa: BLE001 — 未知引用就是卡片问题，统一报差异
+            problems.append(
+                f"分量 {component.key} 引用的指标 `{component.metric_ref}` 不在当前模式"
+            )
+            continue
+        if source.metric != component.metric_ref:
+            problems.append(
+                f"分量 {component.key} 的引用 `{component.metric_ref}` 未精确命中指标"
+            )
+            continue
+        if source.is_multi_table:
+            problems.append(f"分量 {component.key} 引用了复合指标 `{source.metric}`，不允许链式引用")
+            continue
+        if source.rolling_window:
+            problems.append(f"分量 {component.key} 引用的 `{source.metric}` 是滚动窗口口径")
+        if source.source_table.replace("`", "").lower() != component.table.replace("`", "").lower():
+            problems.append(
+                f"分量 {component.key} 的来源表 {component.table} 与引用指标 "
+                f"`{source.metric}` 的 {source.source_table} 不一致"
+            )
+        if not equivalent_sql(source.compute.expression, component.value):
+            problems.append(
+                f"分量 {component.key} 的聚合式 `{component.value}` 与引用指标 "
+                f"`{source.metric}` 的 `{bare_measure(source.compute.expression)}` 不一致"
+            )
+        if not _equivalent_filters(source.required_filters, component.filters):
+            problems.append(
+                f"分量 {component.key} 的固定过滤与引用指标 `{source.metric}` 的 "
+                f"required_filters 不一致"
+            )
+        if (
+            source.partition.key != card.partition.key
+            or source.partition.format != card.partition.format
+            or source.partition.timezone != card.partition.timezone
+        ):
+            problems.append(
+                f"分量 {component.key} 引用的指标 `{source.metric}` 分区声明与组合卡不一致"
+            )
+        if not any(
+            column.name == PRODUCT_DIMENSION and not column.expression
+            for column in source.entity_columns
+        ):
+            problems.append(
+                f"分量 {component.key} 引用的指标 `{source.metric}` 没有声明 {PRODUCT_DIMENSION}"
+            )
+        try:
+            schema = kb.table(component.table)
+        except Exception:  # noqa: BLE001 — 表不在知识库由 validate_card 报
+            continue
+        if not _string_column(schema, PRODUCT_DIMENSION):
+            problems.append(
+                f"分量 {component.key} 的来源表 {schema.bare_name} 没有可用的字符串列 {PRODUCT_DIMENSION}"
+            )
+
+    return ProductSupport(
+        declared=True,
+        problems=tuple(dict.fromkeys(problems)),
+        group_problems=tuple(dict.fromkeys(group_problems)),
+    )
+
+
 # ---------------------------------------------------------------------------
 # 校验：写卡片时就该发现的问题，不要留到查数时才炸
 # ---------------------------------------------------------------------------
 
 
-def validate_card(card: MetricCard, kb: MetricCatalog) -> list[str]:
+def validate_card(
+    card: MetricCard, kb: MetricCatalog, *, include_references: bool = True
+) -> list[str]:
     """检查一张多表卡片写对没有。返回问题清单，空列表表示没问题。
 
     这些都是**写卡片时就能发现**的错误，但如果不检查，它们不会让程序崩，
@@ -150,6 +676,16 @@ def validate_card(card: MetricCard, kb: MetricCatalog) -> list[str]:
                     f"它们算的是同一个值，比值恒等于 1。要区分口径必须写不同的 filters"
                 )
             seen[fingerprint] = component.key
+
+    # 引用了单表卡的分量必须双侧核得上（来源表 / 聚合式 / 固定过滤 / 分区 /
+    # app_name 维度）。核对不过时把**具体哪个分量、哪一处**说出来，不静默
+    # 退回到一个别的产品口径。
+    #
+    # `include_references=False` 只用于模型加载阶段：结构错误（表/键）仍然
+    # 拦加载，而跨卡引用漂移属于“这张组合卡暂不能执行”，其它单表仍要能加载、
+    # 热更新和执行；真正查询这张组合卡时再用默认参数核一次。
+    if include_references:
+        problems.extend(product_capability(card, kb).problems)
 
     return problems
 
@@ -245,13 +781,27 @@ def build_sql(
     partition_clause 会原样出现在**每一个**分量的子查询里——关联的两边必须落在
     同一个分区区间上，否则算出来的比率是「今天的分子比昨天的分母」，数字毫无意义。
     """
-    core = _build_core(card, partition_clause, kb)
-    if not time_grain:
-        return core
-    return _wrap_by_time_grain(card, core, time_grain)
+    return build_multi(
+        card, partition_clause, kb, time_grain=time_grain
+    ).sql
 
 
-def _build_core(card: MetricCard, partition_clause: str, kb: MetricCatalog) -> str:
+def _side_where(
+    component: MetricComponent,
+    partition_clause: str,
+    side_filters: list[str] | None,
+) -> str:
+    """一个分量子查询的 WHERE：日期占位符与护栏共用同一份渲染结果。"""
+    filters = render_card_filters(component.filters, partition_clause)
+    return " AND ".join([partition_clause, *filters, *(side_filters or [])])
+
+
+def _build_core(
+    card: MetricCard,
+    partition_clause: str,
+    kb: MetricCatalog,
+    side_filters: list[str] | None = None,
+) -> str:
     """按关联键（通常是 pt）逐一对齐的那层 SQL——即"每天一行"的那份结果。"""
     join = card.join
     aliases = component_aliases(card)
@@ -268,8 +818,7 @@ def _build_core(card: MetricCard, partition_clause: str, kb: MetricCatalog) -> s
             # **和护栏共用同一份渲染结果**：`{date}` / `{date_compact}` 在这里
             # 没换掉的话，SQL 里会留一个 `{date}` 字面量，而护栏拿渲染后的片段
             # 去核对必然对不上——一次本来正确的卡片配置会被判成"缺口径过滤"。
-            filters = render_card_filters(component.filters, partition_clause)
-            where = " AND ".join([partition_clause, *filters])
+            where = _side_where(component, partition_clause, side_filters)
             group = ", ".join(dimensions)
             subqueries.append(
                 f"(SELECT {group}, {component.value} AS {component.key}\n"
@@ -286,9 +835,10 @@ def _build_core(card: MetricCard, partition_clause: str, kb: MetricCatalog) -> s
     columns_sql = ", ".join(select_columns)
     subqueries = []
     for component in card.components:
-        filters = render_card_filters(component.filters, partition_clause)
-        where = " AND ".join([partition_clause, *filters])
-        subqueries.append(f"(SELECT {columns_sql}\n   FROM {component.table} WHERE {where})")
+        where = _side_where(component, partition_clause, side_filters)
+        subqueries.append(
+            f"(SELECT {columns_sql}\n   FROM {component.table} WHERE {where})"
+        )
 
     selects = [f"{_key_ref(card, aliases, key)} AS {key}" for key in dimensions]
     for component in card.components:
@@ -302,6 +852,166 @@ def _build_core(card: MetricCard, partition_clause: str, kb: MetricCatalog) -> s
         f"SELECT {', '.join(selects)}\n"
         f"{_join_clause(card, aliases, subqueries)}\n"
         f"GROUP BY {group_by}"
+    )
+
+
+def _build_product_core(
+    card: MetricCard,
+    partition_clause: str,
+    kb: MetricCatalog,
+    *,
+    time_grain: str | None,
+    group_dimension: str,
+    side_filters: list[str] | None,
+) -> AssembledSql:
+    """产品路径：两侧先按**本次目标键**聚合，再按完整共享键全外连接。
+
+    目标键 = [时间粒度别名] + [app_name]（没有时间粒度时只有 app_name）。
+    每一侧都带同一段裸 pt 闭区间、该侧卡片的固定过滤和产品限定；外侧公式
+    仍用卡片声明的 compute.expression，分摊到两侧分量列上。
+    """
+    aliases = component_aliases(card)
+    keys: list[tuple[str, str]] = []
+    if time_grain:
+        expression, alias = time_grain_sql(time_grain, card.partition.key)
+        keys.append((expression, alias))
+    keys.append((group_dimension, group_dimension))
+    key_aliases = [alias for _, alias in keys]
+    key_expressions = [expression for expression, _ in keys]
+
+    subqueries: list[str] = []
+    layers: list[ComponentLayer] = []
+    for component in card.components:
+        filters = render_card_filters(component.filters, partition_clause)
+        where = " AND ".join([partition_clause, *filters, *(side_filters or [])])
+        group = ", ".join(key_expressions)
+        selects = [
+            alias if expression == alias else f"{expression} AS {alias}"
+            for expression, alias in keys
+        ]
+        selects.append(f"{component.value} AS {component.key}")
+        layer_sql = (
+            f"SELECT {', '.join(selects)}\n"
+            f"FROM {component.table} WHERE {where}\n"
+            f"GROUP BY {group}"
+        )
+        subqueries.append(f"({layer_sql})")
+        layers.append(
+            ComponentLayer(
+                key=component.key,
+                sql=layer_sql,
+                filters=tuple(filters),
+                time_expressions=(keys[0][0],) if time_grain else (),
+                group_by=tuple(key_expressions),
+            )
+        )
+
+    selects = [f"{_key_ref(card, aliases, alias)} AS {alias}" for alias in key_aliases]
+    # 分量列各自保留原聚合值（没有这一侧为 NULL），补零只用于相应公式。
+    selects += [f"{aliases[c.key]}.{c.key}" for c in card.components]
+    selects.append(f"{_render_metric_expression(card, aliases)} AS {card.metric}")
+    keyword = {"left": "LEFT JOIN", "inner": "JOIN", "full": "FULL OUTER JOIN"}[card.join.type]
+    first = aliases[card.components[0].key]
+    parts = [f"FROM {subqueries[0]} {first}"]
+    for index in range(1, len(card.components)):
+        right = aliases[card.components[index].key]
+        on_clause = " AND ".join(f"{first}.{alias} = {right}.{alias}" for alias in key_aliases)
+        parts.append(f"{keyword} {subqueries[index]} {right} ON {on_clause}")
+    body = "\n".join(parts)
+    sql = (
+        f"SELECT {', '.join(selects)}\n"
+        f"{body}\n"
+        f"ORDER BY {', '.join(key_aliases)}"
+    )
+    return AssembledSql(
+        sql=sql,
+        layers=tuple(layers),
+        join_on=tuple(key_aliases),
+        join_type=card.join.type,
+    )
+
+
+def build_multi(
+    card: MetricCard,
+    partition_clause: str,
+    kb: MetricCatalog,
+    *,
+    time_grain: str | None = None,
+    group_dimension: str = "",
+    side_filters: list[str] | None = None,
+) -> AssembledSql:
+    """组合卡拼装的唯一入口：返回完整 SQL 与逐分量层。
+
+    `group_dimension` 只能为空或 PRODUCT_DIMENSION，且必须通过双侧核对；
+    没请求产品分组时走原有路径（保持旧 SQL 形状、旧粒度限制和护栏义务）。
+    """
+    if group_dimension:
+        if group_dimension != PRODUCT_DIMENSION:
+            raise ValueError(
+                f"多表指标只支持按 {PRODUCT_DIMENSION} 分组，收到 `{group_dimension}`"
+            )
+        support = product_capability(card, kb)
+        if not support.group_enabled:
+            raise ValueError(
+                f"「{card.qualified}」不能按 {PRODUCT_DIMENSION} 查询："
+                f"{support.group_reason or '未声明产品能力'}"
+            )
+        if time_grain and time_grain not in PRODUCT_TIME_GRAINS:
+            raise ValueError(
+                f"「{card.qualified}」按产品拆分时只支持日 / 周 / 月粒度，收到 `{time_grain}`"
+            )
+        return _build_product_core(
+            card, partition_clause, kb,
+            time_grain=time_grain,
+            group_dimension=group_dimension,
+            side_filters=side_filters,
+        )
+
+    reason = unsupported_grain_reason(card, time_grain)
+    if reason:
+        raise ValueError(reason)
+    core = _build_core(card, partition_clause, kb, side_filters)
+    on_keys = tuple(card.join.keys + card.join.extra_keys)
+    if not time_grain:
+        return AssembledSql(sql=core, join_on=on_keys, join_type=card.join.type)
+    if time_grain == "day":
+        return AssembledSql(
+            sql=_project_day_grain(card, core),
+            projected_day=True,
+            join_on=on_keys,
+            join_type=card.join.type,
+        )
+    return AssembledSql(
+        sql=_wrap_by_time_grain(card, core, time_grain),
+        join_on=on_keys,
+        join_type=card.join.type,
+    )
+
+
+def _project_day_grain(card: MetricCard, core_sql: str) -> str:
+    """显式按天 = 给原日键换别名，**保留原分组的其余维度与分量列**，不跨行求和。
+
+    去重计数类卡片的产出维度可能是 pt + app_name：旧路径把「每天」也走
+    `_wrap_by_time_grain` 的 sum 汇总——同一天不同产品的同一用户被重复计数，
+    app_name 也从结果里消失（执行后被判缺分组列）。投影的行数和逐键值与默认
+    查询完全一致，仅日期列名变成 stat_date。
+    """
+    key = card.partition.key
+    expression, alias = time_grain_sql("day", key)
+    dimensions = output_dimensions(card)
+    selects = [
+        f"{expression} AS {alias}" if dimension.lower() == key.lower() else dimension
+        for dimension in dimensions
+    ]
+    selects += [component.key for component in card.components]
+    selects.append(card.metric)
+    order = [alias] + [
+        dimension for dimension in dimensions if dimension.lower() != key.lower()
+    ]
+    return (
+        f"SELECT {', '.join(selects)}\n"
+        f"FROM (\n{core_sql}\n) per_day\n"
+        f"ORDER BY {', '.join(order)}"
     )
 
 
@@ -341,9 +1051,15 @@ def _wrap_by_time_grain(card: MetricCard, core_sql: str, time_grain: str) -> str
     )
 
 
-def unsupported_grain_reason(card: MetricCard) -> str:
-    """这张卡片能不能换时间粒度；不能就返回一句给人看的原因，能就返回空串。"""
+def unsupported_grain_reason(card: MetricCard, grain: str | None = None) -> str:
+    """这张卡片能不能换时间粒度；不能就返回一句给人看的原因，能就返回空串。
+
+    `grain="day"` 永远放行：显式「每天」只是给原日值换个列别名，不跨组求和。
+    `grain=None` 表示“本次没要求换粒度”，只按原粒度查，不触发粗粒度限制。
+    """
     if not card.is_multi_table:
+        return ""
+    if grain is None or grain == "day":
         return ""
     if not card.join.pre_aggregate:
         return (
@@ -356,7 +1072,53 @@ def unsupported_grain_reason(card: MetricCard) -> str:
             f"「{card.qualified}」的关联键里没有分区列 {card.partition.key}，"
             f"没法按时间粒度汇总"
         )
+    # 显式按天 = 保留原日值，不跨组求和，可加性不适用。
+    problems = non_additive_components(card)
+    if problems:
+        detail = "；".join(reason for _, reason in problems)
+        return (
+            f"「{card.qualified}」只能逐日查询：{detail}。"
+            f"跨天去重人数不能按天加总，周期值需要在原始明细上按周期重新去重。"
+            f"周、月、季、年和「整段/整体」汇总都不支持"
+        )
     return ""
+
+
+def _date_anchored_card(card: MetricCard) -> bool:
+    """卡片的固定过滤里有 `{date}`：口径按**某一天**锚定，跨天没有意义。
+
+    与 `query_metric._date_anchored_card` 同一判据（多表卡片的过滤写在分量上）。
+    """
+    filters = list(card.required_filters)
+    filters.extend(item for component in card.components for item in component.filters)
+    return any("{date" in str(item) for item in filters)
+
+
+def catalog_time_grains(card: MetricCard, kb: MetricCatalog) -> list[str] | None:
+    """目录/编辑器展示的时间粒度，按卡片真实支持能力收窄。
+
+    **只影响展示层**，服务端执行前的拒绝逻辑不变（`unsupported_grain_reason` /
+    `build_multi` 仍按原判据拦截）。返回 `None` 表示能力完整，前端沿用
+    天/周/月/季/年五项；返回列表则只展示这些项。
+    """
+    if card.is_multi_table:
+        support = product_capability(card, kb)
+        if support.declared:
+            # 已声明产品能力的组合卡：只有分组路径通过核对时才开放周/月。
+            # 明细关联卡的 `group_enabled=False`，分组与粗粒度都不可用。
+            if support.enabled and support.group_enabled:
+                if unsupported_grain_reason(card, "week"):
+                    return ["天"]
+                return ["天", "周", "月"]
+            return ["天"]
+        # 旧的无引用组合卡不反向猜测产品能力，只按原粒度限制展示。
+        if _date_anchored_card(card) or card.rolling_window or unsupported_grain_reason(card, "week"):
+            return ["天"]
+        return None
+    # 单表卡的粒度由模型/编译器作用在分区列上；滚动窗口和日期锚定卡只能逐日。
+    if _date_anchored_card(card) or card.rolling_window:
+        return ["天"]
+    return None
 
 
 def declared_filters(card: MetricCard, partition_clause: str = "") -> list[str]:
