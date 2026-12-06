@@ -12,7 +12,8 @@
 -- 6. App 归属优先取用户表 userinfo.app_name（与支付、unified 口径一致，2026-09-15 调整）；
 --    仅当用户表关联缺失时才回退到 ios / android 退款源记录中的 app id（unified 无源 app id）。
 -- 7. android raw_notification 实测为外层 JSON 字符串包内层 JSON，必须先取 '$' 解包再读取业务字段。
--- 8. 单日时间过滤：只处理 bizdate 当天的退款（created_at / received_at 的 yyyyMMdd = bizdate）。
+-- 8. 时间窗口：每次回刷 bizdate-4 ~ bizdate 共 5 天（created_at / received_at 的 yyyyMMdd 落在窗口内）。
+--    pt 由退款时间动态生成，按美东日期落分区；空结果不会清空任何历史分区。
 -- 9. 退款金额为正数：unified 优先使用退款流水 amount；ios / android 按当天商品价格维表估算。
 -- 10. 新老用户统一使用 is_new_user，与 dwd_trade_payment_di 保持一致；
 --     userinfo.created_at 日期等于退款 pt 时为 1，否则为 0。
@@ -41,8 +42,9 @@ partitioned by (pt string comment '退款日期，yyyyMMdd')
 stored as aliorc
 lifecycle 36500;
 
--- 单日分区写入：只覆盖 bizdate 分区；本次 select 结果不会写入其它日期分区。
-insert overwrite table dwd_trade_refund_di partition (pt = '${bizdate}')
+-- 动态分区写入最近 5 天（bizdate-4 ~ bizdate）；pt 由退款时间生成，按美东日期落分区。
+-- insert overwrite 只覆盖本次 select 实际产出的 pt 分区，空结果不会清空任何分区。
+insert overwrite table dwd_trade_refund_di partition (pt)
 select
     t1.record_id,
     t1.order_id,
@@ -57,7 +59,8 @@ select
     t1.currency,
     cast(case when t1.pay_source = 'unified' and t1.source_amount > 0 then t1.source_amount else coalesce(t3.price, 0) end as decimal(19,4)) as amount,
     case when date_format(t2.created_at, 'yyyyMMdd') = t1.pt then 1 else 0 end as is_new_user,
-    t1.refund_time
+    t1.refund_time,
+    t1.pt
 from (
     -- ================================================================
     -- 一、ios 退款：按 ios_transaction_id 去重
@@ -99,7 +102,7 @@ from (
         from sitindw.ods_prod_pg_dora_archat_user_ios_transaction_history_rt
         where ops_type = 'REFUND'
           and ios_transaction_id is not null
-          and date_format(created_at, 'yyyyMMdd') = '${bizdate}'
+          and date_format(created_at, 'yyyyMMdd') between to_char(dateadd(to_date('${bizdate}'), -4, 'dd'), 'yyyymmdd') and '${bizdate}'
     ) t
     where rn = 1
 
@@ -154,7 +157,7 @@ from (
                     else get_json_object(cast(raw_notification as string), '$')
                 end as notification
             from sitindw.ods_prod_pg_dora_archat_user_android_transaction_history_rt
-            where date_format(received_at, 'yyyyMMdd') = '${bizdate}'
+            where date_format(received_at, 'yyyyMMdd') between to_char(dateadd(to_date('${bizdate}'), -4, 'dd'), 'yyyymmdd') and '${bizdate}'
         ) t
         where get_json_object(t.notification, '$.recordType') = 'VOIDED_PURCHASE'
           and get_json_object(t.notification, '$.orderId') is not null
@@ -206,7 +209,7 @@ from (
         where t1.status = 'SUCCESS'
           and t1.transaction_type = 'REFUND'
           and lower(t1.provider) in ('waffo', 'onerway', 'payer_max', 'clink')
-          and date_format(t1.created_at, 'yyyyMMdd') = '${bizdate}'
+          and date_format(t1.created_at, 'yyyyMMdd') between to_char(dateadd(to_date('${bizdate}'), -4, 'dd'), 'yyyymmdd') and '${bizdate}'
     ) t
     where rn = 1
 ) t1

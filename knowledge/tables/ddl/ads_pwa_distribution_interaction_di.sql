@@ -1,0 +1,65 @@
+-- ads_pwa_distribution_interaction_di
+-- 由 src.sync_schema.py --ddl 从 sitindw 拉取，**不要手工编辑**。
+-- 改表结构请改数仓再重新同步；字段注释是取数 agent 的能力上限，值得写全。
+-- 下面只是把单行 DDL 拆成一行一个字段便于阅读，内容与 SHOW CREATE TABLE 一致。
+
+CREATE TABLE IF NOT EXISTS sitindw.ads_pwa_distribution_interaction_di(
+    face_score_type STRING COMMENT '颜值类型：小美、非小美、ALL 全部',
+    register_type STRING COMMENT '注册时长类型：当日新增、新增1-7天、新增7天以上、ALL 全部',
+    distributed_users BIGINT COMMENT '被分发人数（划卡/视频/消息）：划卡目标、发消息女端、在线上线用户三集合并集按 user_id 去重，三个渠道人数不能相加；「视频」渠道为在线日表接单用户（receive_video_count > 0），与视频分发人数（PAID 视频通话）口径不同',
+    swipe_distributed_users BIGINT COMMENT '划卡分发人数：当日有划卡记录（target_type = female_user）的去重目标用户数',
+    message_distributed_users BIGINT COMMENT '消息分发人数：当日 PWA4 正向流水去重收款女端数（与消息分发流水 FINISH 消息逐条对应）',
+    video_distributed_users BIGINT COMMENT '视频分发人数（有接单人数）：PAID 视频通话（时长大于 0）去重女端数，与在线日表接单标记口径不同',
+    message_received_users BIGINT COMMENT '收消息人数（女用户）：当日收到 ≥1 条男方消息的 PWA 女端去重人数，判定为 msg 非空且 trim 后非空（源侧 msg_index ≥ 1 的 msg 即男端原文，两条件实测人数一致），不限定 source',
+    swipe_male_users_per_user DECIMAL(19,4) COMMENT '人均被划卡男用户数（人）：目标用户级去重男用户数的组内均值',
+    swipe_exposure_count BIGINT COMMENT '划卡曝光次数（PV）：划卡记录条数',
+    swipe_right_swipe_count BIGINT COMMENT '右滑次数（PV）：is_like = true 的记录条数',
+    swipe_male_users_p10 DECIMAL(19,4) COMMENT '被划卡分发男用户分位数·P10，去重男用户/目标用户：目标级样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    swipe_male_users_p20 DECIMAL(19,4) COMMENT '被划卡分发男用户分位数·P20，去重男用户/目标用户：目标级样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    swipe_male_users_p30 DECIMAL(19,4) COMMENT '被划卡分发男用户分位数·P30，去重男用户/目标用户：目标级样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    swipe_male_users_p40 DECIMAL(19,4) COMMENT '被划卡分发男用户分位数·P40，去重男用户/目标用户：目标级样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    swipe_male_users_p50 DECIMAL(19,4) COMMENT '被划卡分发男用户分位数·P50，去重男用户/目标用户：目标级样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    swipe_male_users_p60 DECIMAL(19,4) COMMENT '被划卡分发男用户分位数·P60，去重男用户/目标用户：目标级样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    swipe_male_users_p70 DECIMAL(19,4) COMMENT '被划卡分发男用户分位数·P70，去重男用户/目标用户：目标级样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    swipe_male_users_p80 DECIMAL(19,4) COMMENT '被划卡分发男用户分位数·P80，去重男用户/目标用户：目标级样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    swipe_male_users_p90 DECIMAL(19,4) COMMENT '被划卡分发男用户分位数·P90，去重男用户/目标用户：目标级样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    swipe_male_users_p95 DECIMAL(19,4) COMMENT '被划卡分发男用户分位数·P95，去重男用户/目标用户：目标级样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    swipe_male_users_p100 DECIMAL(19,4) COMMENT '被划卡分发男用户分位数·P100，去重男用户/目标用户：目标级样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    call_male_users_p10 DECIMAL(19,4) COMMENT '通话男用户分位数·P10，去重男用户/女用户：女端级时长 < 10000 秒订单去重男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    call_male_users_p20 DECIMAL(19,4) COMMENT '通话男用户分位数·P20，去重男用户/女用户：女端级时长 < 10000 秒订单去重男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    call_male_users_p30 DECIMAL(19,4) COMMENT '通话男用户分位数·P30，去重男用户/女用户：女端级时长 < 10000 秒订单去重男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    call_male_users_p40 DECIMAL(19,4) COMMENT '通话男用户分位数·P40，去重男用户/女用户：女端级时长 < 10000 秒订单去重男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    call_male_users_p50 DECIMAL(19,4) COMMENT '通话男用户分位数·P50，去重男用户/女用户：女端级时长 < 10000 秒订单去重男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    call_male_users_p60 DECIMAL(19,4) COMMENT '通话男用户分位数·P60，去重男用户/女用户：女端级时长 < 10000 秒订单去重男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    call_male_users_p70 DECIMAL(19,4) COMMENT '通话男用户分位数·P70，去重男用户/女用户：女端级时长 < 10000 秒订单去重男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    call_male_users_p80 DECIMAL(19,4) COMMENT '通话男用户分位数·P80，去重男用户/女用户：女端级时长 < 10000 秒订单去重男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    call_male_users_p90 DECIMAL(19,4) COMMENT '通话男用户分位数·P90，去重男用户/女用户：女端级时长 < 10000 秒订单去重男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    call_male_users_p95 DECIMAL(19,4) COMMENT '通话男用户分位数·P95，去重男用户/女用户：女端级时长 < 10000 秒订单去重男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    call_male_users_p100 DECIMAL(19,4) COMMENT '通话男用户分位数·P100，去重男用户/女用户：女端级时长 < 10000 秒订单去重男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    right_swipe_rate_p10 DECIMAL(19,6) COMMENT '右滑率分位数·P10，比例：目标级 likes / exposures 样本连续线性插值并 round 6，无样本为 NULL，不能相加或平均',
+    right_swipe_rate_p20 DECIMAL(19,6) COMMENT '右滑率分位数·P20，比例：目标级 likes / exposures 样本连续线性插值并 round 6，无样本为 NULL，不能相加或平均',
+    right_swipe_rate_p30 DECIMAL(19,6) COMMENT '右滑率分位数·P30，比例：目标级 likes / exposures 样本连续线性插值并 round 6，无样本为 NULL，不能相加或平均',
+    right_swipe_rate_p40 DECIMAL(19,6) COMMENT '右滑率分位数·P40，比例：目标级 likes / exposures 样本连续线性插值并 round 6，无样本为 NULL，不能相加或平均',
+    right_swipe_rate_p50 DECIMAL(19,6) COMMENT '右滑率分位数·P50，比例：目标级 likes / exposures 样本连续线性插值并 round 6，无样本为 NULL，不能相加或平均',
+    right_swipe_rate_p60 DECIMAL(19,6) COMMENT '右滑率分位数·P60，比例：目标级 likes / exposures 样本连续线性插值并 round 6，无样本为 NULL，不能相加或平均',
+    right_swipe_rate_p70 DECIMAL(19,6) COMMENT '右滑率分位数·P70，比例：目标级 likes / exposures 样本连续线性插值并 round 6，无样本为 NULL，不能相加或平均',
+    right_swipe_rate_p80 DECIMAL(19,6) COMMENT '右滑率分位数·P80，比例：目标级 likes / exposures 样本连续线性插值并 round 6，无样本为 NULL，不能相加或平均',
+    right_swipe_rate_p90 DECIMAL(19,6) COMMENT '右滑率分位数·P90，比例：目标级 likes / exposures 样本连续线性插值并 round 6，无样本为 NULL，不能相加或平均',
+    right_swipe_rate_p95 DECIMAL(19,6) COMMENT '右滑率分位数·P95，比例：目标级 likes / exposures 样本连续线性插值并 round 6，无样本为 NULL，不能相加或平均',
+    right_swipe_rate_p100 DECIMAL(19,6) COMMENT '右滑率分位数·P100，比例：目标级 likes / exposures 样本连续线性插值并 round 6，无样本为 NULL，不能相加或平均',
+    message_male_users_p10 DECIMAL(19,4) COMMENT '消息分发男用户分位数·P10，去重男用户/发消息女用户：女端级去重 PWA4 付款男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    message_male_users_p20 DECIMAL(19,4) COMMENT '消息分发男用户分位数·P20，去重男用户/发消息女用户：女端级去重 PWA4 付款男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    message_male_users_p30 DECIMAL(19,4) COMMENT '消息分发男用户分位数·P30，去重男用户/发消息女用户：女端级去重 PWA4 付款男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    message_male_users_p40 DECIMAL(19,4) COMMENT '消息分发男用户分位数·P40，去重男用户/发消息女用户：女端级去重 PWA4 付款男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    message_male_users_p50 DECIMAL(19,4) COMMENT '消息分发男用户分位数·P50，去重男用户/发消息女用户：女端级去重 PWA4 付款男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    message_male_users_p60 DECIMAL(19,4) COMMENT '消息分发男用户分位数·P60，去重男用户/发消息女用户：女端级去重 PWA4 付款男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    message_male_users_p70 DECIMAL(19,4) COMMENT '消息分发男用户分位数·P70，去重男用户/发消息女用户：女端级去重 PWA4 付款男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    message_male_users_p80 DECIMAL(19,4) COMMENT '消息分发男用户分位数·P80，去重男用户/发消息女用户：女端级去重 PWA4 付款男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    message_male_users_p90 DECIMAL(19,4) COMMENT '消息分发男用户分位数·P90，去重男用户/发消息女用户：女端级去重 PWA4 付款男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    message_male_users_p95 DECIMAL(19,4) COMMENT '消息分发男用户分位数·P95，去重男用户/发消息女用户：女端级去重 PWA4 付款男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均',
+    message_male_users_p100 DECIMAL(19,4) COMMENT '消息分发男用户分位数·P100，去重男用户/发消息女用户：女端级去重 PWA4 付款男用户样本连续线性插值并 round 4，无样本为 NULL，不能相加或平均'
+)
+PARTITIONED BY (
+    pt STRING COMMENT '业务日期，yyyyMMdd'
+)
+STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='PWA 女端分发与互动日报') LIFECYCLE 36500;

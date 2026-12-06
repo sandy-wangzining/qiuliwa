@@ -13,6 +13,8 @@
 --    Onerway：transaction_status = 'S'。
 -- 4. 统计日期：取订单最后一次支付尝试的美东日期（pt），即终态日期；每日回刷最近 90 天，
 --    覆盖跨天重试与源数据修正。
+--    注意：只统计 90 天窗口内的尝试；跨窗口订单的 attempt_no 可能与全历史回溯结果不同，
+--    全历史真值需要用回溯 SQL（把窗口改为全历史）重算。
 -- 5. attempt_no：订单完成终态时的尝试序号，等于累计尝试次数，取值为字符串 '1'、'2'、'3'…，不设上限。
 -- 6. 汇总层级：channel、order_result、attempt_no 任一为 'ALL' 即为该维度的汇总行，由 group by ... with cube 生成；
 --    汇总行与明细行不可相加，看板按需选择层级。
@@ -63,7 +65,8 @@ from (
                 order_id as order_key,
                 case when (pt >= '20260929' and order_status = 'Success') or (pt < '20260929' and settlement_amount > 0) then 1 else 0 end as is_success
             from sitindw.dwd_trade_clink_settlement_di
-            where pt between to_char(dateadd(to_date('${bizdate}', 'yyyymmdd'), -89, 'dd'), 'yyyymmdd') and '${bizdate}'
+            where pt >= to_char(dateadd(to_date('${bizdate}', 'yyyyMMdd'), -89, 'dd'), 'yyyyMMdd')
+              and pt <= '${bizdate}'
               and transaction_type = 'payment'
               and settlement_currency = 'USD'
               and order_id is not null
@@ -76,7 +79,8 @@ from (
                 order_id as order_key,
                 case when coalesce(event_type, '') not in ('AUTHENTICATION_FAILURE', 'AUTHORIZATION_FAILURE') then 1 else 0 end as is_success
             from sitindw.dwd_trade_waffo_settlement_di
-            where pt between to_char(dateadd(to_date('${bizdate}', 'yyyymmdd'), -89, 'dd'), 'yyyymmdd') and '${bizdate}'
+            where pt >= to_char(dateadd(to_date('${bizdate}', 'yyyyMMdd'), -89, 'dd'), 'yyyyMMdd')
+              and pt <= '${bizdate}'
               and transaction_type = 'PAYMENT'
               and settlement_currency = 'USD'
               and order_id is not null
@@ -89,7 +93,8 @@ from (
                 merchant_order_id as order_key,
                 case when transaction_status = 'S' then 1 else 0 end as is_success
             from sitindw.dwd_trade_onerway_settlement_di
-            where pt between to_char(dateadd(to_date('${bizdate}', 'yyyymmdd'), -89, 'dd'), 'yyyymmdd') and '${bizdate}'
+            where pt >= to_char(dateadd(to_date('${bizdate}', 'yyyyMMdd'), -89, 'dd'), 'yyyyMMdd')
+              and pt <= '${bizdate}'
               and transaction_type = 'SALE'
               and settlement_currency = 'USD'
               and merchant_order_id is not null

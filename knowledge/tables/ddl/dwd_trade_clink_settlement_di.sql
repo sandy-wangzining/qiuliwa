@@ -35,7 +35,9 @@ CREATE TABLE IF NOT EXISTS sitindw.dwd_trade_clink_settlement_di(
     customer_id STRING COMMENT 'Clink 客户号（源 Customer ID，可能为空，20260929 起有值）',
     ip_country STRING COMMENT 'IP 国家（源 IP country，可能为空，20260929 起有值）',
     created_time_utc STRING COMMENT '交易创建时间（UTC 原文，源 Created time (UTC)，20261109 起新增）',
-    settlement_time_utc STRING COMMENT '结算时间（UTC 原文，源 Settlement time (UTC)，20261109 起新增，可能为空）'
+    settlement_time_utc STRING COMMENT '结算时间（UTC 原文，源 Settlement time (UTC)，20261109 起新增，可能为空）',
+    charge_created_time STRING COMMENT '扣款/charge 创建时间（源 Charge created time，20261120 起有值，可能为空）',
+    charge_created_time_utc STRING COMMENT '扣款/charge 创建时间（UTC 原文，源 Charge created time (UTC)，20261120 起有值，可能为空）'
 )
 PARTITIONED BY (
     pt STRING COMMENT '交易日期（美东），yyyyMMdd'

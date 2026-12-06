@@ -25,4 +25,4 @@ CREATE TABLE IF NOT EXISTS sitindw.dws_user_ug_profile_df(
 PARTITIONED BY (
     pt STRING
 )
-STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='投放转化注册用户归因信息');
+STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='投放转化注册用户归因信息') LIFECYCLE 36500;

@@ -24,4 +24,4 @@ CREATE TABLE IF NOT EXISTS sitindw.dwd_traffic_af_event_di(
 PARTITIONED BY (
     pt STRING COMMENT '事件日期（America/New_York）yyyyMMdd；只由 event_time 转换，event_time 为空的行不进入'
 )
-STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='AF/Adjust 回传事件；与 PG records_YYYYMM 的 16 个业务字段一致；pt=事件时间美东日；event_time 为空的行不进入');
+STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='AF/Adjust 回传事件；与 PG records_YYYYMM 的 16 个业务字段一致；pt=事件时间美东日；event_time 为空的行不进入') LIFECYCLE 36500;

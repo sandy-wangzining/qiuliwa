@@ -34,7 +34,9 @@ create table if not exists dwd_trade_clink_settlement_di (
     customer_id           string         comment 'Clink 客户号（源 Customer ID，可能为空，20260929 起有值）',
     ip_country            string         comment 'IP 国家（源 IP country，可能为空，20260929 起有值）',
     created_time_utc      string         comment '交易创建时间（UTC 原文，源 Created time (UTC)，20261109 起新增）',
-    settlement_time_utc   string         comment '结算时间（UTC 原文，源 Settlement time (UTC)，20261109 起新增，可能为空）'
+    settlement_time_utc   string         comment '结算时间（UTC 原文，源 Settlement time (UTC)，20261109 起新增，可能为空）',
+    charge_created_time   string         comment '扣款/charge 创建时间（源 Charge created time，20261120 起有值，可能为空）',
+    charge_created_time_utc  string         comment '扣款/charge 创建时间（UTC 原文，源 Charge created time (UTC)，20261120 起有值，可能为空）'
 )
 comment 'Clink 结算明细：逐笔交易（含渠道费、净结算额），按交易日期（美东）分区'
 partitioned by (pt string comment '交易日期（美东），yyyyMMdd')
@@ -76,6 +78,8 @@ select
     ip_country,
     created_time_utc,
     settlement_time_utc,
+    charge_created_time,
+    charge_created_time_utc,
     to_char(from_utc_timestamp(cast(created_time as datetime), 'America/New_York'), 'yyyymmdd') as pt
 from sitindw.ods_clink_settlement_details_di
 -- ① 源读 bizdate-1 与 bizdate 两个文件分区（where 里的 pt 是源分区）

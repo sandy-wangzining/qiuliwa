@@ -13,4 +13,4 @@ CREATE TABLE IF NOT EXISTS sitindw.dws_female_profile_dq_hi(
 PARTITIONED BY (
     pt STRING COMMENT '美东小时 yyyyMMddHH = MAX_PT(hf)'
 )
-STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='女端画像链路·数据质量断言（feature_df -> pd_hf -> hf -> hf_5min）') LIFECYCLE 90;
+STORED AS aliorc TBLPROPERTIES ('columnar.nested.type'='true', 'comment'='女端画像链路·数据质量断言（feature_df -> pd_hf -> hf -> hf_5min）') LIFECYCLE 36500;
