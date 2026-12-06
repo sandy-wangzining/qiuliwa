@@ -20781,8 +20781,8 @@ metrics:
       refresh: 每日产出 T-1
       owner: 待口径 owner 确认
       caveats:
-      - 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。roas 等比率字段不能 sum，需用 revenue/spend
-        重算。
+      - 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。spend/impressions/clicks/installs/conversions/purchase_cnt/purchase_value
+        是可加列；revenue/new_revenue 是按 level_id 关联的，重复键行相同，**不能求和**（会翻倍）。roas 等比率字段不能 sum，需用 revenue/spend 重算。
       compute_note: 投放层级安装数合计。
       is_ratio: null
       dataset: dws_ug_level_stat_di
@@ -20841,69 +20841,9 @@ metrics:
       refresh: 每日产出 T-1
       owner: 待口径 owner 确认
       caveats:
-      - 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。roas 等比率字段不能 sum，需用 revenue/spend
-        重算。
+      - 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。spend/impressions/clicks/installs/conversions/purchase_cnt/purchase_value
+        是可加列；revenue/new_revenue 是按 level_id 关联的，重复键行相同，**不能求和**（会翻倍）。roas 等比率字段不能 sum，需用 revenue/spend 重算。
       compute_note: 投放层级购买金额（美元）。
-      is_ratio: null
-      dataset: dws_ug_level_stat_di
-- name: ug_new_revenue
-  description: 投放层级新用户收入（美元）
-  ai_context:
-    synonyms:
-    - 投放新用户收入
-  expression:
-    dialects:
-    - dialect: MAXCOMPUTE
-      expression: sum(dws_ug_level_stat_di.new_revenue)
-  nonportable_extensions:
-  - vendor_name: QIULIWA
-    data:
-      domain: sitin
-      components: []
-      join: null
-      layer: DWS
-      partition:
-        key: pt
-        format: yyyymmdd
-        timezone: Asia/Shanghai
-      entity_columns:
-      - name: channel
-        desc: channel
-        synonyms: []
-        values: []
-        expression: ''
-        type: string
-        is_time: false
-      - name: level
-        desc: level
-        synonyms: []
-        values: []
-        expression: ''
-        type: string
-        is_time: false
-      - name: level_name
-        desc: level_name
-        synonyms: []
-        values: []
-        expression: ''
-        type: string
-        is_time: false
-      rolling_window: false
-      required_filters:
-      - level = 'campaign'（锁定广告计划层，避免跨层级重复统计）
-      blocked_filters: {}
-      reference_sql: 'select sum(new_revenue) AS ug_new_revenue
-
-        from sitindw.dws_ug_level_stat_di
-
-        where {partition}'
-      upstream: ''
-      refresh: 每日产出 T-1
-      owner: 待口径 owner 确认
-      caveats:
-      - 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。roas 等比率字段不能 sum，需用 revenue/spend
-        重算。
-      compute_note: 投放层级新用户收入（美元）。
       is_ratio: null
       dataset: dws_ug_level_stat_di
 - name: coin_income

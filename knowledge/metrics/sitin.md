@@ -3318,7 +3318,7 @@ where {partition}
 
 #### 坑
 
-- 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。roas 等比率字段不能 sum，需用 revenue/spend 重算。
+- 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。spend/impressions/clicks/installs/conversions/purchase_cnt/purchase_value 是可加列；revenue/new_revenue 是按 level_id 关联的，重复键行相同，**不能求和**（会翻倍）。roas 等比率字段不能 sum，需用 revenue/spend 重算。
 
 ### ug_purchase_value 投放购买金额
 
@@ -3354,43 +3354,8 @@ where {partition}
 
 #### 坑
 
-- 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。roas 等比率字段不能 sum，需用 revenue/spend 重算。
+- 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。spend/impressions/clicks/installs/conversions/purchase_cnt/purchase_value 是可加列；revenue/new_revenue 是按 level_id 关联的，重复键行相同，**不能求和**（会翻倍）。roas 等比率字段不能 sum，需用 revenue/spend 重算。
 
-### ug_new_revenue 投放新用户收入
-
-```yaml
-metric: ug_new_revenue
-aliases: [投放新用户收入]
-domain: sitin
-definition: 投放层级新用户收入（美元）
-source_table: sitindw.dws_ug_level_stat_di
-layer: DWS
-partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
-compute: {expression: sum(new_revenue) AS ug_new_revenue}
-entity_columns:
-- {name: channel, desc: channel}
-- {name: level, desc: level}
-- {name: level_name, desc: level_name}
-required_filters: [level = 'campaign'（锁定广告计划层，避免跨层级重复统计）]
-refresh: 每日产出 T-1
-owner: 待口径 owner 确认
-```
-
-#### 口径
-
-投放层级新用户收入（美元）。
-
-#### 参考 SQL
-
-```sql
-select sum(new_revenue) AS ug_new_revenue
-from sitindw.dws_ug_level_stat_di
-where {partition}
-```
-
-#### 坑
-
-- 按投放层级汇总；level 有 account/campaign/adset/ad 四层，必须锁定 level=campaign，否则跨层级相加会重复统计。roas 等比率字段不能 sum，需用 revenue/spend 重算。
 
 ### coin_income 金币收入
 
