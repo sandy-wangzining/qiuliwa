@@ -272,6 +272,7 @@ components:
   table: sitindw.dwd_trade_refund_di
   value: sum(amount)
   filters: []
+  missing: zero
 - key: payment
   metric_ref: payment_amount
   table: sitindw.dwd_trade_payment_di
@@ -320,6 +321,7 @@ FULL OUTER JOIN (SELECT pt, sum(amount) AS payment
 
 - **这是同日口径，不是同批订单口径。** 今天的退款里包含昨天甚至上个月下单的订单，分子分母不是同一批订单
 - 分子为零要兜底：某天没有退款时 `refund` 是 NULL，不 `coalesce` 会得到 NULL；正确的退款率是 0%。
+- 退款表**缺分区**也按 0 计（分量声明 `missing: zero`）：缺分区既可能是那一天没有退款，也可能是 ETL 还没跑；卡片口径把「没有退款」当作正常情况，统计范围会注明哪些天按 0 处理。
 - 按天/月/维度汇总时，退款率要用 `sum(refund) / sum(payment)` 重算，不能把每天的退款率平均；卡片的多表拼装已经按这个规则做
 - 分母（当日支付金额）为 0 时结果是 null，不是 0——没有支付就没有退款率可言。
   **这里和 ads_commercialization_di 不一致**：那张报表的兜底策略是「营收为 0 就给 0」，本卡片给 null。
@@ -345,6 +347,7 @@ components:
   table: sitindw.dwd_trade_refund_di
   value: sum(amount)
   filters: []
+  missing: zero
 join:
   type: full
   pre_aggregate: true
@@ -362,6 +365,7 @@ owner: 待口径 owner 确认
 #### 口径
 
 **两侧都要 coalesce**：某天没有支付时，支付那一侧的子查询不产出行，FULL JOIN 后 `pay` 是 NULL；只给 `refund` 套 coalesce 会得到 `NULL - 数字 = NULL`。正确写法是 `coalesce(pay, 0) - coalesce(refund, 0)`。
+退款分量声明了 `missing: zero`：退款表缺分区时按 0 计（缺分区既可能是那天没有退款，也可能是 ETL 还没跑），统计范围会注明哪些天按 0 处理；支付分量仍要求分区已产出。
 注意这是毛净额（营收减退款），**没有扣渠道抽成**；
 要扣抽成的口径是「预计到账」，那需要按 channel 关联 dim_trade_fee_rate_df。
 
@@ -391,7 +395,93 @@ FULL OUTER JOIN (SELECT pt, sum(amount) AS refund
 - **没扣渠道抽成**。
   真实到手还要减 fee_amount（按 channel 关联 dim_trade_fee_rate_df 的费率），那是另一个口径
 - 两侧都要 coalesce：退款表某天无数据时按 0，支付表某天无数据时也按 0；如果两侧都查不到，查询结果仍是空集（会报「查不到数据」而不是 0）
+- 退款表缺分区（包括整天没有分区）按 0 计（`missing: zero`），统计范围会注明；支付表缺分区仍按未产出拒绝
 - 与 ads_commercialization_di 的 net_amount 不同：那边还减了抽成（营收 - 抽成 - 退款），本卡片只减退款
+
+### daily_profit 每日利润
+
+```yaml
+metric: daily_profit
+aliases: [每日利润, 日利润, 每天利润, 每天的利润, 利润, 每日盈利, 每天赚多少]
+domain: sitin
+definition: 当日支付金额减去当日退款金额与当日投放花费（XMP 广告系列口径、按渠道扣返点）；这是按天对齐的现金流利润，不是 ADS 的 business_profit（不扣渠道抽成、推理成本、阿里云账单与提现）
+components:
+- key: pay
+  table: sitindw.dwd_trade_payment_di
+  value: sum(amount)
+  filters: []
+- key: refund
+  table: sitindw.dwd_trade_refund_di
+  value: sum(amount)
+  filters: []
+  missing: zero
+- key: media_spend
+  table: sitindw.dwd_traffic_xmp_campaign_di
+  value: >-
+    cast(sum(coalesce(spend, 0) * case channel
+    when 'facebook' then 0.97 when 'tiktok' then 0.96 else 1 end)
+    as decimal(19,4))
+  filters: []
+join:
+  type: full
+  pre_aggregate: true
+  keys: [pt]
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: 'coalesce(pay, 0) - coalesce(refund, 0) - coalesce(media_spend, 0)'}
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+跨交易域与投放域：`pay` 是 `dwd_trade_payment_di` 的 `sum(amount)`，`refund` 是 `dwd_trade_refund_di` 的 `sum(amount)`，`media_spend` 是 `dwd_traffic_xmp_campaign_di` 的净花费——逐行复刻 ADS ETL 的返点公式：`facebook × 0.97`、`tiktok × 0.96`、其余（含 google）× 1，先乘后 `sum`，再 `cast` 成 `decimal(19,4)`。
+三个分量各自按 `pt` 预聚合，再 `full join` 对齐，最后 `coalesce(pay, 0) - coalesce(refund, 0) - coalesce(media_spend, 0)`。利润可以为负，不按 0 兜底。
+这不是 ADS 的 `business_profit`：本卡片严格按「收入 - 退款 - 投放」只扣两项，不扣渠道抽成、推理成本、阿里云账单与提现。与 ADS 对账时对象是 `pay_amount - refund_amount - ad_spend_amount`（即 `net_amount - ad_spend_amount`），不是 `business_profit`。
+
+#### 上游
+
+支付与退款是交易域 DWD 明细，分区时区按美东推断（待 owner 确认）；投放是 `dwd_traffic_xmp_campaign_di`，`pt` 是账户时区 UTC+8 的广告日，`currency` 是账户币种（当前均为 USD，未做汇率换算）。
+三张表按 `pt` 标签同日对齐，不是同一个 UTC 24 小时：交易 `pt=20261115` 是美东 2026-11-15；投放 `pt=20261115` 是北京时间 2026-11-15（约美东 11-14 11:00 至 11-15 11:00）。本卡复刻 ADS ETL 的 `full join ... on pt`，不自行把投放平移一天。
+
+#### 参考 SQL
+
+```sql
+SELECT coalesce(t1.pt, t2.pt, t3.pt) AS pt,
+       t1.pay, t2.refund, t3.media_spend,
+       coalesce(t1.pay, 0) - coalesce(t2.refund, 0) - coalesce(t3.media_spend, 0) AS daily_profit
+FROM (SELECT pt, sum(amount) AS pay
+      FROM sitindw.dwd_trade_payment_di WHERE {partition}
+      GROUP BY pt) t1
+FULL OUTER JOIN (SELECT pt, sum(amount) AS refund
+      FROM sitindw.dwd_trade_refund_di WHERE {partition}
+      GROUP BY pt) t2 ON t1.pt = t2.pt
+FULL OUTER JOIN (SELECT pt,
+        cast(sum(coalesce(spend, 0) * case channel
+          when 'facebook' then 0.97 when 'tiktok' then 0.96 else 1 end)
+          as decimal(19,4)) AS media_spend
+      FROM sitindw.dwd_traffic_xmp_campaign_di WHERE {partition}
+      GROUP BY pt) t3 ON coalesce(t1.pt, t2.pt) = t3.pt
+ORDER BY pt
+```
+
+#### 坑
+
+- 投放与交易按 `pt` 标签同日对齐，不是同一 UTC 时刻；本卡复刻 ADS ETL 的 `full join on pt`，不自行平移一天。真正的美东日界需要新增 ETL/派生表。
+- 返点率同时硬编码在 ADS ETL（`ads_core_index_total_di.sql` 的 t4）与本卡；ETL 变更必须同步本卡，否则两边会静默漂移。
+- Google 包含在内、乘 1；ADS 页面头部注释「不含 Google」是过期文档，以 SQL 为准。
+- 币种未换算；出现非 USD 账户会静默混币，验收必须检查 `currency`。XMP 的 `currency` 为 NULL 算未知，同样不能静默相加。
+- 退款缺分区按 0 计，但缺分区更可能是 ETL 没跑完而不是当天没有退款；统计范围会列出按 0 计的日期，利润可能偏高。
+- 支付和 XMP 缺分区仍拒绝执行；区间内每天都必须有支付与投放行（0 行不建分区，会被判未产出），这是刻意的 fail-closed。
+- 同日口径不是同批订单：当天退款包含更早下单的订单。
+- 利润可以为负，不按 0 兜底。
+- `media_spend` 是扣返点后的 XMP 广告系列净花费，不等于 `ug_spend` 或 `xmp_campaign_spend` 的毛花费。
+- 只支持逐日；周/月汇总暂未开放（系统尚未证明该表达式可跨天相加）。
+- 不支持按产品/渠道拆解：两侧 `app_name` 归属逻辑不同，支付 `channel` 与投放 `channel` 同名不同义。
+- 收入沿用支付 DWD 口径：`dwd_trade_payment_di` 内部 inner join userinfo，关联不上的支付不入账。
+- 与 ADS 对账时注意 ADS 每天只回刷最近 15 天，月初是历史快照，最后 15 天受任务先后影响。
 
 ### clink_settlement_net Clink 结算净额
 

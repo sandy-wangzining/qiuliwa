@@ -566,7 +566,10 @@ def test_两种模式的共用指标保持相同口径():
 
     def bare(sql: str) -> str:
         text = re.sub(r"\s+as\s+[a-z_]\w*\s*$", "", " ".join(str(sql).lower().split()))
-        return re.sub(r"\s+", "", text.replace("`", ""))
+        text = re.sub(r"\s+", "", text.replace("`", ""))
+        # 去掉只包一个标识符的冗余括号：extra.yaml 的加载路径会加一层括号，
+        # 语义不变，不能让格式差异冒充口径差异。
+        return re.sub(r"\(([a-z_]\w*)\)", r"\1", text)
 
     cards = {card.metric: card for card in KnowledgeBase().cards}
     snapshot = {card.metric: card for card in OssieKnowledgeBase().cards}

@@ -1100,6 +1100,89 @@ def test_多表分量中间缺天要失败():
         resolve_partition_multi(slot, ["a", "b"], PerTable(), is_cancelled=None)
 
 
+class _OnlyExists:
+    """旧式数据源桩：只实现了 partition_exists，没有分区清单能力。"""
+
+    def __init__(self, values: dict[str, set[str]]):
+        self.values = values
+
+    def partition_exists(self, table, key, value, *, is_cancelled=None):
+        return value in self.values.get(table, set())
+
+
+def test_无元数据时必需分量中间缺天也要失败():
+    """DP-04：只探首末会把「支付缺 20260602」静默当成完整区间。"""
+    slot = _range_slot("20260601到20260603")
+    all_days = {"20260601", "20260602", "20260603"}
+    checker = _OnlyExists(
+        {"pay": {"20260601", "20260603"}, "refund": all_days, "xmp": all_days}
+    )
+    with pytest.raises(PartitionNotReady, match=r"pay.*缺少分区 20260602"):
+        resolve_partition_multi(
+            slot,
+            ["pay", "refund", "xmp"],
+            checker,
+            optional_tables=["refund"],
+            is_cancelled=None,
+        )
+
+
+def test_无元数据时可选分量中间缺天写进注记():
+    """DP-05：退款只有首末分区时，中间的 20260602 也必须按 0 计并注记。"""
+    slot = _range_slot("20260601到20260603")
+    all_days = {"20260601", "20260602", "20260603"}
+    checker = _OnlyExists(
+        {"pay": all_days, "refund": {"20260601", "20260603"}, "xmp": all_days}
+    )
+    start, end, note = resolve_partition_multi(
+        slot,
+        ["pay", "refund", "xmp"],
+        checker,
+        optional_tables=["refund"],
+        is_cancelled=None,
+    )
+    assert (start, end) == ("20260601", "20260603")
+    assert "20260602" in note and "按 0 计" in note
+    assert "20260601" not in note, "存在的日期不该被列进缺天注记"
+
+
+def test_无元数据时可选分量整天没有分区也要注记():
+    slot = _range_slot("20260601到20260603")
+    all_days = {"20260601", "20260602", "20260603"}
+    checker = _OnlyExists({"pay": all_days, "refund": set(), "xmp": all_days})
+    start, end, note = resolve_partition_multi(
+        slot,
+        ["pay", "refund", "xmp"],
+        checker,
+        optional_tables=["refund"],
+        is_cancelled=None,
+    )
+    assert (start, end) == ("20260601", "20260603")
+    assert "refund 在统计区间内没有分区，按 0 计" in note
+
+
+def test_无元数据时历史起点之前的区间起点被钳制而不是报缺天():
+    """「今年」在样例上从 6 月开始是正常的：起点钳到各表最早的共同日。"""
+    slot = _range_slot("20260601到20260603")
+    all_days = {"20260601", "20260602", "20260603"}
+    checker = _OnlyExists(
+        {
+            "pay": {"20260602", "20260603"},
+            "refund": all_days,
+            "xmp": {"20260602", "20260603"},
+        }
+    )
+    start, end, note = resolve_partition_multi(
+        slot,
+        ["pay", "refund", "xmp"],
+        checker,
+        optional_tables=["refund"],
+        is_cancelled=None,
+    )
+    assert (start, end) == ("20260602", "20260603")
+    assert "历史起点" in note and "实际从 2026-06-02 起算" in note
+
+
 def test_多表重复物理表只取一次元数据():
     slot = _range_slot("20260910到20260912")
     checker = MetadataChecker({"20260910", "20260911", "20260912"})

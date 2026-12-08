@@ -16008,6 +16008,7 @@ metrics:
         value: sum(amount)
         filters: []
         metric_ref: refund_amount
+        missing: zero
       - key: payment
         table: sitindw.dwd_trade_payment_di
         value: sum(amount)
@@ -16088,6 +16089,7 @@ metrics:
         value: sum(amount)
         filters: []
         metric_ref: refund_amount
+        missing: zero
       join:
         type: full
         pre_aggregate: true

@@ -13,7 +13,7 @@ from __future__ import annotations
 import calendar
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta
 from typing import Protocol
 from zoneinfo import ZoneInfo
@@ -1428,6 +1428,11 @@ def _daily_partitions(values: list[str]) -> list[str]:
     return days
 
 
+def _table_key(table: str) -> str:
+    """表名的比较键：去反引号、去空白、忽略大小写。"""
+    return table.replace("`", "").strip().lower()
+
+
 def _missing_days(known: set[str], start: date, end: date) -> list[str]:
     missing: list[str] = []
     cursor = start
@@ -1525,22 +1530,44 @@ def _covered_range(
 
 
 def _covered_range_multi(
-    slot: TimeSlot, tables: list[str], lists: dict[str, list[str]], fallback_days: int
+    slot: TimeSlot,
+    tables: list[str],
+    lists: dict[str, list[str]],
+    fallback_days: int,
+    optional: set[str] | None = None,
 ) -> tuple[str, str, str]:
-    """多表共用同一个区间：起点取各表有效起点的最大值，末端要找**共同**末端。
+    """多表共用同一个区间：起点取**必需**分量表有效起点的最大值，末端要找
+    **必需**分量表共同的末端。
 
-    任何一张表在有效区间里缺天、没有共同窗口、或回退超出上限，都明确失败——
-    「一边有数、一边没数」的比率看着像个正常数字，正是这套系统最危险的失败形态。
+    声明了 `missing: zero` 的分量表不参与区间锚定：它缺的那几天由
+    compute.expression 的 coalesce(·, 0) 兜底，回答里会注明按 0 计。
+    其余分量表仍按原规则要求整段完整——一边有数、一边没数又没声明兜底时，
+    算出来的比率看着像个正常数字，正是这套系统最危险的失败形态。
     """
+    optional = optional or set()
+    required = [table for table in tables if _table_key(table) not in optional]
+    if not required:
+        raise PartitionNotReady(
+            "这张多表指标的所有分量表都声明了 missing: zero——"
+            "至少要有一张表负责判断数据是否已产出，否则整段没有产出也会被当成 0"
+        )
+
     known_by_table: dict[str, set[str]] = {}
     known_starts: dict[str, date] = {}
     requested_start, requested_end = _slot_bounds(slot)
     for table in tables:
         daily = _daily_partitions(lists[table])
         if not lists[table]:
+            # **空表和"没有元数据"要分开**：`None` 走旧探测，`[]` 是这张表一个分区
+            # 都没有。`missing: zero` 的分量表可以按 0 计（退款这种「某天确实可能
+            # 没有发生」的口径）；其余表无论回退几天都不可能有数，直接如实失败。
+            if _table_key(table) in optional:
+                known_by_table[table] = set()
+                continue
             raise PartitionNotReady(
-                f"{table} 还没有任何分区。多表指标要求每张分量表都已有数据——"
-                f"请确认表名，或稍后再试"
+                f"{table} 还没有任何分区（{requested_start.isoformat()} ~ "
+                f"{requested_end.isoformat()}）。"
+                f"通常是这张表还没上线或首次产出未跑完——请确认表名，或稍后再试"
             )
         if not daily:
             raise PartitionNotReady(
@@ -1550,12 +1577,12 @@ def _covered_range_multi(
         known_by_table[table] = set(daily)
         known_starts[table] = _partition_day(min(daily))
 
-    effective_start = max(requested_start, *known_starts.values())
+    effective_start = max(requested_start, *(known_starts[table] for table in required))
     notes: list[str] = []
     if effective_start > requested_start:
         late = [
             f"{table}（{known_starts[table].isoformat()} 起）"
-            for table in tables
+            for table in required
             if known_starts[table] > requested_start
         ]
         notes.append(
@@ -1566,13 +1593,13 @@ def _covered_range_multi(
         raise PartitionNotReady(
             f"这几张表在 {requested_start.isoformat()} ~ {requested_end.isoformat()} "
             f"之间没有共同可用的分区（各表历史起点："
-            f"{'、'.join(f'{table} {known_starts[table].isoformat()}' for table in tables)}）。"
+            f"{'、'.join(f'{table} {known_starts[table].isoformat()}' for table in required)}）。"
             f"请换一个区间，或确认这些表是不是还没上线"
         )
 
     def all_have(day: date) -> bool:
         value = format_partition(day)
-        return all(value in known for known in known_by_table.values())
+        return all(value in known_by_table[table] for table in required)
 
     candidate = requested_end
     offset = 0
@@ -1584,7 +1611,7 @@ def _covered_range_multi(
     if candidate < effective_start or not all_have(candidate):
         missing = "、".join(
             f"{table} 缺 {format_partition(requested_end)}"
-            for table in tables
+            for table in required
             if format_partition(requested_end) not in known_by_table[table]
         )
         raise PartitionNotReady(
@@ -1594,14 +1621,14 @@ def _covered_range_multi(
             f"看着像个正常数字，实际没有意义。请稍后再试，或指定更早的区间"
         )
 
-    for table in tables:
+    for table in required:
         missing = _missing_days(known_by_table[table], effective_start, candidate)
         if missing:
             shown = "、".join(missing[:5]) + ("…" if len(missing) > 5 else "")
             raise PartitionNotReady(
                 f"{table} 在 {effective_start.isoformat()} ~ {candidate.isoformat()} "
                 f"的有效区间内缺少分区 {shown}（共 {len(missing)} 天）。"
-                f"多表指标要求每张表在整段上都有数据——中间缺天时比率会失真，"
+                f"多表指标要求每张必需分量表在整段上都有数据——中间缺天时比率会失真，"
                 f"请补数后再查，或把区间改到完整产出的那一段"
             )
     if candidate != requested_end:
@@ -1609,6 +1636,20 @@ def _covered_range_multi(
             f"{format_partition(requested_end)} 分区尚未产出，统计区间已缩到 "
             f"{format_partition(effective_start)} ~ {format_partition(candidate)}"
         )
+
+    # 可缺分量：它缺的每一天，SQL 都会用 coalesce(·, 0) 兜底，所以注记也要
+    # 逐日说清楚（包括表的历史起点之前的天——那些天同样按 0 计）。
+    for table in tables:
+        if _table_key(table) not in optional:
+            continue
+        known = known_by_table[table]
+        if not known:
+            notes.append(f"{table} 在统计区间内没有分区，按 0 计")
+            continue
+        missing = _missing_days(known, effective_start, candidate)
+        if missing:
+            shown = "、".join(missing[:5]) + ("…" if len(missing) > 5 else "")
+            notes.append(f"{table} 在 {shown} 缺少分区（共 {len(missing)} 天），按 0 计")
     return format_partition(effective_start), format_partition(candidate), "；".join(notes)
 
 
@@ -1730,6 +1771,10 @@ def resolve_partition_multi(
     partition_key: str = "pt",
     fallback_days: int = 1,
     *,
+    # 声明了 `missing: zero` 的分量表：缺分区时按 0 计，不参与区间锚定。
+    # 必须由卡片显式声明——缺分区既可能是真的 0，也可能是 ETL 没跑完，
+    # 只有口径能判断，不能由执行层猜。
+    optional_tables: Iterable[str] = (),
     # `is_cancelled` **不留默认值**：留了之后"忘了传"是静默的——调用方以为
     # 取消了会停，实际那一串网络往返照跑（用户关掉页面还在花钱）。
     # 必填之后忘传就是 TypeError，任何走到这条路径的测试都会立刻发现。
@@ -1737,22 +1782,28 @@ def resolve_partition_multi(
     is_cancelled: Callable[[], bool] | None,
     deadline: float = 0.0,
 ) -> tuple[str, str, str]:
-    """多表指标的分区解析：所有分量表必须落在**同一个**完整区间上。
+    """多表指标的分区解析：所有**必需**分量表必须落在同一个完整区间上。
 
     为什么要逐张确认：关联的两边分区不同步时，算出来的是「今天有数的分子
     比还没产出的分母」——结果是 null 或者一个被放大的比率，看着像个正常数字。
     求和类尤其危险：一边是 0，退款率直接变成 0%，而 0% 是个看起来完全合理的值。
+
+    `optional_tables` 里的分量表是例外：卡片明确声明了缺分区按 0 计（例如
+    某天没有退款），它们缺的那些天由 compute.expression 的 coalesce 兜底，
+    回答里会注明按 0 计；但至少要有一张必需表负责判断数据是否已产出。
     """
     if not tables:
         # 卡片没写分量表时，以前是 IndexError 直接穿透到最外层（用户看到"取数过程中出错"）。
         # 这是卡片配置问题，给一句能照着改的
         raise PartitionNotReady("这张多表指标卡片没写分量表（components[].table），先补卡片")
 
+    optional_keys = {_table_key(table) for table in optional_tables}
+
     # 按**物理表**去重：同一张表出两个分量（角色CTR 就是）时只取一次元数据。
     # 键统一成去反引号的小写形式，`sitindw.dwd_x` 与 `` `sitindw`.`dwd_x` `` 算同一张。
     unique: dict[str, str] = {}
     for table in tables:
-        key = table.replace("`", "").strip().lower()
+        key = _table_key(table)
         unique.setdefault(key, table)
 
     # **真单日**：按天点查共同分区，成本是「表数 × 回退天数」次点查，也就是
@@ -1763,12 +1814,19 @@ def resolve_partition_multi(
     if start == end and not slot.is_range:
         requested = date.fromisoformat(slot.resolved)
         display = list(unique.values())
+        required = [table for table in display if _table_key(table) not in optional_keys]
+        optional_display = [table for table in display if _table_key(table) in optional_keys]
+        if not required:
+            raise PartitionNotReady(
+                "这张多表指标的所有分量表都声明了 missing: zero——"
+                "至少要有一张表负责判断数据是否已产出，否则整段没有产出也会被当成 0"
+            )
         missing_at_request: list[str] = []
         for offset in range(0, max(0, fallback_days) + 1):
             candidate = format_partition(requested - timedelta(days=offset))
             missing = [
                 table
-                for table in display
+                for table in required
                 if not checker.partition_exists(
                     table, partition_key, candidate, is_cancelled=is_cancelled
                 )
@@ -1781,12 +1839,25 @@ def resolve_partition_multi(
                     if offset == 0
                     else f"{start} 分区尚未产出，已回退到 {candidate}"
                 )
+                optional_missing = [
+                    table
+                    for table in optional_display
+                    if not checker.partition_exists(
+                        table, partition_key, candidate, is_cancelled=is_cancelled
+                    )
+                ]
+                if optional_missing:
+                    optional_note = "、".join(
+                        f"{table} 在 {candidate} 无分区，按 0 计"
+                        for table in optional_missing
+                    )
+                    note = "；".join(part for part in (note, optional_note) if part)
                 pieces = [slot.note, _cost_hint(candidate, candidate), note]
                 return candidate, candidate, "；".join(p for p in pieces if p)
         raise PartitionNotReady(
             f"{'、'.join(f'{table} 缺 {start}' for table in missing_at_request)}，"
             f"往前回退 {fallback_days} 天也没有所有分量表都齐的分区。"
-            f"多表指标要求每张表在同一天都有数据——两边分区对不齐时算出来的比率"
+            f"多表指标要求每张必需分量表在同一天都有数据——两边分区对不齐时算出来的比率"
             f"看着像个正常数字，实际没有意义。请稍后再试，或指定更早的日期。"
         )
 
@@ -1803,7 +1874,7 @@ def resolve_partition_multi(
         display = list(unique.values())
         try:
             actual_start, actual_end, coverage_note = _covered_range_multi(
-                slot, display, lists, fallback_days
+                slot, display, lists, fallback_days, optional=optional_keys
             )
         except PartitionNotReady as error:
             raise PartitionNotReady(str(error)) from None
@@ -1811,10 +1882,20 @@ def resolve_partition_multi(
         pieces = [slot.note, _cost_hint(actual_start, actual_end), coverage_note]
         return actual_start, actual_end, "；".join(part for part in pieces if part)
 
-    # 数据源没有元数据能力：退回旧的「主表探末端 + 各表起点/末端」路径。
+    # 数据源没有元数据能力：退回逐点探测。**必须逐日核对整段**——只探起点/末端
+    # 会把中间缺天静默当成完整区间：合计偏小，而 SQL、图表和分区字面量看起来
+    # 全都正常。这是本项目定义的头号失败形态，宁可多花 N 次点查。
+    display = list(unique.values())
+    required = [table for table in display if _table_key(table) not in optional_keys]
+    optional_display = [table for table in display if _table_key(table) in optional_keys]
+    if not required:
+        raise PartitionNotReady(
+            "这张多表指标的所有分量表都声明了 missing: zero——"
+            "至少要有一张表负责判断数据是否已产出，否则整段没有产出也会被当成 0"
+        )
     start, end, note = resolve_partition_or_raise(
         slot,
-        tables[0],
+        required[0],
         checker,
         partition_key=partition_key,
         fallback_days=fallback_days,
@@ -1823,19 +1904,67 @@ def resolve_partition_multi(
         # 这一串网络往返照样跑完，按"人走了就别再花钱"的约定说不过去。
         is_cancelled=is_cancelled,
     )
-    # 起点只在"主表真有这个分区"时才要求其它表对齐。
-    # 区间起点早于某张表的历史是正常的（「今年」在 fixture 上从 1 月起，而样例只有 9 月），
-    # 那种情况不该报错——单表路径也只核对末端。**末端**必须每张表都有，
-    # 因为"一边有数、一边没数"最容易发生在新数据刚产出的那一头。
-    start_exists = checker.partition_exists(tables[0], partition_key, start, is_cancelled=is_cancelled)
-    for table in tables[1:]:
-        values = [end] if (start == end or not start_exists) else [start, end]
-        for value in dict.fromkeys(values):
-            if not checker.partition_exists(table, partition_key, value, is_cancelled=is_cancelled):
-                raise PartitionNotReady(
-                    f"{table} 的 {partition_key}={value} 分区还没有数据，"
-                    f"而这个指标要在 {tables[0]} 和它之间做关联。"
-                    f"两边分区对不齐时，算出来的是「一边有数、一边没数」的比率——"
-                    f"看着像个正常数字，实际没有意义。请稍后再试，或指定更早的日期。"
-                )
-    return start, end, note
+    start_day = date.fromisoformat(start)
+    end_day = date.fromisoformat(end)
+
+    present_by_table: dict[str, set[str]] = {}
+    for table in display:
+        present: set[str] = set()
+        day = start_day
+        while day <= end_day:
+            value = format_partition(day)
+            if checker.partition_exists(table, partition_key, value, is_cancelled=is_cancelled):
+                present.add(value)
+            day += timedelta(days=1)
+        present_by_table[table] = present
+
+    # 起点早于某张表的历史是正常的（「今年」在 fixture 上从 1 月起，而样例只有
+    # 9 月），和有元数据时一样：用各表第一个有数据的日子把起点钳到最晚的那个，
+    # 而不是把历史前缀当成缺天。钳制之后**每一天**都必须有数据。
+    absent = [table for table in required if not present_by_table[table]]
+    if absent:
+        raise PartitionNotReady(
+            f"{'、'.join(absent)} 在 {start} ~ {end} 区间内没有任何可用分区。"
+            f"多表指标要求每张必需分量表在整段上都有数据——请确认表名，或稍后再试"
+        )
+    known_starts = {
+        table: _partition_day(min(present_by_table[table])) for table in required
+    }
+    effective_start = max(start_day, *known_starts.values())
+    if effective_start > start_day:
+        late = [
+            f"{table}（{known_starts[table].isoformat()} 起）"
+            for table in required
+            if known_starts[table] > start_day
+        ]
+        prefix_note = (
+            f"请求的起点 {start_day.isoformat()} 早于部分表的历史起点"
+            f"（{'、'.join(late)}），实际从 {effective_start.isoformat()} 起算"
+        )
+        note = "；".join(part for part in (note, prefix_note) if part)
+
+    for table in required:
+        missing = _missing_days(present_by_table[table], effective_start, end_day)
+        if missing:
+            shown = "、".join(missing[:5]) + ("…" if len(missing) > 5 else "")
+            raise PartitionNotReady(
+                f"{table} 在 {format_partition(effective_start)} ~ {end} "
+                f"的有效区间内缺少分区 {shown}（共 {len(missing)} 天）。"
+                f"多表指标要求每张必需分量表在整段上都有数据——中间缺天时合计会偏小，"
+                f"请补数后再查，或把区间改到完整产出的那一段"
+            )
+
+    # 可缺分量：它缺的每一天，SQL 都会用 coalesce(·, 0) 兜底，注记也必须
+    # 逐日说清楚（包括表的历史起点之前的天和整段都没有分区的情况）。
+    for table in optional_display:
+        present = present_by_table[table]
+        if not present:
+            optional_note = f"{table} 在统计区间内没有分区，按 0 计"
+        else:
+            missing = _missing_days(present, effective_start, end_day)
+            if not missing:
+                continue
+            shown = "、".join(missing[:5]) + ("…" if len(missing) > 5 else "")
+            optional_note = f"{table} 在 {shown} 缺少分区（共 {len(missing)} 天），按 0 计"
+        note = "；".join(part for part in (note, optional_note) if part)
+    return format_partition(effective_start), end, note

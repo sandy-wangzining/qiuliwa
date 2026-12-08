@@ -394,6 +394,7 @@ def build_headline(
     *,
     is_distinct_count: bool = False,
     can_sum: bool = True,
+    additivity_unproven: bool = False,
     truncated: bool = False,
 ) -> str:
     """用代码拼出回答里的数字部分——不让模型经手。
@@ -409,6 +410,9 @@ def build_headline(
     `can_sum=False` 表示本次结果的度量**不许可跨行求和**（平均值、去重计数等
     不可加指标，由调用方按与 SQL 层同一判定传入）：只给各行、极值与范围说明，
     不给「合计」——常规解读与降级路径必须传同一个值。
+    `additivity_unproven=True` 表示「不可加」只是系统白名单还没证明（行级 CASE
+    后求和、cast 包裹的求和等），不是业务事实；措辞要用「暂未证明」，不能把
+    事实上可加的金额写成「不能相加」。
     `truncated=True` 表示结果只取了前 N 行（顶到行数上限，或 SQL 自带 LIMIT）：
     首段必须说清「只针对已展示的行」，禁止把样本算出来的数称作全量整体/合计。
     """
@@ -506,7 +510,12 @@ def build_headline(
     elif not can_sum:
         # 不可加指标的多行值（平均值、去重计数、比率之外的其他不可加形状）：
         # 只给逐行值、极值与范围说明，绝不把各行加起来冒充整体。
-        middle = f"该指标不能跨行相加，逐行如下{partial}"
+        # 措辞要分清「业务上不可加」和「系统还没证明可加」：后者只是当前
+        # 白名单没覆盖行级 CASE / cast 包裹的求和，不能把可加金额说成不能加。
+        if additivity_unproven:
+            middle = f"系统暂未证明该指标可跨行相加，逐行如下{partial}"
+        else:
+            middle = f"该指标不能跨行相加，逐行如下{partial}"
     elif truncated:
         middle = (
             f"已展示 {result.row_count} 行合计 "

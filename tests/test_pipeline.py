@@ -604,10 +604,11 @@ def test_多表指标不接受业务维度(kb, ds, out):
     assert result.sql == "", "被拒的一轮不该生成 SQL"
 
 
-def test_分量表分区没产出时报错而不是给数(kb, ds, out, monkeypatch):
-    """一边有数一边没数时算出来的比率看着正常，实际毫无意义。
+def test_退款表分区缺失时按0计而不是拒绝(kb, ds, out, monkeypatch):
+    """退款分量声明了 missing: zero：某天没退款（或分区还没产出）按 0 计。
 
-    必须明确说"查不到"，不能报一个 0% —— 0% 是个看起来完全合理的值。
+    以前一边有数一边没数就直接失败——但「某天没有退款」是正常业务状态，
+    退款率应当是 0%，净营收就是当日支付金额。缺的日期必须在回答里注明。
     """
     real_list = ds.list_partitions
     real_exists = ds.partition_exists
@@ -633,9 +634,9 @@ def test_分量表分区没产出时报错而不是给数(kb, ds, out, monkeypat
     llm = StubLLM(intent=REFUND_RATE_INTENT)
     result = pipeline.run("昨天的退款率", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
 
-    assert not result.ok
-    assert "dwd_trade_refund_di" in result.message
-    assert result.sql == ""
+    assert result.ok, result.message
+    assert "dwd_trade_refund_di" in result.sql
+    assert "按 0 计" in result.partition_note
 
 
 # ---------------------------------------------------------------------------
@@ -3953,8 +3954,11 @@ def test_交易域样板_有支付退款就绪无事件返回0(kind, trade_templ
 
 
 @pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
-def test_交易域样板_退款分区未就绪标明日期和来源(kind, trade_template_fixture, out):
-    """退款分区未就绪：明确失败并标明缺哪个来源表的哪一天，绝不降级成 0。"""
+def test_交易域样板_退款分区未就绪按0计并标明日期和来源(kind, trade_template_fixture, out):
+    """退款分量声明了 missing: zero：退款分区未就绪时按 0 计，不整轮失败。
+
+    支付是必需分量，退款缺分区只影响退款分母，必须在回答里标明来源表和日期。
+    """
     import json as _json
     fixture, ready = trade_template_fixture
     ready["dwd_trade_refund_di"] = ["20260924"]
@@ -3969,9 +3973,34 @@ def test_交易域样板_退款分区未就绪标明日期和来源(kind, trade_
         ),
         kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
     )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert float(result.result.rows[0][result.result.columns.index("refund_rate")]) == 0.0
+    assert "dwd_trade_refund_di" in result.message, "要标明按 0 计的来源表"
+    assert "20260925" in result.message, "要标明缺分区的日期"
+    assert "按 0 计" in result.message, "要说明缺分区按 0 计"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_交易域样板_必需表分区未就绪仍明确失败(kind, trade_template_fixture, out):
+    """支付是必需分量：缺分区仍然明确失败，标明来源表和日期，绝不降级成 0。"""
+    import json as _json
+    fixture, ready = trade_template_fixture
+    ready["dwd_trade_payment_di"] = []
+    (fixture / "partitions.json").write_text(_json.dumps(ready), encoding="utf-8")
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天退款率",
+        llm=_PlanStub(
+            sql="SELECT 1",
+            intent={"metric": "退款率", "entity": None,
+                    "time": {"expr": "昨天"}, "dimensions": [], "filters": []},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
     assert not result.ok and result.result is None, result.message
     assert source.executions == 0
-    assert "dwd_trade_refund_di" in result.message, "要标明未就绪的来源表"
+    assert "dwd_trade_payment_di" in result.message, "要标明未就绪的来源表"
     assert "20260925" in result.message, "要标明未就绪的日期"
 
 

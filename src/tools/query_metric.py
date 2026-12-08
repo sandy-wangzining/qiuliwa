@@ -77,9 +77,11 @@ from src.partition import (
     GRAIN_LABELS,
     PartitionCheckUnavailable,
     PartitionNotReady,
+    format_partition,
     resolve_partition_multi,
     resolve_partition_or_raise,
     time_grain_sql,
+    today_in,
 )
 from src.query_compile import compile_sql
 
@@ -3510,6 +3512,7 @@ def _run_impl(
                     datasource,
                     partition_key=partition_key,
                     fallback_days=settings.partition_fallback_days,
+                    optional_tables=card.optional_tables,
                     is_cancelled=cancelled,
                     deadline=deadline,
                 )
@@ -3528,6 +3531,28 @@ def _run_impl(
             # 前者等一等就有，后者等多久都没有，得让人去看权限/表名/网络
             return _result(
                 ok=False, question=question, message=str(e), card=card, intent=intent, steps=steps
+            )
+        # **缺分区按 0 计不是完整的免责说明**：分区缺失既可能是当天确实 0 笔，
+        # 也可能是 ETL 没跑完。卡片口径里写了后果（退款按 0 计会让利润偏高），
+        # 命中兜底路径时必须把它跟数字放在一起——只写「按 0 计」等于让用户
+        # 自己猜这个 0 可不可信。文案取卡片「坑」里对应的一条，按卡片口径走。
+        if card.optional_tables and "按 0 计" in partition_note:
+            zero_caveats = [item for item in card.caveats if "按 0 计" in item]
+            if zero_caveats:
+                partition_note = "；".join([partition_note, *zero_caveats])
+        # **分区存在 ≠ 数据写完**：查询窗口包含卡片时区里的「当前日」时，那一天的
+        # 分区通常还在落数，此刻查到的只是一个会继续变化的快照（实测支付分区
+        # 当天 02:01 仍在写入）。静默把它当完整日，等于给一个会变的数盖章。
+        # 用注入的 today（测试/受控复算）或生产时区的今天作判据。
+        reference_day = today or today_in(card.partition.timezone)
+        if p_end >= format_partition(reference_day):
+            zone = card.partition.timezone or "本地时区"
+            incomplete_note = (
+                f"查询窗口截至 {p_end}，包含{zone}的当前日 "
+                f"{format_partition(reference_day)}；该日分区可能仍在写入，数据可能不完整"
+            )
+            partition_note = "；".join(
+                part for part in (partition_note, incomplete_note) if part
             )
         partition_clause = (
             f"{partition_key} = '{p_start}'"
@@ -4093,6 +4118,8 @@ def _interpret_answer(
     # 普通 SUM 可以给合计；平均值、去重计数、比率等不可加度量只给逐行、
     # 极值与范围说明。常规解读、确定性摘要与降级分支共用同一个 can_sum。
     can_sum, _sum_reason = multitable.metric_row_additivity(card)
+    # 「不可加」是业务事实还是当前白名单没证明：措辞不同，判定跟 SQL 层同源。
+    additivity_unproven = multitable.unproven_additivity(card)
     if result.truncated:
         # **截断结果不交给模型解读**。提示词约束挡不住「全量退款率为 15%」这类
         # 虚假整体结论——模型（含桩和弱模型）照样会把已展示行的数写成全量。
@@ -4100,17 +4127,19 @@ def _interpret_answer(
         note("interpret", "结果被截断，使用确定性摘要（不交给模型解读）")
         return interpret.build_headline(
             result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
-            is_distinct_count=is_distinct_count, can_sum=can_sum, truncated=True,
+            is_distinct_count=is_distinct_count, can_sum=can_sum,
+            additivity_unproven=additivity_unproven, truncated=True,
         )
     # 不可二次汇总的多行结果（逐日去重人数等）**不交给模型解读**：
     # 模型很容易把“逐日相加”或“取平均”写成一个看着正常的整体值，而
     # 降级分支以前也会走同一个 build_headline。这里只用确定性摘要：
     # 日值、行数、最高/最低，并明确不给整体。
     if card.is_multi_table and result.row_count > 1 and multitable.non_additive_components(card):
-        note("interpret", "分量不可跨组相加，使用确定性逐行摘要")
+        note("interpret", "分量未证明可跨组相加，使用确定性逐行摘要")
         return interpret.build_headline(
             result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
-            is_distinct_count=is_distinct_count, can_sum=can_sum, truncated=result.truncated,
+            is_distinct_count=is_distinct_count, can_sum=can_sum,
+            additivity_unproven=additivity_unproven, truncated=result.truncated,
         )
     if card.is_multi_table and result.row_count > 1 and ratio[0] and ratio[1] is None:
         # 组合卡比率整体值无法证明（公式拆不出安全形状）：模型解读会把行值
@@ -4118,7 +4147,8 @@ def _interpret_answer(
         note("interpret", "比率整体值无法证明，使用确定性逐行摘要")
         return interpret.build_headline(
             result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
-            is_distinct_count=is_distinct_count, can_sum=can_sum, truncated=result.truncated,
+            is_distinct_count=is_distinct_count, can_sum=can_sum,
+            additivity_unproven=additivity_unproven, truncated=result.truncated,
         )
     if card.is_multi_table and result.row_count > 1 and not can_sum:
         # 非比率公式不可跨行相加（`pay * refund` 这类非线性形状）：行和不是
@@ -4127,7 +4157,8 @@ def _interpret_answer(
         note("interpret", "公式不可跨行相加，使用确定性逐行摘要")
         return interpret.build_headline(
             result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
-            is_distinct_count=is_distinct_count, can_sum=can_sum, truncated=result.truncated,
+            is_distinct_count=is_distinct_count, can_sum=can_sum,
+            additivity_unproven=additivity_unproven, truncated=result.truncated,
         )
     try:
         text = interpret.interpret(
@@ -4153,7 +4184,8 @@ def _interpret_answer(
     try:
         return interpret.build_headline(
             result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
-            is_distinct_count=is_distinct_count, can_sum=can_sum, truncated=result.truncated,
+            is_distinct_count=is_distinct_count, can_sum=can_sum,
+            additivity_unproven=additivity_unproven, truncated=result.truncated,
         )
     except Exception as fallback_error:  # noqa: BLE001
         # 连"只给数字"都失败了。**数必须交付**：这里是最后一道，

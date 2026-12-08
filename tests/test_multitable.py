@@ -292,6 +292,30 @@ def test_关联键不存在会报错(kb):
     assert any("no_such_column" in problem for problem in problems)
 
 
+def test_声明缺分区按0计但公式没兜底会报错(kb):
+    """missing: zero 的承诺是「缺了就是 0」；公式里裸引用 refund 会得到 NULL。"""
+    card = MetricCard(
+        metric="synthetic_missing_zero",
+        definition="测试用：支付减退款",
+        layer="DWD",
+        partition={"key": "pt", "format": "yyyymmdd", "timezone": "America/New_York"},
+        components=[
+            MetricComponent(
+                key="pay", table="sitindw.dwd_trade_payment_di", value="sum(amount)",
+            ),
+            MetricComponent(
+                key="refund", table="sitindw.dwd_trade_refund_di", value="sum(amount)",
+                missing="zero",
+            ),
+        ],
+        join=JoinSpec(type="full", pre_aggregate=True, keys=["pt"]),
+        compute=ComputeSpec(expression="coalesce(pay, 0) - refund"),
+        owner="test",
+    )
+    problems = multitable.validate_card(card, kb)
+    assert any("coalesce(refund, 0)" in problem for problem in problems)
+
+
 def test_单表卡片不做多表校验(kb):
     assert multitable.validate_card(kb.match_metric("支付金额"), kb) == []
 
@@ -348,6 +372,45 @@ def test_左连接不需要_coalesce(kb):
     # 卡片自己的口径（全外连接可能缺退款），不要一起判掉。
     assert "coalesce(t1.pt" not in sql
     assert "t1.pt AS pt" in sql
+
+
+def _three_component_card() -> MetricCard:
+    """三张已知表各取一个分量，用来验证 full join 的链式 ON。"""
+    return MetricCard(
+        metric="synthetic_three_way",
+        definition="测试用：支付 - 退款 - 投放",
+        layer="DWD",
+        partition={"key": "pt", "format": "yyyymmdd", "timezone": "America/New_York"},
+        components=[
+            MetricComponent(key="pay", table="sitindw.dwd_trade_payment_di", value="sum(amount)"),
+            MetricComponent(key="refund", table="sitindw.dwd_trade_refund_di", value="sum(amount)"),
+            MetricComponent(
+                key="spend", table="sitindw.dwd_traffic_xmp_campaign_di", value="sum(spend)",
+            ),
+        ],
+        join=JoinSpec(type="full", pre_aggregate=True, keys=["pt"]),
+        compute=ComputeSpec(
+            expression="coalesce(pay, 0) - coalesce(refund, 0) - coalesce(spend, 0)"
+        ),
+        owner="test",
+    )
+
+
+def test_full关联三分量_第三个join用链式coalesce(kb):
+    """`t1.pt = t3.pt` 会让只在后两表出现的日期拆成两行，且护栏拦不住。"""
+    card = _three_component_card()
+    assert multitable.validate_card(card, kb) == []
+    sql = multitable.build_sql(card, "pt = '20260915'", kb)
+    assert "ON t1.pt = t2.pt" in sql
+    assert "ON coalesce(t1.pt, t2.pt) = t3.pt" in sql
+    assert "coalesce(t1.pt, t2.pt, t3.pt) AS pt" in sql
+
+
+def test_full关联三分量_明细关联仍拒绝(kb):
+    card = _three_component_card()
+    card.join.pre_aggregate = False
+    problems = multitable.validate_card(card, kb)
+    assert any("三个及以上分量只在 pre_aggregate: true" in problem for problem in problems)
 
 
 # ---------------------------------------------------------------------------

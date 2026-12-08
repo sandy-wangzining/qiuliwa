@@ -503,6 +503,51 @@ def non_additive_components(card: MetricCard) -> list[tuple[str, str]]:
     return problems
 
 
+def _additivity_unproven(component: MetricComponent) -> bool:
+    """这个「不可加」是系统还没证明，还是业务事实？
+
+    `cast(sum(...))`、行级 CASE 后求和这类聚合式在互斥分区上其实是可加的，
+    只是当前白名单没覆盖；回答里必须说「系统暂未证明可跨行相加」，不能把
+    可加金额写成「不能相加」。去重计数、`sum(distinct)`、平均值则是业务上
+    真的不可加，措辞反过来不能弱化成「未证明」。
+    """
+    text = bare_measure(component.value).strip()
+    try:
+        tree = parse_expression(text, allow_agg=True)
+    except ValueError:
+        # 解析不了就按最保守的「未证明」说话，不能断言业务上不可加。
+        return True
+    # Hive 方言把 `cast(...)` 解析成 TryCast（`exp.Cast` 的子类）：先剥掉
+    # 这层类型转换，再判断里面是不是可加的求和。`cast(sum(...))` 在互斥分区
+    # 上可加，只是白名单还没证明，不能算成业务事实上的不可加。
+    while isinstance(tree, (exp.Cast, exp.Paren)):
+        tree = tree.this
+    if isinstance(tree, exp.Count):
+        return tree.find(exp.Distinct) is None
+    if isinstance(tree, exp.Sum):
+        if tree.find(exp.Distinct):
+            return False
+        return not isinstance(tree.this, exp.Column)
+    return False
+
+
+def unproven_additivity(card: MetricCard) -> bool:
+    """不可加分量是否**全部**属于「系统还没证明可加」的形态。
+
+    只要有一个分量是业务事实上不可加（去重计数、平均值等），整张卡片就不能
+    说成「未证明」——那种情况「不能相加」才是准确描述。
+    """
+    problems = non_additive_components(card)
+    if not problems:
+        return False
+    keys = {key for key, _ in problems}
+    return all(
+        _additivity_unproven(component)
+        for component in card.components
+        if component.key in keys
+    )
+
+
 def _string_column(schema, column: str) -> bool:
     for item in getattr(schema, "columns", []) or []:
         if item.name.lower() == column.lower():
@@ -712,6 +757,38 @@ def check_saved_queries(
     return problems
 
 
+def _unwrap_parens(node: exp.Expression) -> exp.Expression:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    return node
+
+
+def _zero_when_missing_guarded(expression: str, key: str) -> bool:
+    """`missing: zero` 的分量在公式里每一次出现是否都被 `coalesce(key, 0)` 兜底。
+
+    缺分区时子查询不产出行，FULL JOIN 后该分量是 NULL。没有直接兜底的话，
+    行值会是 NULL（或把 NULL 扩散出去），而不是卡片承诺的 0。表达式里常见的
+    `coalesce((refund), 0)` 括号包装也要认。
+    """
+    try:
+        tree = parse_expression(bare_measure(expression).strip())
+    except ValueError:
+        return False
+    protected = {
+        id(_unwrap_parens(node.this))
+        for node in tree.find_all(exp.Coalesce)
+        if isinstance(_unwrap_parens(node.this), exp.Column)
+        and _unwrap_parens(node.this).name.lower() == key
+        and len(node.expressions) == 1
+        and _is_zero_literal(node.expressions[0])
+    }
+    return all(
+        id(node) in protected
+        for node in tree.find_all(exp.Column)
+        if node.name.lower() == key
+    )
+
+
 def validate_card(
     card: MetricCard, kb: MetricCatalog, *, include_references: bool = True
 ) -> list[str]:
@@ -727,6 +804,34 @@ def validate_card(
     join = card.join
     aliases = kb.allowed_table_names()
     known_keys = {component.key for component in card.components}
+
+    for component in card.components:
+        if component.missing != "zero":
+            continue
+        if join.type != "full":
+            problems.append(
+                f"分量 {component.key} 声明了 missing: zero，但 join.type 是 {join.type}——"
+                f"只有 full join 能保住另一边的行，缺的那一边才能按 0 计"
+            )
+        if not _zero_when_missing_guarded(card.compute.expression, component.key):
+            problems.append(
+                f"分量 {component.key} 声明了 missing: zero，但 compute.expression 里"
+                f"没有把它的每次出现都写成 coalesce({component.key}, 0)——"
+                f"缺分区时会得到 NULL，而不是 0"
+            )
+
+    # 同一张物理表出多个分量时，missing 的口径必须一致：一个按 0 计、一个要求
+    # 必须产出，执行层只能二选一，而这个选择会改变结果。
+    missing_by_table: dict[str, set[str]] = {}
+    for component in card.components:
+        key = component.table.replace("`", "").strip().lower()
+        missing_by_table.setdefault(key, set()).add(component.missing)
+    for table, modes in missing_by_table.items():
+        if len(modes) > 1:
+            problems.append(
+                f"同一张表 {table} 的分量对 missing 的声明不一致（{'、'.join(sorted(modes))}）——"
+                f"同一张表只能有一种缺分区策略"
+            )
 
     if len(card.components) < 2:
         problems.append("多表指标至少要两个分量——只有一个分量的应该写成单表卡片")
@@ -770,8 +875,11 @@ def validate_card(
             "要么去掉 extra_keys，要么显式写 pre_aggregate: false"
         )
 
-    if join.type == "full" and len(card.components) > 2:
-        problems.append("full join 目前只支持两个分量——三个以上的全外连接语义不明确，别猜")
+    if join.type == "full" and len(card.components) > 2 and not join.pre_aggregate:
+        problems.append(
+            "full join 三个及以上分量只在 pre_aggregate: true 时支持——"
+            "明细关联下第 3 个及以后的全外连接会把只在后两表出现的键拆成多行"
+        )
 
     by_table: dict[str, list[MetricComponent]] = {}
     for component in card.components:
@@ -881,6 +989,28 @@ def _key_ref(card: MetricCard, aliases: dict[str, str], key: str) -> str:
     return f"coalesce({', '.join(refs)})"
 
 
+def _join_on(
+    join_type: str, keys: list[str], left_aliases: list[str], right_alias: str
+) -> str:
+    """一个 JOIN 的 ON 条件：每个关联键逐一相等。
+
+    `full` 且这是第 3 个及以后的分量时，左侧键要取**前面所有分量已对齐的键**：
+    只写 `t1.key = t3.key` 时，只在 t2、t3 出现的键在 t1 侧是 NULL，ON 匹配不上，
+    同一天会被拆成两行（一行只有 t2 的值、一行只有 t3 的值）——按天看是多行怪数据，
+    汇总时两部分各算一次，而 SQL 完全合法、护栏也拦不住。
+    `left` / `inner` 与第 2 个分量保持原形状：左表恒定有值，加 coalesce 只是改 SQL。
+    """
+    chain = join_type == "full" and len(left_aliases) > 1
+    parts: list[str] = []
+    for key in keys:
+        if chain:
+            left = f"coalesce({', '.join(f'{alias}.{key}' for alias in left_aliases)})"
+        else:
+            left = f"{left_aliases[0]}.{key}"
+        parts.append(f"{left} = {right_alias}.{key}")
+    return " AND ".join(parts)
+
+
 def _join_clause(card: MetricCard, aliases: dict[str, str], subqueries: list[str]) -> str:
     """拼 FROM + JOIN 链。
 
@@ -895,7 +1025,8 @@ def _join_clause(card: MetricCard, aliases: dict[str, str], subqueries: list[str
     parts = [f"FROM {subqueries[0]} {first}"]
     for i in range(1, len(card.components)):
         right = aliases[card.components[i].key]
-        on = " AND ".join(f"{first}.{key} = {right}.{key}" for key in on_keys)
+        left_aliases = [aliases[card.components[j].key] for j in range(i)]
+        on = _join_on(join.type, on_keys, left_aliases, right)
         parts.append(f"{keyword} {subqueries[i]} {right} ON {on}")
     return "\n".join(parts)
 
@@ -1081,7 +1212,8 @@ def _build_product_core(
     parts = [f"FROM {subqueries[0]} {first}"]
     for index in range(1, len(card.components)):
         right = aliases[card.components[index].key]
-        on_clause = " AND ".join(f"{first}.{alias} = {right}.{alias}" for alias in key_aliases)
+        left_aliases = [aliases[card.components[j].key] for j in range(index)]
+        on_clause = _join_on(card.join.type, key_aliases, left_aliases, right)
         parts.append(f"{keyword} {subqueries[index]} {right} ON {on_clause}")
     body = "\n".join(parts)
     sql = (
@@ -1217,6 +1349,20 @@ def _wrap_by_time_grain(card: MetricCard, core_sql: str, time_grain: str) -> str
     )
 
 
+def _component_is_distinct_count(component: MetricComponent) -> bool:
+    """分量的聚合式是不是 `count(distinct …)`。
+
+    这类分量的跨天不可加是**业务事实**（每天去重人数相加会重复计数），
+    解释要落到「按周期在原始明细上重新去重」；其它不可加形状（行级 CASE 后
+    求和、条件求和、cast 包裹）只是系统**还没证明**可加，不能混成同一句话。
+    """
+    try:
+        tree = parse_expression(bare_measure(component.value).strip(), allow_agg=True)
+    except ValueError:
+        return False
+    return isinstance(tree, exp.Count) and tree.find(exp.Distinct) is not None
+
+
 def unsupported_grain_reason(card: MetricCard, grain: str | None = None) -> str:
     """这张卡片能不能换时间粒度；不能就返回一句给人看的原因，能就返回空串。
 
@@ -1242,6 +1388,21 @@ def unsupported_grain_reason(card: MetricCard, grain: str | None = None) -> str:
     problems = non_additive_components(card)
     if problems:
         detail = "；".join(reason for _, reason in problems)
+        non_additive = {key for key, _ in problems}
+        all_distinct = all(
+            _component_is_distinct_count(component)
+            for component in card.components
+            if component.key in non_additive
+        )
+        if not all_distinct:
+            # 金额类分量也可能是条件求和 / 行级 CASE 后求和：行值按天相加与
+            # 整段在原始明细上重算不一定相等，系统只是**还没证明**可加。
+            # 用「未证明」而不是「不能」——后者是业务事实，这里不是。
+            return (
+                f"「{card.qualified}」只能逐日查询：{detail}。"
+                f"系统暂未证明该表达式可跨天相加，周、月、季、年和「整段/整体」汇总都未开放；"
+                f"需要时先扩展可加性证明并加测试"
+            )
         return (
             f"「{card.qualified}」只能逐日查询：{detail}。"
             f"跨天去重人数不能按天加总，周期值需要在原始明细上按周期重新去重。"
