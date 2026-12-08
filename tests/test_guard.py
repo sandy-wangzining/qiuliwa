@@ -992,12 +992,37 @@ def test_模块清单的条数和代码对得上():
             {},
             ["sum(x) > 100"],
         ),
+        (
+            # 没有 GROUP BY 的 HAVING：WHERE 段必须在 HAVING 处结束。
+            # 不切开的话分区条件会和 HAVING 条件粘成一条「附加筛选」，
+            # 回答正文把代码自己写的分区条件报成用户多写的过滤。
+            "SELECT sum(amount) FROM t WHERE (pt = '20260925') HAVING sum(amount) > 5 LIMIT 10000",
+            {},
+            ["sum(amount) > 5"],
+        ),
     ],
 )
 def test_extra_filters(sql, kwargs, expected):
     from src.guard import extra_filters
 
     assert extra_filters(sql, **kwargs) == expected
+
+
+def test_has_having_clause():
+    """补 0 门禁要能看见执行 SQL 自己的 HAVING（自然语言路径没有 plan）。"""
+    from src.guard import has_having_clause
+
+    assert has_having_clause(
+        "SELECT sum(amount) FROM t WHERE pt = '20260925' HAVING sum(amount) > 5"
+    )
+    assert has_having_clause(
+        "SELECT gid, sum(amount) FROM t WHERE pt = '20260925' GROUP BY gid HAVING sum(amount) > 5"
+    )
+    assert not has_having_clause("SELECT sum(amount) FROM t WHERE pt = '20260925'")
+    # 字符串字面量里的 HAVING 不是子句
+    assert not has_having_clause(
+        "SELECT sum(amount) FROM t WHERE pt = '20260925' AND note = 'HAVING sum(amount) > 5'"
+    )
 
 
 def test_single_table_filter_normalization_keeps_decimal_values():

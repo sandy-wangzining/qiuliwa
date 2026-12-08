@@ -16539,6 +16539,8 @@ metrics:
     - PWA入账金额
     - 女方到账
     - 女端赚的钱
+    - 女端收入
+    - PWA收入
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -16602,6 +16604,9 @@ metrics:
     - 消息金收入
     - AI消息金收入
     - 消息金
+    - 消息收入
+    - 女端消息收入
+    - PWA消息收入
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -18145,6 +18150,9 @@ metrics:
     - 视频通话收益
     - 女端通话收入
     - PWA通话收入
+    - 女端视频通话收入
+    - PWA视频通话收入
+    - 视频收入
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -18284,6 +18292,7 @@ metrics:
     - 投放回报率
     - 投放产出比
     - 投入产出比
+    - ROI
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -18640,6 +18649,7 @@ metrics:
     - 账户花费
     - 各层广告花费
     - 广告账户消耗
+    - 账户级投放花费
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -18707,6 +18717,8 @@ metrics:
     - AF收入
     - AF回传收入
     - 触点归因收入
+    - 广告收入
+    - 投放收入
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -20268,6 +20280,7 @@ metrics:
   ai_context:
     synonyms:
     - 通话总时长（秒）
+    - 通话总时长
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -20328,6 +20341,7 @@ metrics:
   ai_context:
     synonyms:
     - 平均通话时长（秒）
+    - 平均通话时长
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -20387,6 +20401,7 @@ metrics:
   ai_context:
     synonyms:
     - 免费通话总时长（秒）
+    - 免费通话总时长
   expression:
     dialects:
     - dialect: MAXCOMPUTE

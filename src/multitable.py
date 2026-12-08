@@ -1335,6 +1335,19 @@ def _outer_metric_expression(card: MetricCard) -> str:
     return expression
 
 
+def _outer_component_expression(component: MetricComponent) -> str:
+    """粗粒度外层对单个分量的聚合式。
+
+    必需分量（`missing != "zero"`）某天 0 行时，内层全外连接会产出 NULL；
+    直接 `sum()` 会把缺数当 0 吞掉，周/月比率于是静默失真（按天却会拒绝）。
+    用 `count(key) < count(*)` 识别"这个周期里有一天缺该分量"，整组给 NULL，
+    交给交付前检查按分量缺数拒绝；可选分量（退款）保持 `sum()` 按 0 计。
+    """
+    if component.missing == "zero":
+        return f"sum({component.key})"
+    return f"case when count({component.key}) < count(*) then null else sum({component.key}) end"
+
+
 def _wrap_by_time_grain(card: MetricCard, core_sql: str, time_grain: str) -> str:
     """把"每天一行"的结果再按时间粒度汇总一层。
 
@@ -1346,7 +1359,10 @@ def _wrap_by_time_grain(card: MetricCard, core_sql: str, time_grain: str) -> str
     key = card.partition.key
     expression, alias = time_grain_sql(time_grain, key)
     columns = [f"{expression} AS {alias}"]
-    columns += [f"sum({component.key}) AS {component.key}" for component in card.components]
+    columns += [
+        f"{_outer_component_expression(component)} AS {component.key}"
+        for component in card.components
+    ]
     columns.append(f"{_outer_metric_expression(card)} AS {card.metric}")
     return (
         f"SELECT {', '.join(columns)}\n"

@@ -728,7 +728,7 @@ where {partition}
 
 ```yaml
 metric: pwa_female_income
-aliases: [女端收益, 女端入账, 女端余额入账, PWA入账金额, 女方到账, 女端赚的钱]
+aliases: [女端收益, 女端入账, 女端余额入账, PWA入账金额, 女方到账, 女端赚的钱, 女端收入, PWA收入]
 domain: sitin
 definition: 当日女端（PWA）余额账本里所有正数入账之和（美元，含通话/消息收益与任务奖励）
 source_table: sitindw.dwd_trade_pwa_balance_change_di
@@ -772,7 +772,7 @@ where {partition}
 
 ```yaml
 metric: pwa_message_revenue
-aliases: [消息金收益, AI消息收益, AI托管消息收益, Persona消息收益, PWA消息收益, 消息金收入, AI消息金收入, 消息金]
+aliases: [消息金收益, AI消息收益, AI托管消息收益, Persona消息收益, PWA消息收益, 消息金收入, AI消息金收入, 消息金, 消息收入, 女端消息收入, PWA消息收入]
 domain: sitin
 definition: 当日 PWA 女端 AI Persona 托管消息产生的收益金额（美元，含负数冲正）
 source_table: sitindw.dwd_trade_pwa_message_revenue_di
@@ -1839,7 +1839,7 @@ where {partition}
 
 ```yaml
 metric: pwa_video_income
-aliases: [女端视频收入, PWA视频收入, 视频通话收益, 女端通话收入, PWA通话收入]
+aliases: [女端视频收入, PWA视频收入, 视频通话收益, 女端通话收入, PWA通话收入, 女端视频通话收入, PWA视频通话收入, 视频收入]
 domain: sitin
 definition: 当日女端（PWA）非 mock 视频通话产生的收入（美元）
 source_table: sitindw.dws_user_pwa_behavior_di
@@ -1939,7 +1939,7 @@ where {partition}
 
 ```yaml
 metric: ug_roas
-aliases: [ROAS, 投放ROI, 广告ROI, 投放回报, 投放回报率, 投放产出比, 投入产出比]
+aliases: [ROAS, 投放ROI, 广告ROI, 投放回报, 投放回报率, 投放产出比, 投入产出比, ROI]
 domain: sitin
 definition: 广告计划层的投放回报率 = 归因付费金额 / 投放花费
 source_table: sitindw.dws_ug_level_stat_di
@@ -2136,7 +2136,7 @@ where {partition}
 
 ```yaml
 metric: ad_account_spend
-aliases: [账户级花费, 账户投放花费, 账户花费, 各层广告花费, 广告账户消耗]
+aliases: [账户级花费, 账户投放花费, 账户花费, 各层广告花费, 广告账户消耗, 账户级投放花费]
 domain: sitin
 definition: 当日三渠道广告账户层级的买量花费（账户币种，一般为 USD）
 source_table: sitindw.dwd_ug_ad_data_di
@@ -3098,9 +3098,9 @@ where {partition}
 
 ```yaml
 metric: call_duration_total
-aliases: [通话总时长（秒）]
+aliases: [通话总时长（秒）, 通话总时长]
 domain: sitin
-definition: 通话时长合计（秒）
+definition: 已结算（PAID）通话的时长合计（秒）
 source_table: sitindw.dwd_social_call_di
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
@@ -3124,6 +3124,7 @@ owner: 待口径 owner 确认
 select sum(call_duration) AS call_duration_total
 from sitindw.dwd_social_call_di
 where {partition}
+  and status = 'PAID'
 ```
 
 #### 坑
@@ -3134,9 +3135,9 @@ where {partition}
 
 ```yaml
 metric: call_duration_avg
-aliases: [平均通话时长（秒）]
+aliases: [平均通话时长（秒）, 平均通话时长]
 domain: sitin
-definition: 通话平均时长（秒/单）
+definition: 已结算（PAID）通话的平均时长（秒/单）
 source_table: sitindw.dwd_social_call_di
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
@@ -3160,6 +3161,7 @@ owner: 待口径 owner 确认
 select avg(call_duration) AS call_duration_avg
 from sitindw.dwd_social_call_di
 where {partition}
+  and status = 'PAID'
 ```
 
 #### 坑
@@ -3170,9 +3172,9 @@ where {partition}
 
 ```yaml
 metric: call_free_duration_total
-aliases: [免费通话总时长（秒）]
+aliases: [免费通话总时长（秒）, 免费通话总时长]
 domain: sitin
-definition: 免费通话时长合计（秒）
+definition: 已结算（PAID）免费通话的时长合计（秒）
 source_table: sitindw.dwd_social_call_di
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
@@ -3196,6 +3198,7 @@ owner: 待口径 owner 确认
 select sum(free_call_duration) AS call_free_duration_total
 from sitindw.dwd_social_call_di
 where {partition}
+  and status = 'PAID'
 ```
 
 #### 坑
@@ -3388,7 +3391,7 @@ where {partition}
 metric: ug_installs
 aliases: [投放安装数]
 domain: sitin
-definition: 投放层级安装数合计
+definition: 广告计划层（level='campaign'）的安装数合计
 source_table: sitindw.dws_ug_level_stat_di
 layer: DWS
 partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
@@ -3412,6 +3415,7 @@ owner: 待口径 owner 确认
 select sum(installs) AS ug_installs
 from sitindw.dws_ug_level_stat_di
 where {partition}
+  and level = 'campaign'
 ```
 
 #### 坑
@@ -3424,7 +3428,7 @@ where {partition}
 metric: ug_purchase_value
 aliases: [投放购买金额]
 domain: sitin
-definition: 投放层级购买金额（美元）
+definition: 广告计划层（level='campaign'）的购买金额（美元）
 source_table: sitindw.dws_ug_level_stat_di
 layer: DWS
 partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
@@ -3448,6 +3452,7 @@ owner: 待口径 owner 确认
 select sum(purchase_value) AS ug_purchase_value
 from sitindw.dws_ug_level_stat_di
 where {partition}
+  and level = 'campaign'
 ```
 
 #### 坑

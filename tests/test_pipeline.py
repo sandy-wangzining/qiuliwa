@@ -4749,3 +4749,168 @@ def test_两入口同判_直接入口不比网页入口更宽(question, slot, ex
         assert web["exec"] == 0, web
     if needle:
         assert needle in direct.message, direct.message
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-09 triage 回归：未录入指标、对比问法、粗粒度缺数、HAVING 边界
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("model_metric", ["daily_profit", "net_revenue"])
+def test_业务利润问法_未录入澄清且零执行(model_metric, out):
+    """QH-01：「业务利润」不是 daily_profit 的别名，模型选谁都不能执行。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "业务利润是多少",
+        llm=StubLLM(intent={
+            "metric": model_metric, "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": [],
+        }),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok
+    assert source.executions == 0, "未录入指标必须澄清，不能执行取数"
+    assert "未录入" in result.message
+    assert "业务利润" in result.message
+    assert "daily_profit" not in result.message
+
+
+def test_业务利润和收入并列_保留未录入短语且零执行(out):
+    """QH-01：并列句不能删掉被 blocker 遮住的短语后静默只答收入。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "业务利润和收入是多少",
+        llm=StubLLM(intent={
+            "metric": "payment_amount", "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": [],
+        }),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok
+    assert source.executions == 0
+    assert "业务利润" in result.message
+    assert "未录入" in result.message
+    assert "payment_amount" in result.message
+    assert "daily_profit" not in result.message
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["支付金额对比退款金额是多少", "支付金额vs退款金额", "支付金额比退款金额多多少"],
+)
+def test_对比问法零执行并列出两个指标(question, out):
+    """QH-07：对比/差额问法只交付一个数会静默丢掉另一半。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent={
+            "metric": "payment_amount", "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": [],
+        }),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok
+    assert source.executions == 0
+    assert "payment_amount" in result.message
+    assert "refund_amount" in result.message
+
+
+def test_多表按周汇总_必需分量某天0行必须拒绝(tmp_path, out):
+    """QH-08：按天会拒绝的缺数，按周/月不能用 sum 把它当 0 吞掉。"""
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u14", 100.0, "20260914"), _row("u16", 100.0, "20260916")],
+        refunds=[_row("u15", 10.0, "20260915")],
+        ready={
+            "dwd_trade_payment_di": ["20260914", "20260915", "20260916"],
+            "dwd_trade_refund_di": ["20260914", "20260915", "20260916"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=fixture)
+    for dimension in ("周", "月"):
+        result = pipeline.run(
+            "退款率",
+            llm=StubLLM(intent={
+                "metric": "refund_rate", "entity": None,
+                "time": {"expr": "2026-09-14到2026-09-16"}, "dimensions": [dimension],
+            }),
+            kb=KnowledgeBase(), datasource=ds, today=date(2026, 9, 27), output_dir=out,
+        )
+        assert not result.ok, f"按{dimension}汇总时必需分量缺数被吞成了 0：{result.message}"
+        assert "必需分量" in result.message
+
+
+def test_单值_HAVING_不补0(tmp_path, out):
+    """QH-09：被 HAVING 排除的空结果不能再按 missing: zero 补成 0。"""
+    from src.models import QueryConditions
+
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 100.0, "20260924")],
+        refunds=[_row("u1", 10.0, "20260924")],
+        ready={
+            "dwd_trade_payment_di": ["20260924", "20260925"],
+            "dwd_trade_refund_di": ["20260924"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=fixture)
+    conditions = QueryConditions(
+        metric="refund_amount", time="2026-09-25",
+        plan={"having": [{"op": ">", "value": 5}]},
+    )
+    result = pipeline.run(
+        "2026-09-25退款金额大于5", conditions=conditions,
+        llm=StubLLM(intent={"metric": "refund_amount", "time": {"expr": "昨天"}}),
+        kb=KnowledgeBase(), datasource=ds, today=date(2026, 9, 26), output_dir=out,
+    )
+    assert not result.ok, "HAVING > 5 被 0 满足，交付了一个与条件矛盾的 0"
+    assert result.result is None or result.result.rows != [[0]]
+
+
+def test_按天_HAVING_不补0行(tmp_path, out):
+    """QH-09：按天序列里，被 HAVING 排除的缺分区日不能补一行 0。"""
+    from src.models import QueryConditions
+
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 100.0, "20260924")],
+        refunds=[_row("u1", 10.0, "20260924")],
+        ready={
+            "dwd_trade_payment_di": ["20260924", "20260925"],
+            "dwd_trade_refund_di": ["20260924"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=fixture)
+    conditions = QueryConditions(
+        metric="refund_amount", time="2026-09-24到2026-09-25", dimensions=["天"],
+        plan={"having": [{"op": ">", "value": 5}]},
+    )
+    result = pipeline.run(
+        "退款金额按天", conditions=conditions,
+        llm=StubLLM(intent={
+            "metric": "refund_amount", "time": {"expr": "2026-09-24到2026-09-25"},
+        }),
+        kb=KnowledgeBase(), datasource=ds, today=date(2026, 9, 26), output_dir=out,
+    )
+    assert result.ok, result.message
+    labels = [str(row[0]) for row in result.result.rows]
+    assert "20260925" not in labels, "被 HAVING 排除的 0 不能被补回序列"
+
+
+def test_HAVING_不会把分区条件报成附加筛选(kb, ds, out):
+    """QH-09：WHERE 段在 HAVING 处结束，正文只报 HAVING 一条附加筛选。"""
+    from src.models import QueryConditions
+
+    conditions = QueryConditions(
+        metric="payment_amount", time="2026-09-25",
+        plan={"having": [{"op": ">", "value": 100}]},
+    )
+    result = pipeline.run(
+        "2026-09-25支付金额大于100", conditions=conditions,
+        llm=StubLLM(intent={"metric": "payment_amount", "time": {"expr": "2026-09-25"}}),
+        kb=kb, datasource=ds, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert "附加筛选：sum(amount) > 100" in result.message
+    assert "附加筛选：(pt" not in result.message
+    assert "附加筛选：（pt" not in result.message

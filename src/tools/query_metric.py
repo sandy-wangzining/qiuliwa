@@ -55,8 +55,8 @@ from src.datasource import BudgetedDataSource, DataSource, QueryCancelled, build
 from src.entity import filter_fragments as entity_filter_fragments
 from src.entity import resolve_entity
 from src.guard import (
-    OB_MEASURE, check_sql, ensure_limit, extra_filters, extract_tables, mask_literals, mentions_where_filter,
-    qualify_tables,
+    OB_MEASURE, check_sql, ensure_limit, extra_filters, extract_tables, has_having_clause,
+    mask_literals, mentions_where_filter, qualify_tables,
 )
 from src.guard import required_filter_fragments as card_filter_fragments
 from src.harness.base import ToolContext, ToolResult
@@ -92,7 +92,16 @@ logger = logging.getLogger(__name__)
 _SUBTRACTION_MARKERS = ("净", "扣", "减", "去掉", "剔除", "刨", "不含", "排除", "除去")
 
 #: 并列枚举的连接词。只有两个**独立指标**之间出现它，才说明用户一次要多个指标。
-_PARALLEL_WORDS = re.compile(r"(?:和|与|及|以及|、|跟|同|还有|并且|同时)")
+#: 对比/差额类问法（「支付金额对比退款金额」「A比B多多少」）同样是一次要两个数——
+#: 只交付其中一个会静默丢掉另一半，比拒绝更危险。
+_PARALLEL_WORDS = re.compile(
+    r"(?:和|与|及|以及|、|跟|同|还有|并且|同时|对比|相比|比|vs|差额|差异|多多少|少多少)",
+    re.IGNORECASE,
+)
+
+#: 比率问法标记。带这些说法时，双指标命中可能只是在描述一张派生比率卡的分子/分母
+#: （「支付金额和退款金额的比例」），不能当成「两个独立指标」拒绝。
+_RATIO_QUESTION_RE = re.compile(r"比例|占比|率|占|除以|百分比|比率")
 
 #: 「只看 / 仅 iOS」这类**明确的平台限定**。普通「按平台看」只是分组，不在这里。
 _PLATFORM_FOCUS = re.compile(
@@ -114,16 +123,22 @@ def _metrics_in_text(question: str, kb: MetricCatalog) -> tuple[str, list[tuple[
 
     「净营收」「通话收入」这类长别名会先占住位置，短别名（「营收」「收入」）不再
     重复命中——否则一句单指标问题会被误判成两个指标。返回 (归一化文本, 命中列表)。
+    被 `alias_blockers` 遮住的别名（「业务利润」里的「利润」）不算命中，遮罩与
+    `MetricCatalog.match_by_alias_in_text` 共用同一份实现。
+
+    独立的 `vs` 先换成顿号：它是英文连接词，紧贴中文别名时会让名字边界把
+    「支付金额」「退款金额」的右侧判成词内字符（「支付金额vs退款金额」整句
+    一个指标都识别不到，对比问法就静默只答一个数）。边界判断复用
+    `name_boundary_re`（唯一实现，不另写一份正则）。偏移量以替换后的文本为准，
+    调用方必须用本函数返回的文本继续切片。
     """
     haystack = normalize_name(question)
+    if "vs" in haystack:
+        haystack = name_boundary_re("vs").sub("、", haystack)
     matches: list[tuple[int, int, int, MetricCard]] = []
     for card in kb.cards:
-        for alias in [card.metric, *card.aliases]:
-            needle = normalize_name(alias)
-            if not needle:
-                continue
-            for found in name_boundary_re(needle).finditer(haystack):
-                matches.append((found.end() - found.start(), found.start(), found.end(), card))
+        for start, end, _needle in kb.alias_occurrences(card, haystack, boundary=True):
+            matches.append((end - start, start, end, card))
     matches.sort(key=lambda item: (-item[0], item[1]))
     occupied: list[tuple[int, int]] = []
     chosen: list[tuple[int, int, MetricCard]] = []
@@ -143,26 +158,81 @@ def _metrics_in_text(question: str, kb: MetricCatalog) -> tuple[str, list[tuple[
     return haystack, hits
 
 
+@dataclass(frozen=True)
+class _ParallelTerm:
+    """并列澄清里的一个词：`card` 为空表示命中了 blocker 的**未录入指标短语**。"""
+
+    start: int
+    end: int
+    card: MetricCard | None = None
+    phrase: str = ""
+
+
+def _ratio_card_covers(cards: list[MetricCard], kb: MetricCatalog) -> bool:
+    """是否存在一张派生比率卡，其分量覆盖了全部命中指标。
+
+    「支付金额和退款金额的比例是多少」问的是 refund_rate（退款金额/支付金额），
+    不是在并列取两个金额；这时不能按「两个独立指标」拒绝。
+    """
+    names = {card.metric for card in cards}
+    if len(names) < 2:
+        return False
+    for candidate in kb.cards:
+        if not candidate.is_multi_table:
+            continue
+        is_ratio = candidate.compute.is_ratio
+        if is_ratio is None:
+            is_ratio = "/" in candidate.compute.expression
+        if not is_ratio:
+            continue
+        refs = {component.metric_ref for component in candidate.components}
+        if names <= refs:
+            return True
+    return False
+
+
+def _parallel_terms(question: str, kb: MetricCatalog) -> list[_ParallelTerm]:
+    """并列问法里识别到的词（已录入的卡片 + 未录入的指标短语）。
+
+    与「和/与/、」等连接词相邻、窗口不超过 24 字符的两个词才算并列。被 blocker
+    遮住的短语（「业务利润」）不再落到 daily_profit，但必须作为「未录入」保留下来，
+    不能删掉后静默只答另一个指标。
+    """
+    haystack, hits = _metrics_in_text(question, kb)
+    terms = [_ParallelTerm(start, end, card=card) for start, end, card in hits]
+    for start, end, phrase in kb.blocker_hits_in_text(haystack):
+        # 与已命中别名重叠时以已命中的卡片为准（blocker 只遮它自己卡片的别名，
+        # 正常不会重叠；这里只是防御）。
+        if any(start < term.end and end > term.start for term in terms):
+            continue
+        terms.append(_ParallelTerm(start, end, card=None, phrase=phrase))
+    terms.sort(key=lambda term: term.start)
+    if len(terms) < 2:
+        return []
+    recorded = [term.card for term in terms if term.card is not None]
+    if _RATIO_QUESTION_RE.search(question) and _ratio_card_covers(recorded, kb):
+        return []
+    involved: list[_ParallelTerm] = []
+    for previous, following in itertools.pairwise(terms):
+        gap = haystack[previous.end:following.start]
+        if len(gap) > 24 or re.search(r"[。；;！!？?]", gap):
+            continue
+        if not _PARALLEL_WORDS.search(gap):
+            continue
+        for term in (previous, following):
+            if term not in involved:
+                involved.append(term)
+    return involved
+
+
 def _parallel_metrics(question: str, kb: MetricCatalog) -> list[MetricCard]:
     """明确并列要求多个**独立指标**时，返回识别到的卡片；否则空列表。
 
     只看原话 + 当前模式的卡片/别名：用户说「支付金额和退款金额分别是多少」时，
     执行链路一次只能交付一个指标，必须在执行前说清并列出识别到的指标。
+    未录入的指标短语不在这里返回（它们没有卡片），由 `_parallel_terms` 保留。
     """
-    haystack, hits = _metrics_in_text(question, kb)
-    if len(hits) < 2:
-        return []
-    involved: list[MetricCard] = []
-    for (_start, end, card), (next_start, _next_end, next_card) in itertools.pairwise(hits):
-        gap = haystack[end:next_start]
-        if len(gap) > 24 or re.search(r"[。；;！!？?]", gap):
-            continue
-        if not _PARALLEL_WORDS.search(gap):
-            continue
-        for item in (card, next_card):
-            if item not in involved:
-                involved.append(item)
-    return involved
+    return [term.card for term in _parallel_terms(question, kb) if term.card is not None]
 
 
 #: 明细/导出类问法：要的是「按表看原始行」，不是指标聚合。模型偶尔会把
@@ -873,19 +943,18 @@ def _slot_summary(intent: Intent) -> str:
     return "，".join(parts)
 
 
-def _longest_alias_hit(card: MetricCard, text: str) -> int:
+def _longest_alias_hit(card: MetricCard, text: str, kb: MetricCatalog) -> int:
     """卡片在问句里命中的**最长**别名长度（归一化后）。
 
     别名有重叠（`退款` 与 `退款记录`）时，更长的那条更具体；模型选到短别名
     所属的卡、而问句里有另一张卡的长别名命中时，按契约应该纠正到更具体的那张。
+    被 `alias_blockers` 遮住的命中（「业务利润」里的「利润」）不算——否则
+    「业务利润」会被当成 daily_profit 的独立命中，把澄清又拉回错卡。
     """
-    haystack = normalize_name(text)
-    best = 0
-    for alias in [card.metric, *card.aliases]:
-        needle = normalize_name(alias)
-        if needle and needle in haystack:
-            best = max(best, len(needle))
-    return best
+    return max(
+        (end - start for start, end, _needle in kb.alias_occurrences(card, text)),
+        default=0,
+    )
 
 
 #: 明确的金额诉求：「退了多少钱 / 金额合计 / 总额」等。别名契约纠正前要拿它
@@ -1274,6 +1343,10 @@ def _recheck_metric_by_alias(
 
     判据（只在证据一边倒时才动手）：
       - 问句里**没有**"净/扣/减"这类减法标记（否则模型选净类是对的）
+      - 问句里出现某张卡的 `alias_blockers` 词组、而所选卡没有任何**未被遮住**
+        的别名命中 → 该指标未录入，澄清且执行 0 次（「业务利润」≠ daily_profit）
+      - 所选卡是多表派生比率卡、问句带比率标记、竞争命中的是它的分量指标
+        → 保留比率卡（「退款金额占支付金额的比例」问的是 refund_rate）
       - 另一张卡片有**更长**的别名命中（`退款记录` 比 `退款` 更具体），
         且模型选的卡片命中的最长别名更短 → 按契约纠正到更具体的那张
       - **明确金额/笔数诉求与所选卡片口径不符时**，只对已证实的退款配对
@@ -1293,6 +1366,18 @@ def _recheck_metric_by_alias(
         return card, ""
     if any(marker in text for marker in _SUBTRACTION_MARKERS):
         return card, ""
+    # **未录入指标必须先澄清。** 别名契约不只看"最长"，还要看"有没有"：
+    # 模型选了 daily_profit/net_revenue 而问句是「业务利润/利润率」时，整句里
+    # 没有任何**未被 alias_blockers 遮住**的别名命中——这时不能因为
+    # `match_by_alias_in_text` 返回 None 就原样放行，那会交付一个看着正常的错数。
+    # 放在金额/笔数纠正之前：否则「业务利润金额是多少」会被退款配对纠错抢走。
+    blocked_phrases = [phrase for _start, _end, phrase in kb.blocker_hits_in_text(text)]
+    if blocked_phrases and not kb.has_unblocked_alias(card, text):
+        return card, (
+            f"「{'、'.join(dict.fromkeys(blocked_phrases))}」未录入知识库，"
+            f"不能按其它指标代答；本次没有执行取数。"
+            f"请换成已录入的指标名重新提问，或让口径 owner 补充该指标。"
+        )
     money_request, count_request = _money_count_signals(text)
     if money_request and not count_request and card.metric == "refund_count":
         # 明确问金额、原卡就是退款笔数卡：同业务同口径的金额卡确定性纠正。
@@ -1333,8 +1418,28 @@ def _recheck_metric_by_alias(
             "也没有能唯一确定的笔数卡；请重新说明要查金额还是笔数，"
             "本次没有执行取数。"
         )
+    # **未录入指标必须先澄清。** 别名契约不只看"最长"，还要看"有没有"：
+    # 模型选了 daily_profit/net_revenue 而问句是「业务利润/利润率」时，整句里
+    # 没有任何**未被 alias_blockers 遮住**的别名命中——这时不能因为
+    # `match_by_alias_in_text` 返回 None 就原样放行，那会交付一个看着正常的错数。
     hit = kb.match_by_alias_in_text(text)
     if hit is None or hit.metric == card.metric:
+        return card, ""
+    # **派生比率卡不能被它的分量别名覆盖。** 问句带比率标记（比例/占比/除以…）
+    # 而模型选的是一张多表比率卡、竞争命中的又是该卡声明的分量指标时，说明
+    # 问的就是这个比率（「退款金额占支付金额的比例」），纠正成分量金额会交付
+    # 一个正常-looking 的绝对金额，正文还会自相矛盾地说"算不了比例"。
+    if (
+        card.is_multi_table
+        and _RATIO_QUESTION_RE.search(text)
+        and (
+            card.compute.is_ratio
+            if card.compute.is_ratio is not None
+            else "/" in card.compute.expression
+        )
+        and hit.metric
+        in {component.metric_ref for component in card.components if component.metric_ref}
+    ):
         return card, ""
     money_request, count_request = _money_count_signals(text)
     if money_request and sql_expression.is_count_expression(
@@ -1348,7 +1453,7 @@ def _recheck_metric_by_alias(
         # 模型已选笔数卡、原话明确问条数/行数：来源名词里的「退款」短别名
         # 不能把正确的笔数选择纠正成金额。
         return card, ""
-    if _longest_alias_hit(card, text) >= _longest_alias_hit(hit, text):
+    if _longest_alias_hit(card, text, kb) >= _longest_alias_hit(hit, text, kb):
         return card, ""
     note(
         "retrieve",
@@ -2985,21 +3090,27 @@ def _run_impl(
         # **多个独立指标不能在一条查询里悄悄只答一个。** 原话用「和/与/、」并列
         # 点名了两张卡片（「支付金额和退款金额分别是多少」）时，模型往往只给一个
         # metric（甚至一个都不给）；执行链路一次只交付一个指标，必须说清并列出
-        # 识别到的指标，执行 0 次 SQL（见 `_parallel_metrics` 的最长别名匹配）。
+        # 识别到的指标，执行 0 次 SQL（见 `_parallel_terms` 的最长别名匹配）。
+        # 未录入的指标短语（「业务利润和收入」里的业务利润）同样要保留在澄清里，
+        # 不能删掉后静默只答收入。
         if conditions is None:
-            parallel = _parallel_metrics(question, kb)
-            if parallel:
+            parallel_terms = _parallel_terms(question, kb)
+            if parallel_terms:
                 labels = "、".join(
-                    f"「{card.aliases[0] if card.aliases else card.metric}」"
-                    f"（{card.metric}）"
-                    for card in parallel
+                    (
+                        f"「{term.card.aliases[0] if term.card.aliases else term.card.metric}」"
+                        f"（{term.card.metric}）"
+                        if term.card is not None
+                        else f"「{term.phrase}」（未录入）"
+                    )
+                    for term in parallel_terms
                 )
                 note("parse", "识别到多个独立指标，本轮不执行取数")
                 return _result(
                     ok=False,
                     question=question,
                     message=(
-                        f"这句话同时要查 {len(parallel)} 个独立指标：{labels}。"
+                        f"这句话同时要查 {len(parallel_terms)} 个指标：{labels}。"
                         f"一次查询只能交付一个指标，所以这次没有执行取数。"
                         f"请分开提问，例如每次只问其中一个指标；"
                         f"也可以用条件编辑器选择指标后分别查询。"
@@ -3865,9 +3976,15 @@ def _run_impl(
         has_extra_filters = bool(entity_filters) or bool(
             intent.plan and (intent.plan.filters or intent.plan.having)
         )
+        # **有 HAVING 就不能补 0。** 补 0 的目的是把「缺行」显式化，但 HAVING 是在
+        # 分组之后按汇总值过滤的：被 HAVING 排除的 0 行补回来，等于交付一个与用户
+        # 条件矛盾的数字（「金额大于 5 的退款」里出现 0）。自然语言路径没有 plan，
+        # 还要看执行 SQL 自己的 HAVING 段。
+        has_having = bool(intent.plan and intent.plan.having) or has_having_clause(sql)
         if (
             not card.is_multi_table
             and card.missing == "zero"
+            and not has_having
             and (
                 "按 0 计" in (partition_note or "")
                 or not has_extra_filters

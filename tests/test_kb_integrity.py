@@ -189,6 +189,56 @@ def test_多表卡片生成的_sql_能过护栏(kb):
     assert checked, "一张多表卡片都没有？那这条测试没在保护任何东西"
 
 
+def test_单表卡片的参考_sql_通过本卡护栏(kb):
+    """参考 SQL 是给模型的「验证过的写法」，它必须过得了本卡的护栏。
+
+    踩过的坑：3 张通话卡缺 `status = 'PAID'`、2 张 ug 卡缺 `level = 'campaign'`——
+    模型照抄参考 SQL 会被护栏拒绝并重试，白烧 LLM 与查询预算；补上过滤后
+    参考 SQL 就不再教模型一条过不了的 SQL。
+    """
+    from src.partition import render_card_filters, render_reference_sql
+
+    clause = "pt >= '20261101' AND pt <= '20261130'"
+    failures: list[str] = []
+    checked = 0
+    for card in kb.cards:
+        if card.is_multi_table or not card.reference_sql.strip():
+            continue
+        sql = render_reference_sql(card.reference_sql, clause)
+        verdict = check_sql(
+            sql,
+            kb.allowed_table_names(),
+            partition_key=card.partition.key,
+            required_filters=render_card_filters(card.required_filters, clause),
+            partition_range=("20261101", "20261130"),
+            required_measure=card.compute.expression,
+            provenance="model",
+        )
+        checked += 1
+        if not verdict.ok:
+            failures.append(f"{card.metric}: {verdict.reason}")
+    assert checked, "一张单表卡片都没有？那这条测试没在保护任何东西"
+    assert not failures, "这些卡片的参考 SQL 过不了自己的护栏：\n" + "\n".join(failures)
+
+
+def test_固定过滤写进了定义(kb):
+    """回答正文只展示 definition，不展示 caveats。
+
+    `status = 'PAID'` / `level = 'campaign'` 不写进 definition 的话，用户
+    看不出这个数是「已结算通话」或「广告计划层」的——数字正确但口径不可见。
+    """
+    expectations = {
+        "call_duration_total": "PAID",
+        "call_duration_avg": "PAID",
+        "call_free_duration_total": "PAID",
+        "ug_installs": "campaign",
+        "ug_purchase_value": "campaign",
+    }
+    for metric, keyword in expectations.items():
+        card = kb.match_metric(metric)
+        assert keyword in card.definition, f"{metric} 的 definition 没写明固定过滤 {keyword}"
+
+
 def test_每张卡片有口径和注意事项(kb):
     """口径是卡片存在的意义；注意事项是踩过的坑，写卡片时顺手记下来。"""
     for card in kb.cards:

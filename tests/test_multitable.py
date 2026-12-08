@@ -360,6 +360,40 @@ def test_全外连接缺一边时月度合计仍然完整(refund_rate, kb):
     )
 
 
+def test_粗粒度汇总不能把必需分量的0行当0(refund_rate, kb):
+    """R2：支付表某天 0 行（分区存在）时，按周/月汇总必须整组 NULL，不能 sum。
+
+    修复前外层直接 `sum(payment)`，缺的那天被当 0：按天会拒绝的缺数，按月却
+    交付一个「看着完全正常」的退款率。现在必需分量写成
+    `case when count(key) < count(*) then null else sum(key) end`，
+    交付前检查按分量 NULL 拒绝。
+    """
+    import pandas as pd
+
+    ds = FixtureDataSource()
+    ds.execute("SELECT count(*) FROM dwd_trade_payment_di")  # 触发加载
+    with ds._lock:  # 分区声明保留，只删行 → 分区存在但 0 行
+        ds._conn.execute("DELETE FROM dwd_trade_payment_di WHERE pt = '20260915'")
+
+    clause = "pt >= '20260901' AND pt <= '20260930'"
+    week_sql = multitable.build_sql(refund_rate, clause, kb, time_grain="week")
+    week_df = ds.execute(week_sql)
+    affected = week_df[week_df["stat_week"] == "2026-W38"]
+    assert len(affected) == 1
+    assert pd.isna(affected.iloc[0]["payment"]), (
+        "按周汇总时 payment 缺天被 sum 吞成了 0，退款率会静默失真"
+    )
+    # 其余周不缺天，保持数值——CASE 不能把所有组都判成 NULL。
+    assert week_df.drop(index=affected.index)["payment"].notna().all()
+
+    month_sql = multitable.build_sql(
+        refund_rate, "pt >= '20260901' AND pt <= '20260930'", kb, time_grain="month"
+    )
+    month_df = ds.execute(month_sql)
+    assert len(month_df) == 1
+    assert pd.isna(month_df.iloc[0]["payment"]), "按月汇总时 payment 缺天被 sum 吞成了 0"
+
+
 def test_左连接不需要_coalesce(kb):
     """left / inner 的左表恒定有值，加了 coalesce 只是白改 SQL。
 

@@ -598,6 +598,27 @@ def test_两种模式的共用指标保持相同口径():
     )
 
 
+def test_知识库别名在_ossie_快照里都有(semantic_kb):
+    """同一句自然语言问法必须在两种模式给出同一个指标。
+
+    知识库是主定义、Ossie 快照是导出的副本，两边最容易漂移的就是别名：
+    知识库补了「广告收入/投放收入」，快照没补时同一句话会落到 payment_amount。
+    知识库的每个别名都必须出现在 Ossie 的同名指标 synonyms 里（空白归一后比较）。
+    """
+    from src.catalog import normalize_name
+
+    cards = {card.metric: card for card in KnowledgeBase().cards}
+    snapshot = {card.metric: card for card in semantic_kb.cards}
+    missing: list[str] = []
+    for name in sorted(cards.keys() & snapshot.keys()):
+        exported = {normalize_name(alias) for alias in snapshot[name].aliases}
+        for alias in cards[name].aliases:
+            needle = normalize_name(alias)
+            if needle and needle not in exported:
+                missing.append(f"{name}: 知识库别名「{alias}」不在 Ossie synonyms 里")
+    assert not missing, "\n".join(missing)
+
+
 # ---------------------------------------------------------------------------
 # F 模型与发布前回归：导出快照、无引用旧模型与单侧失配负例
 # ---------------------------------------------------------------------------
