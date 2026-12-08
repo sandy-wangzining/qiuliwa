@@ -328,7 +328,7 @@ def test_model_rejects_unknown_expression_column(tmp_path):
     metric["expression"]["dialects"][0]["expression"] = "sum(dwd_trade_payment_di.not_a_column)"
     path = tmp_path / "semantic.yaml"
     path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
-    with pytest.raises(KnowledgeBaseError, match="未声明字段|未知字段"):
+    with pytest.raises(KnowledgeBaseError, match=r"未声明字段|未知字段"):
         OssieKnowledgeBase(path)
 
 
