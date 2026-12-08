@@ -1453,7 +1453,11 @@ def _slot_bounds(slot: TimeSlot) -> tuple[date, date]:
 
 
 def _covered_range(
-    slot: TimeSlot, table: str, values: list[str], fallback_days: int
+    slot: TimeSlot,
+    table: str,
+    values: list[str],
+    fallback_days: int,
+    zero_when_missing: bool = False,
 ) -> tuple[str, str, str]:
     """把「请求区间」和「表里真实存在的分区」对齐，返回实际可查的 (起, 止, 说明)。
 
@@ -1464,11 +1468,21 @@ def _covered_range(
     - 末端没产出：在 `fallback_days` 天内往回找；找不到可用末端就如实失败。
     - 有效区间内部缺天：明确失败，绝不拿「末端有数」当整段完整。
 
+    `zero_when_missing=True` 用于卡片明确声明「缺分区按 0 计」的单表指标：
+    不缩区间、不回退到前一天，保留请求区间并列出缺的日期；SQL 查不到行的
+    日期由调用方补 0。历史起点之前的日期仍然裁掉，不和「当天是 0」混在一起。
+
     这里查的是**元数据**（分区清单），不扫事实表；单日路径仍走低成本的
     `partition_exists` 探测。
     """
     requested_start, requested_end = _slot_bounds(slot)
     if not values:
+        if zero_when_missing:
+            return (
+                format_partition(requested_start),
+                format_partition(requested_end),
+                f"{table} 没有任何分区，整段按 0 计",
+            )
         # **空表和"没有元数据"要分开**：`None` 走旧探测，`[]` 是这张表一个分区
         # 都没有——无论回退几天都不可能有数，直接如实失败。
         raise PartitionNotReady(
@@ -1492,10 +1506,28 @@ def _covered_range(
             f"{known_start.isoformat()}，实际从 {effective_start.isoformat()} 起算"
         )
     if effective_start > requested_end:
+        if zero_when_missing:
+            return (
+                format_partition(requested_start),
+                format_partition(requested_end),
+                f"{table} 在 {requested_start.isoformat()} ~ {requested_end.isoformat()} "
+                f"没有分区，整段按 0 计",
+            )
         raise PartitionNotReady(
             f"{table} 在 {requested_start.isoformat()} ~ {requested_end.isoformat()} "
             f"之间没有可用分区（表的历史从 {known_start.isoformat()} 开始）。"
             f"请换一个区间，或确认这张表是不是还没上线"
+        )
+
+    if zero_when_missing:
+        missing = _missing_days(known, effective_start, requested_end)
+        if missing:
+            shown = "、".join(missing[:5]) + ("…" if len(missing) > 5 else "")
+            notes.append(f"{table} 缺 {shown}（共 {len(missing)} 天）分区，按 0 计")
+        return (
+            format_partition(effective_start),
+            format_partition(requested_end),
+            "；".join(notes),
         )
 
     candidate = requested_end
@@ -1660,6 +1692,9 @@ def resolve_partition_or_raise(
     partition_key: str = "pt",
     fallback_days: int = 1,
     *,
+    # 卡片声明「缺分区按 0 计」时：单日不回退到前一天，区间不缩末端，
+    # 缺的日期保留在统计范围里，由调用方补 0 并注明。
+    zero_when_missing: bool = False,
     # `is_cancelled` **不留默认值**：留了之后"忘了传"是静默的——调用方以为
     # 取消了会停，实际那一串网络往返照跑（用户关掉页面还在花钱）。
     # 必填之后忘传就是 TypeError，任何走到这条路径的测试都会立刻发现。
@@ -1675,6 +1710,9 @@ def resolve_partition_or_raise(
 
     **绝不返回空结果当 0**：用户看到"昨天 DAU 为 0"会以为业务出了问题，
     而实际只是分区没跑。宁可说"我查不到"。
+
+    `zero_when_missing=True` 的卡片（如退款金额/笔数）例外：分区缺失时
+    不把它当成「数据未产出」，保留请求日期/区间并注明按 0 计，由调用方补 0。
     """
     start, end = to_partition_literals(slot, DEFAULT_PARTITION_FORMAT)
 
@@ -1701,6 +1739,12 @@ def resolve_partition_or_raise(
         # 单日：向后找最近一个已产出的分区
         if checker.partition_exists(table, partition_key, end, is_cancelled=is_cancelled):
             return _single(end, "")
+        if zero_when_missing:
+            # 退款这种「某天没有发生」的口径：不能回退到前一天，
+            # 否则会把前一天的退款额当成昨天的。
+            return _single(
+                end, f"{table} 的 {partition_key}={end} 分区不存在，按 0 计"
+            )
         for offset in range(1, max(0, fallback_days) + 1):
             candidate = format_partition(date.fromisoformat(slot.resolved) - timedelta(days=offset))
             if checker.partition_exists(table, partition_key, candidate, is_cancelled=is_cancelled):
@@ -1720,11 +1764,17 @@ def resolve_partition_or_raise(
     if values is not None:
         try:
             actual_start, actual_end, coverage_note = _covered_range(
-                slot, table, values, fallback_days
+                slot, table, values, fallback_days, zero_when_missing=zero_when_missing
             )
         except PartitionNotReady as error:
             raise PartitionNotReady(_say(str(error))) from None
         return actual_start, actual_end, _say(coverage_note, actual_start, actual_end)
+
+    # 没有元数据又声明了按 0 计：不缩末端、不回退；SQL 查不到的日期由调用方补 0。
+    if zero_when_missing:
+        return start, end, _say(
+            "没有分区元数据，按请求区间查询；缺的日期按 0 计", start, end
+        )
 
     # 区间：数据源没有元数据能力时退回旧的末端探测。
     # 只从**末端**往回缩，起点保持不变；不能整体塌成一天——「本月」的末端必然是

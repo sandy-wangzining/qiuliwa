@@ -15815,6 +15815,7 @@ metrics:
   - vendor_name: QIULIWA
     data:
       domain: sitin
+      missing: zero
       components: []
       join: null
       layer: DWD
@@ -15911,6 +15912,7 @@ metrics:
   - vendor_name: QIULIWA
     data:
       domain: sitin
+      missing: zero
       components: []
       join: null
       layer: DWD

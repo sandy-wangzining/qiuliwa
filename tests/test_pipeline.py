@@ -2726,6 +2726,93 @@ def test_退款记录_结构化条件路径按笔数执行(out):
     assert "退款笔数" in result.message, result.message
 
 
+def test_退款金额单日缺分区按0计(out, tmp_path):
+    """退款是 missing: zero：昨天没有退款分区时给 0，不回退到前天。"""
+    from src.models import QueryConditions
+
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 100.0, "20260925", pay_index=1)],
+        refunds=[],
+        ready={"dwd_trade_payment_di": ["20260925"], "dwd_trade_refund_di": []},
+    )
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天退款金额",
+        conditions=QueryConditions(metric="refund_amount", time="昨天", plan={}),
+        llm=StubLLM(intent={"metric": "refund_amount", "time": {"expr": "昨天"}}),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert result.result.columns == ["refund_amount"]
+    assert float(result.result.rows[0][0]) == 0.0
+    assert "按 0 计" in result.message
+
+
+def test_退款金额按产品缺分区仍拒绝(out, tmp_path):
+    """按产品拆退款金额时缺分区意味着整组未知，不能凭空给所有产品补 0。"""
+    from src.models import QueryConditions
+
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 100.0, "20260925", pay_index=1)],
+        refunds=[],
+        ready={"dwd_trade_payment_di": ["20260925"], "dwd_trade_refund_di": []},
+    )
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天各产品的退款金额",
+        conditions=QueryConditions(
+            metric="refund_amount", time="昨天", dimensions=["app"], plan={},
+        ),
+        llm=StubLLM(intent={"metric": "refund_amount", "time": {"expr": "昨天"}, "dimensions": ["app"]}),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "dwd_trade_refund_di" in result.message and "20260925" in result.message
+
+
+def test_退款金额跨天缺分区补0(out, tmp_path):
+    """逐日退款金额：中间/末端缺分区的那天补 0，已有数据的天保留。"""
+    from src.models import QueryConditions
+
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 100.0, "20260925", pay_index=1)],
+        refunds=[
+            _row("r0", 1.0, "20260923", pay_index=0),
+            _row("r1", 5.0, "20260925", pay_index=1),
+        ],
+        ready={
+            "dwd_trade_payment_di": ["20260925"],
+            "dwd_trade_refund_di": ["20260923", "20260925"],
+        },
+    )
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "2026-09-24到2026-09-25每天的退款金额",
+        conditions=QueryConditions(
+            metric="refund_amount", time="2026-09-24到2026-09-25", dimensions=["天"], plan={},
+        ),
+        llm=StubLLM(
+            intent={
+                "metric": "refund_amount",
+                "time": {"expr": "2026-09-24到2026-09-25"},
+                "dimensions": ["天"],
+            }
+        ),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    rows = {str(row[0]): row for row in result.result.rows}
+    assert "20260924" in rows and float(rows["20260924"][1]) == 0.0
+    assert "20260925" in rows and float(rows["20260925"][1]) == 5.0
+    assert "按 0 计" in result.message
+
+
 # ---------------------------------------------------------------------------
 # 第四轮 codex 复核回修：R1 全部产品覆盖、R2 明细表来源聚合、R4 截断确定性摘要、
 # R5 金额诉求不被「退款记录」名词覆盖

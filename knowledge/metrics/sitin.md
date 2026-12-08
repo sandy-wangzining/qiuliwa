@@ -169,6 +169,7 @@ aliases: [退款, 退款金额, 退费, 退单金额, 退款额]
 domain: sitin
 definition: 当日发生的退款金额（美元，正数）
 source_table: sitindw.dwd_trade_refund_di
+missing: zero
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: sum(amount) AS refund_amount}
@@ -220,6 +221,7 @@ aliases: [退款笔数, 退款次数, 退单数, 退款订单数, 退款记录, 
 domain: sitin
 definition: 当日发生的退款笔数（按退款明细行计数）
 source_table: sitindw.dwd_trade_refund_di
+missing: zero
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: count(1) AS refund_count}
@@ -2180,7 +2182,7 @@ where {partition}
 
 ```yaml
 metric: af_revenue
-aliases: [AF归因收入, 归因收入, AF收入, AF回传收入, 触点归因收入]
+aliases: [AF归因收入, 归因收入, AF收入, AF回传收入, 触点归因收入, 广告收入, 投放收入]
 domain: sitin
 definition: 当日 AF/Adjust 回传事件里带金额的购买事件收入合计（USD）
 source_table: sitindw.dwd_traffic_af_event_di

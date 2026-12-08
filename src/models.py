@@ -222,6 +222,9 @@ class MetricCard(BaseModel):
     definition: str
     # 单表指标走 source_table；多表指标留空，改用 components + join
     source_table: str = ""
+    # 单表指标的缺分区策略：zero = 该表没有分区时按 0 计（退款这种
+    # 「某天确实可能没有发生」的口径）；多表指标用 components[].missing。
+    missing: Literal["fail", "zero"] = "fail"
     components: list[MetricComponent] = Field(default_factory=list)
     join: JoinSpec | None = None
     layer: Literal["DWD", "DWS"]
@@ -262,6 +265,11 @@ class MetricCard(BaseModel):
             )
         if not self.components and self.join is not None:
             raise ValueError(f"{self.metric}：单表指标不需要 join")
+        if self.components and self.missing != "fail":
+            raise ValueError(
+                f"{self.metric}：多表指标的缺分区策略写在 components[].missing，"
+                f"不要写顶层 missing"
+            )
         optional = [component for component in self.components if component.missing == "zero"]
         if optional:
             if self.join is None or self.join.type != "full":
@@ -296,6 +304,8 @@ class MetricCard(BaseModel):
             self.definition, self.compute.expression, self.source_table,
             *self.required_filters,
         ]
+        if self.missing != "fail":
+            parts.append(self.missing)
         for component in self.components:
             parts += [component.table, component.value, *component.filters]
             if component.missing != "fail":

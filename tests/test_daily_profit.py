@@ -512,6 +512,27 @@ def test_自然语言按月粒度被明确拒绝(kb, tmp_path):
     assert "跨天去重人数" not in result.message
 
 
+def test_必需分量分区存在但0行时拒绝(kb, tmp_path):
+    """支付分区还在、但当天 0 行：不能把缺数 coalesce 成 0 后交付利润。"""
+    root = _make_fixtures(tmp_path / "fixtures")
+    payments = pd.read_csv(root / "dwd_trade_payment_di.csv")
+    payments = payments[payments["pt"].astype(str) != "20261102"]
+    payments.to_csv(root / "dwd_trade_payment_di.csv", index=False)
+    ds = _ds(root)
+    result = pipeline.run(
+        "2026年11月每天的利润",
+        llm=StubLLM(intent=_intent("2026年11月")),
+        kb=kb,
+        datasource=ds,
+        today=TODAY,
+        output_dir=tmp_path,
+    )
+    assert not result.ok, result.message
+    assert "必需分量" in result.message
+    assert "pay" in result.message
+    assert "0 行" in result.message
+
+
 def test_ossie模式也有每日利润且编译为三分量full_join():
     """Ossie 增量模型必须与知识库同步同一张 daily_profit 卡，否则切模式就查不到。"""
     from src.ossie import OssieKnowledgeBase

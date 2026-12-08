@@ -2736,6 +2736,93 @@ def _run_attribution(
     )
 
 
+def _grain_label(day: date, grain: str) -> str:
+    """把一天映射成 SQL 时间粒度别名里的标签（与 time_grain_sql 同格式）。"""
+    if grain == "day":
+        return day.strftime("%Y%m%d")
+    if grain == "week":
+        iso = day.isocalendar()
+        return f"{iso.year}-W{iso.week}"
+    if grain == "month":
+        return day.strftime("%Y%m")
+    if grain == "quarter":
+        return f"{day.year}-Q{(day.month - 1) // 3 + 1}"
+    if grain == "year":
+        return str(day.year)
+    raise ValueError(f"不认识的时间粒度：{grain}")
+
+
+def _label_key(value: object) -> str:
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _zero_fill_single_table(
+    result: QueryResult,
+    card: MetricCard,
+    *,
+    grain: str,
+    partition_key: str,
+    start: str,
+    end: str,
+) -> str:
+    """单表 missing: zero 的缺行补 0；返回给用户看的说明（空串表示没补）。
+
+    只处理无业务分组的结果：单值或单一时间粒度。按产品/渠道分组时缺分区
+    意味着整组未知，不能凭空造出所有产品，调用方不会走到这里。
+    """
+    if (
+        card.is_multi_table
+        or card.missing != "zero"
+        or card.metric not in result.columns
+        or result.truncated
+    ):
+        return ""
+    metric_index = result.columns.index(card.metric)
+    if not grain:
+        if result.row_count == 0:
+            result.columns = [card.metric]
+            result.rows = [[0]]
+            result.row_count = 1
+            return "查询区间内没有可读分区，按 0 计"
+        if result.row_count == 1 and result.rows[0][metric_index] is None:
+            result.rows[0][metric_index] = 0
+            return "分区缺失，按 0 计"
+        return ""
+
+    alias = time_grain_sql(grain, partition_key)[1]
+    if alias not in result.columns:
+        return ""
+    label_index = result.columns.index(alias)
+    start_day = date(int(start[:4]), int(start[4:6]), int(start[6:]))
+    end_day = date(int(end[:4]), int(end[4:6]), int(end[6:]))
+    expected: list[str] = []
+    seen: set[str] = set()
+    cursor = start_day
+    while cursor <= end_day:
+        label = _grain_label(cursor, grain)
+        if label not in seen:
+            seen.add(label)
+            expected.append(label)
+        cursor += timedelta(days=1)
+    existing = {_label_key(row[label_index]): row for row in result.rows}
+    missing = [label for label in expected if label not in existing]
+    if not missing:
+        return ""
+    width = len(result.columns)
+    for label in missing:
+        row = [None] * width
+        row[label_index] = label
+        row[metric_index] = 0
+        existing[label] = row
+    outside = [row for key, row in existing.items() if key not in seen]
+    result.rows = [existing[label] for label in expected if label in existing] + outside
+    result.row_count = len(result.rows)
+    shown = "、".join(missing[:5]) + ("…" if len(missing) > 5 else "")
+    return f"{alias} 缺 {shown}（共 {len(missing)} 个）按 0 补齐"
+
+
 def _run_impl(
     question: str,
     *,
@@ -3523,6 +3610,11 @@ def _run_impl(
                     datasource,
                     partition_key=partition_key,
                     fallback_days=settings.partition_fallback_days,
+                    zero_when_missing=(
+                        card.missing == "zero"
+                        and not ctx.dimensions
+                        and not ctx_group_dimension
+                    ),
                     is_cancelled=cancelled,
                     deadline=deadline,
                 )
@@ -3742,6 +3834,54 @@ def _run_impl(
             )
 
         result = to_query_result(df, sql, ctx.table, partition_clause)
+        # 必需分量在某天为 NULL：分区可能存在但 0 行，或上游没有产出。compute 里的
+        # coalesce 会把缺数当 0，利润/退款率会静默失真；必须在交付前停下。
+        # 只在没有业务分组/实体筛选时检查：按产品/渠道分组时，某个产品当天没有
+        # 支付或退款是正常的，不能误判成数据缺口。
+        if card.is_multi_table and not ctx_group_dimension and not entity_filters:
+            missing_required = []
+            for component in card.components:
+                if component.missing == "zero" or component.key not in result.columns:
+                    continue
+                index = result.columns.index(component.key)
+                if any(row[index] is None for row in result.rows):
+                    missing_required.append(component.key)
+            if missing_required:
+                note("guard", f"必需分量缺数：{'、'.join(missing_required)}")
+                return _result(
+                    ok=False,
+                    question=question,
+                    message=(
+                        f"必需分量 {'、'.join(missing_required)} 在部分日期没有数据。"
+                        f"分区可能存在但 0 行，也可能上游没有产出；"
+                        f"把缺数当成 0 会让结果静默失真，所以这次没有交付。"
+                        f"请核对对应表的 ETL 产出后再查。"
+                    ),
+                    sql=sql,
+                    card=card,
+                    intent=intent,
+                    steps=steps,
+                )
+        if (
+            not card.is_multi_table
+            and card.missing == "zero"
+            and not ctx.dimensions
+            and not ctx_group_dimension
+            and len(ctx.time_grains) <= 1
+        ):
+            zero_note = _zero_fill_single_table(
+                result,
+                card,
+                grain=ctx.time_grains[0] if ctx.time_grains else "",
+                partition_key=partition_key,
+                start=p_start,
+                end=p_end,
+            )
+            if zero_note:
+                note("guard", zero_note)
+                partition_note = "；".join(
+                    part for part in (partition_note, zero_note) if part
+                )
         # 截断有**两个**来源，两个都要标，否则回答里的"合计"会被读成全量合计：
         #   ① 顶到 row_limit（取回来这么多，可能还有）
         #   ② 模型自己在 SQL 里写了 `LIMIT n`（n 比 row_limit 小）——那时 row_count 根本
