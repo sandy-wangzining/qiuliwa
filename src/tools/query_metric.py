@@ -3865,6 +3865,7 @@ def _run_impl(
         if (
             not card.is_multi_table
             and card.missing == "zero"
+            and "按 0 计" in (partition_note or "")
             and not ctx.dimensions
             and not ctx_group_dimension
             and len(ctx.time_grains) <= 1
