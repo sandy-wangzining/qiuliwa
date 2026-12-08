@@ -2750,6 +2750,29 @@ def test_退款金额单日缺分区按0计(out, tmp_path):
     assert "按 0 计" in result.message
 
 
+def test_退款金额分区存在但0行按0计(out, tmp_path):
+    """分区存在但 0 行（20261107/08 的退款就是这样）且没有筛选时按 0 计。"""
+    from src.models import QueryConditions
+
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 100.0, "20260925", pay_index=1)],
+        refunds=[],
+        ready={"dwd_trade_payment_di": ["20260925"], "dwd_trade_refund_di": ["20260925"]},
+    )
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天退款金额",
+        conditions=QueryConditions(metric="refund_amount", time="昨天", plan={}),
+        llm=StubLLM(intent={"metric": "refund_amount", "time": {"expr": "昨天"}}),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert float(result.result.rows[0][0]) == 0.0
+    assert "按 0 计" in result.message
+
+
 def test_退款金额按产品缺分区仍拒绝(out, tmp_path):
     """按产品拆退款金额时缺分区意味着整组未知，不能凭空给所有产品补 0。"""
     from src.models import QueryConditions

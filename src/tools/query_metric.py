@@ -2785,10 +2785,10 @@ def _zero_fill_single_table(
             result.columns = [card.metric]
             result.rows = [[0]]
             result.row_count = 1
-            return "查询区间内没有可读分区，按 0 计"
+            return "查询区间内没有命中行，按 0 计"
         if result.row_count == 1 and result.rows[0][metric_index] is None:
             result.rows[0][metric_index] = 0
-            return "分区缺失，按 0 计"
+            return "没有命中行，按 0 计"
         return ""
 
     alias = time_grain_sql(grain, partition_key)[1]
@@ -3862,10 +3862,16 @@ def _run_impl(
                     intent=intent,
                     steps=steps,
                 )
+        has_extra_filters = bool(entity_filters) or bool(
+            intent.plan and (intent.plan.filters or intent.plan.having)
+        )
         if (
             not card.is_multi_table
             and card.missing == "zero"
-            and "按 0 计" in (partition_note or "")
+            and (
+                "按 0 计" in (partition_note or "")
+                or not has_extra_filters
+            )
             and not ctx.dimensions
             and not ctx_group_dimension
             and len(ctx.time_grains) <= 1
