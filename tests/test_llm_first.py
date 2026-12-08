@@ -2637,6 +2637,10 @@ def test_并列指标按最长别名匹配避免重叠误判():
         "payment_amount",
         "refund_amount",
     ]
+    assert [card.metric for card in _parallel_metrics("查询最近一个月每天的总收入和投放情况", kb)] == [
+        "payment_amount",
+        "ug_spend",
+    ]
 
 
 def test_页面入口首页理解只清分组保留实体(march_env):

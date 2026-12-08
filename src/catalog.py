@@ -249,13 +249,45 @@ class MetricCatalog:
 
         比长度比的是**归一化之后**的别名：带空格的写法（「PWA 视频收入」）也应该
         按「PWA视频收入」的长度参与竞争，否则它会输给更短的裸别名。
+
+        `alias_blockers` 里的词组会遮住落在其中的别名命中：「业务利润」里的
+        「利润」不能把 business_profit 的问题路由到 daily_profit；同一段话里
+        如果另外还有一个独立的「利润」，它仍然可以命中。
         """
         haystack = normalize_name(text)
+
+        def occurrences(needle: str) -> list[int]:
+            positions: list[int] = []
+            start = 0
+            while True:
+                index = haystack.find(needle, start)
+                if index < 0:
+                    return positions
+                positions.append(index)
+                start = index + 1
+
         best: tuple[int, MetricCard] | None = None
         for card in self.cards:
+            blocked: list[tuple[int, int]] = []
+            for blocker in card.alias_blockers:
+                needle = normalize_name(blocker)
+                if needle:
+                    blocked.extend(
+                        (start, start + len(needle)) for start in occurrences(needle)
+                    )
             for alias in [card.metric, *card.aliases]:
                 needle = normalize_name(alias)
-                if needle and needle in haystack and (best is None or len(needle) > best[0]):
+                if not needle:
+                    continue
+                positions = [
+                    index
+                    for index in occurrences(needle)
+                    if not any(
+                        start <= index and index + len(needle) <= end
+                        for start, end in blocked
+                    )
+                ]
+                if positions and (best is None or len(needle) > best[0]):
                     best = (len(needle), card)
         return best[1] if best else None
 

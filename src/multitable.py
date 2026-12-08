@@ -1100,7 +1100,14 @@ def _build_core(
             ]
         else:
             selects = [f"{_key_ref(card, aliases, key)} AS {key}" for key in dimensions]
-        selects += [f"{aliases[c.key]}.{c.key}" for c in card.components]
+        selects += [
+            (
+                f"coalesce({aliases[c.key]}.{c.key}, 0) AS {c.key}"
+                if c.missing == "zero"
+                else f"{aliases[c.key]}.{c.key}"
+            )
+            for c in card.components
+        ]
         selects.append(f"{_render_metric_expression(card, aliases)} AS {card.metric}")
         return f"SELECT {', '.join(selects)}\n{_join_clause(card, aliases, subqueries)}"
 

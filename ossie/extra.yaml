@@ -229,7 +229,7 @@ metrics:
 
   # ---- 跨表派生指标：支付 - 退款 - XMP 投放（返点后） ----
   - name: daily_profit
-    description: 每日利润 = 当日支付金额 - 当日退款金额 - 当日 XMP 投放花费（按渠道扣返点，美元）
+    description: 每日利润 = 当日支付金额 - 当日退款金额 - 当日 XMP 投放花费（按渠道扣返点，金额按来源币种、未换汇）
     ai_context: {synonyms: [每日利润, 日利润, 每天利润, 每天的利润, 利润, 每日盈利, 每天赚多少]}
     expression:
       dialects:
@@ -238,6 +238,7 @@ metrics:
     custom_extensions:
       - vendor_name: QIULIWA
         data:
+          alias_blockers: [业务利润, 业务利润率, 利润率]
           components:
             - key: pay
               table: sitindw.dwd_trade_payment_di
@@ -269,6 +270,7 @@ metrics:
             - XMP 投放按 facebook 0.97、tiktok 0.96、其余 1 的返点计算。
             - 交易与投放的 pt 按标签同日对齐，不是严格的美元自然日。
             - 币种未换算：XMP 当前 USD；IAP currency 为空，USD 未证明。
+            - 支付与投放的分区存在但 0 行时不会 fail-closed；依赖 ETL 不保留 0 行分区，验收需逐日 count(1)。
 
   # ---- 通话表派生指标 ----
   - name: call_avg_revenue

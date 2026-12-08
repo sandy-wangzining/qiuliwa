@@ -169,6 +169,14 @@ def test_卡片可通过别名命中且三个分量顺序正确(kb, card):
     assert multitable.validate_card(card, kb) == []
 
 
+def test_业务利润和利润率不会误路由到每日利润(kb):
+    """裸别名「利润」不能把业务利润/利润率的问题路由到本卡。"""
+    assert kb.match_by_alias_in_text("今天的利润是多少").metric == "daily_profit"
+    for text in ("业务利润是多少", "业务利润率是多少", "利润率是多少"):
+        hit = kb.match_by_alias_in_text(text)
+        assert hit is None or hit.metric != "daily_profit", (text, hit.metric if hit else None)
+
+
 def test_卡片时区与参考_sql(card):
     assert card.partition.timezone == "America/New_York"
     assert "{partition}" in card.reference_sql
@@ -267,7 +275,7 @@ def test_缺任意一边的日期仍是一行(card, kb, tmp_path):
     assert rows["20261102"]["refund"] == pytest.approx(100)
     assert rows["20261102"]["media_spend"] == pytest.approx(293)
     assert rows["20261102"]["daily_profit"] == pytest.approx(-393)
-    assert pd.isna(rows["20261105"]["refund"])
+    assert float(rows["20261105"]["refund"]) == 0.0
     assert rows["20261105"]["daily_profit"] == pytest.approx(1004)
     assert pd.isna(rows["20261106"]["media_spend"])
     assert rows["20261106"]["daily_profit"] == pytest.approx(-100)

@@ -524,10 +524,14 @@ def build_headline(
     else:
         middle = f"合计 {format_number(_sum_values([r[measure] for r in present]))}"
 
+    top_label = _row_label(result, top, dims)
+    low_label = _row_label(result, low, dims)
+    top_suffix = f"（{top_label}）" if top_label != "—" else ""
+    low_suffix = f"（{low_label}）" if low_label != "—" else ""
     return (
         f"{definition}：共 {result.row_count} 行，{middle}；"
-        f"最高 {format_number(top[measure])}（{_row_label(result, top, dims)}），"
-        f"最低 {format_number(low[measure])}（{_row_label(result, low, dims)}）"
+        f"最高 {format_number(top[measure])}{top_suffix}，"
+        f"最低 {format_number(low[measure])}{low_suffix}"
     )
 
 

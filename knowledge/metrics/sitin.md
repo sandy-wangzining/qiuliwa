@@ -403,8 +403,9 @@ FULL OUTER JOIN (SELECT pt, sum(amount) AS refund
 ```yaml
 metric: daily_profit
 aliases: [每日利润, 日利润, 每天利润, 每天的利润, 利润, 每日盈利, 每天赚多少]
+alias_blockers: [业务利润, 业务利润率, 利润率]
 domain: sitin
-definition: 当日支付金额减去当日退款金额与当日投放花费（XMP 广告系列口径、按渠道扣返点）；这是按天对齐的现金流利润，不是 ADS 的 business_profit（不扣渠道抽成、推理成本、阿里云账单与提现）
+definition: 当日支付金额减去当日退款金额与 XMP 广告系列投放净花费（按渠道扣返点，金额按来源币种、未换汇）；按天对齐的现金流利润
 components:
 - key: pay
   table: sitindw.dwd_trade_payment_di
@@ -472,9 +473,10 @@ ORDER BY pt
 - 投放与交易按 `pt` 标签同日对齐，不是同一 UTC 时刻；本卡复刻 ADS ETL 的 `full join on pt`，不自行平移一天。真正的美东日界需要新增 ETL/派生表。
 - 返点率同时硬编码在 ADS ETL（`ads_core_index_total_di.sql` 的 t4）与本卡；ETL 变更必须同步本卡，否则两边会静默漂移。
 - Google 包含在内、乘 1；ADS 页面头部注释「不含 Google」是过期文档，以 SQL 为准。
+- XMP 的 `channel` 目前为小写 `facebook` / `google` / `tiktok`；出现其他大小写或值会按 1 计算返点，需监控。
 - 币种未换算；出现非 USD 账户会静默混币，验收必须检查 `currency`。XMP 的 `currency` 为 NULL 算未知，同样不能静默相加。
 - 退款缺分区按 0 计，但缺分区更可能是 ETL 没跑完而不是当天没有退款；统计范围会列出按 0 计的日期，利润可能偏高。
-- 支付和 XMP 缺分区仍拒绝执行；区间内每天都必须有支付与投放行（0 行不建分区，会被判未产出），这是刻意的 fail-closed。
+- 支付和 XMP 缺分区仍拒绝执行；但分区检查只看分区是否存在，存在但 0 行时不会自动 fail-closed（退款已出现 0 行分区）。依赖各表 ETL 不保留 0 行分区，验收需逐日 `count(1)` 监控。
 - 同日口径不是同批订单：当天退款包含更早下单的订单。
 - 利润可以为负，不按 0 兜底。
 - `media_spend` 是扣返点后的 XMP 广告系列净花费，不等于 `ug_spend` 或 `xmp_campaign_spend` 的毛花费。
@@ -1875,7 +1877,7 @@ where {partition}
 
 ```yaml
 metric: ug_spend
-aliases: [投放花费, 买量花费, 广告花费, 广告消耗, 投放消耗, 投放费用, 买量花的钱, 广告花了多少, 媒体花费, 渠道花费, 投放成本]
+aliases: [投放花费, 买量花费, 广告花费, 广告消耗, 投放消耗, 投放费用, 买量花的钱, 广告花了多少, 媒体花费, 渠道花费, 投放成本, 投放]
 domain: sitin
 definition: 当日广告计划层的投放花费（沿用账户原币种，未做汇率换算）
 source_table: sitindw.dws_ug_level_stat_di

@@ -18196,6 +18196,7 @@ metrics:
     - 媒体花费
     - 渠道花费
     - 投放成本
+    - 投放
   expression:
     dialects:
     - dialect: MAXCOMPUTE

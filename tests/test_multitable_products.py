@@ -910,7 +910,7 @@ def test_净营收_退款整天缺分区时按0计(kb, tmp_path):
     sql = multitable.build_sql(card, f"pt >= '{start}' AND pt <= '{end}'", kb)
     frame = ds.execute(sql)
     rows = {int(row["pt"]): row for _, row in frame.iterrows()}
-    assert pd.isna(rows[20260601]["refund"])
+    assert float(rows[20260601]["refund"]) == 0.0
     assert float(rows[20260601]["net_revenue"]) == pytest.approx(10.0)
     assert float(rows[20260531]["net_revenue"]) == pytest.approx(9.0)
     assert float(rows[20260602]["net_revenue"]) == pytest.approx(9.0)

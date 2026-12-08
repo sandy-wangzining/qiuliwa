@@ -214,6 +214,10 @@ class MetricCard(BaseModel):
     model_config = ConfigDict(extra="forbid")
     metric: str
     aliases: list[str] = Field(default_factory=list)
+    # 这些词组里出现的别名不算命中：例如「业务利润」里的「利润」不能把
+    # business_profit 的问题路由到 daily_profit。用于短别名（如「利润」）
+    # 在更长的业务词里被误当成本指标的场合。
+    alias_blockers: list[str] = Field(default_factory=list)
     domain: str = ""
     definition: str
     # 单表指标走 source_table；多表指标留空，改用 components + join
