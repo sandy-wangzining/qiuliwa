@@ -269,7 +269,7 @@ metrics:
             - 只扣退款和投放，不扣渠道抽成、推理成本、阿里云账单与提现。
             - XMP 投放按 facebook 0.97、tiktok 0.96、其余 1 的返点计算。
             - 交易与投放的 pt 按标签同日对齐，不是严格的美元自然日。
-            - 币种未换算：XMP 当前 USD；IAP currency 为空，USD 未证明。
+            - 币种：XMP 当前 USD；IAP 金额来自 dim_trade_product_price_df.price（声明为美元）；若出现非 USD 仍会混币。
             - 支付与投放的分区存在但 0 行时不会 fail-closed；依赖 ETL 不保留 0 行分区，验收需逐日 count(1)。
 
   # ---- 通话表派生指标 ----

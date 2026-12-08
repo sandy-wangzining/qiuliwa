@@ -59,7 +59,7 @@ where {partition}
 - 这是流水（毛收入），不是净收入。退款在 dwd_trade_refund_di；
   渠道手续费与结算净额在dwd_trade_clink_settlement_di / dwd_trade_onerway_settlement_di / dwd_trade_waffo_settlement_di，要净额必须另行关联，不要拿本表当净收入
 - IAP 的 amount 取自商品价目表，未命中商品时为 0；所以 IAP 金额依赖价目表维护的完整度
-- 币种未完全证明：IAP 的 `currency` 为空，金额取自商品价目表；unified 为 USD。出现非 USD 内购时，跨来源求和会静默混币。
+- 币种：IAP 金额取自 `dim_trade_product_price_df.price`，该表声明为美元；`currency` 为空是字段缺失，不是币种未知。unified 为 USD。若 matrix 配置了非 USD 价格，仍会混币。
 - 三来源 union 后 inner join userinfo，关联不上用户整条丢弃——所以本表总额可能略小于网关对账数
 - 历史上曾对 iOS/Android 源表做 22 个 App 的白名单过滤，**该过滤已停用**；旧文档提到白名单是过时信息
 - 分区时区按美东推断，待 owner 确认
@@ -208,7 +208,7 @@ where {partition}
 
 - **退款归到退款发生的日期（pt），不是原订单的日期**。所以看某天的退款要理解成「那天发生的退」，不是「那天下单后来退了」
 - IAP（iOS / Android）的退款金额取自商品价目表，未命中商品时为 0；Unified 用真实退款流水金额
-- 币种未完全证明：IAP 退款的 `currency` 为空，金额取自商品价目表；unified 为 USD。出现非 USD 内购时，跨来源求和会静默混币。
+- 币种：IAP 退款金额取自 `dim_trade_product_price_df.price`，该表声明为美元；`currency` 为空是字段缺失，不是币种未知。unified 为 USD。若 matrix 配置了非 USD 价格，仍会混币。
 - Android 通知源的 user_id 可能为空，所以 count(distinct user_id) 会少于实际退款笔数
 - 这是毛退款额，没有考虑它冲减了哪笔收入的渠道抽成——要净额得跟结算表关联
 - 分区时区按美东推断，待 owner 确认
@@ -332,7 +332,7 @@ FULL OUTER JOIN (SELECT pt, sum(amount) AS payment
   0% 是个看着完全合理的值，而「那天没支付」和「退款率 0%」是两件事
 - `required_filters` 为空不是漏写：两张表都是全量明细，没有需要锁定的口径过滤
 - 退款金额是正数，所以退款率一般是正数；如果看到负数说明上游口径变了
-- 币种未完全证明：IAP 支付/退款的 `currency` 为空，unified 为 USD；非 USD 内购会让分子分母混币。
+- 币种：IAP 支付/退款金额取自 `dim_trade_product_price_df.price`（声明为美元），`currency` 为空是字段缺失；unified 为 USD。若价目表配置了非 USD 价格，仍会混币。
 
 ### net_revenue 净营收
 
@@ -402,7 +402,7 @@ FULL OUTER JOIN (SELECT pt, sum(amount) AS refund
 - 两侧都要 coalesce：退款表某天无数据时按 0，支付表某天无数据时也按 0；如果两侧都查不到，查询结果仍是空集（会报「查不到数据」而不是 0）
 - 退款表缺分区（包括整天没有分区）按 0 计（`missing: zero`），统计范围会注明；支付表缺分区仍按未产出拒绝
 - 与 ads_commercialization_di 的 net_amount 不同：那边还减了抽成（营收 - 抽成 - 退款），本卡片只减退款
-- 币种未完全证明：IAP 支付/退款的 `currency` 为空，unified 为 USD；非 USD 内购会让分子分母混币。
+- 币种：IAP 支付/退款金额取自 `dim_trade_product_price_df.price`（声明为美元），`currency` 为空是字段缺失；unified 为 USD。若价目表配置了非 USD 价格，仍会混币。
 
 ### daily_profit 每日利润
 
@@ -480,7 +480,7 @@ ORDER BY pt
 - 返点率同时硬编码在 ADS ETL（`ads_core_index_total_di.sql` 的 t4）与本卡；ETL 变更必须同步本卡，否则两边会静默漂移。
 - Google 包含在内、乘 1；ADS 页面头部注释「不含 Google」是过期文档，以 SQL 为准。
 - XMP 的 `channel` 目前为小写 `facebook` / `google` / `tiktok`；出现其他大小写或值会按 1 计算返点，需监控。
-- 币种未换算；出现非 USD 账户会静默混币，验收必须检查 `currency`。XMP 的 `currency` 为 NULL 算未知，同样不能静默相加。
+- 币种：XMP 当前全部 USD；支付/退款中 unified 为 USD，IAP 金额来自 `dim_trade_product_price_df.price`（声明为美元）。若价目表或 XMP 出现非 USD，仍会混币。
 - 退款缺分区按 0 计，但缺分区更可能是 ETL 没跑完而不是当天没有退款；统计范围会列出按 0 计的日期，利润可能偏高。
 - 支付和 XMP 缺分区仍拒绝执行；但分区检查只看分区是否存在，存在但 0 行时不会自动 fail-closed（退款已出现 0 行分区）。依赖各表 ETL 不保留 0 行分区，验收需逐日 `count(1)` 监控。
 - 同日口径不是同批订单：当天退款包含更早下单的订单。
