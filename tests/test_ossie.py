@@ -207,6 +207,40 @@ def test_overlay_adds_metrics_and_computed_dimensions(semantic_kb):
     assert resolve_dimensions(card, ["金额档位"], semantic_kb).columns == ["amount_band"]
 
 
+def test_single_table_cards_do_not_inherit_physical_columns_as_dimensions(semantic_kb):
+    """单表卡只能拆卡片声明的维度 + 增量文件的计算维度，不能继承全部物理字段。"""
+    for name in ("dau", "female_reply_rate", "pwa_video_income"):
+        card = semantic_kb.match_metric(name)
+        assert [column.name for column in card.entity_columns] == []
+        for dimension in ("user_id", "latitude", "longitude", "record_id", "video_ring_ctr"):
+            with pytest.raises(KnowledgeBaseError):
+                resolve_dimensions(card, [dimension], semantic_kb)
+    assert resolve_dimensions(
+        semantic_kb.match_metric("payment_amount"), ["金额档位", "支付小时"], semantic_kb,
+    ).columns == ["amount_band", "pay_hour"]
+
+    # 共用卡的可拆维度 ⊆ 知识库卡片声明 ∪ 增量文件的计算维度。
+    declared = {card.metric: card for card in KnowledgeBase().cards}
+    computed = {"amount_band", "pay_hour", "refund_hour", "duration_band"}
+    for snapshot in semantic_kb.cards:
+        card = declared.get(snapshot.metric)
+        if card is None:
+            continue
+        allowed = {column.name for column in card.entity_columns} | computed
+        extra = {column.name for column in snapshot.entity_columns} - allowed
+        assert not extra, f"{snapshot.metric} 继承了未声明的维度：{sorted(extra)}"
+
+
+def test_平均通话时长只指向一张卡(semantic_kb):
+    """主快照与增量文件都声明了这个别名时，用户问它必须命中同一张卡。"""
+    matched = [
+        card.metric for card in semantic_kb.cards
+        if any(alias.lower() == "平均通话时长" for alias in [card.metric, *card.aliases])
+    ]
+    assert matched == ["call_duration_avg"]
+    assert semantic_kb.match_metric("平均通话时长").metric == "call_duration_avg"
+
+
 def test_overlay_metrics_are_not_in_the_markdown_knowledge_base():
     """这些是语义层补充的能力；知识库模式应当明确说不认识，而不是猜一个。"""
     kb = KnowledgeBase()

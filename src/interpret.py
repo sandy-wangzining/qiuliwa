@@ -12,8 +12,10 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
+import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -642,6 +644,84 @@ def _overall_ratio(
     return float(numerator) / float(denominator)
 
 
+_LONG_FLOAT_RE = re.compile(r"-?\d+\.\d{7,}")
+_EXTREME_WORDS = (("最高", "max"), ("最大", "max"), ("最低", "min"), ("最小", "min"))
+_LOW_TREND_RE = re.compile(r"逐日走低|连续下降|持续下降|一路走低|未出现回升|没有回升|一天比一天低")
+_UP_TREND_RE = re.compile(r"逐日走高|连续上升|持续上升|一路走高|未出现回落|没有回落|一天比一天高")
+
+
+def _format_raw_floats(text: str) -> str:
+    """把解读里逐字照抄的原始浮点（0.9514849806574911）压成两位小数。"""
+    def replace(match: re.Match[str]) -> str:
+        try:
+            return f"{float(match.group(0)):.2f}"
+        except ValueError:
+            return match.group(0)
+
+    return _LONG_FLOAT_RE.sub(replace, text)
+
+
+def _commentary_conflicts(commentary: str, result: QueryResult, measure_name: str) -> bool:
+    """模型解读与结果集矛盾时返回 True（丢弃解读，只保留代码给的数字）。
+
+    实测「期内未出现回升，逐日走低」写在从 4,398 回升到 5,214 的数据上，
+    「20260922 达到最高」与同一回答 headline 的「最高 20260919」并存——
+    数字部分是对的，人话部分却给了相反的结论。极值标签和走势这类事实
+    由代码确定性核对，模型只有"解释"的自由。
+    """
+    if result.row_count < 2:
+        return False
+    measure = _measure_column(result, measure_name)
+    if measure is None:
+        return False
+    present = [row for row in result.rows if row[measure] is not None]
+    if not present:
+        return False
+    dims = _dimension_columns(result, measure)
+    labels = {_row_label(result, row, dims) for row in present} - {"—"}
+    label_values: dict[str, Any] = {}
+    for row in present:
+        label_values.setdefault(_row_label(result, row, dims), row[measure])
+    top = max(present, key=lambda row: row[measure])
+    low = min(present, key=lambda row: row[measure])
+    for sentence in re.split(r"[。；;，,\n]", commentary):
+        for word, kind in _EXTREME_WORDS:
+            word_at = sentence.find(word)
+            if word_at < 0:
+                continue
+            nearest: tuple[int, str] | None = None
+            for label in labels:
+                position = sentence.find(label)
+                if position < 0:
+                    continue
+                distance = 0 if position <= word_at < position + len(label) else min(
+                    abs(word_at - position), abs(word_at - (position + len(label)))
+                )
+                if nearest is None or distance < nearest[0]:
+                    nearest = (distance, label)
+            if nearest is None or nearest[0] > 20:
+                continue
+            label = nearest[1]
+            value = label_values.get(label)
+            if value is None:
+                continue
+            extreme = top[measure] if kind == "max" else low[measure]
+            # 并列（所有值相等）不是矛盾：只有被点名的值确实离极值更远时才丢弃。
+            if kind == "max" and value < extreme:
+                return True
+            if kind == "min" and value > extreme:
+                return True
+    values = [row[measure] for row in present]
+    if len(values) >= 2:
+        rising = any(next_value > value for value, next_value in itertools.pairwise(values))
+        falling = any(next_value < value for value, next_value in itertools.pairwise(values))
+        if _LOW_TREND_RE.search(commentary) and rising:
+            return True
+        if _UP_TREND_RE.search(commentary) and falling:
+            return True
+    return False
+
+
 def interpret(
     question: str,
     result: QueryResult,
@@ -687,5 +767,10 @@ def interpret(
     if not can_sum and result.row_count > 1:
         prompt += "\n- 这些行的数值不能跨行相加（合计没有意义）。只比较各行的值，不要写合计或整体。"
     commentary = llm.complete(SYSTEM, prompt, model=model, max_tokens=800).strip()
+    commentary = _format_raw_floats(commentary)
+    if _commentary_conflicts(commentary, result, measure_name):
+        # 矛盾解读宁可不要：数字部分已经完整，留一段和它对冲的"人话"只会误导。
+        logger.info("解读与结果集矛盾，已丢弃：chars=%d", len(commentary))
+        return headline
     logger.info("解读完成 chars=%d", len(commentary))
     return f"{headline}\n\n{commentary}"

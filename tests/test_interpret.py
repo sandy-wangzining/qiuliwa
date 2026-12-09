@@ -551,3 +551,66 @@ def test_同一列里_decimal_和_float_混着也能求和():
     assert interpret._sum_values([Decimal("1.5"), Decimal("2.5")]) == Decimal("4.0")
     assert interpret._sum_values([]) == 0
     assert interpret._sum_values([None, Decimal("2")]) == Decimal("2")
+
+
+# ---------------------------------------------------------------------------
+# QW-11 解读事实校验 + 原始浮点格式化
+# ---------------------------------------------------------------------------
+
+
+class _CommentaryStub:
+    def __init__(self, text: str):
+        self.text = text
+
+    def complete(self, system, user, *, model, max_tokens=800):
+        return self.text
+
+
+def _trend_result() -> QueryResult:
+    return _result(
+        ["pt", "payment_amount"],
+        [["20260919", 5299.32], ["20260920", 5100.0], ["20260922", 4398.72],
+         ["20260923", 5214.27]],
+    )
+
+
+def test_矛盾的趋势解读被丢弃():
+    """数据 4398→5214 是回升，解读却写「未出现回升，逐日走低」——只留 headline。"""
+    text = interpret.interpret(
+        "近7天支付金额", _trend_result(), "支付金额", _CommentaryStub("期内未出现回升，逐日走低。"),
+        "stub", measure_name="payment_amount",
+    )
+    assert "未出现回升" not in text
+    assert "逐日走低" not in text
+    assert "最高" in text
+
+
+def test_矛盾的极值日期解读被丢弃():
+    """headline 最高是 20260919，解读写「20260922 达到最高」——矛盾，丢弃。"""
+    text = interpret.interpret(
+        "近7天支付金额", _trend_result(), "支付金额", _CommentaryStub("20260922 达到最高。"),
+        "stub", measure_name="payment_amount",
+    )
+    assert "20260922 达到最高" not in text
+    assert "最高" in text
+
+
+def test_正确的解读保留():
+    commentary = "20260919 是最高值，20260922 之后出现回升。"
+    text = interpret.interpret(
+        "近7天支付金额", _trend_result(), "支付金额", _CommentaryStub(commentary),
+        "stub", measure_name="payment_amount",
+    )
+    assert commentary in text
+
+
+def test_解读里的原始浮点压成两位小数():
+    text = interpret.interpret(
+        "近7天支付金额", _trend_result(), "支付金额",
+        _CommentaryStub("退款率为 0.9514849806574911，最高 5299.3199999999997。"),
+        "stub", measure_name="payment_amount",
+    )
+    assert "0.9514849806574911" not in text
+    assert "5299.3199999999997" not in text
+    assert "0.95" in text
+    assert "5299.32" in text

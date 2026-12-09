@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
+from src.catalog import KnowledgeBaseError, load_entities, normalize_name
 from src.llm import LLMClient, complete_json
 from src.models import EntitySlot, Intent, TimeSlot
 from src.partition import resolve_time, today_in
@@ -331,6 +332,11 @@ def parse_followup(
         fallback_entity=_entity_to_inherit(question, previous) if is_followup else None,
         fallback_time=previous.time if is_followup else None,
     )
+    _validate_entity_evidence(
+        intent, question,
+        _entity_to_inherit(question, previous) if is_followup else None,
+        cards, is_followup=is_followup,
+    )
     # 归因意图跟着上一轮走（"9月为什么跌" → "那8月呢" 还是要归因）
     intent.attribution = _truthy(
         data.get("attribution", previous.attribution if is_followup else False)
@@ -340,8 +346,48 @@ def parse_followup(
     return intent, is_followup
 
 
+#: 平台词的**名字边界**匹配：`iOSX` 不能命中 `ios`（否则「iOSX 的支付金额」会被
+#: 当成只查 iOS，静默丢掉 X 后缀那批数据）。
+_PLATFORM_MENTION = re.compile(
+    r"(?<![a-z])(?:ios|android|苹果(?:端)?|安卓(?:端)?)(?![a-z])", re.IGNORECASE,
+)
+#: 平台词前面同一小句内的否定语素（「不要 iOS」「排除安卓」「除了（iOS）」）。
+_PLATFORM_NEGATION_BEFORE = re.compile(
+    r"(?:不要|不想|不看|不查|不算|不想要|不需要|不考虑|排除|除了?|不含|不包括|剔除|去掉|移除|非|别)"
+    r"[^。，,；;？！!?\n]{0,10}$"
+)
+_PLATFORM_NEGATION_AFTER = re.compile(r"^\s*(?:除外|之外|以外|以外的)")
+_PLATFORM_NEGATIVE_FILTER = re.compile(
+    r"<>|!=|\bnot\s+in\b|\bnot\s+like\b|不为|不是|不在|排除|不含|不要",
+    re.IGNORECASE,
+)
+
+
+def _platform_negated(question: str, value: str) -> bool:
+    """原话里这个平台词是不是被否定了（「不要 iOS」「安卓除外」）。"""
+    for match in _PLATFORM_MENTION.finditer(question):
+        token = match.group(0).lower()
+        normalized = {"苹果": "ios", "苹果端": "ios", "安卓": "android", "安卓端": "android"}.get(
+            token, token,
+        )
+        if normalized != value:
+            continue
+        before = re.split(r"[。，,；;？！!?\n]", question[: match.start()])[-1]
+        if _PLATFORM_NEGATION_BEFORE.search(before):
+            return True
+        if _PLATFORM_NEGATION_AFTER.match(question[match.end():]):
+            return True
+    return False
+
+
 def _normalize_platform_entity(intent: Intent, question: str, previous: Intent | None = None) -> None:
-    """模型偶尔把 iOS/Android 填成产品；原话明确提到时归回平台筛选。"""
+    """模型偶尔把 iOS/Android 填成产品；原话明确提到时归回平台筛选。
+
+    **否定平台绝不能反转成正向。** 「不要 iOS 的支付金额」曾经被确定性地改写成
+    「平台限定为 ios」——用户排除的正是这个平台，结果却只看它，而界面完全正常。
+    模型已经给出否定筛选（`<>` / `not in`）时保留；没有否定筛选就澄清、零执行，
+    不能静默查全平台（那会把被排除项也算进去）。
+    """
     entity = intent.entity
     if entity is None or entity.type.lower() not in ("app", "platform", "os"):
         return
@@ -353,6 +399,18 @@ def _normalize_platform_entity(intent: Intent, question: str, previous: Intent |
         for value in platforms
     ):
         return
+    negated = [value for value in platforms if _platform_negated(question, value)]
+    if negated:
+        # 否定平台：只保留模型自己写出的否定筛选，绝不补正向限定。
+        intent.entity = None
+        intent.plan = None
+        if any(_PLATFORM_NEGATIVE_FILTER.search(str(item)) for item in intent.filters):
+            return
+        raise UnderstandingError(
+            f"你在排除平台「{'、'.join(negated)}」，但没有说明排除后要查哪些平台；"
+            f"本次没有执行取数。请明确改成「排除 iOS，只看安卓」这样的条件，"
+            f"或去掉平台限定后重试。"
+        )
     intent.entity = previous.entity.model_copy(deep=True) if previous and previous.entity else None
     intent.filters.append("平台限定为" + "或".join(platforms))
     intent.plan = None
@@ -389,6 +447,87 @@ def _entity_to_inherit(question: str, previous: Intent) -> EntitySlot | None:
     if any(marker in scope for marker in _NO_ENTITY_MARKERS):
         return None
     return previous.entity
+
+
+def _entity_in_dictionary(kind: str, value: str) -> bool:
+    """这个值是不是业务字典里的 key/value（大小写与空白归一后比较）。"""
+    try:
+        _column, entries = load_entities(kind)
+    except KnowledgeBaseError:
+        return False
+    needle = normalize_name(value)
+    return any(
+        normalize_name(str(entry.key)) == needle or normalize_name(str(entry.value)) == needle
+        for entry in entries
+    )
+
+
+def _metric_word(value: str, cards) -> bool:
+    """这个值是不是指标名/别名（或别名的一部分）——「活跃」不是 app。"""
+    needle = normalize_name(value)
+    if not needle:
+        return False
+    for card in cards:
+        for alias in [card.metric, *card.aliases]:
+            text = normalize_name(alias)
+            if text and (needle == text or needle in text or text in needle):
+                return True
+    return False
+
+
+def _validate_entity_evidence(
+    intent: Intent, question: str, fallback_entity: EntitySlot | None, cards, *,
+    is_followup: bool,
+) -> None:
+    """模型给的实体必须有原话证据，否则丢弃（追问退回上一轮或 None）。
+
+    真实事故：上一轮没有任何实体，用户问「那这个呢」，模型返回
+    `entity={app: haven}`，代码原样接受后，之后连着三轮「换成上周」「只看安卓」
+    「收入」都带着 haven 过滤——每个数字都少了一批用户，而界面完全正常。
+    另一类：问「活跃」时模型把指标词填进实体，用户看到「业务字典里没有『活跃』」。
+
+    证据只有三种：原话里出现这个值、原话里出现字典 key、或它就是上一轮继承来的
+    实体。指标词/别名而字典里没有的值一律不算实体（「活跃」）。
+    追问里没有证据的实体一律丢弃（退回 fallback 或 None）；首问保留模型给出的
+    字典实体（首步理解可能带了用户在此前语境里确认过的产品），首问里**字典里
+    也没有**的值也留给下游实体解析明确报错——两者都不会静默执行全量。
+    """
+    entity = intent.entity
+    if entity is None:
+        return
+    haystack = normalize_name(question)
+    values = entity.value if isinstance(entity.value, list) else [entity.value]
+    kept: list[str] = []
+    for value in values:
+        text = _clean_slot(value)
+        needle = normalize_name(str(text))
+        if not needle:
+            continue
+        in_dictionary = _entity_in_dictionary(entity.type, text)
+        if _metric_word(text, cards) and not in_dictionary:
+            continue
+        if needle in haystack or (fallback_entity is not None and _same_entity_value(
+            fallback_entity, text,
+        )):
+            kept.append(text)
+        elif is_followup:
+            # 追问里凭空出现的实体一律不继承；退回上一轮（fallback）或 None。
+            continue
+        else:
+            kept.append(text)
+    if kept:
+        intent.entity = entity.model_copy(
+            update={"value": kept if isinstance(entity.value, list) else kept[0]}
+        )
+    else:
+        # 追问：退回可继承的上一轮实体（"那这个呢"）；首问：没有就是没有。
+        intent.entity = fallback_entity.model_copy() if fallback_entity is not None else None
+
+
+def _same_entity_value(entity: EntitySlot, value: str) -> bool:
+    others = entity.value if isinstance(entity.value, list) else [entity.value]
+    needle = normalize_name(str(value))
+    return any(normalize_name(str(other)) == needle for other in others)
 
 
 def _metric_hint(cards) -> str:
@@ -519,6 +658,7 @@ def parse_intent(question: str, llm: LLMClient, model: str, cards, today: date |
     )
     # 槽位缺失由代码判定（在 _to_intent 里），不交给模型自述——模型倾向说"齐了"
     intent = _to_intent(data)
+    _validate_entity_evidence(intent, question, None, cards, is_followup=False)
     _normalize_platform_entity(intent, question)
     return intent
 
@@ -1477,6 +1617,11 @@ def _build_understanding(
         fallback_metric=previous.metric if (is_followup and previous) else "",
         fallback_entity=_entity_to_inherit(question, previous) if (is_followup and previous) else None,
         fallback_time=previous.time if (is_followup and previous) else None,
+    )
+    _validate_entity_evidence(
+        intent, question,
+        _entity_to_inherit(question, previous) if (is_followup and previous) else None,
+        kb.cards, is_followup=is_followup,
     )
     intent.attribution = _truthy(
         data.get("attribution", previous.attribution if (is_followup and previous) else False)

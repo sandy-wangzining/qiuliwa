@@ -348,3 +348,61 @@ def test_极性判定_unicode空白变体判负(ws):
         pos = len(text) - len("haven")
         assert _mention_polarity(text, pos, pos + 5) == "negative", (head, repr(ws))
 
+
+# ---------------------------------------------------------------------------
+# QW-05 平台否定：绝不反转成正向平台限定
+# ---------------------------------------------------------------------------
+
+
+def test_不要iOS_澄清零执行而不是反转成只看iOS(tmp_path):
+    datasource = CountingSource()
+    result = pipeline.run(
+        "不要 iOS 的支付金额",
+        llm=StubLLM(intent={
+            "metric": "支付金额", "entity": {"type": "app", "value": "ios"},
+            "time": {"expr": "2026-09-25"}, "dimensions": [], "filters": [],
+        }),
+        kb=KnowledgeBase(), datasource=datasource, today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert "排除" in result.message and "ios" in result.message.lower()
+    assert datasource.calls == 0, "否定的平台限定必须零执行，绝不反转成正向过滤"
+
+
+def test_不要iOS_且模型已给否定筛选时保留(tmp_path):
+    datasource = CountingSource()
+    result = pipeline.run(
+        "不要 iOS 的支付金额",
+        llm=StubLLM(
+            sql="SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+                "WHERE pt = '20260925' AND platform <> 'ios'",
+            intent={
+                "metric": "支付金额", "entity": {"type": "app", "value": "ios"},
+                "time": {"expr": "2026-09-25"}, "dimensions": [], "filters": ["平台不为ios"],
+            },
+        ),
+        kb=KnowledgeBase(), datasource=datasource, today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert "platform <> 'ios'" in result.sql
+    assert "平台限定为ios" not in result.sql
+    assert datasource.calls == 1
+
+
+def test_只看iOS_仍然转成正向平台筛选(tmp_path):
+    datasource = CountingSource()
+    result = pipeline.run(
+        "只看 iOS 的支付金额",
+        llm=StubLLM(
+            sql="SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+                "WHERE pt = '20260925' AND platform = 'ios'",
+            intent={
+                "metric": "支付金额", "entity": {"type": "app", "value": "ios"},
+                "time": {"expr": "2026-09-25"}, "dimensions": [], "filters": [],
+            },
+        ),
+        kb=KnowledgeBase(), datasource=datasource, today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert "platform = 'ios'" in result.sql
+    assert datasource.calls == 1

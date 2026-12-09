@@ -2063,3 +2063,25 @@ def test_不许用_cte():
         f"WHERE d.pt = '20260925' AND d.status = 'PAID'"
     )
     assert ok.ok, ok.reason
+
+
+# ---------------------------------------------------------------------------
+# QW-06 自由文本筛选值：业务字典/枚举字面量提取
+# ---------------------------------------------------------------------------
+
+
+def test_literal_comparisons_extracts_dictionary_columns():
+    """等值/IN/不等值里的字符串字面量都要能取出来（列限定符忽略）。"""
+    values = guard.literal_comparisons(
+        "SELECT sum(amount) AS payment_amount FROM dwd_trade_payment_di t "
+        "WHERE t.pt = '20260925' AND t.app_name IN ('haven', 'sitin') "
+        "AND t.channel <> 'web' AND t.is_new_user = 1"
+    )
+    assert values["app_name"] == ["haven", "sitin"]
+    assert values["channel"] == ["web"]
+    # 数字字面量不是字典值，不参与
+    assert "is_new_user" not in values
+
+
+def test_literal_comparisons_returns_empty_on_bad_sql():
+    assert guard.literal_comparisons("select from where (") == {}

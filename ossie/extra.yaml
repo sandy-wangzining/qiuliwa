@@ -82,7 +82,7 @@ metrics:
     expression:
       dialects:
         - dialect: DATABRICKS
-          expression: sum(amount) / count(1)
+          expression: sum(amount) / nullif(count(1), 0)
     custom_extensions:
       - vendor_name: QIULIWA
         data:
@@ -102,7 +102,7 @@ metrics:
     expression:
       dialects:
         - dialect: DATABRICKS
-          expression: sum(amount) / count(distinct user_id)
+          expression: sum(amount) / nullif(count(distinct user_id), 0)
     custom_extensions:
       - vendor_name: QIULIWA
         data:
@@ -122,7 +122,7 @@ metrics:
     expression:
       dialects:
         - dialect: DATABRICKS
-          expression: count(1) * 1.0 / count(distinct user_id)
+          expression: count(1) * 1.0 / nullif(count(distinct user_id), 0)
     custom_extensions:
       - vendor_name: QIULIWA
         data:
@@ -142,7 +142,7 @@ metrics:
     expression:
       dialects:
         - dialect: DATABRICKS
-          expression: sum(if(is_new_user = 1, amount, 0)) / sum(amount)
+          expression: sum(if(is_new_user = 1, amount, 0)) / nullif(sum(amount), 0)
     custom_extensions:
       - vendor_name: QIULIWA
         data:
@@ -182,7 +182,7 @@ metrics:
     expression:
       dialects:
         - dialect: DATABRICKS
-          expression: sum(amount) / count(1)
+          expression: sum(amount) / nullif(count(1), 0)
     custom_extensions:
       - vendor_name: QIULIWA
         data:
@@ -203,7 +203,7 @@ metrics:
     expression:
       dialects:
         - dialect: DATABRICKS
-          expression: coalesce(refund_uv, 0) / pay_uv
+          expression: coalesce(refund_uv, 0) / nullif(pay_uv, 0)
     custom_extensions:
       - vendor_name: QIULIWA
         data:
@@ -321,7 +321,7 @@ metrics:
 
   - name: call_avg_duration
     description: 已结算通话的平均时长（秒）= 通话总时长 / 通话笔数
-    ai_context: {synonyms: [平均通话时长, 通话均长, 平均通话秒数]}
+    ai_context: {synonyms: [通话均长, 平均通话秒数]}
     expression:
       dialects:
         - dialect: DATABRICKS

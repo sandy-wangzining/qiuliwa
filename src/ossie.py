@@ -164,9 +164,10 @@ def export_model(kb: MetricCatalog, path: Path) -> None:
         extension = {
             "partitions": [part.model_dump() for part in table.partitions],
             "column_types": {column.name: column.type for column in table.columns},
+            # 空列表也要显式写：官方模型里缺失 query_dimensions 表示"全部字段可拆"，
+            # 导出的快照必须把"这张表没有可拆维度"钉死成空列表，不能靠缺失表达。
+            "dimensions": dimensions,
         }
-        if dimensions:
-            extension["dimensions"] = dimensions
         datasets.append({
             "name": table.bare_name, "source": sources.get(table.bare_name, table.name),
             "description": table.comment,
@@ -266,6 +267,10 @@ def _read_fields(dataset: dict, metadata: dict) -> tuple[list[ColumnSchema], dic
 
 
 def _read_dimensions(name: str, metadata: dict, fields: list[dict]) -> dict[str, dict]:
+    # 官方 0.3.0 模型没有 query_dimensions 概念：字段本身就是可查询维度。
+    # 导出的快照由 `export_model` **无条件**写 `dimensions`（空列表也写），
+    # 所以「缺失 = 全部字段」不会再把 user_id/经纬度/度量列漏成可拆维度；
+    # 这里保留官方语义，避免把手写模型的所有维度都封死。
     allowed = metadata.get("query_dimensions")
     if allowed is not None and (
         not isinstance(allowed, list) or any(not isinstance(value, str) for value in allowed)
@@ -304,19 +309,23 @@ def _merge_dimensions(
 ) -> None:
     """把数据集级维度语义合并到指标声明的可拆维度上。
 
-    单表指标的 `inherit=True`：数据集声明的维度都可以拆，没在卡片里列出的
-    （例如增量文件里的计算维度）会补进来。多表指标的产出维度由 join 决定，
-    不能这样加。
+    单表指标的 `inherit=True`：卡片显式声明了 `entity_columns` 时只补数据集里的
+    **计算维度**（增量文件里的 amount_band/pay_hour 这类表达式维度）；未声明
+    `entity_columns` 的增量指标才继承数据集声明的全部维度。多表指标的产出维度
+    由 join 决定，不能这样加。
     """
     available: dict[str, dict] = {}
     for table in tables:
         for name, dimension in dimensions_by_table.get(table.bare_name, {}).items():
             available.setdefault(name, dimension)
+    declared = "entity_columns" in metadata
     columns = metadata.setdefault("entity_columns", [])
     if inherit:
         existing = {column.get("name") for column in columns}
         for name, dimension in available.items():
             if name in existing:
+                continue
+            if declared and not dimension.get("expression"):
                 continue
             columns.append({
                 "name": name,

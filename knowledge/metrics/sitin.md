@@ -14,6 +14,7 @@
 ```yaml
 metric: payment_amount
 aliases: [支付金额, 支付流水, 付费金额, 充值金额, 流水, 充值情况, 进账, 收入, 营收, 总收入]
+alias_blockers: [女端流水, 消息流水, 广告流水]
 domain: sitin
 definition: 当日支付成功的交易金额（美元），含订阅与金币，含应用内购与三方网关；DWD 支付明细口径
 source_table: sitindw.dwd_trade_payment_di
@@ -288,7 +289,7 @@ join:
   keys: [pt]
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
-compute: {expression: 'coalesce(refund, 0) / payment'}
+compute: {expression: 'coalesce(refund, 0) / nullif(payment, 0)'}
 entity_columns:
 - {name: app_name, desc: 产品名称（App）；两侧都按 dim_pub_app_df 映射后对齐，无匹配为 unknown, synonyms: [产品, 应用, app, 产品名称]}
 required_filters: []
@@ -312,7 +313,7 @@ dwd_trade_refund_di 与 dwd_trade_payment_di 都是交易域的明细表， 分�
 SELECT coalesce(t1.pt, t2.pt) AS pt,
        coalesce(t1.refund, 0) AS refund,
        t2.payment,
-       coalesce(t1.refund, 0) / t2.payment AS refund_rate
+       coalesce(t1.refund, 0) / nullif(t2.payment, 0) AS refund_rate
 FROM (SELECT pt, sum(amount) AS refund
    FROM sitindw.dwd_trade_refund_di WHERE {partition}
    GROUP BY pt) t1
@@ -409,7 +410,7 @@ FULL OUTER JOIN (SELECT pt, sum(amount) AS refund
 ```yaml
 metric: daily_profit
 aliases: [每日利润, 日利润, 每天利润, 每天的利润, 利润, 每日盈利, 每天赚多少]
-alias_blockers: [业务利润, 业务利润率, 利润率]
+alias_blockers: [业务利润, 业务利润率, 利润率, 毛利润, 毛利, 净利润, 净利, 经营利润, 营业利润, 广告利润]
 domain: sitin
 definition: 当日支付金额减去当日退款金额与 XMP 广告系列投放净花费（按渠道扣返点，金额按来源币种、未换汇）；按天对齐的现金流利润
 components:
@@ -728,7 +729,7 @@ where {partition}
 
 ```yaml
 metric: pwa_female_income
-aliases: [女端收益, 女端入账, 女端余额入账, PWA入账金额, 女方到账, 女端赚的钱, 女端收入, PWA收入]
+aliases: [女端收益, 女端入账, 女端余额入账, PWA入账金额, 女方到账, 女端赚的钱, 女端收入, PWA收入, 女端流水]
 domain: sitin
 definition: 当日女端（PWA）余额账本里所有正数入账之和（美元，含通话/消息收益与任务奖励）
 source_table: sitindw.dwd_trade_pwa_balance_change_di
@@ -772,7 +773,7 @@ where {partition}
 
 ```yaml
 metric: pwa_message_revenue
-aliases: [消息金收益, AI消息收益, AI托管消息收益, Persona消息收益, PWA消息收益, 消息金收入, AI消息金收入, 消息金, 消息收入, 女端消息收入, PWA消息收入]
+aliases: [消息金收益, AI消息收益, AI托管消息收益, Persona消息收益, PWA消息收益, 消息金收入, AI消息金收入, 消息金, 消息收入, 女端消息收入, PWA消息收入, 消息流水]
 domain: sitin
 definition: 当日 PWA 女端 AI Persona 托管消息产生的收益金额（美元，含负数冲正）
 source_table: sitindw.dwd_trade_pwa_message_revenue_di
@@ -1884,6 +1885,7 @@ where {partition}
 ```yaml
 metric: ug_spend
 aliases: [投放花费, 买量花费, 广告花费, 广告消耗, 投放消耗, 投放费用, 买量花的钱, 广告花了多少, 媒体花费, 渠道花费, 投放成本, 投放]
+alias_blockers: [投放效果, 投放表现, 投放转化]
 domain: sitin
 definition: 当日广告计划层的投放花费（沿用账户原币种，未做汇率换算）
 source_table: sitindw.dws_ug_level_stat_di
@@ -2182,7 +2184,7 @@ where {partition}
 
 ```yaml
 metric: af_revenue
-aliases: [AF归因收入, 归因收入, AF收入, AF回传收入, 触点归因收入, 广告收入, 投放收入]
+aliases: [AF归因收入, 归因收入, AF收入, AF回传收入, 触点归因收入, 广告收入, 投放收入, 广告流水]
 domain: sitin
 definition: 当日 AF/Adjust 回传事件里带金额的购买事件收入合计（USD）
 source_table: sitindw.dwd_traffic_af_event_di

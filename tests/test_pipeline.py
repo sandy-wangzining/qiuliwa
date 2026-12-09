@@ -673,7 +673,7 @@ def test_模型自行发明的指标列会被喂回去删掉(kb, ds, out):
     """
     llm = StubLLM(sql=[PAY_WITH_INVENTED_SQL, PAY_SQL], intent=PAY_INTENT)
     result = pipeline.run(
-        "昨天的支付金额和付费率", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
+        "昨天的支付金额和支付指数", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
     )
 
     assert result.ok, result.message
@@ -687,7 +687,7 @@ def test_发明的指标改不掉就如实报错(kb, ds, out):
     """模型坚持要算，就不能把它发明的数端给用户。"""
     llm = StubLLM(sql=PAY_WITH_INVENTED_SQL, intent=PAY_INTENT)
     result = pipeline.run(
-        "昨天的支付金额和付费率", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
+        "昨天的支付金额和支付指数", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out
     )
 
     assert not result.ok
@@ -1039,7 +1039,9 @@ def test_多表指标按月要明确说不支持(kb, ds, out):
     )
 
     assert result.ok, result.message
-    assert "coalesce(sum(refund), 0) / sum(payment)" in result.sql, "月度比率要从分量的合计重算"
+    assert "coalesce(sum(refund), 0) / nullif(sum(payment), 0)" in result.sql, (
+        "月度比率要从分量的合计重算，分母 0 必须走 nullif"
+    )
     assert "GROUP BY substr(pt, 1, 6)" in result.sql
     # 月度值必须等于"月度分子 / 月度分母"，而不是每天比率的平均
     row = dict(zip(result.result.columns, result.result.rows[0], strict=False))
@@ -4914,3 +4916,147 @@ def test_HAVING_不会把分区条件报成附加筛选(kb, ds, out):
     assert "附加筛选：sum(amount) > 100" in result.message
     assert "附加筛选：(pt" not in result.message
     assert "附加筛选：（pt" not in result.message
+
+
+# ---------------------------------------------------------------------------
+# QW-04 追问/首问实体必须有原话证据
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase])
+def test_追问模型凭空注入实体必须丢弃(kind, ds, out):
+    """上一轮没有实体，「那这个呢」模型却返回 haven：不能继承这个凭空实体。"""
+    from src.conversation import Conversation
+
+    conversation = Conversation()
+    first = pipeline.run(
+        "近7天各产品的退款率",
+        llm=StubLLM(intent={"metric": "退款率", "entity": None,
+                            "time": {"expr": "近7天"}, "dimensions": ["产品"], "filters": []}),
+        kb=kind(), datasource=ds, today=TODAY, output_dir=out, conversation=conversation,
+    )
+    assert first.ok, first.message
+    injected = pipeline.run(
+        "那这个呢",
+        llm=StubLLM(intent={"metric": "退款率", "entity": {"type": "app", "value": "haven"},
+                            "time": {"expr": ""}, "dimensions": None, "filters": None}),
+        kb=kind(), datasource=ds, today=TODAY, output_dir=out, conversation=conversation,
+    )
+    assert injected.ok, injected.message
+    assert "app_name = 'haven'" not in injected.sql, "注入的实体不能进 SQL"
+    assert injected.intent.entity is None
+    assert injected.conditions.entity is None
+    # 后续追问继续干净
+    later = pipeline.run(
+        "换成上周",
+        llm=StubLLM(intent={"metric": "退款率", "entity": None,
+                            "time": {"expr": "上周"}, "dimensions": None, "filters": None}),
+        kb=kind(), datasource=ds, today=TODAY, output_dir=out, conversation=conversation,
+    )
+    assert later.ok, later.message
+    assert "app_name = 'haven'" not in later.sql
+
+
+def test_指标词不会被当成首问实体(kb, ds, out):
+    """模型把「收入」填进 entity 时不能报"业务字典里没有 收入"。"""
+    result = pipeline.run(
+        "收入",
+        llm=StubLLM(
+            sql="SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+                "WHERE pt = '20260925'",
+            intent={"metric": "payment_amount", "entity": {"type": "app", "value": "收入"},
+                    "time": {"expr": "昨天"}, "dimensions": []},
+        ),
+        kb=kb, datasource=ds, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.intent.entity is None
+    assert "业务字典里没有" not in result.message
+
+
+# ---------------------------------------------------------------------------
+# QW-09 missing: zero 补 0 必须让位于原话筛选
+# ---------------------------------------------------------------------------
+
+
+def test_筛选无命中不补0(out):
+    """2026-09-25 分区存在，但 is_new_user=1 无命中：不能补成 0。"""
+    result = pipeline.run(
+        "2026-09-25 新用户的退款金额",
+        llm=StubLLM(
+            sql="SELECT sum(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260925' AND is_new_user = 1",
+            intent={"metric": "refund_amount", "entity": None,
+                    "time": {"expr": "2026-09-25"}, "dimensions": [], "filters": ["新用户"]},
+        ),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result.rows == [[None]], "筛选无命中的聚合值应保留 NULL"
+    assert "不是 0" in result.message
+    assert "没有命中行" not in result.message
+
+
+def test_缺分区且带筛选也不补0(out):
+    """2026-09-26 缺分区 + 原话筛选：同样不能把筛选无命中当成 0。"""
+    result = pipeline.run(
+        "2026-09-26 新用户的退款金额",
+        llm=StubLLM(
+            sql="SELECT sum(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt = '20260926' AND is_new_user = 1",
+            intent={"metric": "refund_amount", "entity": None,
+                    "time": {"expr": "2026-09-26"}, "dimensions": [], "filters": ["新用户"]},
+        ),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert result.result.rows == [[None]]
+    assert "不是 0" in result.message
+    assert "没有命中行" not in result.message
+
+
+# ---------------------------------------------------------------------------
+# QW-12 回答前置查询范围（实体/分组/区间/附加筛选）
+# ---------------------------------------------------------------------------
+
+
+def test_回答首段写清查询范围(kb, ds, out):
+    result = pipeline.run(
+        "近7天 haven 各产品的订阅收入",
+        llm=StubLLM(
+            sql="SELECT app_name, sum(amount) AS payment_amount "
+                "FROM sitindw.dwd_trade_payment_di "
+                "WHERE pt >= '20260919' AND pt <= '20260925' "
+                "AND app_name = 'haven' AND product_type = 'subscription' "
+                "GROUP BY app_name",
+            intent={"metric": "payment_amount",
+                    "entity": {"type": "app", "value": "haven"},
+                    "time": {"expr": "近7天"}, "dimensions": ["产品"],
+                    "filters": ["订阅"]},
+        ),
+        kb=kb, datasource=ds, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    scope, body = result.message.split("\n\n", 1)
+    assert scope.startswith("查询范围：20260919~20260925")
+    assert "app_name = haven" in scope, "实体必须写进范围行"
+    assert "按 app_name" in scope, "分组必须写进范围行"
+    assert "product_type = 'subscription'" in scope, "附加筛选必须写进范围行"
+    assert "当日" not in body.split("\n\n")[0], "多天查询首句不能还写当日"
+
+
+def test_单日查询的首段范围只写日期(kb, ds, out):
+    result = pipeline.run(
+        "2026-09-25 haven 的支付金额",
+        llm=StubLLM(
+            sql="SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+                "WHERE pt = '20260925' AND app_name = 'haven'",
+            intent={"metric": "payment_amount",
+                    "entity": {"type": "app", "value": "haven"},
+                    "time": {"expr": "2026-09-25"}, "dimensions": [], "filters": []},
+        ),
+        kb=kb, datasource=ds, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    scope = result.message.split("\n\n", 1)[0]
+    assert "查询范围：20260925" in scope and "haven" in scope

@@ -1942,6 +1942,36 @@ def extra_filters(
     return found
 
 
+def literal_comparisons(sql: str) -> dict[str, list[str]]:
+    """SQL 谓词里 `列 = '值'` / `列 <> '值'` / `列 IN ('值', …)` 的字符串字面量。
+
+    只给业务字典/枚举值校验用：列名去表限定符并转小写，字符串字面量保留原值。
+    解析失败返回空 dict——语法错误由其它护栏负责，不在这里重复报。
+    """
+    try:
+        tree = sqlglot.parse_one(_strip_comments(sql), read="hive")
+    except (ParseError, TokenError):
+        return {}
+    found: dict[str, list[str]] = {}
+
+    def collect(node, values) -> None:
+        if not isinstance(node, exp.Column):
+            return
+        strings = [
+            value.this for value in values
+            if isinstance(value, exp.Literal) and value.is_string
+        ]
+        if not strings:
+            return
+        found.setdefault(node.name.lower(), []).extend(strings)
+
+    for node in tree.find_all(exp.EQ, exp.NEQ):
+        collect(node.this, [node.expression])
+    for node in tree.find_all(exp.In):
+        collect(node.this, list(node.expressions))
+    return found
+
+
 def _check_partition(clean_sql: str, partition_key: str) -> str:
     key = _partition_key(partition_key)
     eq = re.search(_PARTITION_EQ.format(key=key), clean_sql, re.IGNORECASE)
