@@ -238,7 +238,7 @@ metrics:
     custom_extensions:
       - vendor_name: QIULIWA
         data:
-          alias_blockers: [业务利润, 业务利润率, 利润率]
+          alias_blockers: [业务利润, 业务利润率, 利润率, 毛利润, 毛利, 净利润, 净利, 经营利润, 营业利润, 广告利润]
           components:
             - key: pay
               table: sitindw.dwd_trade_payment_di
@@ -280,7 +280,7 @@ metrics:
       dialects:
         - dialect: DATABRICKS
           expression: >-
-            sum(amount) / count(distinct if(status = 'PAID', male_user_id, null))
+            sum(amount) / nullif(count(distinct if(status = 'PAID', male_user_id, null)), 0)
     custom_extensions:
       - vendor_name: QIULIWA
         data:

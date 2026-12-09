@@ -343,12 +343,16 @@ def test_复合流水词命中各自的专用卡(kb, metric, question):
 
 @pytest.mark.parametrize("metric", ["payment_amount", "daily_profit", "net_revenue"])
 @pytest.mark.parametrize(
-    "question",
-    ["女端流水多少", "消息流水多少", "广告流水多少"],
+    ("question", "expected"),
+    [
+        ("女端流水多少", "pwa_female_income"),
+        ("消息流水多少", "pwa_message_revenue"),
+        ("广告流水多少", "af_revenue"),
+    ],
 )
-def test_复合流水词绝不落到支付金额(kb, metric, question):
-    """模型选 payment_amount/利润卡时，blocker 命中且没有未遮住的别名 → 澄清。"""
-    assert _recheck(kb, metric, question)[1], f"{question} 落到了 {metric}"
+def test_复合流水词绝不落到支付金额(kb, metric, question, expected):
+    """模型选 payment_amount/利润卡时，blocker 命中 → 纠正到拥有该别名的专用卡。"""
+    assert _recheck(kb, metric, question) == (expected, "")
 
 
 @pytest.mark.parametrize("model_metric", ["ug_spend", "ug_roas"])
@@ -426,7 +430,8 @@ def test_未知产品值不执行并澄清(tmp_path):
         "WHERE pt = '20260914' AND app_name = '女端'",
     )
     assert not result.ok and result.result is None
-    assert "业务字典" in result.message and "女端" in result.message
+    assert "女端" in result.message
+    assert "业务字典" in result.message or "业务侧限定词" in result.message
     assert calls == [], "未知字典值必须 0 执行"
 
 
@@ -583,3 +588,188 @@ def test_广告渠道未知值仍然澄清(tmp_path):
     assert not result.ok and result.result is None
     assert "业务字典" in result.message and "女端" in result.message
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# 第二轮复评的确定性回归（R2-BLK-01/03/04、R-01/R-05、QR-BLK-01/05/07/12）
+# ---------------------------------------------------------------------------
+
+
+def test_指标词判定是整词而不是子串(kb):
+    """`ROI` 是 `android` 的子串，`女端` 是 `女端收入` 的子串——不能这样判。"""
+    from src import parse
+
+    assert not parse._metric_word("android", kb.cards)
+    assert not parse._metric_word("女端", kb.cards)
+    assert parse._metric_word("活跃", kb.cards)
+    assert parse._metric_word("收入", kb.cards)
+
+
+def test_除了iOS的正向平台筛选会被拦下():
+    from src import parse
+    from src.models import Intent, TimeSlot
+
+    intent = Intent(metric="payment_amount", entity=None, time=TimeSlot(expr="昨天"),
+                    filters=["平台限定为ios"])
+    with pytest.raises(parse.UnderstandingError):
+        parse._normalize_platform_filters(intent, "除了 iOS 以外")
+    assert intent.filters == []
+
+
+def test_特别想看iOS_不会被误判成排除():
+    from src import parse
+    from src.models import Intent, TimeSlot
+
+    intent = Intent(metric="payment_amount", entity=None, time=TimeSlot(expr="昨天"),
+                    filters=["平台限定为ios"])
+    parse._normalize_platform_filters(intent, "特别想看 iOS 的支付金额")
+    assert intent.filters == ["平台限定为ios"]
+
+
+def test_不要iOS已有否定筛选时保留():
+    from src import parse
+    from src.models import Intent, TimeSlot
+
+    intent = Intent(metric="payment_amount", entity=None, time=TimeSlot(expr="昨天"),
+                    filters=["平台不为ios"])
+    parse._normalize_platform_filters(intent, "不要 iOS 的支付金额")
+    assert intent.filters == ["平台不为ios"]
+
+
+def test_平台条件写到pay_source必须拒绝(kb):
+    from src.tools.query_metric import _platform_column_error
+
+    card = kb.match_metric("payment_amount")
+    bad = ("SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+           "WHERE pt = '20260925' AND pay_source <> 'ios'")
+    assert _platform_column_error("不要 iOS 的支付金额", bad, card)
+    assert not _platform_column_error(
+        "不要 iOS 内购的支付金额", bad, card,
+    ), "明确问内购/支付来源时 pay_source 是合法列"
+    good = ("SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+            "WHERE pt = '20260925' AND platform <> 'ios'")
+    assert not _platform_column_error("不要 iOS 的支付金额", good, card)
+
+
+def test_否定平台但SQL完全没有平台条件必须拒绝(kb):
+    from src.tools.query_metric import _platform_column_error
+
+    card = kb.match_metric("payment_amount")
+    sql = ("SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+           "WHERE pt = '20260925'")
+    assert _platform_column_error("不要 iOS 的支付金额", sql, card)
+
+
+def test_非标准平台枚举不会被固定值误拦(kb):
+    from src.tools.query_metric import _filter_value_error
+
+    male = kb.match_metric("male_consume_coin_7d")
+    pc_sql = ("SELECT sum(consume_coin) AS male_consume_coin_7d "
+              "FROM sitindw.dws_male_profile_df WHERE pt = '20260925' AND platform = 'pc'")
+    assert _filter_value_error(pc_sql, male, kb) == ""
+
+    online = kb.match_metric("online_duration")
+    ig_sql = ("SELECT sum(online_duration) AS online_duration "
+              "FROM sitindw.dwd_social_message_di WHERE pt = '20260925' AND platform = 'IG'")
+    assert _filter_value_error(ig_sql, online, kb) == ""
+
+    payment = kb.match_metric("payment_amount")
+    web_sql = ("SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+               "WHERE pt = '20260925' AND platform = 'web'")
+    assert _filter_value_error(web_sql, payment, kb), "支付卡只声明 ios/android/unknown"
+
+
+def test_app_name_unknown是声明过的真实取值(kb):
+    from src.tools.query_metric import _filter_value_error
+
+    card = kb.match_metric("payment_amount")
+    sql = ("SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+           "WHERE pt = '20260925' AND app_name = 'unknown'")
+    assert _filter_value_error(sql, card, kb) == ""
+    bad = sql.replace("'unknown'", "'女端'")
+    assert _filter_value_error(bad, card, kb)
+
+
+def test_新增安装和新增用户支付金额不再误伤(kb):
+    assert _recheck(kb, "appsflyer_install", "新增安装量是多少") == ("appsflyer_install", "")
+    assert _recheck(kb, "payment_amount", "新增用户的支付金额是多少") == ("payment_amount", "")
+    assert _recheck(kb, "ug_register_uv", "新增用户多少")[1]
+
+
+def test_点击率和注册数没有长别名时必须澄清(kb):
+    assert _recheck(kb, "video_ring_ctr", "点击率是多少")[1]
+    assert _recheck(kb, "video_ring_ctr", "恋爱铃点击率是多少") == ("video_ring_ctr", "")
+    assert _recheck(kb, "ug_register_uv", "注册用户数多少")[1]
+    assert _recheck(kb, "ug_register_uv", "投放注册数多少") == ("ug_register_uv", "")
+
+
+def test_并列第二指标补上消耗成本订单数(kb):
+    for question in (
+        "支付金额和成本分别是多少",
+        "支付金额和消耗分别是多少",
+        "支付金额和订单数分别是多少",
+    ):
+        terms = _parallel_terms(question, kb)
+        assert len(terms) >= 2, question
+
+
+def test_只说分组或只说看看的短问句要澄清(kb):
+    for question in ("按渠道拆", "看看支付", "昨天的"):
+        _card, error = _recheck_metric_by_alias(
+            kb.match_metric("payment_amount"), question, kb, lambda *_: None,
+        )
+        assert error, question
+
+
+def test_女端男端限定词不能被静默丢掉(kb):
+    from src.tools.query_metric import _segment_qualifier_error
+
+    assert _segment_qualifier_error("2026-09-25 女端的支付金额", kb.match_metric("payment_amount"))
+    assert _segment_qualifier_error("男端的支付金额", kb.match_metric("payment_amount"))
+    assert not _segment_qualifier_error("女端收入多少", kb.match_metric("pwa_female_income"))
+
+
+def test_会员收入缺订阅过滤必须拒绝(kb):
+    from src.tools.query_metric import _membership_filter_error
+
+    card = kb.match_metric("payment_amount")
+    sql = ("SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+           "WHERE pt = '20260925'")
+    assert _membership_filter_error("会员收入多少", sql, card)
+    good = sql + " AND product_type = 'subscription'"
+    assert not _membership_filter_error("会员收入多少", good, card)
+
+
+def test_安卓实体槽位不能被当成指标词丢掉():
+    """`ROI` 是 `android` 的子串，曾经导致平台实体被静默丢弃、SQL 查全平台。"""
+    from src import parse
+    from src.models import EntitySlot, Intent, TimeSlot
+
+    intent = Intent(metric="payment_amount", entity=EntitySlot(type="app", value="android"),
+                    time=TimeSlot(expr="昨天"))
+    parse._normalize_platform_entity(intent, "安卓的支付金额")
+    assert intent.entity is None
+    assert intent.filters == ["平台限定为android"]
+
+    negative = Intent(metric="payment_amount", entity=EntitySlot(type="app", value="android"),
+                      time=TimeSlot(expr="昨天"))
+    with pytest.raises(parse.UnderstandingError):
+        parse._normalize_platform_entity(negative, "不要安卓的支付金额")
+
+
+def test_被遮住的复合词优先纠正到专用卡(kb):
+    """「消息流水」被 payment_amount 遮住，但 pwa_message_revenue 拥有这个别名。"""
+    assert _recheck(kb, "message_count", "消息流水多少") == ("pwa_message_revenue", "")
+    assert _recheck(kb, "payment_amount", "广告流水多少") == ("af_revenue", "")
+
+
+def test_追问换成安卓保留平台实体(kb):
+    """中文「安卓」也是平台值的原话证据，不能按英文 needle 判成无证据丢掉。"""
+    from src import parse
+    from src.models import EntitySlot, Intent, TimeSlot
+
+    intent = Intent(metric="payment_amount", entity=EntitySlot(type="platform", value="android"),
+                    time=TimeSlot(expr=""))
+    parse._validate_entity_evidence(intent, "换成安卓", None, kb.cards, is_followup=True)
+    assert intent.entity is not None
+    assert intent.entity.value == "android"

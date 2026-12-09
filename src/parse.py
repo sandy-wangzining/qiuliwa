@@ -343,6 +343,7 @@ def parse_followup(
     )
     _apply_followup_slots(intent, data, previous, is_followup)
     _normalize_platform_entity(intent, question, previous if is_followup else None)
+    _normalize_platform_filters(intent, question)
     return intent, is_followup
 
 
@@ -352,8 +353,9 @@ _PLATFORM_MENTION = re.compile(
     r"(?<![a-z])(?:ios|android|苹果(?:端)?|安卓(?:端)?)(?![a-z])", re.IGNORECASE,
 )
 #: 平台词前面同一小句内的否定语素（「不要 iOS」「排除安卓」「除了（iOS）」）。
+#: 「别」不能单列：它会把「特别想看 iOS」「格外关注 iOS」误判成排除。
 _PLATFORM_NEGATION_BEFORE = re.compile(
-    r"(?:不要|不想|不看|不查|不算|不想要|不需要|不考虑|排除|除了?|不含|不包括|剔除|去掉|移除|非|别)"
+    r"(?:不要|不想|不看|不查|不算|不想要|不需要|不考虑|排除|除了?|不含|不包括|剔除|去掉|移除|非)"
     r"[^。，,；;？！!?\n]{0,10}$"
 )
 _PLATFORM_NEGATION_AFTER = re.compile(r"^\s*(?:除外|之外|以外|以外的)")
@@ -393,9 +395,16 @@ def _normalize_platform_entity(intent: Intent, question: str, previous: Intent |
         return
     values = entity.value if isinstance(entity.value, list) else [entity.value]
     platforms = [value.strip().lower() for value in values]
+    aliases = {
+        "ios": ("ios", "苹果", "苹果端"),
+        "android": ("android", "安卓", "安卓端"),
+    }
     if not platforms or any(
-        value not in ("ios", "android")
-        or not re.search(rf"(?<![a-z]){value}(?![a-z])", question, re.IGNORECASE)
+        value not in aliases
+        or not any(
+            re.search(rf"(?<![a-z]){alias}(?![a-z])", question, re.IGNORECASE)
+            for alias in aliases[value]
+        )
         for value in platforms
     ):
         return
@@ -414,6 +423,63 @@ def _normalize_platform_entity(intent: Intent, question: str, previous: Intent |
     intent.entity = previous.entity.model_copy(deep=True) if previous and previous.entity else None
     intent.filters.append("平台限定为" + "或".join(platforms))
     intent.plan = None
+
+
+_PLATFORM_VALUE = {
+    "ios": "ios", "android": "android", "苹果": "ios", "苹果端": "ios",
+    "安卓": "android", "安卓端": "android",
+}
+_PLATFORM_POSITIVE_FILTER = re.compile(
+    r"限定为|限定在|只看|仅看|只要|平台为|平台是|平台="
+)
+#: 原话里的正向平台焦点（「只看/仅限/只要」）。用于判断「除了 iOS，只看安卓」
+#: 是否已经给出了明确的正向目标。
+_PLATFORM_POSITIVE_FOCUS = re.compile(
+    r"只看|仅看|只要|只统计|仅统计|只查|仅查|只留|仅留|只限|仅限|限定(?:为|在|于)?",
+    re.IGNORECASE,
+)
+
+
+def _normalize_platform_filters(intent: Intent, question: str) -> None:
+    """模型把平台限定写进 `filters` 时也要检查否定语义。
+
+    `_normalize_platform_entity` 只处理 entity 槽位；真实模型常把「除了 iOS」
+    写成 `filters=['平台限定为ios']`——方向完全反了，而 SQL 会照常执行。
+    有否定、却没有否定筛选时澄清（0 执行）；有正向筛选则先移除再由调用方
+    决定是否能从原话里得到明确的正向焦点。
+    """
+    tokens = [match.group(0).lower() for match in _PLATFORM_MENTION.finditer(question)]
+    if not tokens:
+        return
+    values = list(dict.fromkeys(_PLATFORM_VALUE.get(token, token) for token in tokens))
+    negated = [value for value in values if _platform_negated(question, value)]
+    if not negated:
+        return
+    filters = [str(item) for item in intent.filters]
+    if any(
+        _PLATFORM_NEGATIVE_FILTER.search(item)
+        and any(token in normalize_name(item) for token in negated)
+        for item in filters
+    ):
+        return
+    # 去掉与否定相反的正向平台筛选（「除了 iOS」最怕被写成「平台限定为 ios」）。
+    intent.filters = [
+        item for item in filters
+        if not (
+            _PLATFORM_POSITIVE_FILTER.search(item)
+            and any(token in normalize_name(item) for token in negated)
+        )
+    ]
+    # 「除了 iOS，只看安卓」这类原话已经给出正向焦点，允许继续。
+    if _PLATFORM_POSITIVE_FOCUS.search(question) and any(
+        _PLATFORM_VALUE.get(token, token) not in negated for token in tokens
+    ):
+        return
+    raise UnderstandingError(
+        f"你在排除平台「{'、'.join(negated)}」，但没有给出否定筛选；"
+        f"本次没有执行取数。请明确说「排除 iOS，只看安卓」或「platform 不为 iOS」，"
+        f"不要用正向的「平台限定为」表达排除。"
+    )
 
 
 #: 用户明确"不要实体"的说法。命中时**不继承**上一轮的实体。
@@ -462,15 +528,25 @@ def _entity_in_dictionary(kind: str, value: str) -> bool:
     )
 
 
+#: 会被模型误填进实体槽位的裸指标词。只收**整词**，不做子串匹配：
+#: `ROI` 是 `android` 的子串、`女端` 是 `女端收入` 的子串，按子串判断会把
+#: Android 平台实体和「女端用户」限定词一起丢掉——那会让查询静默变成全平台。
+_METRIC_ENTITY_STEMS = frozenset({
+    "活跃", "收入", "营收", "流水", "利润", "花费", "退款", "支付", "订阅", "充值",
+    "投放", "成本", "消耗", "客单价", "留存", "转化",
+})
+
+
 def _metric_word(value: str, cards) -> bool:
-    """这个值是不是指标名/别名（或别名的一部分）——「活跃」不是 app。"""
+    """这个值是不是指标名/别名（整词）——「活跃」不是 app。"""
     needle = normalize_name(value)
     if not needle:
         return False
+    if needle in _METRIC_ENTITY_STEMS:
+        return True
     for card in cards:
         for alias in [card.metric, *card.aliases]:
-            text = normalize_name(alias)
-            if text and (needle == text or needle in text or text in needle):
+            if needle == normalize_name(alias):
                 return True
     return False
 
@@ -506,7 +582,15 @@ def _validate_entity_evidence(
         in_dictionary = _entity_in_dictionary(entity.type, text)
         if _metric_word(text, cards) and not in_dictionary:
             continue
-        if needle in haystack or (fallback_entity is not None and _same_entity_value(
+        grounded = needle in haystack
+        if not grounded and needle in ("ios", "android"):
+            # 「换成安卓」里的平台值是中文，不能按英文 needle 判成无证据。
+            grounded = any(
+                alias in haystack
+                for alias in (("ios", "苹果", "苹果端") if needle == "ios"
+                              else ("android", "安卓", "安卓端"))
+            )
+        if grounded or (fallback_entity is not None and _same_entity_value(
             fallback_entity, text,
         )):
             kept.append(text)
@@ -660,6 +744,7 @@ def parse_intent(question: str, llm: LLMClient, model: str, cards, today: date |
     intent = _to_intent(data)
     _validate_entity_evidence(intent, question, None, cards, is_followup=False)
     _normalize_platform_entity(intent, question)
+    _normalize_platform_filters(intent, question)
     return intent
 
 
@@ -1629,6 +1714,7 @@ def _build_understanding(
     if is_followup and previous is not None:
         _apply_followup_slots(intent, data, previous, is_followup)
     _normalize_platform_entity(intent, question, previous if is_followup else None)
+    _normalize_platform_filters(intent, question)
 
     raw_type = _clean_slot(data.get("request_type")).lower()
     if raw_type and raw_type not in REQUEST_TYPES:

@@ -714,7 +714,29 @@ def test_比率分母为聚合金额时必须_nullif():
             denominator = re.split(r"\s+as\s+", expression, flags=re.IGNORECASE)[0]
             denominator = denominator.rsplit("/", 1)[1].strip().lower()
             components = {component.key.lower() for component in card.components}
-            decimal_denominator = denominator.startswith("sum(") or denominator in components
+            decimal_denominator = (
+                denominator.startswith("sum(")
+                or denominator.startswith("count(distinct")
+                or denominator in components
+            )
             if decimal_denominator and "nullif(" not in denominator:
                 missing.append(f"{mode}:{card.metric} → {expression}")
     assert not missing, "这些比率的分母没有 nullif 保护：\n" + "\n".join(missing)
+
+
+def test_共享卡片的_alias_blockers_不能被增量文件覆盖丢失():
+    """Ossie 增量覆盖同名指标时必须保留知识库的 blocker。"""
+    from src.ossie import OssieKnowledgeBase
+
+    knowledge = KnowledgeBase()
+    ossie = OssieKnowledgeBase()
+    lost: list[str] = []
+    for card in knowledge.cards:
+        try:
+            snapshot = ossie.match_metric(card.metric)
+        except KnowledgeBaseError:
+            continue
+        missing = set(card.alias_blockers) - set(snapshot.alias_blockers)
+        if missing:
+            lost.append(f"{card.metric}: {'、'.join(sorted(missing))}")
+    assert not lost, "Ossie 覆盖后丢了这些 blocker：\n" + "\n".join(lost)
