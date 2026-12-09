@@ -604,10 +604,11 @@ def test_多表指标不接受业务维度(kb, ds, out):
     assert result.sql == "", "被拒的一轮不该生成 SQL"
 
 
-def test_分量表分区没产出时报错而不是给数(kb, ds, out, monkeypatch):
-    """一边有数一边没数时算出来的比率看着正常，实际毫无意义。
+def test_退款表分区缺失时按0计而不是拒绝(kb, ds, out, monkeypatch):
+    """退款分量声明了 missing: zero：某天没退款（或分区还没产出）按 0 计。
 
-    必须明确说"查不到"，不能报一个 0% —— 0% 是个看起来完全合理的值。
+    以前一边有数一边没数就直接失败——但「某天没有退款」是正常业务状态，
+    退款率应当是 0%，净营收就是当日支付金额。缺的日期必须在回答里注明。
     """
     real_list = ds.list_partitions
     real_exists = ds.partition_exists
@@ -633,9 +634,9 @@ def test_分量表分区没产出时报错而不是给数(kb, ds, out, monkeypat
     llm = StubLLM(intent=REFUND_RATE_INTENT)
     result = pipeline.run("昨天的退款率", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
 
-    assert not result.ok
-    assert "dwd_trade_refund_di" in result.message
-    assert result.sql == ""
+    assert result.ok, result.message
+    assert "dwd_trade_refund_di" in result.sql
+    assert "按 0 计" in result.partition_note
 
 
 # ---------------------------------------------------------------------------
@@ -2725,6 +2726,116 @@ def test_退款记录_结构化条件路径按笔数执行(out):
     assert "退款笔数" in result.message, result.message
 
 
+def test_退款金额单日缺分区按0计(out, tmp_path):
+    """退款是 missing: zero：昨天没有退款分区时给 0，不回退到前天。"""
+    from src.models import QueryConditions
+
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 100.0, "20260925", pay_index=1)],
+        refunds=[],
+        ready={"dwd_trade_payment_di": ["20260925"], "dwd_trade_refund_di": []},
+    )
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天退款金额",
+        conditions=QueryConditions(metric="refund_amount", time="昨天", plan={}),
+        llm=StubLLM(intent={"metric": "refund_amount", "time": {"expr": "昨天"}}),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert result.result.columns == ["refund_amount"]
+    assert float(result.result.rows[0][0]) == 0.0
+    assert "按 0 计" in result.message
+
+
+def test_退款金额分区存在但0行按0计(out, tmp_path):
+    """分区存在但 0 行（20261107/08 的退款就是这样）且没有筛选时按 0 计。"""
+    from src.models import QueryConditions
+
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 100.0, "20260925", pay_index=1)],
+        refunds=[],
+        ready={"dwd_trade_payment_di": ["20260925"], "dwd_trade_refund_di": ["20260925"]},
+    )
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天退款金额",
+        conditions=QueryConditions(metric="refund_amount", time="昨天", plan={}),
+        llm=StubLLM(intent={"metric": "refund_amount", "time": {"expr": "昨天"}}),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert float(result.result.rows[0][0]) == 0.0
+    assert "按 0 计" in result.message
+
+
+def test_退款金额按产品缺分区仍拒绝(out, tmp_path):
+    """按产品拆退款金额时缺分区意味着整组未知，不能凭空给所有产品补 0。"""
+    from src.models import QueryConditions
+
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 100.0, "20260925", pay_index=1)],
+        refunds=[],
+        ready={"dwd_trade_payment_di": ["20260925"], "dwd_trade_refund_di": []},
+    )
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天各产品的退款金额",
+        conditions=QueryConditions(
+            metric="refund_amount", time="昨天", dimensions=["app"], plan={},
+        ),
+        llm=StubLLM(intent={"metric": "refund_amount", "time": {"expr": "昨天"}, "dimensions": ["app"]}),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert source.executions == 0
+    assert "dwd_trade_refund_di" in result.message and "20260925" in result.message
+
+
+def test_退款金额跨天缺分区补0(out, tmp_path):
+    """逐日退款金额：中间/末端缺分区的那天补 0，已有数据的天保留。"""
+    from src.models import QueryConditions
+
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 100.0, "20260925", pay_index=1)],
+        refunds=[
+            _row("r0", 1.0, "20260923", pay_index=0),
+            _row("r1", 5.0, "20260925", pay_index=1),
+        ],
+        ready={
+            "dwd_trade_payment_di": ["20260925"],
+            "dwd_trade_refund_di": ["20260923", "20260925"],
+        },
+    )
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "2026-09-24到2026-09-25每天的退款金额",
+        conditions=QueryConditions(
+            metric="refund_amount", time="2026-09-24到2026-09-25", dimensions=["天"], plan={},
+        ),
+        llm=StubLLM(
+            intent={
+                "metric": "refund_amount",
+                "time": {"expr": "2026-09-24到2026-09-25"},
+                "dimensions": ["天"],
+            }
+        ),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    rows = {str(row[0]): row for row in result.result.rows}
+    assert "20260924" in rows and float(rows["20260924"][1]) == 0.0
+    assert "20260925" in rows and float(rows["20260925"][1]) == 5.0
+    assert "按 0 计" in result.message
+
+
 # ---------------------------------------------------------------------------
 # 第四轮 codex 复核回修：R1 全部产品覆盖、R2 明细表来源聚合、R4 截断确定性摘要、
 # R5 金额诉求不被「退款记录」名词覆盖
@@ -3953,8 +4064,11 @@ def test_交易域样板_有支付退款就绪无事件返回0(kind, trade_templ
 
 
 @pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
-def test_交易域样板_退款分区未就绪标明日期和来源(kind, trade_template_fixture, out):
-    """退款分区未就绪：明确失败并标明缺哪个来源表的哪一天，绝不降级成 0。"""
+def test_交易域样板_退款分区未就绪按0计并标明日期和来源(kind, trade_template_fixture, out):
+    """退款分量声明了 missing: zero：退款分区未就绪时按 0 计，不整轮失败。
+
+    支付是必需分量，退款缺分区只影响退款分母，必须在回答里标明来源表和日期。
+    """
     import json as _json
     fixture, ready = trade_template_fixture
     ready["dwd_trade_refund_di"] = ["20260924"]
@@ -3969,9 +4083,34 @@ def test_交易域样板_退款分区未就绪标明日期和来源(kind, trade_
         ),
         kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
     )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert float(result.result.rows[0][result.result.columns.index("refund_rate")]) == 0.0
+    assert "dwd_trade_refund_di" in result.message, "要标明按 0 计的来源表"
+    assert "20260925" in result.message, "要标明缺分区的日期"
+    assert "按 0 计" in result.message, "要说明缺分区按 0 计"
+
+
+@pytest.mark.parametrize("kind", [KnowledgeBase, OssieKnowledgeBase], ids=["knowledge", "ossie"])
+def test_交易域样板_必需表分区未就绪仍明确失败(kind, trade_template_fixture, out):
+    """支付是必需分量：缺分区仍然明确失败，标明来源表和日期，绝不降级成 0。"""
+    import json as _json
+    fixture, ready = trade_template_fixture
+    ready["dwd_trade_payment_di"] = []
+    (fixture / "partitions.json").write_text(_json.dumps(ready), encoding="utf-8")
+    source = _CountingSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天退款率",
+        llm=_PlanStub(
+            sql="SELECT 1",
+            intent={"metric": "退款率", "entity": None,
+                    "time": {"expr": "昨天"}, "dimensions": [], "filters": []},
+        ),
+        kb=kind(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
     assert not result.ok and result.result is None, result.message
     assert source.executions == 0
-    assert "dwd_trade_refund_di" in result.message, "要标明未就绪的来源表"
+    assert "dwd_trade_payment_di" in result.message, "要标明未就绪的来源表"
     assert "20260925" in result.message, "要标明未就绪的日期"
 
 
@@ -4610,3 +4749,168 @@ def test_两入口同判_直接入口不比网页入口更宽(question, slot, ex
         assert web["exec"] == 0, web
     if needle:
         assert needle in direct.message, direct.message
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-09 triage 回归：未录入指标、对比问法、粗粒度缺数、HAVING 边界
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("model_metric", ["daily_profit", "net_revenue"])
+def test_业务利润问法_未录入澄清且零执行(model_metric, out):
+    """QH-01：「业务利润」不是 daily_profit 的别名，模型选谁都不能执行。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "业务利润是多少",
+        llm=StubLLM(intent={
+            "metric": model_metric, "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": [],
+        }),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok
+    assert source.executions == 0, "未录入指标必须澄清，不能执行取数"
+    assert "未录入" in result.message
+    assert "业务利润" in result.message
+    assert "daily_profit" not in result.message
+
+
+def test_业务利润和收入并列_保留未录入短语且零执行(out):
+    """QH-01：并列句不能删掉被 blocker 遮住的短语后静默只答收入。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        "业务利润和收入是多少",
+        llm=StubLLM(intent={
+            "metric": "payment_amount", "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": [],
+        }),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok
+    assert source.executions == 0
+    assert "业务利润" in result.message
+    assert "未录入" in result.message
+    assert "payment_amount" in result.message
+    assert "daily_profit" not in result.message
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["支付金额对比退款金额是多少", "支付金额vs退款金额", "支付金额比退款金额多多少"],
+)
+def test_对比问法零执行并列出两个指标(question, out):
+    """QH-07：对比/差额问法只交付一个数会静默丢掉另一半。"""
+    source = _CountingSource()
+    result = pipeline.run(
+        question,
+        llm=StubLLM(intent={
+            "metric": "payment_amount", "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": [],
+        }),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out,
+    )
+    assert not result.ok
+    assert source.executions == 0
+    assert "payment_amount" in result.message
+    assert "refund_amount" in result.message
+
+
+def test_多表按周汇总_必需分量某天0行必须拒绝(tmp_path, out):
+    """QH-08：按天会拒绝的缺数，按周/月不能用 sum 把它当 0 吞掉。"""
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u14", 100.0, "20260914"), _row("u16", 100.0, "20260916")],
+        refunds=[_row("u15", 10.0, "20260915")],
+        ready={
+            "dwd_trade_payment_di": ["20260914", "20260915", "20260916"],
+            "dwd_trade_refund_di": ["20260914", "20260915", "20260916"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=fixture)
+    for dimension in ("周", "月"):
+        result = pipeline.run(
+            "退款率",
+            llm=StubLLM(intent={
+                "metric": "refund_rate", "entity": None,
+                "time": {"expr": "2026-09-14到2026-09-16"}, "dimensions": [dimension],
+            }),
+            kb=KnowledgeBase(), datasource=ds, today=date(2026, 9, 27), output_dir=out,
+        )
+        assert not result.ok, f"按{dimension}汇总时必需分量缺数被吞成了 0：{result.message}"
+        assert "必需分量" in result.message
+
+
+def test_单值_HAVING_不补0(tmp_path, out):
+    """QH-09：被 HAVING 排除的空结果不能再按 missing: zero 补成 0。"""
+    from src.models import QueryConditions
+
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 100.0, "20260924")],
+        refunds=[_row("u1", 10.0, "20260924")],
+        ready={
+            "dwd_trade_payment_di": ["20260924", "20260925"],
+            "dwd_trade_refund_di": ["20260924"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=fixture)
+    conditions = QueryConditions(
+        metric="refund_amount", time="2026-09-25",
+        plan={"having": [{"op": ">", "value": 5}]},
+    )
+    result = pipeline.run(
+        "2026-09-25退款金额大于5", conditions=conditions,
+        llm=StubLLM(intent={"metric": "refund_amount", "time": {"expr": "昨天"}}),
+        kb=KnowledgeBase(), datasource=ds, today=date(2026, 9, 26), output_dir=out,
+    )
+    assert not result.ok, "HAVING > 5 被 0 满足，交付了一个与条件矛盾的 0"
+    assert result.result is None or result.result.rows != [[0]]
+
+
+def test_按天_HAVING_不补0行(tmp_path, out):
+    """QH-09：按天序列里，被 HAVING 排除的缺分区日不能补一行 0。"""
+    from src.models import QueryConditions
+
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 100.0, "20260924")],
+        refunds=[_row("u1", 10.0, "20260924")],
+        ready={
+            "dwd_trade_payment_di": ["20260924", "20260925"],
+            "dwd_trade_refund_di": ["20260924"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=fixture)
+    conditions = QueryConditions(
+        metric="refund_amount", time="2026-09-24到2026-09-25", dimensions=["天"],
+        plan={"having": [{"op": ">", "value": 5}]},
+    )
+    result = pipeline.run(
+        "退款金额按天", conditions=conditions,
+        llm=StubLLM(intent={
+            "metric": "refund_amount", "time": {"expr": "2026-09-24到2026-09-25"},
+        }),
+        kb=KnowledgeBase(), datasource=ds, today=date(2026, 9, 26), output_dir=out,
+    )
+    assert result.ok, result.message
+    labels = [str(row[0]) for row in result.result.rows]
+    assert "20260925" not in labels, "被 HAVING 排除的 0 不能被补回序列"
+
+
+def test_HAVING_不会把分区条件报成附加筛选(kb, ds, out):
+    """QH-09：WHERE 段在 HAVING 处结束，正文只报 HAVING 一条附加筛选。"""
+    from src.models import QueryConditions
+
+    conditions = QueryConditions(
+        metric="payment_amount", time="2026-09-25",
+        plan={"having": [{"op": ">", "value": 100}]},
+    )
+    result = pipeline.run(
+        "2026-09-25支付金额大于100", conditions=conditions,
+        llm=StubLLM(intent={"metric": "payment_amount", "time": {"expr": "2026-09-25"}}),
+        kb=kb, datasource=ds, today=TODAY, output_dir=out,
+    )
+    assert result.ok, result.message
+    assert "附加筛选：sum(amount) > 100" in result.message
+    assert "附加筛选：(pt" not in result.message
+    assert "附加筛选：（pt" not in result.message

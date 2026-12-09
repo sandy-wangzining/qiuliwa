@@ -212,6 +212,7 @@ metrics:
               table: sitindw.dwd_trade_refund_di
               value: count(distinct user_id)
               filters: []
+              missing: zero
             - key: pay_uv
               table: sitindw.dwd_trade_payment_di
               value: count(distinct user_id)
@@ -225,6 +226,51 @@ metrics:
           owner: 语义层
           refresh: 每日产出 T-1
           caveats: [是同日口径；不是"这批支付用户后来被退款的概率"。]
+
+  # ---- 跨表派生指标：支付 - 退款 - XMP 投放（返点后） ----
+  - name: daily_profit
+    description: 每日利润 = 当日支付金额 - 当日退款金额 - 当日 XMP 投放花费（按渠道扣返点，金额按来源币种、未换汇）
+    ai_context: {synonyms: [每日利润, 日利润, 每天利润, 每天的利润, 利润, 每日盈利, 每天赚多少]}
+    expression:
+      dialects:
+        - dialect: DATABRICKS
+          expression: coalesce(pay, 0) - coalesce(refund, 0) - coalesce(media_spend, 0)
+    custom_extensions:
+      - vendor_name: QIULIWA
+        data:
+          alias_blockers: [业务利润, 业务利润率, 利润率]
+          components:
+            - key: pay
+              table: sitindw.dwd_trade_payment_di
+              value: sum(amount)
+              filters: []
+            - key: refund
+              table: sitindw.dwd_trade_refund_di
+              value: sum(amount)
+              filters: []
+              missing: zero
+            - key: media_spend
+              table: sitindw.dwd_traffic_xmp_campaign_di
+              value: >-
+                cast(sum(coalesce(spend, 0) * case channel
+                when 'facebook' then 0.97
+                when 'tiktok' then 0.96
+                else 1 end) as decimal(19,4))
+              filters: []
+          join: {type: full, pre_aggregate: true, keys: [pt]}
+          domain: sitin
+          layer: DWD
+          partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+          compute_note: 支付与投放缺分区仍拒绝；退款缺分区按 0 计，利润可能偏高。
+          is_ratio: false
+          owner: 语义层
+          refresh: 每日产出 T-1
+          caveats:
+            - 只扣退款和投放，不扣渠道抽成、推理成本、阿里云账单与提现。
+            - XMP 投放按 facebook 0.97、tiktok 0.96、其余 1 的返点计算。
+            - 交易与投放的 pt 按标签同日对齐，不是严格的美元自然日。
+            - 币种：XMP 当前 USD；IAP 金额来自 dim_trade_product_price_df.price（声明为美元）；若出现非 USD 仍会混币。
+            - 支付与投放的分区存在但 0 行时不会 fail-closed；依赖 ETL 不保留 0 行分区，验收需逐日 count(1)。
 
   # ---- 通话表派生指标 ----
   - name: call_avg_revenue

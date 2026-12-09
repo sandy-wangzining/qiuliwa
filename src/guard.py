@@ -1334,9 +1334,11 @@ def _partition_literals(sql: str, partition_key: str) -> set[str]:
 
 
 _WHERE_CLAUSE = re.compile(r"\b(?:WHERE|HAVING)\b", re.IGNORECASE)
-# WHERE 段到哪里为止：再往后就不是过滤条件了（GROUP BY 的表达式不该算成"过滤"）
+# WHERE 段到哪里为止：再往后就不是过滤条件了（GROUP BY 的表达式不该算成"过滤"）。
+# HAVING 也算结束：`WHERE pt='x' HAVING sum(amount)>5` 里 HAVING 是独立的一段，
+# 不切开的话 WHERE 段会把 HAVING 条件一起吞进去，报成「附加筛选：pt=… HAVING …」。
 _WHERE_END = re.compile(
-    r"\b(?:GROUP\s+BY|ORDER\s+BY|LIMIT|UNION|QUALIFY|WINDOW)\b", re.IGNORECASE
+    r"\b(?:GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|UNION|QUALIFY|WINDOW)\b", re.IGNORECASE
 )
 # `JOIN ... ON` 段到哪里为止：再往后就是下一个 join 或 WHERE。
 # 内连接下 ON 与 WHERE 等价，所以 ON 里多写的过滤同样是"悄悄改窄了口径"的通道。
@@ -1423,6 +1425,20 @@ def _filter_clause_segments(sql: str) -> list[tuple[str, str]]:
             index += 1
         clauses.append((match.group(0).upper(), sql[match.end():index]))
     return clauses
+
+
+def has_having_clause(sql: str) -> bool:
+    """这条 SQL 里有没有 HAVING 段（任意层级）。
+
+    补 0 的确定性兜底只看 `intent.plan.having` 不够：自然语言路径没有 plan，
+    模型可以在 SQL 里自己写 HAVING（「金额大于 5 的退款」）。HAVING 过滤掉的
+    行如果又被补成 0，交付的数字就与用户的条件矛盾。
+    先做等长掩码：字面量/注释里的 "HAVING" 不是子句。
+    """
+    return any(
+        kind == "HAVING"
+        for kind, _text in _filter_clause_segments(_mask_literals(_strip_comments(sql)))
+    )
 
 
 def _on_clauses(sql: str) -> list[str]:

@@ -795,8 +795,9 @@ def test_两侧都无匹配行_空集说明(product_fixture, kb):
     assert len(got) == 0
 
 
-def test_中间缺分区_准确报缺失日期(kb, tmp_path):
-    """三日窗口、中间一天退款表缺分区：报准确日期，不执行指标 SQL。"""
+def test_未声明按0的多表中间缺分区_仍准确报缺失日期(kb, tmp_path):
+    """三日窗口、中间一天退款表缺分区，且调用方没声明 missing: zero：
+    报准确日期，不执行指标 SQL。这是多表分区门的默认行为。"""
     payments = [
         _row("a1", 10, "20260531", pay_index=1),
         _row("a1", 10, "20260601", pay_index=2),
@@ -816,20 +817,103 @@ def test_中间缺分区_准确报缺失日期(kb, tmp_path):
     from src.partition import PartitionNotReady, resolve_partition_multi
     from src.models import TimeSlot
 
-    card = kb.match_metric("退款率")
     with pytest.raises(PartitionNotReady) as error:
         resolve_partition_multi(
             TimeSlot(
                 expr="2026-05-31 到 2026-06-02", is_range=True,
                 range_start="2026-05-31", range_end="2026-06-02",
             ),
-            card.tables,
+            ["sitindw.dwd_trade_payment_di", "sitindw.dwd_trade_refund_di"],
             ds,
             partition_key="pt",
             is_cancelled=None,
         )
     message = str(error.value)
     assert "20260601" in message and "缺少分区" in message, message
+
+
+def test_退款缺分区按0计并在注记里说明(kb, tmp_path):
+    """退款率卡片把退款分量声明为 missing: zero：中间缺的那天按 0 计，
+    不再因为「某天没有退款」拒绝整段查询；缺的日期要在注记里说出来。"""
+    payments = [
+        _row("a1", 10, "20260531", pay_index=1),
+        _row("a1", 10, "20260601", pay_index=2),
+        _row("a1", 10, "20260602", pay_index=3),
+    ]
+    refunds = [
+        _row("a1", 1, "20260531", pay_index=1),
+        _row("a1", 1, "20260602", pay_index=2),
+    ]
+    ready = {
+        "dwd_trade_payment_di": ["20260531", "20260601", "20260602"],
+        "dwd_trade_refund_di": ["20260531", "20260602"],
+    }
+    directory = _trade_fixture(tmp_path, payments, refunds, ready)
+    ds = FixtureDataSource(fixture_dir=directory)
+
+    from src.partition import resolve_partition_multi
+    from src.models import TimeSlot
+
+    card = kb.match_metric("退款率")
+    start, end, note = resolve_partition_multi(
+        TimeSlot(
+            expr="2026-05-31 到 2026-06-02", is_range=True,
+            range_start="2026-05-31", range_end="2026-06-02",
+        ),
+        card.tables,
+        ds,
+        partition_key="pt",
+        optional_tables=card.optional_tables,
+        is_cancelled=None,
+    )
+    assert (start, end) == ("20260531", "20260602")
+    assert "20260601" in note and "按 0 计" in note, note
+
+
+def test_净营收_退款整天缺分区时按0计(kb, tmp_path):
+    """净营收的退款分量声明了 missing: zero：中间一整天退款表没有分区，
+    那天的退款按 0 计，净营收等于当日支付金额；不能整段拒绝。"""
+    payments = [
+        _row("a1", 10, "20260531", pay_index=1),
+        _row("a1", 10, "20260601", pay_index=2),
+        _row("a1", 10, "20260602", pay_index=3),
+    ]
+    refunds = [
+        _row("a1", 1, "20260531", pay_index=1),
+        _row("a1", 1, "20260602", pay_index=2),
+    ]
+    ready = {
+        "dwd_trade_payment_di": ["20260531", "20260601", "20260602"],
+        "dwd_trade_refund_di": ["20260531", "20260602"],
+    }
+    directory = _trade_fixture(tmp_path, payments, refunds, ready)
+    ds = FixtureDataSource(fixture_dir=directory)
+
+    from src.partition import resolve_partition_multi
+    from src.models import TimeSlot
+
+    card = kb.match_metric("净营收")
+    start, end, note = resolve_partition_multi(
+        TimeSlot(
+            expr="2026-05-31 到 2026-06-02", is_range=True,
+            range_start="2026-05-31", range_end="2026-06-02",
+        ),
+        card.tables,
+        ds,
+        partition_key="pt",
+        optional_tables=card.optional_tables,
+        is_cancelled=None,
+    )
+    assert (start, end) == ("20260531", "20260602")
+    assert "20260601" in note and "按 0 计" in note, note
+
+    sql = multitable.build_sql(card, f"pt >= '{start}' AND pt <= '{end}'", kb)
+    frame = ds.execute(sql)
+    rows = {int(row["pt"]): row for _, row in frame.iterrows()}
+    assert float(rows[20260601]["refund"]) == 0.0
+    assert float(rows[20260601]["net_revenue"]) == pytest.approx(10.0)
+    assert float(rows[20260531]["net_revenue"]) == pytest.approx(9.0)
+    assert float(rows[20260602]["net_revenue"]) == pytest.approx(9.0)
 
 
 # ---------------------------------------------------------------------------

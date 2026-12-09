@@ -59,6 +59,7 @@ where {partition}
 - 这是流水（毛收入），不是净收入。退款在 dwd_trade_refund_di；
   渠道手续费与结算净额在dwd_trade_clink_settlement_di / dwd_trade_onerway_settlement_di / dwd_trade_waffo_settlement_di，要净额必须另行关联，不要拿本表当净收入
 - IAP 的 amount 取自商品价目表，未命中商品时为 0；所以 IAP 金额依赖价目表维护的完整度
+- 币种：IAP 金额取自 `dim_trade_product_price_df.price`，该表声明为美元；`currency` 为空是字段缺失，不是币种未知。unified 为 USD。若 matrix 配置了非 USD 价格，仍会混币。
 - 三来源 union 后 inner join userinfo，关联不上用户整条丢弃——所以本表总额可能略小于网关对账数
 - 历史上曾对 iOS/Android 源表做 22 个 App 的白名单过滤，**该过滤已停用**；旧文档提到白名单是过时信息
 - 分区时区按美东推断，待 owner 确认
@@ -168,6 +169,7 @@ aliases: [退款, 退款金额, 退费, 退单金额, 退款额]
 domain: sitin
 definition: 当日发生的退款金额（美元，正数）
 source_table: sitindw.dwd_trade_refund_di
+missing: zero
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: sum(amount) AS refund_amount}
@@ -206,6 +208,7 @@ where {partition}
 
 - **退款归到退款发生的日期（pt），不是原订单的日期**。所以看某天的退款要理解成「那天发生的退」，不是「那天下单后来退了」
 - IAP（iOS / Android）的退款金额取自商品价目表，未命中商品时为 0；Unified 用真实退款流水金额
+- 币种：IAP 退款金额取自 `dim_trade_product_price_df.price`，该表声明为美元；`currency` 为空是字段缺失，不是币种未知。unified 为 USD。若 matrix 配置了非 USD 价格，仍会混币。
 - Android 通知源的 user_id 可能为空，所以 count(distinct user_id) 会少于实际退款笔数
 - 这是毛退款额，没有考虑它冲减了哪笔收入的渠道抽成——要净额得跟结算表关联
 - 分区时区按美东推断，待 owner 确认
@@ -218,6 +221,7 @@ aliases: [退款笔数, 退款次数, 退单数, 退款订单数, 退款记录, 
 domain: sitin
 definition: 当日发生的退款笔数（按退款明细行计数）
 source_table: sitindw.dwd_trade_refund_di
+missing: zero
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
 compute: {expression: count(1) AS refund_count}
@@ -272,6 +276,7 @@ components:
   table: sitindw.dwd_trade_refund_di
   value: sum(amount)
   filters: []
+  missing: zero
 - key: payment
   metric_ref: payment_amount
   table: sitindw.dwd_trade_payment_di
@@ -320,12 +325,14 @@ FULL OUTER JOIN (SELECT pt, sum(amount) AS payment
 
 - **这是同日口径，不是同批订单口径。** 今天的退款里包含昨天甚至上个月下单的订单，分子分母不是同一批订单
 - 分子为零要兜底：某天没有退款时 `refund` 是 NULL，不 `coalesce` 会得到 NULL；正确的退款率是 0%。
+- 退款表**缺分区**也按 0 计（分量声明 `missing: zero`）：缺分区既可能是那一天没有退款，也可能是 ETL 还没跑；卡片口径把「没有退款」当作正常情况，统计范围会注明哪些天按 0 处理。
 - 按天/月/维度汇总时，退款率要用 `sum(refund) / sum(payment)` 重算，不能把每天的退款率平均；卡片的多表拼装已经按这个规则做
 - 分母（当日支付金额）为 0 时结果是 null，不是 0——没有支付就没有退款率可言。
   **这里和 ads_commercialization_di 不一致**：那张报表的兜底策略是「营收为 0 就给 0」，本卡片给 null。
   0% 是个看着完全合理的值，而「那天没支付」和「退款率 0%」是两件事
 - `required_filters` 为空不是漏写：两张表都是全量明细，没有需要锁定的口径过滤
 - 退款金额是正数，所以退款率一般是正数；如果看到负数说明上游口径变了
+- 币种：IAP 支付/退款金额取自 `dim_trade_product_price_df.price`（声明为美元），`currency` 为空是字段缺失；unified 为 USD。若价目表配置了非 USD 价格，仍会混币。
 
 ### net_revenue 净营收
 
@@ -345,6 +352,7 @@ components:
   table: sitindw.dwd_trade_refund_di
   value: sum(amount)
   filters: []
+  missing: zero
 join:
   type: full
   pre_aggregate: true
@@ -362,6 +370,7 @@ owner: 待口径 owner 确认
 #### 口径
 
 **两侧都要 coalesce**：某天没有支付时，支付那一侧的子查询不产出行，FULL JOIN 后 `pay` 是 NULL；只给 `refund` 套 coalesce 会得到 `NULL - 数字 = NULL`。正确写法是 `coalesce(pay, 0) - coalesce(refund, 0)`。
+退款分量声明了 `missing: zero`：退款表缺分区时按 0 计（缺分区既可能是那天没有退款，也可能是 ETL 还没跑），统计范围会注明哪些天按 0 处理；支付分量仍要求分区已产出。
 注意这是毛净额（营收减退款），**没有扣渠道抽成**；
 要扣抽成的口径是「预计到账」，那需要按 channel 关联 dim_trade_fee_rate_df。
 
@@ -391,7 +400,96 @@ FULL OUTER JOIN (SELECT pt, sum(amount) AS refund
 - **没扣渠道抽成**。
   真实到手还要减 fee_amount（按 channel 关联 dim_trade_fee_rate_df 的费率），那是另一个口径
 - 两侧都要 coalesce：退款表某天无数据时按 0，支付表某天无数据时也按 0；如果两侧都查不到，查询结果仍是空集（会报「查不到数据」而不是 0）
+- 退款表缺分区（包括整天没有分区）按 0 计（`missing: zero`），统计范围会注明；支付表缺分区仍按未产出拒绝
 - 与 ads_commercialization_di 的 net_amount 不同：那边还减了抽成（营收 - 抽成 - 退款），本卡片只减退款
+- 币种：IAP 支付/退款金额取自 `dim_trade_product_price_df.price`（声明为美元），`currency` 为空是字段缺失；unified 为 USD。若价目表配置了非 USD 价格，仍会混币。
+
+### daily_profit 每日利润
+
+```yaml
+metric: daily_profit
+aliases: [每日利润, 日利润, 每天利润, 每天的利润, 利润, 每日盈利, 每天赚多少]
+alias_blockers: [业务利润, 业务利润率, 利润率]
+domain: sitin
+definition: 当日支付金额减去当日退款金额与 XMP 广告系列投放净花费（按渠道扣返点，金额按来源币种、未换汇）；按天对齐的现金流利润
+components:
+- key: pay
+  table: sitindw.dwd_trade_payment_di
+  value: sum(amount)
+  filters: []
+- key: refund
+  table: sitindw.dwd_trade_refund_di
+  value: sum(amount)
+  filters: []
+  missing: zero
+- key: media_spend
+  table: sitindw.dwd_traffic_xmp_campaign_di
+  value: >-
+    cast(sum(coalesce(spend, 0) * case channel
+    when 'facebook' then 0.97 when 'tiktok' then 0.96 else 1 end)
+    as decimal(19,4))
+  filters: []
+join:
+  type: full
+  pre_aggregate: true
+  keys: [pt]
+layer: DWD
+partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
+compute: {expression: 'coalesce(pay, 0) - coalesce(refund, 0) - coalesce(media_spend, 0)'}
+entity_columns: []
+required_filters: []
+refresh: 每日产出 T-1
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+跨交易域与投放域：`pay` 是 `dwd_trade_payment_di` 的 `sum(amount)`，`refund` 是 `dwd_trade_refund_di` 的 `sum(amount)`，`media_spend` 是 `dwd_traffic_xmp_campaign_di` 的净花费——逐行复刻 ADS ETL 的返点公式：`facebook × 0.97`、`tiktok × 0.96`、其余（含 google）× 1，先乘后 `sum`，再 `cast` 成 `decimal(19,4)`。
+三个分量各自按 `pt` 预聚合，再 `full join` 对齐，最后 `coalesce(pay, 0) - coalesce(refund, 0) - coalesce(media_spend, 0)`。利润可以为负，不按 0 兜底。
+这不是 ADS 的 `business_profit`：本卡片严格按「收入 - 退款 - 投放」只扣两项，不扣渠道抽成、推理成本、阿里云账单与提现。与 ADS 对账时对象是 `pay_amount - refund_amount - ad_spend_amount`（即 `net_amount - ad_spend_amount`），不是 `business_profit`。
+
+#### 上游
+
+支付与退款是交易域 DWD 明细，分区时区按美东推断（待 owner 确认）；投放是 `dwd_traffic_xmp_campaign_di`，`pt` 是账户时区 UTC+8 的广告日，`currency` 是账户币种（当前均为 USD，未做汇率换算）。
+三张表按 `pt` 标签同日对齐，不是同一个 UTC 24 小时：交易 `pt=20261115` 是美东 2026-11-15；投放 `pt=20261115` 是北京时间 2026-11-15（约美东 11-14 11:00 至 11-15 11:00）。本卡复刻 ADS ETL 的 `full join ... on pt`，不自行把投放平移一天。
+
+#### 参考 SQL
+
+```sql
+SELECT coalesce(t1.pt, t2.pt, t3.pt) AS pt,
+       t1.pay, t2.refund, t3.media_spend,
+       coalesce(t1.pay, 0) - coalesce(t2.refund, 0) - coalesce(t3.media_spend, 0) AS daily_profit
+FROM (SELECT pt, sum(amount) AS pay
+      FROM sitindw.dwd_trade_payment_di WHERE {partition}
+      GROUP BY pt) t1
+FULL OUTER JOIN (SELECT pt, sum(amount) AS refund
+      FROM sitindw.dwd_trade_refund_di WHERE {partition}
+      GROUP BY pt) t2 ON t1.pt = t2.pt
+FULL OUTER JOIN (SELECT pt,
+        cast(sum(coalesce(spend, 0) * case channel
+          when 'facebook' then 0.97 when 'tiktok' then 0.96 else 1 end)
+          as decimal(19,4)) AS media_spend
+      FROM sitindw.dwd_traffic_xmp_campaign_di WHERE {partition}
+      GROUP BY pt) t3 ON coalesce(t1.pt, t2.pt) = t3.pt
+ORDER BY pt
+```
+
+#### 坑
+
+- 投放与交易按 `pt` 标签同日对齐，不是同一 UTC 时刻；本卡复刻 ADS ETL 的 `full join on pt`，不自行平移一天。真正的美东日界需要新增 ETL/派生表。
+- 返点率同时硬编码在 ADS ETL（`ads_core_index_total_di.sql` 的 t4）与本卡；ETL 变更必须同步本卡，否则两边会静默漂移。
+- Google 包含在内、乘 1；ADS 页面头部注释「不含 Google」是过期文档，以 SQL 为准。
+- XMP 的 `channel` 目前为小写 `facebook` / `google` / `tiktok`；出现其他大小写或值会按 1 计算返点，需监控。
+- 币种：XMP 当前全部 USD；支付/退款中 unified 为 USD，IAP 金额来自 `dim_trade_product_price_df.price`（声明为美元）。若价目表或 XMP 出现非 USD，仍会混币。
+- 退款缺分区按 0 计，但缺分区更可能是 ETL 没跑完而不是当天没有退款；统计范围会列出按 0 计的日期，利润可能偏高。
+- 支付和 XMP 缺分区仍拒绝执行；但分区检查只看分区是否存在，存在但 0 行时不会自动 fail-closed（退款已出现 0 行分区）。依赖各表 ETL 不保留 0 行分区，验收需逐日 `count(1)` 监控。
+- 同日口径不是同批订单：当天退款包含更早下单的订单。
+- 利润可以为负，不按 0 兜底。
+- `media_spend` 是扣返点后的 XMP 广告系列净花费，不等于 `ug_spend` 或 `xmp_campaign_spend` 的毛花费。
+- 只支持逐日；周/月汇总暂未开放（系统尚未证明该表达式可跨天相加）。
+- 不支持按产品/渠道拆解：两侧 `app_name` 归属逻辑不同，支付 `channel` 与投放 `channel` 同名不同义。
+- 收入沿用支付 DWD 口径：`dwd_trade_payment_di` 内部 inner join userinfo，关联不上的支付不入账。
+- 与 ADS 对账时注意 ADS 每天只回刷最近 15 天，月初是历史快照，最后 15 天受任务先后影响。
 
 ### clink_settlement_net Clink 结算净额
 
@@ -630,7 +728,7 @@ where {partition}
 
 ```yaml
 metric: pwa_female_income
-aliases: [女端收益, 女端入账, 女端余额入账, PWA入账金额, 女方到账, 女端赚的钱]
+aliases: [女端收益, 女端入账, 女端余额入账, PWA入账金额, 女方到账, 女端赚的钱, 女端收入, PWA收入]
 domain: sitin
 definition: 当日女端（PWA）余额账本里所有正数入账之和（美元，含通话/消息收益与任务奖励）
 source_table: sitindw.dwd_trade_pwa_balance_change_di
@@ -674,7 +772,7 @@ where {partition}
 
 ```yaml
 metric: pwa_message_revenue
-aliases: [消息金收益, AI消息收益, AI托管消息收益, Persona消息收益, PWA消息收益, 消息金收入, AI消息金收入, 消息金]
+aliases: [消息金收益, AI消息收益, AI托管消息收益, Persona消息收益, PWA消息收益, 消息金收入, AI消息金收入, 消息金, 消息收入, 女端消息收入, PWA消息收入]
 domain: sitin
 definition: 当日 PWA 女端 AI Persona 托管消息产生的收益金额（美元，含负数冲正）
 source_table: sitindw.dwd_trade_pwa_message_revenue_di
@@ -1741,7 +1839,7 @@ where {partition}
 
 ```yaml
 metric: pwa_video_income
-aliases: [女端视频收入, PWA视频收入, 视频通话收益, 女端通话收入, PWA通话收入]
+aliases: [女端视频收入, PWA视频收入, 视频通话收益, 女端通话收入, PWA通话收入, 女端视频通话收入, PWA视频通话收入, 视频收入]
 domain: sitin
 definition: 当日女端（PWA）非 mock 视频通话产生的收入（美元）
 source_table: sitindw.dws_user_pwa_behavior_di
@@ -1785,7 +1883,7 @@ where {partition}
 
 ```yaml
 metric: ug_spend
-aliases: [投放花费, 买量花费, 广告花费, 广告消耗, 投放消耗, 投放费用, 买量花的钱, 广告花了多少, 媒体花费, 渠道花费, 投放成本]
+aliases: [投放花费, 买量花费, 广告花费, 广告消耗, 投放消耗, 投放费用, 买量花的钱, 广告花了多少, 媒体花费, 渠道花费, 投放成本, 投放]
 domain: sitin
 definition: 当日广告计划层的投放花费（沿用账户原币种，未做汇率换算）
 source_table: sitindw.dws_ug_level_stat_di
@@ -1841,7 +1939,7 @@ where {partition}
 
 ```yaml
 metric: ug_roas
-aliases: [ROAS, 投放ROI, 广告ROI, 投放回报, 投放回报率, 投放产出比, 投入产出比]
+aliases: [ROAS, 投放ROI, 广告ROI, 投放回报, 投放回报率, 投放产出比, 投入产出比, ROI]
 domain: sitin
 definition: 广告计划层的投放回报率 = 归因付费金额 / 投放花费
 source_table: sitindw.dws_ug_level_stat_di
@@ -2038,7 +2136,7 @@ where {partition}
 
 ```yaml
 metric: ad_account_spend
-aliases: [账户级花费, 账户投放花费, 账户花费, 各层广告花费, 广告账户消耗]
+aliases: [账户级花费, 账户投放花费, 账户花费, 各层广告花费, 广告账户消耗, 账户级投放花费]
 domain: sitin
 definition: 当日三渠道广告账户层级的买量花费（账户币种，一般为 USD）
 source_table: sitindw.dwd_ug_ad_data_di
@@ -2084,7 +2182,7 @@ where {partition}
 
 ```yaml
 metric: af_revenue
-aliases: [AF归因收入, 归因收入, AF收入, AF回传收入, 触点归因收入]
+aliases: [AF归因收入, 归因收入, AF收入, AF回传收入, 触点归因收入, 广告收入, 投放收入]
 domain: sitin
 definition: 当日 AF/Adjust 回传事件里带金额的购买事件收入合计（USD）
 source_table: sitindw.dwd_traffic_af_event_di
@@ -3000,9 +3098,9 @@ where {partition}
 
 ```yaml
 metric: call_duration_total
-aliases: [通话总时长（秒）]
+aliases: [通话总时长（秒）, 通话总时长]
 domain: sitin
-definition: 通话时长合计（秒）
+definition: 已结算（PAID）通话的时长合计（秒）
 source_table: sitindw.dwd_social_call_di
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
@@ -3026,6 +3124,7 @@ owner: 待口径 owner 确认
 select sum(call_duration) AS call_duration_total
 from sitindw.dwd_social_call_di
 where {partition}
+  and status = 'PAID'
 ```
 
 #### 坑
@@ -3036,9 +3135,9 @@ where {partition}
 
 ```yaml
 metric: call_duration_avg
-aliases: [平均通话时长（秒）]
+aliases: [平均通话时长（秒）, 平均通话时长]
 domain: sitin
-definition: 通话平均时长（秒/单）
+definition: 已结算（PAID）通话的平均时长（秒/单）
 source_table: sitindw.dwd_social_call_di
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
@@ -3062,6 +3161,7 @@ owner: 待口径 owner 确认
 select avg(call_duration) AS call_duration_avg
 from sitindw.dwd_social_call_di
 where {partition}
+  and status = 'PAID'
 ```
 
 #### 坑
@@ -3072,9 +3172,9 @@ where {partition}
 
 ```yaml
 metric: call_free_duration_total
-aliases: [免费通话总时长（秒）]
+aliases: [免费通话总时长（秒）, 免费通话总时长]
 domain: sitin
-definition: 免费通话时长合计（秒）
+definition: 已结算（PAID）免费通话的时长合计（秒）
 source_table: sitindw.dwd_social_call_di
 layer: DWD
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
@@ -3098,6 +3198,7 @@ owner: 待口径 owner 确认
 select sum(free_call_duration) AS call_free_duration_total
 from sitindw.dwd_social_call_di
 where {partition}
+  and status = 'PAID'
 ```
 
 #### 坑
@@ -3290,7 +3391,7 @@ where {partition}
 metric: ug_installs
 aliases: [投放安装数]
 domain: sitin
-definition: 投放层级安装数合计
+definition: 广告计划层（level='campaign'）的安装数合计
 source_table: sitindw.dws_ug_level_stat_di
 layer: DWS
 partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
@@ -3314,6 +3415,7 @@ owner: 待口径 owner 确认
 select sum(installs) AS ug_installs
 from sitindw.dws_ug_level_stat_di
 where {partition}
+  and level = 'campaign'
 ```
 
 #### 坑
@@ -3326,7 +3428,7 @@ where {partition}
 metric: ug_purchase_value
 aliases: [投放购买金额]
 domain: sitin
-definition: 投放层级购买金额（美元）
+definition: 广告计划层（level='campaign'）的购买金额（美元）
 source_table: sitindw.dws_ug_level_stat_di
 layer: DWS
 partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}
@@ -3350,6 +3452,7 @@ owner: 待口径 owner 确认
 select sum(purchase_value) AS ug_purchase_value
 from sitindw.dws_ug_level_stat_di
 where {partition}
+  and level = 'campaign'
 ```
 
 #### 坑

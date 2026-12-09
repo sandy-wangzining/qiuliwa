@@ -96,7 +96,8 @@ GROUP BY t1.pt, t1.agent_id
 | `components[].table` | 分量表，全限定名 |
 | `components[].value` | 聚合表达式，如 `sum(amount)`、`count(distinct uid)` |
 | `components[].filters` | 该分量的过滤条件。**同一张表出两个分量时必须写，否则两者算出同一个值，比值恒等于 1** |
-| `join.type` | `left` / `inner` / `full`（full 目前只支持两个分量） |
+| `components[].missing` | 该分量表缺分区时怎么处理：`fail`（默认，按数据未产出拒绝）或 `zero`（按 0 计）。`zero` 只用于「某天确实可能没有发生」的分量（如退款），且 `compute.expression` 里它的每次出现都要写成 `coalesce(分量, 0)`；至少要留一张 `fail` 的分量表判断数据是否已产出。缺分区可能真的是当天 0 笔，也可能是 ETL 没跑完；只有卡片口径能判断，回答必须注明按 0 计的日期 |
+| `join.type` | `left` / `inner` / `full`。`full` 支持三个及以上分量，但必须 `pre_aggregate: true`；第 3 个及以后 JOIN 的 ON 用已对齐键的链式 coalesce（`coalesce(t1.pt, t2.pt) = t3.pt`），否则只在后两表出现的日期会被拆成两行 |
 | `join.pre_aggregate` | 见上一节 |
 | `join.keys` | 关联键。`pre_aggregate: true` 时它同时也是产出维度 |
 | `join.extra_keys` | 只参与对齐、不产出的键（明细关联用） |

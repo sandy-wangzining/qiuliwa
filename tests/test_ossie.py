@@ -328,7 +328,7 @@ def test_model_rejects_unknown_expression_column(tmp_path):
     metric["expression"]["dialects"][0]["expression"] = "sum(dwd_trade_payment_di.not_a_column)"
     path = tmp_path / "semantic.yaml"
     path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
-    with pytest.raises(KnowledgeBaseError, match="未声明字段|未知字段"):
+    with pytest.raises(KnowledgeBaseError, match=r"未声明字段|未知字段"):
         OssieKnowledgeBase(path)
 
 
@@ -566,7 +566,10 @@ def test_两种模式的共用指标保持相同口径():
 
     def bare(sql: str) -> str:
         text = re.sub(r"\s+as\s+[a-z_]\w*\s*$", "", " ".join(str(sql).lower().split()))
-        return re.sub(r"\s+", "", text.replace("`", ""))
+        text = re.sub(r"\s+", "", text.replace("`", ""))
+        # 去掉只包一个标识符的冗余括号：extra.yaml 的加载路径会加一层括号，
+        # 语义不变，不能让格式差异冒充口径差异。
+        return re.sub(r"\(([a-z_]\w*)\)", r"\1", text)
 
     cards = {card.metric: card for card in KnowledgeBase().cards}
     snapshot = {card.metric: card for card in OssieKnowledgeBase().cards}
@@ -593,6 +596,27 @@ def test_两种模式的共用指标保持相同口径():
         "这些指标的口径过滤两边不一致：\n" + "\n".join(filter_diff)
         + "\n先导出候选模型到 output/，核对后再同步两份定义"
     )
+
+
+def test_知识库别名在_ossie_快照里都有(semantic_kb):
+    """同一句自然语言问法必须在两种模式给出同一个指标。
+
+    知识库是主定义、Ossie 快照是导出的副本，两边最容易漂移的就是别名：
+    知识库补了「广告收入/投放收入」，快照没补时同一句话会落到 payment_amount。
+    知识库的每个别名都必须出现在 Ossie 的同名指标 synonyms 里（空白归一后比较）。
+    """
+    from src.catalog import normalize_name
+
+    cards = {card.metric: card for card in KnowledgeBase().cards}
+    snapshot = {card.metric: card for card in semantic_kb.cards}
+    missing: list[str] = []
+    for name in sorted(cards.keys() & snapshot.keys()):
+        exported = {normalize_name(alias) for alias in snapshot[name].aliases}
+        for alias in cards[name].aliases:
+            needle = normalize_name(alias)
+            if needle and needle not in exported:
+                missing.append(f"{name}: 知识库别名「{alias}」不在 Ossie synonyms 里")
+    assert not missing, "\n".join(missing)
 
 
 # ---------------------------------------------------------------------------

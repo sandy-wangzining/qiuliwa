@@ -160,6 +160,12 @@ class MetricComponent(BaseModel):
     # 再抄一遍，而是引用那张单表卡：服务端会核对来源表、聚合表达式、固定过滤和
     # 分区声明，任一处漂移都拒绝执行组合查询。产品维度只在两边都能核对上时才开放。
     metric_ref: str = ""
+    # 这张分量表在区间内缺分区时怎么处理：
+    #   fail（默认）：按「数据未就绪」拒绝执行，避免一边有数一边没数；
+    #   zero：按 0 计（compute.expression 必须用 coalesce(·, 0) 兜底）。
+    # 退款这类「某天确实可能没有发生」的分量表才能声明 zero——缺分区既可能是
+    # 0 笔，也可能是 ETL 没跑完，只有卡片口径能判断该按哪种处理。
+    missing: Literal["fail", "zero"] = "fail"
 
     @field_validator("key")
     @classmethod
@@ -208,10 +214,17 @@ class MetricCard(BaseModel):
     model_config = ConfigDict(extra="forbid")
     metric: str
     aliases: list[str] = Field(default_factory=list)
+    # 这些词组里出现的别名不算命中：例如「业务利润」里的「利润」不能把
+    # business_profit 的问题路由到 daily_profit。用于短别名（如「利润」）
+    # 在更长的业务词里被误当成本指标的场合。
+    alias_blockers: list[str] = Field(default_factory=list)
     domain: str = ""
     definition: str
     # 单表指标走 source_table；多表指标留空，改用 components + join
     source_table: str = ""
+    # 单表指标的缺分区策略：zero = 该表没有分区时按 0 计（退款这种
+    # 「某天确实可能没有发生」的口径）；多表指标用 components[].missing。
+    missing: Literal["fail", "zero"] = "fail"
     components: list[MetricComponent] = Field(default_factory=list)
     join: JoinSpec | None = None
     layer: Literal["DWD", "DWS"]
@@ -252,6 +265,24 @@ class MetricCard(BaseModel):
             )
         if not self.components and self.join is not None:
             raise ValueError(f"{self.metric}：单表指标不需要 join")
+        if self.components and self.missing != "fail":
+            raise ValueError(
+                f"{self.metric}：多表指标的缺分区策略写在 components[].missing，"
+                f"不要写顶层 missing"
+            )
+        optional = [component for component in self.components if component.missing == "zero"]
+        if optional:
+            if self.join is None or self.join.type != "full":
+                raise ValueError(
+                    f"{self.metric}：missing: zero 只适用于 full join——"
+                    f"left/inner join 下缺的那一边会把整行丢掉或过滤掉，"
+                    f"按 0 计也就无从谈起"
+                )
+            if len(optional) == len(self.components):
+                raise ValueError(
+                    f"{self.metric}：至少要有一个分量保持 missing: fail——"
+                    f"所有分量都按 0 计时，整段没有任何表产出也无法与「真的都是 0」区分"
+                )
         return self
 
     @property
@@ -273,8 +304,12 @@ class MetricCard(BaseModel):
             self.definition, self.compute.expression, self.source_table,
             *self.required_filters,
         ]
+        if self.missing != "fail":
+            parts.append(self.missing)
         for component in self.components:
             parts += [component.table, component.value, *component.filters]
+            if component.missing != "fail":
+                parts.append(component.missing)
         if self.join:
             parts += [
                 self.join.type, *self.join.keys, *self.join.extra_keys,
@@ -283,6 +318,15 @@ class MetricCard(BaseModel):
         for column in self.entity_columns:
             parts += [column.name, column.expression or ""]
         return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:12]
+
+    @property
+    def optional_tables(self) -> list[str]:
+        """声明了「缺分区按 0 计」的分量表（去重保序）。"""
+        seen: list[str] = []
+        for component in self.components:
+            if component.missing == "zero" and component.table not in seen:
+                seen.append(component.table)
+        return seen
 
     @property
     def tables(self) -> list[str]:

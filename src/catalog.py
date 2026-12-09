@@ -244,18 +244,100 @@ class MetricCatalog:
             alias and normalize_name(alias) in haystack for alias in [card.metric, *card.aliases]
         )
 
+    def _blocked_spans(self, card: MetricCard, haystack: str) -> list[tuple[int, int]]:
+        """`alias_blockers` 在归一化文本里占用的区间。"""
+        spans: list[tuple[int, int]] = []
+        for blocker in card.alias_blockers:
+            needle = normalize_name(blocker)
+            if not needle:
+                continue
+            start = haystack.find(needle)
+            while start >= 0:
+                spans.append((start, start + len(needle)))
+                start = haystack.find(needle, start + 1)
+        return spans
+
+    def alias_occurrences(
+        self, card: MetricCard, text: str, *, boundary: bool = False,
+    ) -> list[tuple[int, int, str]]:
+        """卡片在文本里**未被 alias_blockers 遮住**的别名出现 `(start, end, 别名)`。
+
+        `boundary=True` 按名字字符边界匹配（与 `name_boundary_re` 同款），
+        避免 `af` 命中 `afterpay`；`match_by_alias_in_text` 历史行为是裸子串，
+        保持 `boundary=False`。两边共用这一份 blocker 判断，不再各写一套。
+        """
+        haystack = normalize_name(text)
+        blocked = self._blocked_spans(card, haystack)
+        found: list[tuple[int, int, str]] = []
+        for alias in [card.metric, *card.aliases]:
+            needle = normalize_name(alias)
+            if not needle:
+                continue
+            if boundary:
+                positions = [match.start() for match in name_boundary_re(needle).finditer(haystack)]
+            else:
+                positions = []
+                start = 0
+                while True:
+                    index = haystack.find(needle, start)
+                    if index < 0:
+                        break
+                    positions.append(index)
+                    start = index + 1
+            for index in positions:
+                if any(
+                    start <= index and index + len(needle) <= end
+                    for start, end in blocked
+                ):
+                    continue
+                found.append((index, index + len(needle), needle))
+        found.sort()
+        return found
+
+    def has_unblocked_alias(self, card: MetricCard, text: str) -> bool:
+        """问句里有没有这张卡片的别名命中（被 blocker 遮住的不算）。"""
+        return bool(self.alias_occurrences(card, text))
+
+    def blocker_hits_in_text(self, text: str) -> list[tuple[int, int, str]]:
+        """任意卡片的 `alias_blockers` 词组在文本里的出现（最长优先、互不重叠）。
+
+        「业务利润率」同时命中「业务利润率」和「利润率」时只保留外层那条；
+        「业务利润和利润率」两条都保留。返回的是卡片里写的词组，可直接给用户看。
+        """
+        haystack = normalize_name(text)
+        raw: list[tuple[int, int, str]] = []
+        for card in self.cards:
+            for blocker in card.alias_blockers:
+                needle = normalize_name(blocker)
+                if not needle:
+                    continue
+                start = haystack.find(needle)
+                while start >= 0:
+                    raw.append((start, start + len(needle), blocker))
+                    start = haystack.find(needle, start + 1)
+        raw.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+        chosen: list[tuple[int, int, str]] = []
+        for start, end, phrase in raw:
+            if any(start < other_end and end > other_start for other_start, other_end, _ in chosen):
+                continue
+            chosen.append((start, end, phrase))
+        return chosen
+
     def match_by_alias_in_text(self, text: str) -> MetricCard | None:
         """在这段话里找**最长**的别名命中（长别名更具体：「总收入」优先于「收入」）。
 
         比长度比的是**归一化之后**的别名：带空格的写法（「PWA 视频收入」）也应该
         按「PWA视频收入」的长度参与竞争，否则它会输给更短的裸别名。
+
+        `alias_blockers` 里的词组会遮住落在其中的别名命中：「业务利润」里的
+        「利润」不能把 business_profit 的问题路由到 daily_profit；同一段话里
+        如果另外还有一个独立的「利润」，它仍然可以命中。遮罩判断统一走
+        `alias_occurrences`，避免模型路径和确定性路径各写一套。
         """
-        haystack = normalize_name(text)
         best: tuple[int, MetricCard] | None = None
         for card in self.cards:
-            for alias in [card.metric, *card.aliases]:
-                needle = normalize_name(alias)
-                if needle and needle in haystack and (best is None or len(needle) > best[0]):
+            for _start, _end, needle in self.alias_occurrences(card, text):
+                if best is None or len(needle) > best[0]:
                     best = (len(needle), card)
         return best[1] if best else None
 
