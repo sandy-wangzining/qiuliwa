@@ -1954,8 +1954,10 @@ def resolve_partition_multi(
         # 这一串网络往返照样跑完，按"人走了就别再花钱"的约定说不过去。
         is_cancelled=is_cancelled,
     )
-    start_day = date.fromisoformat(start)
-    end_day = date.fromisoformat(end)
+    # 这里拿到的是 `yyyymmdd` 分区字面量；`date.fromisoformat` 认 8 位纯数字
+    # 是 Python 3.11 才开始的（项目声明支持 3.10），必须用 `_partition_day`。
+    start_day = _partition_day(start)
+    end_day = _partition_day(end)
 
     present_by_table: dict[str, set[str]] = {}
     for table in display:

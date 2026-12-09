@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 
+import src.partition as partition_module
 from src.kb import KnowledgeBase
 from src.tools.query_metric import (
     _metrics_in_text,
@@ -215,3 +218,41 @@ def test_单指标比较不误伤(kb, question):
 def test_裸说法与带单位写法都命中(kb, phrase, expected):
     assert kb.match_metric(phrase).metric == expected
     assert kb.match_by_alias_in_text(f"{phrase}是多少").metric == expected
+
+
+# ---------------------------------------------------------------------------
+# PY310-DATE-ISO-01 无元数据多表分支必须兼容 3.10 的日期解析
+# ---------------------------------------------------------------------------
+
+
+class _StrictIsoDate(date):
+    """只接受 `YYYY-MM-DD` 的 date，复刻 Python 3.10 的 `fromisoformat`。"""
+
+    @classmethod
+    def fromisoformat(cls, value: str) -> date:
+        if len(value) != 10 or value[4] != "-" or value[7] != "-":
+            raise ValueError(f"Invalid isoformat string: {value!r}")
+        return super().fromisoformat(value)
+
+
+class _OnlyExists:
+    """旧式数据源桩：只有逐点探测，没有分区清单能力。"""
+
+    def __init__(self, values: dict[str, set[str]]):
+        self.values = values
+
+    def partition_exists(self, table, key, value, *, is_cancelled=None):
+        return value in self.values.get(table, set())
+
+
+def test_无元数据多表分支在3_10也解析yyyymmdd分区(monkeypatch):
+    """3.10 的 `date.fromisoformat` 不认 `20260601`，不能拿它解析分区字面量。"""
+    slot = partition_module.resolve_time("20260601到20260603", today=date(2026, 9, 26))
+    monkeypatch.setattr(partition_module, "date", _StrictIsoDate)
+    all_days = {"20260601", "20260602", "20260603"}
+    checker = _OnlyExists({"pay": all_days, "refund": {"20260601", "20260603"}})
+    start, end, note = partition_module.resolve_partition_multi(
+        slot, ["pay", "refund"], checker, optional_tables=["refund"], is_cancelled=None
+    )
+    assert (start, end) == ("20260601", "20260603")
+    assert "20260602" in note and "按 0 计" in note

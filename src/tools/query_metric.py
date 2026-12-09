@@ -1418,10 +1418,6 @@ def _recheck_metric_by_alias(
             "也没有能唯一确定的笔数卡；请重新说明要查金额还是笔数，"
             "本次没有执行取数。"
         )
-    # **未录入指标必须先澄清。** 别名契约不只看"最长"，还要看"有没有"：
-    # 模型选了 daily_profit/net_revenue 而问句是「业务利润/利润率」时，整句里
-    # 没有任何**未被 alias_blockers 遮住**的别名命中——这时不能因为
-    # `match_by_alias_in_text` 返回 None 就原样放行，那会交付一个看着正常的错数。
     hit = kb.match_by_alias_in_text(text)
     if hit is None or hit.metric == card.metric:
         return card, ""
