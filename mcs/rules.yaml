@@ -19,7 +19,9 @@ metrics:
   call_revenue:
     source: sitindw.dwd_social_call_di
     aliases: [通话收入, 通话金额, 通话流水, 女方收入, 通话营收]
-    required_filters: ["status = 'PAID'"]
+    required_filters:
+      - "status = 'PAID'"
+      - "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')"
     dimension_labels: {order_type: 通话订单类型}
   ug_spend:
     source: sitindw.dws_ug_level_stat_di

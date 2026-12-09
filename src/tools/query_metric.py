@@ -56,7 +56,7 @@ from src.entity import filter_fragments as entity_filter_fragments
 from src.entity import resolve_entity
 from src.guard import (
     OB_MEASURE, check_sql, ensure_limit, extra_filters, extract_tables, has_having_clause,
-    mask_literals, mentions_where_filter, qualify_tables,
+    literal_comparisons, mask_literals, mentions_where_filter, qualify_tables,
 )
 from src.guard import required_filter_fragments as card_filter_fragments
 from src.harness.base import ToolContext, ToolResult
@@ -109,13 +109,247 @@ _PLATFORM_FOCUS = re.compile(
     r"(?<!不)仅(?=\s*(?:平台\s*(?:为|是)?\s*)?(?:ios|android|苹果|安卓))",
     re.IGNORECASE,
 )
-_PLATFORM_TOKEN = re.compile(r"ios|android|苹果(?:端)?|安卓(?:端)?", re.IGNORECASE)
+_PLATFORM_TOKEN = re.compile(
+    r"(?<![a-z])(?:ios|android|苹果(?:端)?|安卓(?:端)?)(?![a-z])", re.IGNORECASE,
+)
 _PLATFORM_VALUE = {
     "ios": "ios", "android": "android",
     "苹果": "ios", "苹果端": "ios", "安卓": "android", "安卓端": "android",
 }
 _PLATFORM_FILLER = ("限定为", "限定在", "平台", "为", "是", "在", "于", "端", "的")
 _PLATFORM_CONNECTORS = ("以及", "和", "与", "及", "或", "、", "/", ",", "，")
+
+#: **已知未录入的口语指标短语。** 模型经常把这类词硬靠到一张已录入的卡上，
+#: 交付一个看着正常的错数（「付费率」→ pay_uv，「GMV」→ 支付金额，「ARPU」→ ARPPU）。
+#: 命中且**当前模式没有同名卡片/别名**时，必须明确说未录入并给相近指标，执行 0 条 SQL。
+#: 第三项是「出现这些限定语就放行」——「投放/归因/买量」修饰的「新增」可以是
+#: 归因注册数 ug_register_uv，裸「新增」不是。
+_UNRECORDED_METRIC_PHRASES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "付费率",
+        "已录入的是付费用户数 pay_uv 和支付金额 payment_amount；"
+        "付费率的分母（DAU 还是付费用户）需要口径 owner 先定义",
+        (),
+    ),
+    (
+        "新增用户",
+        "已录入的是累计注册用户数 user_total（快照，不能当当天新增）和"
+        "投放归因注册用户数 ug_register_uv（仅含投放归因）",
+        # 「新增用户的支付金额」是 payment_amount + is_new_user 的合法问法，
+        # 不能因为带了「新增」就拦；只有裸问「新增用户多少」才澄清。
+        ("投放", "归因", "买量", "渠道", "af", "appsflyer", "支付", "金额", "收入", "花费", "成本"),
+    ),
+    ("gmv", "已录入的是支付成功金额 payment_amount（GMV 不等同于它）", ()),
+    ("arpu", "已录入的是 ARPPU arppu（分母是付费用户，不是 DAU）", ()),
+    ("ltv", "生命周期价值需要口径 owner 先定义", ()),
+    ("留存率", "留存口径需要口径 owner 先定义", ()),
+    ("留存", "留存口径需要口径 owner 先定义", ()),
+    ("毛利率", "已录入的是每日利润 daily_profit（收入 - 退款 - 投放），不是毛利率", ()),
+    ("净利率", "已录入的是每日利润 daily_profit（收入 - 退款 - 投放），不是净利率", ()),
+    ("转化率", "转化口径需要口径 owner 先定义", ()),
+    ("毛利润", "已录入的是每日利润 daily_profit（收入 - 退款 - 投放），不是毛利", ()),
+    ("净利润", "已录入的是每日利润 daily_profit（收入 - 退款 - 投放），不是净利润", ()),
+    ("广告利润", "已录入的是每日利润 daily_profit 和 XMP AppsFlyer 利润 xmp_af_profit", ()),
+    ("投放效果", "想看投放回报可以查 ROI（ug_roas），想看花费可以查 ug_spend", ()),
+    ("投放表现", "想看投放回报可以查 ROI（ug_roas），想看花费可以查 ug_spend", ()),
+    ("投放转化", "想看投放回报可以查 ROI（ug_roas），想看花费可以查 ug_spend", ()),
+    ("女端流水", "相近的是女端收入 pwa_female_income", ()),
+    ("消息流水", "相近的是消息收入 pwa_message_revenue", ()),
+    ("广告流水", "相近的是广告收入 af_revenue", ()),
+    ("礼包收入", "支付金额的 product_type 只有 subscription/coin/unknown，礼包没有单独口径", ()),
+    ("点击率", "相近的是恋爱铃点击率 video_ring_ctr（不是通用点击率）", ()),
+    ("ctr", "相近的是恋爱铃点击率 video_ring_ctr（不是通用点击率）", ()),
+    ("注册用户数", "已录入的是累计注册用户数 user_total 和投放归因注册用户数 ug_register_uv", ()),
+    ("注册数", "已录入的是累计注册用户数 user_total 和投放归因注册用户数 ug_register_uv", ()),
+    ("成交额", "已录入的是支付成功金额 payment_amount（成交额口径不同）", ()),
+    ("交易额", "已录入的是支付成功金额 payment_amount（交易额口径不同）", ()),
+    ("成本", "已录入的是投放花费 ug_spend；成本口径需 owner 确认", ()),
+    ("消耗", "已录入的是投放花费 ug_spend；消耗口径需 owner 确认", ()),
+    ("rev", "请说明要总收入 payment_amount、通话收入 call_revenue 还是净营收 net_revenue", ()),
+)
+
+#: 模糊评价问法：没有指标别名、也没有可继承的上一轮指标时，先澄清指标，不执行。
+_VAGUE_EVALUATION_RE = re.compile(
+    r"还行吗|行不行|好不好|怎么样|如何|表现如何|给力吗|厉害吗|最赚钱|最挣钱|赚钱最多"
+)
+_TOP_N_RE = re.compile(
+    r"\btop\s*\d+\b|\btop\s*[零〇一二两三四五六七八九十]+\b|前\s*\d+\s*名", re.IGNORECASE,
+)
+#: 「最赚钱」这类问法口径不唯一：收入还是利润、能不能按产品拆，必须先问清。
+_PROFIT_VAGUE_RE = re.compile(r"最赚钱|最挣钱|赚钱最多")
+#: 出现这些指标词根时，评价问法是在问一个已录入指标（「活跃怎么样」「收入好不好」），
+#: 不能当成"没说指标"去澄清。
+_METRIC_STEMS = (
+    "活跃", "花费", "赚了多少", "退款", "roi", "订阅", "收入", "营收", "流水",
+    "利润", "支付", "充值", "dau", "roas",
+)
+
+#: 跨模式已知的指标短语：当前模式没录入时，用来认出并列问法里**另一侧**的指标。
+#: 「支付金额和退款金额分别是多少」在 MCS 里只有支付金额一张卡，另一半不能静默丢掉。
+_CROSS_MODE_METRIC_PHRASES = (
+    "支付金额", "支付流水", "支付笔数", "付费用户数", "付费人数", "付费金额", "充值金额",
+    "退款金额", "退款笔数", "退款率", "退款用户数", "退款人数", "收入", "营收", "总收入",
+    "流水", "花费", "投放花费", "投放", "利润", "每日利润", "毛利", "净利润",
+    "通话收入", "通话金额", "通话流水", "DAU", "日活", "活跃用户数", "ROI", "ROAS",
+    "投放ROI", "订阅收入", "女端收入", "消息收入", "广告收入", "女端流水", "消息流水",
+    "广告流水", "客单价", "ARPPU", "ARPU", "消耗", "成本", "订单数", "笔数",
+    "人数", "留存", "活跃", "新增用户", "安装量", "会员收入", "礼包收入",
+    "平均通话时长",
+)
+
+
+def _ascii_phrase_in(phrase: str, haystack: str) -> bool:
+    """英文指标词按字母边界匹配：`rev` 不能命中 `revenue`。中文按子串。"""
+    needle = normalize_name(phrase)
+    if not needle:
+        return False
+    if needle.isascii():
+        return bool(name_boundary_re(needle).search(haystack))
+    return needle in haystack
+
+
+def _phrase_recorded(kb: MetricCatalog, phrase: str) -> bool:
+    """当前模式里有没有一个与短语完全同名的指标/别名。"""
+    needle = normalize_name(phrase)
+    return any(
+        normalize_name(alias) == needle
+        for card in kb.cards
+        for alias in [card.metric, *card.aliases]
+    )
+
+
+def _blocker_owner(
+    kb: MetricCatalog, text: str, blocked_phrases: list[str],
+) -> MetricCard | None:
+    """拥有被遮住别名的专用卡（「消息流水」→ pwa_message_revenue）。"""
+    needles = {normalize_name(phrase) for phrase in blocked_phrases}
+    for card in kb.cards:
+        for _start, _end, alias in kb.alias_occurrences(card, text):
+            if alias in needles:
+                return card
+    return None
+
+
+def _longer_alias_covers(kb: MetricCatalog, text: str, phrase: str) -> bool:
+    """问句里的更长已录入别名是否把短语整个包住（「投放成本」包住「成本」）。"""
+    needle = normalize_name(phrase)
+    for card in kb.cards:
+        for _start, _end, alias in kb.alias_occurrences(card, text):
+            if len(alias) > len(needle) and needle in alias:
+                return True
+    return False
+
+
+def _unrecorded_metric_error(text: str, kb: MetricCatalog) -> str:
+    """命中已知未录入短语时给出澄清；命中已录入别名时不插手。"""
+    haystack = normalize_name(text)
+    for phrase, advice, qualifiers in _UNRECORDED_METRIC_PHRASES:
+        if not _ascii_phrase_in(phrase, haystack):
+            continue
+        if any(normalize_name(qualifier) in haystack for qualifier in qualifiers):
+            continue
+        if _phrase_recorded(kb, phrase):
+            continue
+        # 「投放成本」「广告消耗」「视频环点击率」「投放注册数」里的短语是
+        # 更长、更具体的已录入别名的一部分，不能按未录入拦下。
+        if _longer_alias_covers(kb, text, phrase):
+            continue
+        label = (
+            "知识库中相近的指标（当前 MCS 模式可能未收录）"
+            if kb.mode == "mcs"
+            else "已录入的相近指标"
+        )
+        return (
+            f"「{phrase}」还没有录入当前模式，不能按其它指标代答；本次没有执行取数。"
+            f"{label}：{advice}。"
+            f"如果确实需要这个口径，请让口径 owner 补充指标卡片。"
+        )
+    return ""
+
+
+#: 只说了怎么分组/怎么看，没有说指标（「按渠道拆」「按天看」）。
+_DIMENSION_ONLY_RE = re.compile(
+    r"^(?:按|分|拆|按着).{1,8}?(?:拆|分|看|拆开|分开)[吗呢?？]*$"
+)
+#: 只有动作或时间、没有指标的短问句（「看看支付」「昨天的」）。
+_BARE_REQUEST_RE = re.compile(
+    r"^(?:看看|看一下|查一下|查查|瞧瞧|瞅瞅).{0,8}$|"
+    r"^(?:昨天|今天|前天|上周|本周|这周|这个月|上个月|近\d+天|最近\d+天)(?:的)?[呢吗?？]?$"
+)
+
+
+#: 「女端/男端」是业务侧限定词，不是产品名也不是平台值。支付/退款表没有性别
+#: 字段，模型丢了限定词就会交付全平台合计；这些词出现而卡片本身不是该侧的
+#: 指标时，必须澄清。
+_SEGMENT_QUALIFIERS = (
+    ("女端", ("pwa_", "female_", "fp_", "fw_", "call_"),
+     "女端收入 pwa_female_income、消息收入 pwa_message_revenue、女端画像或通话收入"),
+    ("女用户", ("pwa_", "female_", "fp_", "fw_", "call_"),
+     "女端收入 pwa_female_income、消息收入 pwa_message_revenue、女端画像或通话收入"),
+    ("男端", ("male_", "mp_"), "男端画像/消费指标（male_*/mp_*）"),
+    ("男用户", ("male_", "mp_"), "男端画像/消费指标（male_*/mp_*）"),
+)
+
+
+def _segment_qualifier_error(text: str, card: MetricCard) -> str:
+    # 「渠道为女端」里的女端是渠道取值，不是业务侧限定词；交给渠道字典校验。
+    if re.search(r"渠道\s*(?:为|是|=)\s*女端", text):
+        return ""
+    for word, prefixes, advice in _SEGMENT_QUALIFIERS:
+        if word not in text:
+            continue
+        if card.metric.startswith(prefixes):
+            continue
+        return (
+            f"「{word}」是业务侧限定词，指标「{card.metric}」所在表没有这个维度；"
+            f"本次没有执行取数。相近的是{advice}；请确认要查哪一个。"
+        )
+    return ""
+
+
+def _vague_metric_error(text: str, kb: MetricCatalog) -> str:
+    """评价/排名问法但没有指标证据时，先澄清指标（Top N 还要问排名对象）。"""
+    has_alias = kb.match_by_alias_in_text(text) is not None
+    if not has_alias and _DIMENSION_ONLY_RE.match(text):
+        return (
+            "这句话只说了怎么分组，没有说查哪个指标；本次没有执行取数。"
+            "请补充指标，例如「昨天各渠道的支付金额」。"
+        )
+    if not has_alias and _BARE_REQUEST_RE.match(text):
+        return (
+            "这句话没有点名指标；本次没有执行取数。请说明是支付金额、支付笔数"
+            "还是付费用户数，以及时间范围，例如「昨天的支付金额」。"
+        )
+    top_n = bool(_TOP_N_RE.search(text))
+    if not (top_n or _VAGUE_EVALUATION_RE.search(text)):
+        return ""
+    if has_alias:
+        return ""
+    if kb.blocker_hits_in_text(text):
+        return ""
+    haystack = normalize_name(text)
+    if any(normalize_name(stem) in haystack for stem in _METRIC_STEMS):
+        return ""
+    if top_n:
+        if parse.rank_dimension_word(text):
+            # 排名对象已经说了（「前2名的产品」）时交给后面的名次核对：
+            # 它会判断排名对象和分组是否冲突，并给出更具体的澄清。
+            return ""
+        return (
+            "这句话只说了要看前 N 名，没有说清要排哪个指标；本次没有执行取数。"
+            "请补充指标和排名对象，例如「昨天支付金额前 10 的产品」。"
+        )
+    if _PROFIT_VAGUE_RE.search(text):
+        # 「最赚钱」同时可能是收入或利润，而利润卡目前不支持按产品拆。
+        return (
+            "「最赚钱」要先确认口径：收入看 payment_amount，利润看 daily_profit"
+            "（利润目前不支持按产品拆）。本次没有执行取数，请说明要查哪个指标、"
+            "按什么维度排名，例如「昨天支付金额前 10 的产品」。"
+        )
+    return (
+        "这句话是在问「怎么样/好不好」，但没有明确要查哪个指标；本次没有执行取数。"
+        "请说明指标名，例如「昨天的支付金额」「近7天的 DAU」。"
+    )
 
 
 def _metrics_in_text(question: str, kb: MetricCatalog) -> tuple[str, list[tuple[int, int, MetricCard]]]:
@@ -191,12 +425,53 @@ def _ratio_card_covers(cards: list[MetricCard], kb: MetricCatalog) -> bool:
     return False
 
 
+def _cross_mode_terms(
+    haystack: str, terms: list[_ParallelTerm], kb: MetricCatalog,
+) -> list[_ParallelTerm]:
+    """只命中一个 term 时，用跨模式已知短语找出连接词另一侧的那个指标。
+
+    当前模式可能只录入了半边指标（MCS 没有退款金额），此时不能静默只答
+    已录入的那一个；另一侧以「未录入」短语进入澄清。与已命中卡片同名/同别名的
+    短语跳过——那是同一个指标的不同叫法，不是第二个指标。
+    """
+    occupied = [(term.start, term.end) for term in terms]
+    candidates: list[tuple[int, int, int, str]] = []
+    for phrase in _CROSS_MODE_METRIC_PHRASES:
+        if _phrase_recorded(kb, phrase):
+            continue
+        needle = normalize_name(phrase)
+        if not needle:
+            continue
+        if needle.isascii():
+            positions = [match.start() for match in name_boundary_re(needle).finditer(haystack)]
+        else:
+            positions = []
+            start = 0
+            while True:
+                index = haystack.find(needle, start)
+                if index < 0:
+                    break
+                positions.append(index)
+                start = index + 1
+        for position in positions:
+            candidates.append((len(needle), position, position + len(needle), phrase))
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    found: list[_ParallelTerm] = []
+    for _length, start, end, phrase in candidates:
+        if any(start < other_end and end > other_start for other_start, other_end in occupied):
+            continue
+        occupied.append((start, end))
+        found.append(_ParallelTerm(start, end, card=None, phrase=phrase))
+    return found
+
+
 def _parallel_terms(question: str, kb: MetricCatalog) -> list[_ParallelTerm]:
     """并列问法里识别到的词（已录入的卡片 + 未录入的指标短语）。
 
     与「和/与/、」等连接词相邻、窗口不超过 24 字符的两个词才算并列。被 blocker
     遮住的短语（「业务利润」）不再落到 daily_profit，但必须作为「未录入」保留下来，
-    不能删掉后静默只答另一个指标。
+    不能删掉后静默只答另一个指标。当前模式只录入了一个指标时，另一侧用跨模式
+    已知短语补齐（MCS「支付金额和退款金额分别是多少」）。
     """
     haystack, hits = _metrics_in_text(question, kb)
     terms = [_ParallelTerm(start, end, card=card) for start, end, card in hits]
@@ -206,6 +481,8 @@ def _parallel_terms(question: str, kb: MetricCatalog) -> list[_ParallelTerm]:
         if any(start < term.end and end > term.start for term in terms):
             continue
         terms.append(_ParallelTerm(start, end, card=None, phrase=phrase))
+    if len(terms) <= 1:
+        terms.extend(_cross_mode_terms(haystack, terms, kb))
     terms.sort(key=lambda term: term.start)
     if len(terms) < 2:
         return []
@@ -362,6 +639,10 @@ def _platform_values_after(text: str) -> list[str]:
     return values
 
 
+#: 平台描述里的通用英文词，不是取值。
+_PLATFORM_DESC_NOISE = frozenset({"platform", "os", "app", "and", "or", "the", "is", "name"})
+
+
 def _platform_field(card: MetricCard, kb: MetricCatalog) -> tuple[str, set[str]] | None:
     """当前卡片/表声明的平台字段及取值。没有平台字段返回 None。"""
     for column in card.entity_columns:
@@ -369,7 +650,9 @@ def _platform_field(card: MetricCard, kb: MetricCatalog) -> tuple[str, set[str]]
         if column.name.lower() in ("platform", "os") or "平台" in text:
             allowed = {str(value).strip().lower() for value in column.values}
             if not allowed:
-                allowed = {token for token in ("ios", "android") if token in text}
+                # 平台取值可能不止 ios/android（pc / IG / SNAPCHAT…），
+                # 卡片描述里出现过的英文取值都要认。
+                allowed = set(re.findall(r"[a-z]+", text)) - _PLATFORM_DESC_NOISE
             return column.name, allowed
     if card.is_multi_table:
         return None
@@ -380,7 +663,7 @@ def _platform_field(card: MetricCard, kb: MetricCatalog) -> tuple[str, set[str]]
     for column in schema.columns:
         text = f"{column.name} {column.comment}".lower()
         if column.name.lower() in ("platform", "os") or "平台" in text:
-            allowed = {token for token in ("ios", "android") if token in text}
+            allowed = set(re.findall(r"[a-z]+", text)) - _PLATFORM_DESC_NOISE
             return column.name, allowed
     return None
 
@@ -1330,7 +1613,7 @@ def _refund_pair_replacement(card: MetricCard, kb: MetricCatalog, want_metric: s
 
 
 def _recheck_metric_by_alias(
-    card: MetricCard, question: str, kb: MetricCatalog, note,
+    card: MetricCard, question: str, kb: MetricCatalog, note, *, allow_vague: bool = True,
 ) -> tuple[MetricCard, str]:
     """按**别名契约**复核模型选的指标，必要时纠正（并把纠正写进过程）。
 
@@ -1342,9 +1625,13 @@ def _recheck_metric_by_alias(
     扣了退款）。后者数字合理、界面无异常，用户分不出答错了。
 
     判据（只在证据一边倒时才动手）：
-      - 问句里**没有**"净/扣/减"这类减法标记（否则模型选净类是对的）
+      - 问句命中了「已知未录入」短语（付费率、ARPU、GMV、毛利润、投放效果等），
+        当前模式又没有同名卡片/别名 → 未录入，澄清且执行 0 次
+      - 问句只有「怎么样/还行吗/最赚钱/Top N」而没有指标别名或可继承的指标
+        （`allow_vague=False` 表示这是追问，指标可继承）→ 先澄清指标
       - 问句里出现某张卡的 `alias_blockers` 词组、而所选卡没有任何**未被遮住**
         的别名命中 → 该指标未录入，澄清且执行 0 次（「业务利润」≠ daily_profit）
+      - 问句里**没有**"净/扣/减"这类减法标记（否则模型选净类是对的）
       - 所选卡是多表派生比率卡、问句带比率标记、竞争命中的是它的分量指标
         → 保留比率卡（「退款金额占支付金额的比例」问的是 refund_rate）
       - 另一张卡片有**更长**的别名命中（`退款记录` 比 `退款` 更具体），
@@ -1364,20 +1651,37 @@ def _recheck_metric_by_alias(
     text = (question or "").strip()
     if not text:
         return card, ""
-    if any(marker in text for marker in _SUBTRACTION_MARKERS):
-        return card, ""
-    # **未录入指标必须先澄清。** 别名契约不只看"最长"，还要看"有没有"：
-    # 模型选了 daily_profit/net_revenue 而问句是「业务利润/利润率」时，整句里
-    # 没有任何**未被 alias_blockers 遮住**的别名命中——这时不能因为
-    # `match_by_alias_in_text` 返回 None 就原样放行，那会交付一个看着正常的错数。
-    # 放在金额/笔数纠正之前：否则「业务利润金额是多少」会被退款配对纠错抢走。
+    # **未录入命中必须在减法早退之前。** 「业务利润减去投放是多少」里「减」会让
+    # 函数直接放行模型选的 daily_profit；而真正该说的是「业务利润未录入」。
     blocked_phrases = [phrase for _start, _end, phrase in kb.blocker_hits_in_text(text)]
     if blocked_phrases and not kb.has_unblocked_alias(card, text):
+        # 「消息流水」被 payment_amount 的 blocker 遮住，但 pwa_message_revenue
+        # 就是拥有这个别名的专用卡：先纠正到专用卡，别把能答的问题拒掉。
+        owner = _blocker_owner(kb, text, blocked_phrases)
+        if owner is not None and owner.metric != card.metric:
+            note(
+                "retrieve",
+                f"模型选的是「{card.metric}」，但「{'、'.join(dict.fromkeys(blocked_phrases))}」"
+                f"属于专用指标「{owner.metric}」，按别名契约纠正",
+            )
+            return owner, ""
         return card, (
             f"「{'、'.join(dict.fromkeys(blocked_phrases))}」未录入知识库，"
             f"不能按其它指标代答；本次没有执行取数。"
             f"请换成已录入的指标名重新提问，或让口径 owner 补充该指标。"
         )
+    # 已知未录入短语（付费率/ARPU/GMV/毛利/投放效果…）：不能因为模型选了一张
+    # 已录入的卡就交付；当前模式里恰好有同名卡片/别名时放行。
+    unrecorded = _unrecorded_metric_error(text, kb)
+    if unrecorded:
+        return card, unrecorded
+    # 模糊评价/裸排名问法：没有指标证据时先澄清指标，0 执行。
+    if allow_vague:
+        vague = _vague_metric_error(text, kb)
+        if vague:
+            return card, vague
+    if any(marker in text for marker in _SUBTRACTION_MARKERS):
+        return card, ""
     money_request, count_request = _money_count_signals(text)
     if money_request and not count_request and card.metric == "refund_count":
         # 明确问金额、原卡就是退款笔数卡：同业务同口径的金额卡确定性纠正。
@@ -1978,6 +2282,177 @@ def _unapplied_extra_filters(sql: str, spec: _QuerySpec) -> list[str]:
     return phrases
 
 
+#: 自由文本筛选里必须真实存在的字典列 → 业务字典 kind。
+#: 非字典列（is_new_user / product_type / order_type 等枚举）不参与这一层。
+_FILTER_DICTIONARY_COLUMNS = {"app_name": "app", "channel": "channel"}
+#: 平台列除卡片声明值外，还接受数据里真实存在的 unknown。
+_PLATFORM_BASE_VALUES = frozenset({"ios", "android", "unknown"})
+
+
+def _ad_channel_dictionary_applies(card: MetricCard) -> bool:
+    """`channel` 在不同表里是两套词表：投放表用广告渠道字典，交易表是支付渠道。
+
+    `dwd_trade_payment_di.channel` 的真实取值是 apple pay / google pay / 网关名，
+    拿广告渠道字典（Facebook/Google/TikTok）去校验会把合法的支付渠道查询拦掉。
+    只有卡片把这列描述成「广告渠道」时才套业务字典。
+    """
+    for column in card.entity_columns:
+        if column.name.lower() != "channel":
+            continue
+        text = f"{column.desc} {' '.join(map(str, column.values))}"
+        return "广告" in text
+    return False
+
+
+#: 平台列只有声明成这套标准枚举时，才按封闭集合校验取值。
+#: `online_duration` 的 IG/SNAPCHAT、`male_consume_coin_7d` 的 pc 都是卡片
+#: 明确声明过的真实取值，不能被 ios/android/unknown 的固定枚举误拦。
+_STANDARD_PLATFORM_ASCII = frozenset({"ios", "android", "unknown", "platform", "os"})
+
+
+def _platform_values_closed(card: MetricCard, column_name: str) -> bool:
+    """平台列是否只有 ios/android/unknown 这套可穷举的取值。"""
+    for column in card.entity_columns:
+        if column.name.lower() != column_name.lower():
+            continue
+        if column.values:
+            return True
+        text = f"{column.desc} {column.name}".lower()
+        return set(re.findall(r"[a-z]+", text)) <= _STANDARD_PLATFORM_ASCII
+    return False
+
+
+def _filter_value_error(sql: str, card: MetricCard, kb: MetricCatalog) -> str:
+    """SQL 里的筛选字面量必须能在业务字典/卡片声明里找到，否则澄清且不执行。
+
+    模型自由文本筛选最常见的两种静默错数：`app_name = '女端'`（不是字典里的产品名，
+    返回空/0 行）和 `platform = 'web'`（卡片只声明 ios/android/unknown）。
+    SQL 语法完全正确、护栏也不会拦，因为这类条件"落实了"，只是永远不命中。
+    """
+    literals = literal_comparisons(sql)
+    problems: list[str] = []
+    for column, kind in _FILTER_DICTIONARY_COLUMNS.items():
+        if column == "channel" and not _ad_channel_dictionary_applies(card):
+            continue
+        values = literals.get(column)
+        if not values:
+            continue
+        try:
+            _header, entries = load_entities(kind)
+        except KnowledgeBaseError:
+            continue
+        allowed = {normalize_name(str(entry.key)) for entry in entries}
+        allowed |= {normalize_name(str(entry.value)) for entry in entries}
+        if column == "app_name":
+            # 支付/退款卡片把 app_name='unknown' 声明成真实取值（维度映射不到）。
+            for entity_column in card.entity_columns:
+                if entity_column.name.lower() != "app_name":
+                    continue
+                if (
+                    any(normalize_name(str(value)) == "unknown" for value in entity_column.values)
+                    or "unknown" in (entity_column.desc or "").lower()
+                ):
+                    allowed.add("unknown")
+        unknown = [
+            value for value in dict.fromkeys(values)
+            if normalize_name(value) not in allowed
+        ]
+        if unknown:
+            problems.append(
+                f"筛选值「{'、'.join(unknown)}」不在业务字典 {kind} 里（{column}）"
+            )
+    field = _platform_field(card, kb)
+    if field is not None:
+        column, declared = field
+        # 非标准平台列（IG/SNAPCHAT/pc/iPad/Web…）取值由卡片描述负责，
+        # 这里不按固定枚举误杀。
+        if _platform_values_closed(card, column):
+            allowed = declared | _PLATFORM_BASE_VALUES
+            unknown = [
+                value for value in dict.fromkeys(literals.get(column.lower(), []))
+                if value.strip().lower() not in allowed
+            ]
+            if unknown:
+                problems.append(
+                    f"平台筛选值「{'、'.join(unknown)}」不在指标声明的取值里"
+                    f"（{column} 只支持 {'、'.join(sorted(allowed))}）"
+                )
+    if not problems:
+        return ""
+    return (
+        f"{'；'.join(problems)}。这可能是名称写错，也可能是库里的真实取值还不存在；"
+        f"本次没有执行取数。请确认名称后重试，或让口径 owner 补充业务字典/枚举声明。"
+    )
+
+
+#: 出现这些词说明用户问的是「支付来源/内购」，`pay_source` 才是对的列。
+_PLATFORM_SOURCE_HINTS = ("内购", "支付来源", "网关", "应用内")
+
+
+def _platform_column_error(question: str, sql: str, card: MetricCard) -> str:
+    """平台词必须落在 `platform` 列，不能写成 `pay_source`。
+
+    `platform`（用户所属平台）与 `pay_source`（这笔支付走的是 iOS 内购还是
+    三方网关）是两个不同口径：真实数据里同一天 `platform <> 'ios'` 与
+    `pay_source <> 'ios'` 相差 20% 以上。模型经常把「不要 iOS」写成
+    `pay_source <> 'ios'`，SQL 正常、数字看着正常，但回答的是另一个问题。
+    """
+    text = question or ""
+    tokens = list(dict.fromkeys(
+        match.group(0).lower() for match in _PLATFORM_TOKEN.finditer(text)
+    ))
+    if not tokens or any(hint in text for hint in _PLATFORM_SOURCE_HINTS):
+        return ""
+    literals = literal_comparisons(sql)
+    bad = [
+        value for value in dict.fromkeys(literals.get("pay_source", []))
+        if value.strip().lower() in {"ios", "android"}
+    ]
+    if bad:
+        return (
+            f"「{'、'.join(bad)}」是平台词，但 SQL 把它写在了 pay_source（支付来源）上；"
+            f"平台条件必须用 platform 列。请重写 SQL：平台用 platform，"
+            f"只有明确问内购/支付来源时才用 pay_source。"
+        )
+    negated = [
+        token for token in tokens
+        if parse._platform_negated(text, _PLATFORM_VALUE.get(token, token))
+    ]
+    if negated and not literals.get("platform"):
+        return (
+            f"原话在排除平台「{'、'.join(negated)}」，但 SQL 里没有 platform 条件；"
+            f"请按 platform <> '…' 或 platform NOT IN (…) 重写，不能把排除静默丢掉。"
+        )
+    return ""
+
+
+_MEMBERSHIP_REVENUE_RE = re.compile(
+    r"会员(?:收入|费|订阅|营收)|订阅(?:收入|金额|营收)"
+)
+_SUBSCRIPTION_FILTER_RE = re.compile(
+    r"product_type\s*(?:=|in)\s*\(?\s*'subscription'", re.IGNORECASE,
+)
+
+
+def _membership_filter_error(question: str, sql: str, card: MetricCard) -> str:
+    """「会员收入/订阅收入」必须带 product_type='subscription'。
+
+    模型约 4/10 次只给全量支付金额，正文却写「本次会员收入按…」；真实数据里
+    全量与订阅口径相差 8 倍以上。漏了订阅过滤就不能交付。
+    """
+    if card.metric not in ("payment_amount", "net_revenue"):
+        return ""
+    if not _MEMBERSHIP_REVENUE_RE.search(question or ""):
+        return ""
+    if _SUBSCRIPTION_FILTER_RE.search(sql or ""):
+        return ""
+    return (
+        "「会员收入/订阅收入」要按订阅口径统计，SQL 里缺少 "
+        "product_type = 'subscription'；本次没有执行取数。"
+        "请改写成订阅口径，或明确说明要查全量支付金额。"
+    )
+
+
 def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     """跑一遍 [5][6][7]。**不重试**——重试循环留在调用方（`_run_impl` / 归因各自决定）。"""
     card = spec.card
@@ -2183,6 +2658,29 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
                 ),
             )
         return _Outcome(sql=sql, error_feedback=f"SQL 校验未通过：{verdict.reason}")
+
+    # **平台词必须落在 platform 列。** 写成 pay_source 时数字差 20%+，而 SQL
+    # 语法完全正常；自然语言路径允许重写一次，编译/拼装路径直接澄清。
+    platform_error = _platform_column_error(spec.question, sql, card)
+    if platform_error:
+        note("guard", "平台条件没有落在 platform 列")
+        if structured or card.is_multi_table:
+            return _Outcome(sql=sql, fatal=platform_error)
+        return _Outcome(sql=sql, error_feedback=platform_error)
+
+    membership_error = _membership_filter_error(spec.question, sql, card)
+    if membership_error:
+        note("guard", "会员/订阅收入缺少 product_type 过滤")
+        if structured or card.is_multi_table:
+            return _Outcome(sql=sql, fatal=membership_error)
+        return _Outcome(sql=sql, error_feedback=membership_error)
+
+    # **筛选值必须真实存在。** 语法正确、条件也"落实"了，但值不在字典/枚举里时
+    # SQL 会静默返回空/0，用户看到的是"没有数据"或一个 0。执行前拦下并澄清。
+    invalid_filter = _filter_value_error(sql, card, spec.kb)
+    if invalid_filter:
+        note("guard", "筛选值不在业务字典/枚举里")
+        return _Outcome(sql=sql, fatal=invalid_filter)
 
     if card.blocked_filters and not structured and not card.is_multi_table:
         extra = extra_filters(
@@ -3142,7 +3640,12 @@ def _run_impl(
         # 别名契约复核：模型偶尔会把「总收入」选成「净营收」——那个数看着完全正常，
         # 用户分不出来。证据一边倒时才纠正，并写进过程里（可审计）
         if conditions is None:
-            card, alias_error = _recheck_metric_by_alias(card, question, kb, note)
+            card, alias_error = _recheck_metric_by_alias(
+                # 归因切片会把「按用户等级拆」这类只有维度的短句当成工具调用；
+                # 这类句子交给维度校验，不能按「没说指标」拒掉。
+                card, question, kb, note,
+                allow_vague=not is_followup and not intent.attribution,
+            )
             if alias_error:
                 return _result(
                     ok=False,
@@ -3162,6 +3665,20 @@ def _run_impl(
         # 用户看到的是一句"这次没做归因"。
         if card.metric and card.metric != intent.metric:
             intent.metric = card.metric
+
+        # 「女端/男端」这类限定词模型很容易直接丢掉，SQL 会变成全平台合计。
+        segment_error = _segment_qualifier_error(question, card)
+        if segment_error:
+            return _result(
+                ok=False,
+                question=question,
+                card=card,
+                intent=intent,
+                steps=steps,
+                final_answer=True,
+                message=segment_error,
+                conversation_id=conversation.id if conversation else "",
+            )
 
         # ---- [2.5] 原话里**明确的**平台限定 / 排名 ----
         # 模型漏掉这些条件时，编译出来的 SQL 照样语法正确、数字看着正常，只是覆盖面
@@ -3969,8 +4486,13 @@ def _run_impl(
                     intent=intent,
                     steps=steps,
                 )
-        has_extra_filters = bool(entity_filters) or bool(
-            intent.plan and (intent.plan.filters or intent.plan.having)
+        # **原话里的筛选也算"有筛选"。** 只认 entity/plan 的话，「2026-09-25 新用户的
+        # 退款金额」会走 `missing: zero` 把"筛选无命中"补成 0——那是把"没查到"
+        # 冒充成"确认为 0"，与 commit 5343d20 的约定相反。
+        has_extra_filters = (
+            bool(entity_filters)
+            or bool(getattr(intent, "filters", None))
+            or bool(intent.plan and (intent.plan.filters or intent.plan.having))
         )
         # **有 HAVING 就不能补 0。** 补 0 的目的是把「缺行」显式化，但 HAVING 是在
         # 分组之后按汇总值过滤的：被 HAVING 排除的 0 行补回来，等于交付一个与用户
@@ -3981,10 +4503,7 @@ def _run_impl(
             not card.is_multi_table
             and card.missing == "zero"
             and not has_having
-            and (
-                "按 0 计" in (partition_note or "")
-                or not has_extra_filters
-            )
+            and not has_extra_filters
             and not ctx.dimensions
             and not ctx_group_dimension
             and len(ctx.time_grains) <= 1
@@ -4067,6 +4586,12 @@ def _run_impl(
         # 两个函数都**自己吞掉异常**（降级成"只给数字" / "不出图"），所以并发不会把
         # 任何一条失败路径放大成整轮的失败——数已经到手了，呈现层的加分项丢了就丢了。
         ratio = _ratio_hint(card, result)
+        # 多天查询的首句口径不能还写「当日」：那是单日定义，和实际区间矛盾。
+        scope_definition = card.definition
+        if p_start != p_end and "当日" in scope_definition:
+            scope_definition = scope_definition.replace(
+                "当日", f"统计区间 {p_start} 至 {p_end} 内"
+            )
         with ThreadPoolExecutor(max_workers=2) as pool:
             answer_future = pool.submit(
                 _interpret_answer,
@@ -4077,6 +4602,7 @@ def _run_impl(
                 llm,
                 settings.model_interpret or settings.model_sql,
                 note,
+                scope_definition,
             )
             option_future = pool.submit(
                 _chart_option,
@@ -4090,6 +4616,21 @@ def _run_impl(
             )
             answer = answer_future.result()
             option = option_future.result()
+        # **数字前先写查询范围。** 回答经常被单独复制出去；只写分区字面量
+        # （pt='20260925'）时，实体（haven）、分组（按产品）和附加筛选
+        # （product_type='subscription'）只出现在正文末尾甚至完全不出现，
+        # 看数字的人不知道这是"谁的、怎么分的、筛过什么"。
+        scope_parts = [p_start if p_start == p_end else f"{p_start}~{p_end}"]
+        for column, value in entity_filters.items():
+            if isinstance(value, list):
+                scope_parts.append(f"{column} IN ({', '.join(map(str, value))})")
+            else:
+                scope_parts.append(f"{column} = {value}")
+        if dimensions:
+            scope_parts.append("按 " + "、".join(dimensions))
+        if extra:
+            scope_parts.append("附加筛选 " + "、".join(extra))
+        answer = f"查询范围：{' · '.join(scope_parts)}\n\n{answer}"
         # 数字的"统计范围"必须跟着数字走：这句话会被粘进文档、转发到群里，
         # 光看数字不知道它是哪天的。分区回退时尤其要写——问"昨天"拿到前天的数，
         # 正文不写就是静默错日期（以前只有 SSE 的过程日志和图表页有这行说明）。
@@ -4100,6 +4641,10 @@ def _run_impl(
             # 截断必须写在数字旁边：不写的话，"合计"看起来是全量合计
             answer += f"；{truncation_note}"
         answer += "）"
+        if scope_definition != card.definition:
+            # 多天查询改写了首句里的「当日」；把卡片口径原文留在正文里，
+            # 方便对账的人看到原始定义（"当日"在区间查询里指区间内每一天）。
+            answer += f"\n\n（卡片口径原文：{card.definition}）"
         if extra:
             # 口径被悄悄收窄这件事要写在**数字旁边**，不能只进过程日志：
             # 用户拿走的通常只是这段正文（粘进文档、转发到群里）。
@@ -4367,12 +4912,15 @@ def _interpret_answer(
     llm: LLMClient,
     model: str,
     note: Callable[[str, str], None],
+    definition: str = "",
 ) -> str:
     """[8a] 解读。**永不抛异常**——它跑在并发里，异常会污染另一条线的结果。
 
     数已经查到了，解读写不出来不该把数也丢掉，所以降级链是
     "模型解读 → 代码拼的数字摘要 → 一句如实说明"。
+    `definition` 是多天查询改写后的口径说明（把"当日"换成统计区间）。
     """
+    card_definition = definition or card.definition
     is_distinct_count = _is_distinct_count_card(card)
     # 汇总许可与 SQL 层读同一判定（multitable.metric_row_additivity）：
     # 普通 SUM 可以给合计；平均值、去重计数、比率等不可加度量只给逐行、
@@ -4386,7 +4934,7 @@ def _interpret_answer(
         # 复用确定性摘要：正文只描述已展示的行，任何解读都进不了最终回答。
         note("interpret", "结果被截断，使用确定性摘要（不交给模型解读）")
         return interpret.build_headline(
-            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
+            result, card_definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
             is_distinct_count=is_distinct_count, can_sum=can_sum,
             additivity_unproven=additivity_unproven, truncated=True,
         )
@@ -4397,7 +4945,7 @@ def _interpret_answer(
     if card.is_multi_table and result.row_count > 1 and multitable.non_additive_components(card):
         note("interpret", "分量未证明可跨组相加，使用确定性逐行摘要")
         return interpret.build_headline(
-            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
+            result, card_definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
             is_distinct_count=is_distinct_count, can_sum=can_sum,
             additivity_unproven=additivity_unproven, truncated=result.truncated,
         )
@@ -4406,7 +4954,7 @@ def _interpret_answer(
         # 相加/取平均写成假整体，复用确定性摘要保证正文只给逐行与极值。
         note("interpret", "比率整体值无法证明，使用确定性逐行摘要")
         return interpret.build_headline(
-            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
+            result, card_definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
             is_distinct_count=is_distinct_count, can_sum=can_sum,
             additivity_unproven=additivity_unproven, truncated=result.truncated,
         )
@@ -4416,7 +4964,7 @@ def _interpret_answer(
         # 只用确定性摘要。已证实的金额/线性公式与标准比率仍保留正常解读。
         note("interpret", "公式不可跨行相加，使用确定性逐行摘要")
         return interpret.build_headline(
-            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
+            result, card_definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
             is_distinct_count=is_distinct_count, can_sum=can_sum,
             additivity_unproven=additivity_unproven, truncated=result.truncated,
         )
@@ -4424,7 +4972,7 @@ def _interpret_answer(
         text = interpret.interpret(
             question,
             result,
-            card.definition,
+            card_definition,
             llm,
             model,
             measure_name=card.metric,  # 用指标名认出哪一列是度量
@@ -4443,7 +4991,7 @@ def _interpret_answer(
         note("interpret", f"解读失败，本次只给数字：{public_error_text(e, 120)}")
     try:
         return interpret.build_headline(
-            result, card.definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
+            result, card_definition, card.metric, is_ratio=ratio[0], ratio_columns=ratio[1],
             is_distinct_count=is_distinct_count, can_sum=can_sum,
             additivity_unproven=additivity_unproven, truncated=result.truncated,
         )
@@ -4453,7 +5001,7 @@ def _interpret_answer(
         # 连同图表一起丢掉，正好违反这段代码自己的承诺。
         logger.warning("兜底的数字摘要也失败了：%s", fallback_error)
         return (
-            f"{card.definition}：查询成功（{result.row_count} 行），"
+            f"{card_definition}：查询成功（{result.row_count} 行），"
             f"但本次没能生成可读的摘要，数据见下表与 SQL。"
         )
 

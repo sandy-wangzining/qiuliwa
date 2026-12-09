@@ -82,6 +82,7 @@ datasets:
         value_sq_sum: DECIMAL(38,4)
         hit_user_uv: BIGINT
         pt: STRING
+      query_dimensions: []
 - name: ads_commercialization_di
   source: ads_commercialization_di
   description: 含渠道抽成的收入报表：在 ads_core_index_di 那套营收/退款指标上，再按 平台 / 支付来源 / 渠道 / 用户类型 / 商品类型拆开，并算出渠道抽成 fee_amount 与预计到账
@@ -187,6 +188,7 @@ datasets:
         fee_amount: DECIMAL(19,4)
         net_amount: DECIMAL(19,4)
         pt: STRING
+      query_dimensions: []
 - name: ads_commercialization_payment_attempt_di
   source: ads_commercialization_payment_attempt_di
   description: 三方支付平台支付尝试次数日报：渠道 × 订单终态 × 尝试次数；美东交易日，币种 USD
@@ -231,6 +233,7 @@ datasets:
         attempt_no: STRING
         order_count: BIGINT
         pt: STRING
+      query_dimensions: []
 - name: ads_commercialization_settlement_di
   source: ads_commercialization_settlement_di
   description: 三方支付平台净收入日报（渠道维度，含ALL汇总行；交易日美东，币种USD）
@@ -360,6 +363,7 @@ datasets:
         net_amount_diff: DECIMAL(19,6)
         settlement_rate: DECIMAL(19,6)
         pt: STRING
+      query_dimensions: []
 - name: ads_core_index_di
   source: ads_core_index_di
   description: 营收的权威汇总表（按 App）：把 dwd_trade_payment_di + dwd_trade_refund_di 按 pt × app_name 汇总成一张宽表，app_name=ALL
@@ -459,6 +463,7 @@ datasets:
         new_user_pay_amount: DECIMAL(19,4)
         refund_count: BIGINT
         pt: STRING
+      query_dimensions: []
 - name: ads_core_index_total_di
   source: ads_core_index_total_di
   description: 每日商业化核心指标汇总表（不区分 App）
@@ -563,6 +568,7 @@ datasets:
         gross_profit: DECIMAL(19,4)
         business_profit: DECIMAL(19,4)
         pt: STRING
+      query_dimensions: []
 - name: ads_male_distribution_di
   source: ads_male_distribution_di
   description: 男端内容分发效率日报：pt × app_id 原子指标与比率指标
@@ -949,6 +955,7 @@ datasets:
         male_msg_p50: DOUBLE
         exposed_real_female_uv: BIGINT
         pt: STRING
+      query_dimensions: []
 - name: ads_male_overview_di
   source: ads_male_overview_di
   description: 男端业务指标与留存看板日报
@@ -1275,6 +1282,7 @@ datasets:
         retention_d7_uv: BIGINT
         retention_d7_rate: DECIMAL(19,4)
         pt: STRING
+      query_dimensions: []
 - name: ads_pwa_activity_di
   source: ads_pwa_activity_di
   description: PWA 女端活跃与规模日报
@@ -1481,6 +1489,7 @@ datasets:
         live_users_b60_120: BIGINT
         live_users_b120p: BIGINT
         pt: STRING
+      query_dimensions: []
 - name: ads_pwa_call_order_di
   source: ads_pwa_call_order_di
   description: PWA 女端通话与接单日报
@@ -1741,6 +1750,7 @@ datasets:
         call_orders_p95: DECIMAL(19,4)
         call_orders_p100: DECIMAL(19,4)
         pt: STRING
+      query_dimensions: []
 - name: ads_pwa_coin_consume_di
   source: ads_pwa_coin_consume_di
   description: PWA-DH 金币消耗拆分日报
@@ -1893,6 +1903,7 @@ datasets:
         top20_coin: BIGINT
         top20_coin_rate: DECIMAL(19,4)
         pt: STRING
+      query_dimensions: []
 - name: ads_pwa_distribution_interaction_di
   source: ads_pwa_distribution_interaction_di
   description: PWA 女端分发与互动日报
@@ -2239,6 +2250,7 @@ datasets:
         message_male_users_p95: DECIMAL(19,4)
         message_male_users_p100: DECIMAL(19,4)
         pt: STRING
+      query_dimensions: []
 - name: ads_pwa_income_withdraw_di
   source: ads_pwa_income_withdraw_di
   description: PWA 女端收入与提现日报
@@ -2739,6 +2751,7 @@ datasets:
         withdraw_mid_amount_sending_usd: DECIMAL(19,4)
         withdraw_mid_amount_pending_usd: DECIMAL(19,4)
         pt: STRING
+      query_dimensions: []
 - name: ads_pwa_msg_income_di
   source: ads_pwa_msg_income_di
   description: PWA女端消息金日粒度数据
@@ -2843,6 +2856,7 @@ datasets:
         selfie_n: BIGINT
         text_n: BIGINT
         pt: STRING
+      query_dimensions: []
 - name: ads_pwa_new_user_income_di
   source: ads_pwa_new_user_income_di
   description: PWA 女端新增用户收入留存日报
@@ -3025,6 +3039,7 @@ datasets:
         income_d14_rate: DECIMAL(19,6)
         first_withdraw_users: BIGINT
         pt: STRING
+      query_dimensions: []
 - name: ads_pwa_overview_di
   source: ads_pwa_overview_di
   description: PWA 女端经营大盘日报
@@ -3141,6 +3156,7 @@ datasets:
         paid_call_share_of_orders: DECIMAL(19,4)
         active_users_ge15min: BIGINT
         pt: STRING
+      query_dimensions: []
 - name: ads_pwa_retention_di
   source: ads_pwa_retention_di
   description: PWA 女端新增用户留存日报（分应用首提 Cohort）
@@ -3275,6 +3291,7 @@ datasets:
         onboarding_cohort_d30_users: BIGINT
         onboarding_cohort_d30_rate: DECIMAL(19,6)
         pt: STRING
+      query_dimensions: []
 - name: ads_pwa_user_index_di
   source: ads_pwa_user_index_di
   description: 女端用户 群体级特征
@@ -3343,6 +3360,7 @@ datasets:
         video_connect_call_duration: BIGINT
         video_connect_call_avg_duration: DOUBLE
         pt: STRING
+      query_dimensions: []
 - name: dim_ab_group_df
   source: dim_ab_group_df
   description: 实验分组维表，experiment × group 一行
@@ -3417,6 +3435,7 @@ datasets:
         ended_time: STRING
         updated_time: STRING
         pt: STRING
+      query_dimensions: []
 - name: dim_byteplus_user_profile_df
   source: dim_byteplus_user_profile_df
   description: BytePlus 用户画像展开
@@ -3882,6 +3901,7 @@ datasets:
         facescore: BIGINT
         profile: STRING
         pt: STRING
+      query_dimensions: []
 - name: dim_pub_app_df
   source: dim_pub_app_df
   description: 全集团 App 维表：把各业务表里的 app_id（数字编码）翻译成 app_name 和 platform。 凡是要「按 App 看」的分析，基本都要 join 这张表。
@@ -3932,6 +3952,7 @@ datasets:
         byteplus_id: STRING
         app_package: STRING
         pt: STRING
+      query_dimensions: []
 - name: dim_trade_fee_rate_df
   source: dim_trade_fee_rate_df
   description: 商业化抽成费率全量快照
@@ -3964,6 +3985,7 @@ datasets:
         channel: STRING
         rate: DECIMAL(10,4)
         pt: STRING
+      query_dimensions: []
 - name: dim_trade_product_price_df
   source: dim_trade_product_price_df
   description: 商品价格全量快照
@@ -4008,6 +4030,7 @@ datasets:
         price: DECIMAL(10,2)
         product_type: STRING
         pt: STRING
+      query_dimensions: []
 - name: dim_ug_promotion_detail_df
   source: dim_ug_promotion_detail_df
   description: 增长投放账号维表
@@ -4106,6 +4129,7 @@ datasets:
         app_store: STRING
         app_store_url: STRING
         pt: STRING
+      query_dimensions: []
 - name: dim_user_device_df
   source: dim_user_device_df
   description: BytePlus 用户-设备维表：一行一个 user_id + device_id + bd_did 组合，用于同设备用户关联
@@ -4150,6 +4174,7 @@ datasets:
         bd_did: STRING
         create_time: STRING
         pt: STRING
+      query_dimensions: []
 - name: dim_user_info_df
   source: dim_user_info_df
   description: Dora 交友（archat）用户信息全量快照维表：用户基础资料 + 地区 + 最近访问时间， 并把性别、种族、平台、用户类型等数字码值翻译成业务名称。做用户画像分析、 给事实表补性别/国家维度时用这张表。
@@ -4501,6 +4526,7 @@ datasets:
         deleted_at: STRING
         last_visit_time: STRING
         pt: STRING
+      query_dimensions: []
 - name: dim_user_social_account_df
   source: dim_user_social_account_df
   description: 用户社交账号全量快照维表，一名用户在一个平台一个账号
@@ -4569,6 +4595,7 @@ datasets:
         created_at: STRING
         updated_at: STRING
         pt: STRING
+      query_dimensions: []
 - name: dwd_ab_enrollment_di
   source: sitindw.dwd_ab_enrollment_di
   description: 实验进组明细，experiment × user 一行
@@ -4692,6 +4719,7 @@ datasets:
         target_id: STRING
         first_seen_time: STRING
         pt: STRING
+      query_dimensions: []
 - name: dwd_appsflyer_event_di
   source: sitindw.dwd_appsflyer_event_di
   description: AffsFlyer回传埋点明细数据
@@ -5245,6 +5273,7 @@ datasets:
         header_custom: STRING
         raw_value: STRING
         pt: STRING
+      query_dimensions: []
 - name: dwd_currency_flow_di
   source: sitindw.dwd_currency_flow_di
   description: 货币（金币）流水表 —— 记录金币的每一次增加与减少，含买卖、赠送、签到、消息消耗等。 是分析金币消耗结构 / 经济系统健康度的表。
@@ -5532,6 +5561,7 @@ datasets:
         intent: STRING
         cost_usd: DECIMAL(38,18)
         pt: STRING
+      query_dimensions: []
 - name: dwd_llm_raw_hi
   source: dwd_llm_raw_hi
   description: llm_raw 按美东小时分区副本；pt = call_ts 的 America/New_York 小时(yyyyMMddHH)。由 ods_obs_observability_llm_raw_changelog_rt
@@ -5583,6 +5613,7 @@ datasets:
         request: STRING
         response: STRING
         pt: STRING
+      query_dimensions: []
 - name: dwd_sitin_event_hi
   source: dwd_sitin_event_hi
   description: SITIN 埋点实时明细（公共字段解析）：一条 Kafka 消息 = 一行，分区为美东事件小时 yyyyMMddHH
@@ -5723,6 +5754,7 @@ datasets:
         headers: STRING
         raw_value: STRING
         pt: STRING
+      query_dimensions: []
 - name: dwd_sitin_message_hi
   source: dwd_sitin_message_hi
   description: 消息中心主表（PG message 实时镜像）按美东业务日分区副本；pt = TO_CHAR(created_at,\"yyyyMMdd\",\"America/New_York\")
@@ -5924,6 +5956,7 @@ datasets:
         created_at: TIMESTAMP
         strategy: STRING
         pt: STRING
+      query_dimensions: []
 - name: dwd_sitin_obs_event_hi
   source: dwd_sitin_obs_event_hi
   description: observability events 当前态（一 span 一行），按事件时间 ts 的美东小时分区
@@ -6040,6 +6073,7 @@ datasets:
         error_msg: STRING
         attributes: STRING
         pt: STRING
+      query_dimensions: []
 - name: dwd_social_call_di
   source: sitindw.dwd_social_call_di
   description: 社交域用户通话订单明细：由通话订单贴源表清洗而来，把 app_name 从数字码退化成产品名称， 并统一了通话类型 / 状态 / 金额的口径。做通话时长、接通率、女方收入类分析应优先用这张表，
@@ -6915,6 +6949,7 @@ datasets:
         coding_before_discount_amount: DECIMAL(19,4)
         coding_after_discount_amount: DECIMAL(19,4)
         pt: STRING
+      query_dimensions: []
 - name: dwd_trade_aliyun_bill_di
   source: sitindw.dwd_trade_aliyun_bill_di
   description: 阿里云实例账单明细
@@ -10136,6 +10171,7 @@ datasets:
         greet_index: DOUBLE
         profile_welcome: DOUBLE
         pt: STRING
+      query_dimensions: []
 - name: dws_female_profile_df
   source: sitindw.dws_female_profile_df
   description: 女端用户画像标签
@@ -10343,6 +10379,7 @@ datasets:
         greet_index: DOUBLE
         profile_welcome: DOUBLE
         pt: STRING
+      query_dimensions: []
 - name: dws_female_profile_dq_hi
   source: dws_female_profile_dq_hi
   description: 女端画像链路·数据质量断言（feature_df -> pd_hf -> hf -> hf_5min）
@@ -10393,6 +10430,7 @@ datasets:
         passed: BOOLEAN
         detail: STRING
         pt: STRING
+      query_dimensions: []
 - name: dws_female_profile_hf
   source: dws_female_profile_hf
   description: 女端用户画像小时快照。在天级最新分区上合入其后新到的小时埋点与消息，一行一个女用户
@@ -10893,6 +10931,7 @@ datasets:
         pair_income_usd_7d: DOUBLE
         income_per_pair_7d: DOUBLE
         pt: STRING
+      query_dimensions: []
 - name: dws_female_profile_hf_5min
   source: dws_female_profile_hf_5min
   description: 女端画像 5 分钟快照（hf 最新小时分区 + 最新消息/埋点增量）
@@ -11399,6 +11438,7 @@ datasets:
         pair_income_usd_7d: DOUBLE
         income_per_pair_7d: DOUBLE
         pt: STRING
+      query_dimensions: []
 - name: dws_female_profile_pd_hf
   source: dws_female_profile_pd_hf
   description: 女端画像的人天键。一行是男方 ssid × 美东日 × 女用户，供 5 分钟任务按人去重
@@ -11515,6 +11555,7 @@ datasets:
         app_list_click_n: BIGINT
         app_name: STRING
         pt: STRING
+      query_dimensions: []
 - name: dws_female_profile_wide_df
   source: sitindw.dws_female_profile_wide_df
   description: 女端用户画像宽表：一行一个 PWA 女用户（haven_pwa、savvy、savvy_android、earningai_android），覆盖基础画像、供给质量、活跃、收益提现、视频接单、消息履约、风控、击穿、曝光与先验指数
@@ -13774,6 +13815,7 @@ datasets:
         distribution_stopped: BOOLEAN
         conv_updated_at: TIMESTAMP
         pt: STRING
+      query_dimensions: []
 - name: dws_pair_chat_feature_hf
   source: dws_pair_chat_feature_hf
   description: 会话级(pair)基础特征·小时滚动窗口快照层。每小时输出最近 3 天有更新(消息∪付费∪状态∪当日)的会话约 124.5 万对截至此刻的累计值;累计值=df基线+当日增量;休眠会话不在本表,需要全量请读
@@ -13957,6 +13999,7 @@ datasets:
         distribution_stopped: BOOLEAN
         conv_updated_at: TIMESTAMP
         pt: STRING
+      query_dimensions: []
 - name: dws_sitin_message_di
   source: sitindw.dws_sitin_message_di
   description: 消息轻度汇总（日）【dev】：多气泡回复的 content 用空格合并回一段 + checker 判灯（结构与生产一致）
@@ -14677,6 +14720,7 @@ datasets:
         video_connect_call_duration: BIGINT
         avg_video_connect_call_duration: DOUBLE
         pt: STRING
+      query_dimensions: []
 - name: dws_user_profile_df
   source: sitindw.dws_user_profile_df
   description: 注册用户标签
@@ -15359,6 +15403,7 @@ datasets:
         created_at: STRING
         updated_at: STRING
         pt: STRING
+      query_dimensions: []
 - name: dws_user_ug_profile_df
   source: sitindw.dws_user_ug_profile_df
   description: 投放转化注册用户归因信息
@@ -15527,7 +15572,12 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers:
+      - 女端流水
+      - 消息流水
+      - 广告流水
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -15608,6 +15658,8 @@ metrics:
       - 这是流水（毛收入），不是净收入。退款在 dwd_trade_refund_di； 渠道手续费与结算净额在dwd_trade_clink_settlement_di / dwd_trade_onerway_settlement_di
         / dwd_trade_waffo_settlement_di，要净额必须另行关联，不要拿本表当净收入
       - IAP 的 amount 取自商品价目表，未命中商品时为 0；所以 IAP 金额依赖价目表维护的完整度
+      - 币种：IAP 金额取自 `dim_trade_product_price_df.price`，该表声明为美元；`currency` 为空是字段缺失，不是币种未知。unified 为 USD。若 matrix
+        配置了非 USD 价格，仍会混币。
       - 三来源 union 后 inner join userinfo，关联不上用户整条丢弃——所以本表总额可能略小于网关对账数
       - 历史上曾对 iOS/Android 源表做 22 个 App 的白名单过滤，**该过滤已停用**；旧文档提到白名单是过时信息
       - 分区时区按美东推断，待 owner 确认
@@ -15635,7 +15687,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -15728,7 +15782,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -15814,6 +15870,7 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
       missing: zero
       components: []
@@ -15884,6 +15941,8 @@ metrics:
       caveats:
       - '**退款归到退款发生的日期（pt），不是原订单的日期**。所以看某天的退款要理解成「那天发生的退」，不是「那天下单后来退了」'
       - IAP（iOS / Android）的退款金额取自商品价目表，未命中商品时为 0；Unified 用真实退款流水金额
+      - 币种：IAP 退款金额取自 `dim_trade_product_price_df.price`，该表声明为美元；`currency` 为空是字段缺失，不是币种未知。unified 为 USD。若 matrix
+        配置了非 USD 价格，仍会混币。
       - Android 通知源的 user_id 可能为空，所以 count(distinct user_id) 会少于实际退款笔数
       - 这是毛退款额，没有考虑它冲减了哪笔收入的渠道抽成——要净额得跟结算表关联
       - 分区时区按美东推断，待 owner 确认
@@ -15911,6 +15970,7 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
       missing: zero
       components: []
@@ -15999,11 +16059,13 @@ metrics:
   expression:
     dialects:
     - dialect: MAXCOMPUTE
-      expression: coalesce(sum(dwd_trade_refund_di.amount), 0) / sum(dwd_trade_payment_di.amount)
+      expression: coalesce(sum(dwd_trade_refund_di.amount), 0) / nullif(sum(dwd_trade_payment_di.amount), 0)
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components:
       - key: refund
         table: sitindw.dwd_trade_refund_di
@@ -16016,12 +16078,14 @@ metrics:
         value: sum(amount)
         filters: []
         metric_ref: payment_amount
+        missing: fail
       join:
         type: full
         pre_aggregate: true
         keys:
         - pt
         extra_keys: []
+        null_key: null
       layer: DWD
       partition:
         key: pt
@@ -16043,20 +16107,24 @@ metrics:
       required_filters: []
       blocked_filters: {}
       reference_sql: "SELECT coalesce(t1.pt, t2.pt) AS pt,\n       coalesce(t1.refund, 0) AS refund,\n       t2.payment,\n\
-        \       coalesce(t1.refund, 0) / t2.payment AS refund_rate\nFROM (SELECT pt, sum(amount) AS refund\n   FROM\
-        \ sitindw.dwd_trade_refund_di WHERE {partition}\n   GROUP BY pt) t1\nFULL OUTER JOIN (SELECT pt, sum(amount)\
-        \ AS payment\n   FROM sitindw.dwd_trade_payment_di WHERE {partition}\n   GROUP BY pt) t2 ON t1.pt = t2.pt"
+        \       coalesce(t1.refund, 0) / nullif(t2.payment, 0) AS refund_rate\nFROM (SELECT pt, sum(amount) AS refund\n\
+        \   FROM sitindw.dwd_trade_refund_di WHERE {partition}\n   GROUP BY pt) t1\nFULL OUTER JOIN (SELECT pt,\
+        \ sum(amount) AS payment\n   FROM sitindw.dwd_trade_payment_di WHERE {partition}\n   GROUP BY pt) t2 ON\
+        \ t1.pt = t2.pt"
       upstream: dwd_trade_refund_di 与 dwd_trade_payment_di 都是交易域的明细表， 分区对齐（同为美东 T-1 产出），所以可以按 pt 直接关联。
       refresh: 每日产出 T-1
       owner: 待口径 owner 确认
       caveats:
       - '**这是同日口径，不是同批订单口径。** 今天的退款里包含昨天甚至上个月下单的订单，分子分母不是同一批订单'
       - 分子为零要兜底：某天没有退款时 `refund` 是 NULL，不 `coalesce` 会得到 NULL；正确的退款率是 0%。
+      - '退款表**缺分区**也按 0 计（分量声明 `missing: zero`）：缺分区既可能是那一天没有退款，也可能是 ETL 还没跑；卡片口径把「没有退款」当作正常情况，统计范围会注明哪些天按 0 处理。'
       - 按天/月/维度汇总时，退款率要用 `sum(refund) / sum(payment)` 重算，不能把每天的退款率平均；卡片的多表拼装已经按这个规则做
       - 分母（当日支付金额）为 0 时结果是 null，不是 0——没有支付就没有退款率可言。 **这里和 ads_commercialization_di 不一致**：那张报表的兜底策略是「营收为 0 就给 0」，本卡片给
         null。 0% 是个看着完全合理的值，而「那天没支付」和「退款率 0%」是两件事
       - '`required_filters` 为空不是漏写：两张表都是全量明细，没有需要锁定的口径过滤'
       - 退款金额是正数，所以退款率一般是正数；如果看到负数说明上游口径变了
+      - 币种：IAP 支付/退款金额取自 `dim_trade_product_price_df.price`（声明为美元），`currency` 为空是字段缺失；unified 为 USD。若价目表配置了非 USD
+        价格，仍会混币。
       compute_note: '同日口径：分子是当天发生的退款（按退款发生日归集，不是原订单日）， 分母是当天发生的支付。两张表的分区都按美东切。
 
         分子要 `coalesce(refund, 0)`：某天没有退款时退款子查询不产出行，FULL JOIN 后 refund 为 NULL；不兜底会把「0% 退款」变成 NULL。
@@ -16079,13 +16147,16 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components:
       - key: pay
         table: sitindw.dwd_trade_payment_di
         value: sum(amount)
         filters: []
         metric_ref: payment_amount
+        missing: fail
       - key: refund
         table: sitindw.dwd_trade_refund_di
         value: sum(amount)
@@ -16098,6 +16169,7 @@ metrics:
         keys:
         - pt
         extra_keys: []
+        null_key: null
       layer: DWD
       partition:
         key: pt
@@ -16132,13 +16204,128 @@ metrics:
       - '**分子分母不同批订单**：今天的退款里包含更早下单的订单，所以净营收不是「今天这批订单的净额」。同日口径，看趋势可以，别当批次核算'
       - '**没扣渠道抽成**。 真实到手还要减 fee_amount（按 channel 关联 dim_trade_fee_rate_df 的费率），那是另一个口径'
       - 两侧都要 coalesce：退款表某天无数据时按 0，支付表某天无数据时也按 0；如果两侧都查不到，查询结果仍是空集（会报「查不到数据」而不是 0）
+      - '退款表缺分区（包括整天没有分区）按 0 计（`missing: zero`），统计范围会注明；支付表缺分区仍按未产出拒绝'
       - 与 ads_commercialization_di 的 net_amount 不同：那边还减了抽成（营收 - 抽成 - 退款），本卡片只减退款
+      - 币种：IAP 支付/退款金额取自 `dim_trade_product_price_df.price`（声明为美元），`currency` 为空是字段缺失；unified 为 USD。若价目表配置了非 USD
+        价格，仍会混币。
       compute_note: '**两侧都要 coalesce**：某天没有支付时，支付那一侧的子查询不产出行，FULL JOIN 后 `pay` 是 NULL；只给 `refund` 套 coalesce 会得到
         `NULL - 数字 = NULL`。正确写法是 `coalesce(pay, 0) - coalesce(refund, 0)`。
+
+        退款分量声明了 `missing: zero`：退款表缺分区时按 0 计（缺分区既可能是那天没有退款，也可能是 ETL 还没跑），统计范围会注明哪些天按 0 处理；支付分量仍要求分区已产出。
 
         注意这是毛净额（营收减退款），**没有扣渠道抽成**；
 
         要扣抽成的口径是「预计到账」，那需要按 channel 关联 dim_trade_fee_rate_df。'
+      is_ratio: null
+- name: daily_profit
+  description: 当日支付金额减去当日退款金额与 XMP 广告系列投放净花费（按渠道扣返点，金额按来源币种、未换汇）；按天对齐的现金流利润
+  ai_context:
+    synonyms:
+    - 每日利润
+    - 日利润
+    - 每天利润
+    - 每天的利润
+    - 利润
+    - 每日盈利
+    - 每天赚多少
+  expression:
+    dialects:
+    - dialect: MAXCOMPUTE
+      expression: coalesce(sum(dwd_trade_payment_di.amount), 0) - coalesce(sum(dwd_trade_refund_di.amount), 0) -
+        coalesce(cast(sum(coalesce(dwd_traffic_xmp_campaign_di.spend, 0) * case dwd_traffic_xmp_campaign_di.channel
+        when 'facebook' then 0.97 when 'tiktok' then 0.96 else 1 end) as decimal(19,4)), 0)
+  nonportable_extensions:
+  - vendor_name: QIULIWA
+    data:
+      alias_blockers:
+      - 业务利润
+      - 业务利润率
+      - 利润率
+      - 毛利润
+      - 毛利
+      - 净利润
+      - 净利
+      - 经营利润
+      - 营业利润
+      - 广告利润
+      domain: sitin
+      missing: fail
+      components:
+      - key: pay
+        table: sitindw.dwd_trade_payment_di
+        value: sum(amount)
+        filters: []
+        metric_ref: ''
+        missing: fail
+      - key: refund
+        table: sitindw.dwd_trade_refund_di
+        value: sum(amount)
+        filters: []
+        metric_ref: ''
+        missing: zero
+      - key: media_spend
+        table: sitindw.dwd_traffic_xmp_campaign_di
+        value: cast(sum(coalesce(spend, 0) * case channel when 'facebook' then 0.97 when 'tiktok' then 0.96 else
+          1 end) as decimal(19,4))
+        filters: []
+        metric_ref: ''
+        missing: fail
+      join:
+        type: full
+        pre_aggregate: true
+        keys:
+        - pt
+        extra_keys: []
+        null_key: null
+      layer: DWD
+      partition:
+        key: pt
+        format: yyyymmdd
+        timezone: America/New_York
+      entity_columns: []
+      rolling_window: false
+      required_filters: []
+      blocked_filters: {}
+      reference_sql: "SELECT coalesce(t1.pt, t2.pt, t3.pt) AS pt,\n       t1.pay, t2.refund, t3.media_spend,\n \
+        \      coalesce(t1.pay, 0) - coalesce(t2.refund, 0) - coalesce(t3.media_spend, 0) AS daily_profit\nFROM\
+        \ (SELECT pt, sum(amount) AS pay\n      FROM sitindw.dwd_trade_payment_di WHERE {partition}\n      GROUP\
+        \ BY pt) t1\nFULL OUTER JOIN (SELECT pt, sum(amount) AS refund\n      FROM sitindw.dwd_trade_refund_di WHERE\
+        \ {partition}\n      GROUP BY pt) t2 ON t1.pt = t2.pt\nFULL OUTER JOIN (SELECT pt,\n        cast(sum(coalesce(spend,\
+        \ 0) * case channel\n          when 'facebook' then 0.97 when 'tiktok' then 0.96 else 1 end)\n         \
+        \ as decimal(19,4)) AS media_spend\n      FROM sitindw.dwd_traffic_xmp_campaign_di WHERE {partition}\n \
+        \     GROUP BY pt) t3 ON coalesce(t1.pt, t2.pt) = t3.pt\nORDER BY pt"
+      upstream: '支付与退款是交易域 DWD 明细，分区时区按美东推断（待 owner 确认）；投放是 `dwd_traffic_xmp_campaign_di`，`pt` 是账户时区 UTC+8 的广告日，`currency`
+        是账户币种（当前均为 USD，未做汇率换算）。
+
+        三张表按 `pt` 标签同日对齐，不是同一个 UTC 24 小时：交易 `pt=20261115` 是美东 2026-11-15；投放 `pt=20261115` 是北京时间 2026-11-15（约美东 11-14
+        11:00 至 11-15 11:00）。本卡复刻 ADS ETL 的 `full join ... on pt`，不自行把投放平移一天。'
+      refresh: 每日产出 T-1
+      owner: 待口径 owner 确认
+      caveats:
+      - 投放与交易按 `pt` 标签同日对齐，不是同一 UTC 时刻；本卡复刻 ADS ETL 的 `full join on pt`，不自行平移一天。真正的美东日界需要新增 ETL/派生表。
+      - 返点率同时硬编码在 ADS ETL（`ads_core_index_total_di.sql` 的 t4）与本卡；ETL 变更必须同步本卡，否则两边会静默漂移。
+      - Google 包含在内、乘 1；ADS 页面头部注释「不含 Google」是过期文档，以 SQL 为准。
+      - XMP 的 `channel` 目前为小写 `facebook` / `google` / `tiktok`；出现其他大小写或值会按 1 计算返点，需监控。
+      - 币种：XMP 当前全部 USD；支付/退款中 unified 为 USD，IAP 金额来自 `dim_trade_product_price_df.price`（声明为美元）。若价目表或 XMP 出现非 USD，仍会混币。
+      - 退款缺分区按 0 计，但缺分区更可能是 ETL 没跑完而不是当天没有退款；统计范围会列出按 0 计的日期，利润可能偏高。
+      - 支付和 XMP 缺分区仍拒绝执行；但分区检查只看分区是否存在，存在但 0 行时不会自动 fail-closed（退款已出现 0 行分区）。依赖各表 ETL 不保留 0 行分区，验收需逐日 `count(1)`
+        监控。
+      - 同日口径不是同批订单：当天退款包含更早下单的订单。
+      - 利润可以为负，不按 0 兜底。
+      - '`media_spend` 是扣返点后的 XMP 广告系列净花费，不等于 `ug_spend` 或 `xmp_campaign_spend` 的毛花费。'
+      - 只支持逐日；周/月汇总暂未开放（系统尚未证明该表达式可跨天相加）。
+      - 不支持按产品/渠道拆解：两侧 `app_name` 归属逻辑不同，支付 `channel` 与投放 `channel` 同名不同义。
+      - 收入沿用支付 DWD 口径：`dwd_trade_payment_di` 内部 inner join userinfo，关联不上的支付不入账。
+      - 与 ADS 对账时注意 ADS 每天只回刷最近 15 天，月初是历史快照，最后 15 天受任务先后影响。
+      compute_note: '跨交易域与投放域：`pay` 是 `dwd_trade_payment_di` 的 `sum(amount)`，`refund` 是 `dwd_trade_refund_di` 的
+        `sum(amount)`，`media_spend` 是 `dwd_traffic_xmp_campaign_di` 的净花费——逐行复刻 ADS ETL 的返点公式：`facebook × 0.97`、`tiktok
+        × 0.96`、其余（含 google）× 1，先乘后 `sum`，再 `cast` 成 `decimal(19,4)`。
+
+        三个分量各自按 `pt` 预聚合，再 `full join` 对齐，最后 `coalesce(pay, 0) - coalesce(refund, 0) - coalesce(media_spend, 0)`。利润可以为负，不按
+        0 兜底。
+
+        这不是 ADS 的 `business_profit`：本卡片严格按「收入 - 退款 - 投放」只扣两项，不扣渠道抽成、推理成本、阿里云账单与提现。与 ADS 对账时对象是 `pay_amount - refund_amount
+        - ad_spend_amount`（即 `net_amount - ad_spend_amount`），不是 `business_profit`。'
       is_ratio: null
 - name: clink_settlement_net
   description: 当日交易的 Clink 结算净额（结算币种，含支付、退款、拒付），已扣渠道费与保证金
@@ -16156,7 +16343,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -16233,7 +16422,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -16310,7 +16501,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -16387,7 +16580,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -16468,7 +16663,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -16541,6 +16738,7 @@ metrics:
     - 女端赚的钱
     - 女端收入
     - PWA收入
+    - 女端流水
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -16549,7 +16747,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -16607,6 +16807,7 @@ metrics:
     - 消息收入
     - 女端消息收入
     - PWA消息收入
+    - 消息流水
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -16614,7 +16815,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -16673,7 +16876,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -16721,7 +16926,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -16812,7 +17019,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -16869,7 +17078,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -16935,7 +17146,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -17010,7 +17223,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -17081,7 +17296,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -17149,7 +17366,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -17217,7 +17436,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -17272,7 +17493,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -17327,7 +17550,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -17420,7 +17645,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -17503,7 +17730,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -17589,7 +17818,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -17660,7 +17891,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -17711,7 +17944,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -17765,7 +18000,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -17819,7 +18056,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -17885,7 +18124,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -17969,7 +18210,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -18016,7 +18259,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -18075,7 +18320,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -18160,7 +18407,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -18214,7 +18463,12 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers:
+      - 投放效果
+      - 投放表现
+      - 投放转化
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -18300,7 +18554,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -18366,7 +18622,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -18475,7 +18733,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -18574,7 +18834,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -18657,7 +18919,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -18719,6 +18983,7 @@ metrics:
     - 触点归因收入
     - 广告收入
     - 投放收入
+    - 广告流水
   expression:
     dialects:
     - dialect: MAXCOMPUTE
@@ -18726,7 +18991,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -18810,7 +19077,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -18914,7 +19183,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -18985,7 +19256,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -19049,7 +19322,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -19112,7 +19387,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -19183,7 +19460,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -19247,7 +19526,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -19314,7 +19595,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -19381,7 +19664,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -19448,7 +19733,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -19515,7 +19802,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -19582,7 +19871,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -19649,7 +19940,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -19716,7 +20009,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -19783,7 +20078,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -19846,7 +20143,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -19909,7 +20208,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -19972,7 +20273,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20035,7 +20338,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20098,7 +20403,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20161,7 +20468,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20224,7 +20533,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20276,7 +20587,7 @@ metrics:
       is_ratio: null
       dataset: dwd_social_message_di
 - name: call_duration_total
-  description: 通话时长合计（秒）
+  description: 已结算（PAID）通话的时长合计（秒）
   ai_context:
     synonyms:
     - 通话总时长（秒）
@@ -20288,7 +20599,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20322,11 +20635,8 @@ metrics:
       required_filters:
       - status = 'PAID'
       blocked_filters: {}
-      reference_sql: 'select sum(call_duration) AS call_duration_total
-
-        from sitindw.dwd_social_call_di
-
-        where {partition}'
+      reference_sql: "select sum(call_duration) AS call_duration_total\nfrom sitindw.dwd_social_call_di\nwhere {partition}\n\
+        \  and status = 'PAID'"
       upstream: ''
       refresh: 每日产出 T-1
       owner: 待口径 owner 确认
@@ -20337,7 +20647,7 @@ metrics:
       is_ratio: null
       dataset: dwd_social_call_di
 - name: call_duration_avg
-  description: 通话平均时长（秒/单）
+  description: 已结算（PAID）通话的平均时长（秒/单）
   ai_context:
     synonyms:
     - 平均通话时长（秒）
@@ -20349,7 +20659,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20383,11 +20695,8 @@ metrics:
       required_filters:
       - status = 'PAID'
       blocked_filters: {}
-      reference_sql: 'select avg(call_duration) AS call_duration_avg
-
-        from sitindw.dwd_social_call_di
-
-        where {partition}'
+      reference_sql: "select avg(call_duration) AS call_duration_avg\nfrom sitindw.dwd_social_call_di\nwhere {partition}\n\
+        \  and status = 'PAID'"
       upstream: ''
       refresh: 每日产出 T-1
       owner: 待口径 owner 确认
@@ -20397,7 +20706,7 @@ metrics:
       is_ratio: null
       dataset: dwd_social_call_di
 - name: call_free_duration_total
-  description: 免费通话时长合计（秒）
+  description: 已结算（PAID）免费通话的时长合计（秒）
   ai_context:
     synonyms:
     - 免费通话总时长（秒）
@@ -20409,7 +20718,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20443,11 +20754,8 @@ metrics:
       required_filters:
       - status = 'PAID'
       blocked_filters: {}
-      reference_sql: 'select sum(free_call_duration) AS call_free_duration_total
-
-        from sitindw.dwd_social_call_di
-
-        where {partition}'
+      reference_sql: "select sum(free_call_duration) AS call_free_duration_total\nfrom sitindw.dwd_social_call_di\n\
+        where {partition}\n  and status = 'PAID'"
       upstream: ''
       refresh: 每日产出 T-1
       owner: 待口径 owner 确认
@@ -20468,7 +20776,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20526,7 +20836,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20584,7 +20896,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20642,7 +20956,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20700,7 +21016,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20747,7 +21065,7 @@ metrics:
       is_ratio: null
       dataset: dwd_traffic_xmp_ad_di
 - name: ug_installs
-  description: 投放层级安装数合计
+  description: 广告计划层（level='campaign'）的安装数合计
   ai_context:
     synonyms:
     - 投放安装数
@@ -20758,7 +21076,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -20792,11 +21112,8 @@ metrics:
       required_filters:
       - level = 'campaign'（锁定广告计划层，避免跨层级重复统计）
       blocked_filters: {}
-      reference_sql: 'select sum(installs) AS ug_installs
-
-        from sitindw.dws_ug_level_stat_di
-
-        where {partition}'
+      reference_sql: "select sum(installs) AS ug_installs\nfrom sitindw.dws_ug_level_stat_di\nwhere {partition}\n\
+        \  and level = 'campaign'"
       upstream: ''
       refresh: 每日产出 T-1
       owner: 待口径 owner 确认
@@ -20807,7 +21124,7 @@ metrics:
       is_ratio: null
       dataset: dws_ug_level_stat_di
 - name: ug_purchase_value
-  description: 投放层级购买金额（美元）
+  description: 广告计划层（level='campaign'）的购买金额（美元）
   ai_context:
     synonyms:
     - 投放购买金额
@@ -20818,7 +21135,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -20852,11 +21171,8 @@ metrics:
       required_filters:
       - level = 'campaign'（锁定广告计划层，避免跨层级重复统计）
       blocked_filters: {}
-      reference_sql: 'select sum(purchase_value) AS ug_purchase_value
-
-        from sitindw.dws_ug_level_stat_di
-
-        where {partition}'
+      reference_sql: "select sum(purchase_value) AS ug_purchase_value\nfrom sitindw.dws_ug_level_stat_di\nwhere\
+        \ {partition}\n  and level = 'campaign'"
       upstream: ''
       refresh: 每日产出 T-1
       owner: 待口径 owner 确认
@@ -20878,7 +21194,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWD
@@ -20919,7 +21237,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -20991,7 +21311,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21063,7 +21385,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21135,7 +21459,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21207,7 +21533,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21279,7 +21607,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21351,7 +21681,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21423,7 +21755,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21495,7 +21829,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21567,7 +21903,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21639,7 +21977,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21711,7 +22051,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21783,7 +22125,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21855,7 +22199,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21927,7 +22273,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -21999,7 +22347,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22071,7 +22421,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22143,7 +22495,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22215,7 +22569,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22287,7 +22643,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22359,7 +22717,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22431,7 +22791,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22503,7 +22865,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22575,7 +22939,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22647,7 +23013,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22719,7 +23087,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22791,7 +23161,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22863,7 +23235,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -22935,7 +23309,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23007,7 +23383,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23079,7 +23457,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23151,7 +23531,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23223,7 +23605,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23296,7 +23680,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23369,7 +23755,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23441,7 +23829,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23513,7 +23903,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23585,7 +23977,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23657,7 +24051,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23729,7 +24125,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23801,7 +24199,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23873,7 +24273,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -23945,7 +24347,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24017,7 +24421,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24089,7 +24495,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24161,7 +24569,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24233,7 +24643,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24305,7 +24717,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24377,7 +24791,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24449,7 +24865,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24521,7 +24939,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24593,7 +25013,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24665,7 +25087,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24737,7 +25161,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24809,7 +25235,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24881,7 +25309,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -24953,7 +25383,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25025,7 +25457,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25097,7 +25531,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25169,7 +25605,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25241,7 +25679,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25313,7 +25753,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25385,7 +25827,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25457,7 +25901,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25529,7 +25975,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25601,7 +26049,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25673,7 +26123,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25745,7 +26197,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25817,7 +26271,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25889,7 +26345,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -25961,7 +26419,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26033,7 +26493,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26105,7 +26567,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26177,7 +26641,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26249,7 +26715,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26321,7 +26789,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26393,7 +26863,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26465,7 +26937,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26537,7 +27011,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26609,7 +27085,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26681,7 +27159,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26753,7 +27233,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26825,7 +27307,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26897,7 +27381,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -26969,7 +27455,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27041,7 +27529,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27113,7 +27603,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27185,7 +27677,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27257,7 +27751,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27329,7 +27825,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27401,7 +27899,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27473,7 +27973,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27545,7 +28047,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27617,7 +28121,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27689,7 +28195,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27761,7 +28269,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27833,7 +28343,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27905,7 +28417,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -27977,7 +28491,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28049,7 +28565,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28121,7 +28639,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28193,7 +28713,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28265,7 +28787,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28337,7 +28861,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28409,7 +28935,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28481,7 +29009,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28553,7 +29083,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28625,7 +29157,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28697,7 +29231,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28769,7 +29305,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28841,7 +29379,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28913,7 +29453,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -28985,7 +29527,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29050,7 +29594,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29115,7 +29661,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29180,7 +29728,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29245,7 +29795,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29310,7 +29862,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29375,7 +29929,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29440,7 +29996,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29505,7 +30063,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29570,7 +30130,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29635,7 +30197,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29700,7 +30264,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29765,7 +30331,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29830,7 +30398,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29895,7 +30465,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -29960,7 +30532,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30025,7 +30599,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30090,7 +30666,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30155,7 +30733,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30220,7 +30800,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30286,7 +30868,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30353,7 +30937,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30420,7 +31006,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30487,7 +31075,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30554,7 +31144,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30621,7 +31213,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30688,7 +31282,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30755,7 +31351,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30822,7 +31420,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30888,7 +31488,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -30953,7 +31555,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31018,7 +31622,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31083,7 +31689,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31148,7 +31756,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31213,7 +31823,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31278,7 +31890,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31343,7 +31957,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31408,7 +32024,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31473,7 +32091,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31510,7 +32130,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31547,7 +32169,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31584,7 +32208,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31621,7 +32247,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31658,7 +32286,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31695,7 +32325,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31732,7 +32364,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31769,7 +32403,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31806,7 +32442,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31843,7 +32481,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31880,7 +32520,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31917,7 +32559,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31954,7 +32598,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -31991,7 +32637,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32028,7 +32676,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32065,7 +32715,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32130,7 +32782,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32195,7 +32849,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32260,7 +32916,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32325,7 +32983,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32390,7 +33050,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32455,7 +33117,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32520,7 +33184,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32585,7 +33251,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32650,7 +33318,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32715,7 +33385,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32780,7 +33452,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32845,7 +33519,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32882,7 +33558,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32919,7 +33597,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32956,7 +33636,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -32993,7 +33675,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
@@ -33030,7 +33714,9 @@ metrics:
   nonportable_extensions:
   - vendor_name: QIULIWA
     data:
+      alias_blockers: []
       domain: sitin
+      missing: fail
       components: []
       join: null
       layer: DWS
