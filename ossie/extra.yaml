@@ -114,7 +114,7 @@ metrics:
           is_ratio: true
           owner: 语义层
           refresh: 每日产出 T-1
-          caveats: [与 avg_order_value 的区别：分母是付费用人数，不是笔数。]
+          caveats: [与 avg_order_value 的区别：分母是付费用户人数，不是笔数。]
 
   - name: orders_per_payer
     description: 每付费用户平均支付笔数 = 支付笔数 / 付费用户数（同表口径）

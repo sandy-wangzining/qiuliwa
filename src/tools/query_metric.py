@@ -139,6 +139,12 @@ _UNRECORDED_METRIC_PHRASES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         # 不能因为带了「新增」就拦；只有裸问「新增用户多少」才澄清。
         ("投放", "归因", "买量", "渠道", "af", "appsflyer", "支付", "金额", "收入", "花费", "成本"),
     ),
+    (
+        "新增量",
+        "已录入的是新增安装 appsflyer_install、投放归因注册数 ug_register_uv 或"
+        "累计注册用户数 user_total；请说明是哪一个",
+        ("投放", "归因", "买量", "渠道", "af", "appsflyer"),
+    ),
     ("gmv", "已录入的是支付成功金额 payment_amount（GMV 不等同于它）", ()),
     ("arpu", "已录入的是 ARPPU arppu（分母是付费用户，不是 DAU）", ()),
     ("ltv", "生命周期价值需要口径 owner 先定义", ()),
@@ -254,6 +260,8 @@ def _unrecorded_metric_error(text: str, kb: MetricCatalog) -> str:
         # 更长、更具体的已录入别名的一部分，不能按未录入拦下。
         if _longer_alias_covers(kb, text, phrase):
             continue
+        if phrase == "转化率" and "女端" in haystack:
+            advice = "女端消息回复率 female_reply_rate、视频接通率 video_connect_rate"
         label = (
             "知识库中相近的指标（当前 MCS 模式可能未收录）"
             if kb.mode == "mcs"
@@ -2134,6 +2142,8 @@ class _QuerySpec:
     # 这一轮的墙钟截止时刻（`time.monotonic()`；0 = 不限）。执行层用它压 MC 侧超时。
     deadline: float = 0.0
     structured: bool = False
+    # 条件编辑器里已确认的条件：无筛选时默认 plan 由代码给，不再调模型。
+    plan_confirmed: bool = False
     previous_plan: QueryPlan | None = None
     # 原话里明确的平台限定（列名, 取值）与排名 N。模型漏掉时要由代码补进
     # 受限参数或核对旧入口的 SQL（见 `_platform_requirement` / `_rank_sql_problem`）。
@@ -2245,6 +2255,9 @@ def _unapplied_extra_filters(sql: str, spec: _QuerySpec) -> list[str]:
     phrases = [
         str(item) for item in (getattr(spec.intent, "filters", None) or []) if str(item).strip()
     ]
+    # Top N 是排名参数（limit/order by），不是 WHERE 筛选；模型把「top10」
+    # 塞进 filters 时不能因为 WHERE 里没有它而反复重试到失败。
+    phrases = [phrase for phrase in phrases if not _TOP_N_RE.search(phrase)]
     if not phrases:
         return []
     required = multitable.declared_filters(spec.card, spec.partition_clause)
@@ -2502,6 +2515,7 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
                 required_rank=spec.required_rank,
                 required_rank_descending=spec.required_rank_descending,
                 clear_rank=spec.clear_rank,
+                plan_confirmed=spec.plan_confirmed,
             )
         except ValueError as error:
             if spec.intent.plan is not None:
@@ -4396,6 +4410,7 @@ def _run_impl(
                     deadline=deadline,
                     is_cancelled=cancelled,
                     structured=use_compiler,
+                    plan_confirmed=conditions is not None,
                     previous_plan=(
                         previous.plan
                         if is_followup and previous and previous.metric == intent.metric else None

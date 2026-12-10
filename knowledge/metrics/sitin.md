@@ -487,7 +487,7 @@ ORDER BY pt
 - 同日口径不是同批订单：当天退款包含更早下单的订单。
 - 利润可以为负，不按 0 兜底。
 - `media_spend` 是扣返点后的 XMP 广告系列净花费，不等于 `ug_spend` 或 `xmp_campaign_spend` 的毛花费。
-- 只支持逐日；周/月汇总暂未开放（系统尚未证明该表达式可跨天相加）。
+- 支持逐日查询，也支持把逐日行值相加成区间合计；`media_spend` 的 `decimal(19,4)` cast 会带来每天最多 0.0001 的四舍五入差。
 - 不支持按产品/渠道拆解：两侧 `app_name` 归属逻辑不同，支付 `channel` 与投放 `channel` 同名不同义。
 - 收入沿用支付 DWD 口径：`dwd_trade_payment_di` 内部 inner join userinfo，关联不上的支付不入账。
 - 与 ADS 对账时注意 ADS 每天只回刷最近 15 天，月初是历史快照，最后 15 天受任务先后影响。
@@ -1935,6 +1935,7 @@ where {partition}
 - 表里的行是 **`spend > 0` 或 `revenue > 0`**（ETL 结尾 `where nvl(spend,0) > 0 or nvl(purchase_stat.revenue,0) > 0`）。所以 `spend = 0` 的行可能存在（如 Google 有归因收入但无消耗）；某渠道今天没花费也可能**没有行**，不要用行数判断有没有花费
 - spend 沿用账户原币种，未做汇率换算。计划层的 `currency` 为空，无法在此指标中筛选币种。
 - installs 和 conversions 不要相加（安装口径 vs 平台主转化口径，会重复计数）
+- 与 `daily_profit.media_spend` 不是同一口径：本卡是计划层 `sum(spend)` 毛花费；`media_spend` 来自 XMP 广告系列表并扣了 facebook 0.97 / tiktok 0.96 返点。同一天两者可能差几个百分点，不能互相替代。
 - 分区按北京时间（投放账号挂在北京时区下，ETL 里有显式的 Asia/Shanghai 换算）
 
 ### ug_roas ROAS
@@ -3111,7 +3112,7 @@ entity_columns:
 - {name: app_name, desc: app_name}
 - {name: order_type, desc: order_type}
 - {name: status, desc: status}
-required_filters: ["status = 'PAID'"]
+required_filters: ["status = 'PAID'", "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')"]
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
 ```
@@ -3127,6 +3128,7 @@ select sum(call_duration) AS call_duration_total
 from sitindw.dwd_social_call_di
 where {partition}
   and status = 'PAID'
+  and order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')
 ```
 
 #### 坑
@@ -3148,7 +3150,7 @@ entity_columns:
 - {name: app_name, desc: app_name}
 - {name: order_type, desc: order_type}
 - {name: status, desc: status}
-required_filters: ["status = 'PAID'"]
+required_filters: ["status = 'PAID'", "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')"]
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
 ```
@@ -3164,6 +3166,7 @@ select avg(call_duration) AS call_duration_avg
 from sitindw.dwd_social_call_di
 where {partition}
   and status = 'PAID'
+  and order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')
 ```
 
 #### 坑
@@ -3185,7 +3188,7 @@ entity_columns:
 - {name: app_name, desc: app_name}
 - {name: order_type, desc: order_type}
 - {name: status, desc: status}
-required_filters: ["status = 'PAID'"]
+required_filters: ["status = 'PAID'", "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')"]
 refresh: 每日产出 T-1
 owner: 待口径 owner 确认
 ```
@@ -3201,6 +3204,7 @@ select sum(free_call_duration) AS call_free_duration_total
 from sitindw.dwd_social_call_di
 where {partition}
   and status = 'PAID'
+  and order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')
 ```
 
 #### 坑

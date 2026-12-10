@@ -740,3 +740,18 @@ def test_共享卡片的_alias_blockers_不能被增量文件覆盖丢失():
         if missing:
             lost.append(f"{card.metric}: {'、'.join(sorted(missing))}")
     assert not lost, "Ossie 覆盖后丢了这些 blocker：\n" + "\n".join(lost)
+
+
+def test_通话卡统一_status与order_type过滤():
+    """同属 dwd_social_call_di 的卡片必须用同一套口径过滤。"""
+    kb = KnowledgeBase()
+    missing: list[str] = []
+    for metric in (
+        "call_orders", "call_payers", "call_revenue",
+        "call_duration_total", "call_duration_avg", "call_free_duration_total",
+    ):
+        card = kb.match_metric(metric)
+        text = " ".join(card.required_filters)
+        if "status = 'PAID'" not in text or "order_type IN" not in text:
+            missing.append(metric)
+    assert not missing, f"这些通话卡缺少统一过滤：{missing}"

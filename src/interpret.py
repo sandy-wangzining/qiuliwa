@@ -192,13 +192,21 @@ def _dimension_columns(result: QueryResult, measure: int | None) -> list[int]:
     「最高 4,337（buzzme · 39563.63）」这种读不通的东西。
     """
     indexes = []
+    numeric: list[int] = []
     for index in range(len(result.columns)):
         if index == measure:
             continue
         values = [row[index] for row in result.rows if row[index] is not None]
-        if values and not any(is_number(v) for v in values):
-            indexes.append(index)
-    return indexes
+        if not values:
+            continue
+        if any(is_number(v) for v in values):
+            # 数值列默认不当标签；只有完全没有文本维度时，低基数数值列
+            # （is_new_user 的 0/1、日期分段）才拿来给极值行做标签。
+            if len(set(values)) <= 20:
+                numeric.append(index)
+            continue
+        indexes.append(index)
+    return indexes or numeric
 
 
 def _row_label(result: QueryResult, row: list[Any], dimension_indexes: list[int]) -> str:

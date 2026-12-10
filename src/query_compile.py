@@ -161,7 +161,7 @@ def compile_sql(
     required_amount_filter: list[tuple[str, str, float]] | None = None,
     required_rank: int | None = None,
     required_rank_descending: bool | None = None,
-    clear_rank: bool = False,
+    clear_rank: bool = False, plan_confirmed: bool = False,
 ):
     """模型返回受限参数；表、字段、聚合、分区和 SQL 结构均取自已验证的语义声明。
 
@@ -245,13 +245,32 @@ def compile_sql(
         )
     if error_feedback:
         prompt += "\n上次错误，请修正参数：" + error_feedback
-    try:
-        plan = intent.plan or QueryPlan.model_validate(complete_json(
-            llm, system="你把自然语言转为 受限语义查询参数，只输出 JSON，不生成 SQL。",
-            user=prompt, model=model, max_tokens=1200,
-        ))
-    except ValidationError as error:
-        raise ValueError("查询参数不符合受限查询结构，请明确筛选条件后重试") from error
+    # **没有额外条件时不要为了拿默认 plan 再调一次模型。** 已确认条件、无筛选、
+    # 无排名/平台/金额阈值时，默认参数完全由代码决定；模型这次调用只会增加
+    # 一次失败点（返回非 JSON 时整轮直接失败）。
+    simple = (
+        plan_confirmed
+        and intent.plan is None
+        and not intent.filters
+        and not row_level
+        and not clear_rank
+        and required_rank is None
+        and required_platform is None
+        and required_amount_filter is None
+        and previous_plan is None
+    )
+    if simple:
+        # 时间粒度用时间序；其余保持原来的默认（按度量值排序）。
+        default_order = "time" if (ctx.time_grains or time_dimensions) else "metric"
+        plan = QueryPlan(order_by=default_order)
+    else:
+        try:
+            plan = intent.plan or QueryPlan.model_validate(complete_json(
+                llm, system="你把自然语言转为 受限语义查询参数，只输出 JSON，不生成 SQL。",
+                user=prompt, model=model, max_tokens=1200,
+            ))
+        except ValidationError as error:
+            raise ValueError("查询参数不符合受限查询结构，请明确筛选条件后重试") from error
     if plan.unsupported:
         raise ValueError("需要明确查询条件：" + plan.unsupported)
     # **原话里明确的条件按代码补**：模型漏掉平台筛选 / 前 N 名时，它的参数照样
@@ -366,10 +385,17 @@ def compile_sql(
             f"{measure} {item.op} {_literal(item.value)}" for item in plan.having
         )
     if groups:
+        trend = bool(re.search(r"趋势|走势|逐日|每天|按天|按日|变化", question or ""))
+        rank = bool(re.search(r"前\s*\d+|top\s*\d+|最高|最低|最大|最小|排名", question or "", re.I))
+        time_order = [alias for _, alias in grains] or time_dimensions
         if plan.order_by == "time" and grains:
             order, default_descending = [alias for _, alias in grains], False
         elif plan.order_by == "time" and time_dimensions:
             order, default_descending = time_dimensions, False
+        elif trend and time_order and not rank and plan.order_by != "dimension":
+            # 问趋势时模型把 order_by 写成 metric 会让图按值大小排，日期轴乱序。
+            # 带「前 N / 最高」的排名问法例外——那本来就要按值排。
+            order, default_descending = time_order, False
         elif plan.order_by == "dimension" and ctx.dimensions:
             order, default_descending = ctx.dimensions, True
         else:

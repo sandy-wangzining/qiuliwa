@@ -529,3 +529,13 @@ def test_端点拒绝_required_时降级为_auto_重试一次():
         client.complete_with_tools(
             "sys", [{"role": "user", "content": "问题"}], tools, model="m", tool_choice="required"
         )
+
+
+def test_公开错误文本抹掉本机绝对路径():
+    raw = (
+        "样例数据里没有 dwd_appsflyer_event_di。fixture 模式下只有 "
+        r"G:\presence\git\github\qiuliwa\tests\fixtures 下的表可用"
+    )
+    out = llm_mod.public_error_text(raw, 500)
+    assert "G:\\" not in out and "<本地路径>" in out
+    assert "dwd_appsflyer_event_di" in out
