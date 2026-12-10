@@ -539,3 +539,7 @@ def test_公开错误文本抹掉本机绝对路径():
     out = llm_mod.public_error_text(raw, 500)
     assert "G:\\" not in out and "<本地路径>" in out
     assert "dwd_appsflyer_event_di" in out
+    posix = llm_mod.public_error_text(
+        "fixture 模式下只有 /opt/qiuliwa/tests/fixtures 下的表可用", 500,
+    )
+    assert "/opt/qiuliwa" not in posix and "<本地路径>" in posix

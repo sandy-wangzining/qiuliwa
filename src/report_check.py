@@ -293,6 +293,28 @@ def report_health(
     """
     text = report or ""
     issues: list[str] = []
+    queried = {dim for dimensions in (queried_dimensions or []) for dim in dimensions}
+    aliases = {
+        "平台": ("平台", "platform"), "产品": ("产品", "app_name", "应用"),
+        "渠道": ("渠道", "channel"), "新老用户": ("新老用户", "is_new_user"),
+        "支付来源": ("支付来源", "pay_source"), "商品类型": ("商品类型", "product_type"),
+    }
+    for dimension in {*menu_dimensions, *queried}:
+        if dimension not in queried:
+            continue
+        names = aliases.get(dimension, (dimension,))
+        for name in names:
+            if re.search(
+                rf"(?:无法|不能|不支持|没法)[^。；;\n]{{0,12}}?(?:按\s*)?{re.escape(name)}"
+                rf"|{re.escape(name)}[^。；;\n]{{0,12}}?(?:无法|不能|不支持|没法)"
+                rf"[^。；;\n]{{0,8}}?(?:拆|取数|分组)",
+                text,
+            ):
+                issues.append(
+                    f"报告说「{dimension}」不能拆/取数，但本轮实际查过按 {dimension} 的切片；"
+                    f"请核对这一节的结论。"
+                )
+                break
     if "维度拆解" in text and not any(queried_dimensions or []):
         scope = "、".join(menu_dimensions) if menu_dimensions else "（卡片没声明可拆维度）"
         issues.append(

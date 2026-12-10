@@ -679,7 +679,10 @@ _ENDPOINT_KV = re.compile(
 _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 # [6] 本机绝对路径：fixture 缺表错误会回显 `G:\...\tests\fixtures`，进飞书群即泄露
 #     开发机目录结构。只抹盘符路径，不动 SQL 里的值。
-_LOCAL_PATH = re.compile(r"(?i)\b[A-Z]:[\\/][^\s'\"<>()（）【】，。；;]+")
+_LOCAL_PATH = re.compile(
+    r"(?i)\b[A-Z]:[\\/][^\s'\"<>()（）【】，。；;]+"
+    r"|(?<![\w:/])/(?:home|opt|srv|var|tmp|root|Users)/[^\s'\"<>()（）【】，。；;]+"
+)
 
 # Anthropic / OpenAI SDK 的类型化 API 异常。公开边界只消费**受控字段**：SDK
 # 自己的异常类名（映射成固定中文说明）与合法 HTTP 状态码。异常字符串 / repr /

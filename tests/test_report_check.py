@@ -191,3 +191,11 @@ def test_合规的报告一句提示都不加():
 # ── 报告体检：有没有"没有依据的那一节" ─────────────────────────────────
 
 
+
+
+def test_报告声称平台不能拆但实际查过要提示():
+    report = _GOOD_REPORT + "\nplatform 维度因多表口径限制无法取数。\n"
+    issues = report_check.report_health(
+        report, queried_dimensions=[[], ["平台"]], menu_dimensions=["平台"],
+    )
+    assert any("平台" in issue and "实际查过" in issue for issue in issues)

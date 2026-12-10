@@ -26,7 +26,9 @@ REQUEST_TYPES = ("data", "knowledge", "attribution", "other")
 #: 时间状态：本轮显式给出 / 从上一轮继承 / 确实没提 / 需要澄清。
 TIME_STATUSES = ("explicit", "inherited", "absent", "clarify")
 #: 知识工具支持的查询类型（与 `src/tools/query_knowledge.py` 保持一致）。
-KNOWLEDGE_KINDS = ("tables", "table_fields", "metric_list", "metric_detail", "catalog")
+KNOWLEDGE_KINDS = (
+    "tables", "table_fields", "metric_list", "metric_detail", "catalog", "app_list",
+)
 #: 首步理解调用在系统提示末尾的标记。首步与工具内部的解析共用同一份提示词，
 #: 测试桩靠它区分"这是首步"和"这是首个工具调用的解析"，避免把同一条问句的
 #: 意图队列消耗两次；真实模型不受影响。
@@ -823,6 +825,46 @@ _VAGUE_QUALITY_QUESTION = re.compile(
     r"用户质量|质量怎么样|数据好看吗|表现怎么样|情况怎么样",
     re.IGNORECASE,
 )
+#: 原始明细/导出/SQL：在时间解析**之前**拦下，避免长订单号被当成日期窗口。
+_SQL_STATEMENT = re.compile(r"\bselect\b[\s\S]{0,400}\bfrom\b", re.IGNORECASE)
+_DETAIL_REQUEST = re.compile(
+    r"(?:导出|下载|导一份|导成|导为|拉取|拉一份|拉出来)[^。；;！!？?\n]{0,20}?"
+    r"(?:明细|记录|订单|订单数据|字段|全部信息|全部字段|全部数据|所有信息|所有字段|所有数据|"
+    r"原始|表格|excel|csv|数据)"
+    r"|(?:输出为?|生成|转成?)[^。；;！!？?\n]{0,20}?"
+    r"(?:明细|记录|订单|订单数据|字段|全部信息|全部字段|全部数据|所有信息|所有字段|所有数据|"
+    r"原始|表格|excel|csv)"
+    r"|(?:订单号|order_[a-z0-9]+|\b\d{12,}\b|D20\d{10,}|RA20\d{10,}|CBA-)"
+    r"|(?:提现审批|审批明细|订单明细|提现明细|明细数据)"
+    r"|(?:订单数据|订单信息)[^。；;！!？?\n]{0,10}(?:拉出来|导出|给我)",
+    re.IGNORECASE,
+)
+#: 问的是业务字典里的 app 清单（不是指标清单）。
+_APP_LIST_QUESTION = re.compile(
+    r"(?:有哪些|哪些|列出|清单|列表)[^。；;！!？?\n]{0,10}(?:app|应用|产品名)|"
+    r"(?:app|应用)[^。；;！!？?\n]{0,10}(?:有哪些|清单|列表)|\bappid\b",
+    re.IGNORECASE,
+)
+#: 原始表名（含知识库外的业务表）：用于把「这张表有什么字段」路由到表结构，
+#: 而不是把整张指标目录当答案。
+_ANY_TABLE_TOKEN = re.compile(
+    # 中文也是 \w，不能用 \b（「在unified_...」里没有词边界）。用消费式前缀边界，
+    # 不另写一份 name_boundary_re 的 lookaround。
+    r"(?:^|[^a-z0-9_])(?:dwd|dws|dim|ods|ads|unified|payhub|luncharity)_[a-z0-9_]+",
+    re.IGNORECASE,
+)
+_LINEAGE_QUESTION = re.compile(
+    r"(取自哪张表|记录在.{0,10}表|哪个表|哪张表|表里记录|数据表里)", re.IGNORECASE,
+)
+_ENTITY_MAPPING_QUESTION = re.compile(
+    r"(公司主体|所属公司|哪个公司|开发者账号|哪个开发者|开发者主体)", re.IGNORECASE,
+)
+#: 「数据对比」是取数，不是口径解释。
+_COMPARISON_DATA_QUESTION = re.compile(
+    r"(?:数据|数值|多少)[^。；;！!？?\n]{0,10}(?:对比|相比|比较)|"
+    r"(?:对比|相比|比较)[^。；;！!？?\n]{0,10}(?:数据|数值|多少)",
+    re.IGNORECASE,
+)
 #: 省略式追问里的取数信号（「那按渠道拆一下」「近7天呢」）。用于模型漏报
 #: request_type 时，把「继承了指标的真实追问」和「好的谢谢」区分开。
 _FOLLOWUP_DATA_SIGNAL = re.compile(
@@ -1370,6 +1412,14 @@ def _infer_request_type(question: str, intent: Intent, *, metric_explicit: bool 
 
 def _infer_knowledge_kind(question: str, intent: Intent) -> str:
     text = question or ""
+    if _APP_LIST_QUESTION.search(text):
+        return "app_list"
+    if _ANY_TABLE_TOKEN.search(text) and re.search(
+        r"字段|含义|区别|哪张表|记录在|取自|表结构|列|provider|status|"
+        r"看到|包含|有没有|是否存在|时间|UTC|时区",
+        text, re.IGNORECASE,
+    ):
+        return "table_fields"
     if re.search(
         r"(有哪些表|哪些表|表清单|数据字典|血缘|上游|文档|"
         r"多少\s*(?:张|个)?\s*表|几\s*(?:张|个)?\s*表|表数量|表的数量|表总数)",
@@ -1498,7 +1548,7 @@ def _knowledge_slots(question: str, data: dict, intent: Intent, kb) -> tuple[str
     raw = data.get("knowledge") if isinstance(data.get("knowledge"), dict) else {}
     kind = _clean_slot(raw.get("kind")).lower()
     target = _clean_slot(raw.get("target"))
-    if kind not in KNOWLEDGE_KINDS:
+    if kind not in KNOWLEDGE_KINDS or _APP_LIST_QUESTION.search(question or ""):
         kind = _infer_knowledge_kind(question, intent)
     # 原话里点名的表和指标优先于模型给的 target；只有原话没点名时才用模型给的。
     # table_fields 绝不把模型给的指标名当表名（见 `_table_target_from_model`）。
@@ -1768,6 +1818,24 @@ def _build_understanding(
         and not _VALUE_ASK.search(question or "")
     ):
         request_type = "knowledge"
+    # 原始明细/导出/SQL 在时间解析之前拦下：订单号里的长数字曾被当成
+    # 多个日期窗口，用户看到的却是「一次只能按一个窗口取数」。
+    if _SQL_STATEMENT.search(question or "") or _DETAIL_REQUEST.search(question or ""):
+        request_type = "other"
+        intent.metric = ""
+    if (
+        request_type == "knowledge"
+        and _COMPARISON_DATA_QUESTION.search(question or "")
+        and kb is not None
+        and kb.match_by_alias_in_text(question or "") is not None
+    ):
+        request_type = "data"
+    if _ENTITY_MAPPING_QUESTION.search(question or "") and not model_metric:
+        request_type = "other"
+        intent.metric = ""
+    if _LINEAGE_QUESTION.search(question or "") and not _ANY_TABLE_TOKEN.search(question or ""):
+        request_type = "other"
+        intent.metric = ""
     if raw_type != "other" and intent.attribution and request_type == "data":
         request_type = "attribution"
     if request_type == "attribution":
@@ -1783,9 +1851,12 @@ def _build_understanding(
 
     # 时间状态只对取数/归因有意义；查口径和闲聊不参与日期换算。
     time_status, final_expr, time_fragment = "absent", "", ""
-    if request_type in ("data", "attribution") and not intent.metric:
-        # 没指标时先问指标，不要让「最近」的时间错抢先——用户还不知道要查什么，
-        # 「没看懂时间最近」会把真正缺的东西藏起来。
+    no_metric_evidence = (
+        not is_followup and (kb is None or kb.match_by_alias_in_text(question or "") is None)
+    )
+    if request_type in ("data", "attribution") and (not intent.metric or no_metric_evidence):
+        # 没指标/没别名证据时先问指标，不要让「最近」的时间错抢先——用户还
+        # 不知道要查什么，「没看懂时间最近」会把真正缺的东西藏起来。
         time_status, final_expr, time_fragment = "absent", "", ""
     elif request_type in ("data", "attribution"):
         anchor = _prepare_entry_today(today, kb, intent)
@@ -1801,6 +1872,30 @@ def _build_understanding(
         knowledge_kind, knowledge_target = _knowledge_slots(question, data, intent, kb)
 
     reply = _clean_slot(data.get("reply"))
+    if request_type == "other" and _SQL_STATEMENT.search(question or ""):
+        reply = (
+            "你发来的是一段 SQL 查询语句，不是取数问题；本项目不能直接执行任意 SQL。"
+            "可以告诉我指标名和时间范围，我会按指标卡片生成受限查询。"
+        )
+    elif request_type == "other" and _DETAIL_REQUEST.search(question or ""):
+        reply = (
+            "按订单号/原始明细导出这类请求不在取数范围；本项目只能按指标卡片做聚合查询，"
+            "结果页可以导出本次查询的 CSV。请改用指标问法，例如「昨天支付金额是多少」。"
+        )
+    elif request_type == "other" and _ENTITY_MAPPING_QUESTION.search(question or ""):
+        reply = (
+            "知识库没有公司主体/开发者账号的映射；我只能查 app 的业务指标、指标口径和"
+            "已同步表的结构。请换成指标问法，或提供具体表名。"
+        )
+    elif (
+        request_type == "other"
+        and _LINEAGE_QUESTION.search(question or "")
+        and not _ANY_TABLE_TOKEN.search(question or "")
+    ):
+        reply = (
+            "知识库只覆盖已同步表的表结构，没有看板/字段到表的血缘映射；"
+            "请提供具体表名或指标名，我再帮你查。"
+        )
     if request_type == "other" and _VAGUE_QUALITY_QUESTION.search(question or "") and not reply:
         reply = (
             "「用户质量」不是一个已录入的指标。可以看 DAU、女端消息回复率"

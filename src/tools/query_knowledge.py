@@ -22,7 +22,7 @@ from typing import Any
 
 from src.harness.base import ToolContext, ToolResult
 from src.harness.metrics import ERR_INVALID_CALL, ERR_TOOL_FAILED
-from src.catalog import MetricCatalog, metric_suggestions
+from src.catalog import KnowledgeBaseError, MetricCatalog, load_entities, metric_suggestions
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +33,12 @@ KIND_TABLE_FIELDS = "table_fields"
 KIND_METRIC_LIST = "metric_list"
 KIND_METRIC_DETAIL = "metric_detail"
 KIND_CATALOG = "catalog"
+KIND_APP_LIST = "app_list"
 
-VALID_KINDS = (KIND_CATALOG, KIND_TABLES, KIND_TABLE_FIELDS, KIND_METRIC_LIST, KIND_METRIC_DETAIL)
+VALID_KINDS = (
+    KIND_CATALOG, KIND_TABLES, KIND_TABLE_FIELDS, KIND_METRIC_LIST, KIND_METRIC_DETAIL,
+    KIND_APP_LIST,
+)
 
 
 def _match_table(kb: MetricCatalog, target: str):
@@ -98,6 +102,7 @@ class QueryKnowledgeTool:
                 "- 有哪些表 / 某张表是干什么的 → kind=tables 或 catalog\n"
                 "- 某张表有哪些字段、字段什么含义 → kind=table_fields，target=表名\n"
                 "- 有哪些指标可以用 → kind=metric_list\n"
+                "- 有哪些 app/应用 → kind=app_list\n"
                 "- 某个指标的口径、在哪张表、怎么算 → kind=metric_detail，target=指标名\n"
                 "如果用户要的是**具体数值**（如「昨天各渠道花费是多少」），用 query_metric。"
             ),
@@ -139,6 +144,7 @@ class QueryKnowledgeTool:
             KIND_TABLE_FIELDS: self._table_fields,
             KIND_METRIC_LIST: self._metric_list,
             KIND_METRIC_DETAIL: self._metric_detail,
+            KIND_APP_LIST: self._app_list,
         }[kind]
         result = handler(kb, target)
         # 这个工具产出的就是完整回答（表清单、字段表），直接交付，不让模型复述
@@ -207,6 +213,25 @@ class QueryKnowledgeTool:
             ok=True,
             message="\n".join(lines),
             data={"table": schema.name, "column_count": len(schema.columns)},
+        )
+
+    def _app_list(self, kb: MetricCatalog, target: str) -> ToolResult:
+        try:
+            _column, entries = load_entities("app")
+        except KnowledgeBaseError as error:
+            return ToolResult(ok=False, message=str(error), error_type=ERR_TOOL_FAILED)
+        if not entries:
+            return ToolResult(ok=False, message="业务字典里还没有 app", error_type=ERR_TOOL_FAILED)
+        lines = [f"业务字典里有 {len(entries)} 个 app：", ""]
+        for entry in entries:
+            platform = f"（平台：{entry.platform}）" if entry.platform else ""
+            lines.append(f"- {entry.key}{platform}")
+        lines.append("")
+        lines.append("appid/包名不在业务字典里；按 app 取数时直接用上面的名称。")
+        return ToolResult(
+            ok=True,
+            message="\n".join(lines),
+            data={"apps": [entry.key for entry in entries]},
         )
 
     def _metric_list(self, kb: MetricCatalog, target: str) -> ToolResult:
