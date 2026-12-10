@@ -798,9 +798,29 @@ _KNOWLEDGE_COUNT = re.compile(
 #: 「谢谢你，先这样」是真实会话的收尾句：谢谢/先这样各自都是寒暄词，
 #: 整句没有任何取数依据——模型误判成指标查询时也必须零执行。
 _PLEASANTRY = re.compile(
-    r"^(?:(?:好的?|好|谢谢(?:你|您|啦)?|多谢|感谢(?:你|您)?|嗯+|ok|okay|收到|明白了?|"
-    r"知道了?|辛苦了?|不错|棒|厉害|再见|拜拜|晚安|早安?|哈+|呵+|先这样|就这样|先到这|"
-    r"🙏|😀)[\s，。.！!？?~～、…吧啦呀呢嘛哦]*)+$",
+    r"^(?:(?:你好|您好|嗨|hi|hello|hey|在吗|在不在|好的?|好|谢谢(?:你|您|啦)?|"
+    r"多谢|感谢(?:你|您)?|嗯+|ok|okay|收到|明白了?|知道了?|辛苦了?|不错|棒|厉害|"
+    r"再见|拜拜|晚安|早安?|哈+|呵+|先这样|就这样|先到这|🙏|😀)"
+    r"[\s，。.！!？?~～、…吧啦呀呢嘛哦]*)+$",
+    re.IGNORECASE,
+)
+#: 能力/范围类问题：没有指标，也不该按取数执行。
+_CAPABILITY_QUESTION = re.compile(
+    r"有什么模块|有什么功能|有哪些功能|能做什么|你能做什么|你能干嘛|你是谁|"
+    r"怎么用|支持哪些|能查什么",
+    re.IGNORECASE,
+)
+#: 明确在问定义/结构（不是「字段按天的量」这种取数）。
+_DEFINITION_QUESTION = re.compile(
+    r"口径|怎么算|怎么计算|怎么用|怎么使用|定义|含义|是什么意思|什么是|怎么来的|怎么实现|"
+    r"按什么拆|怎么拆|能按什么|有哪些指标|哪些指标|指标清单|指标列表|"
+    r"表结构|有哪些字段|字段名|字段含义|字段是什么|列名|列清单|"
+    r"数据字典|血缘|上游|产出时间|更新频率|多久更新",
+    re.IGNORECASE,
+)
+#: 模糊质量评价：没有指标名，不能把 30 个指标清单当答案。
+_VAGUE_QUALITY_QUESTION = re.compile(
+    r"用户质量|质量怎么样|数据好看吗|表现怎么样|情况怎么样",
     re.IGNORECASE,
 )
 #: 省略式追问里的取数信号（「那按渠道拆一下」「近7天呢」）。用于模型漏报
@@ -1337,6 +1357,8 @@ def _infer_request_type(question: str, intent: Intent, *, metric_explicit: bool 
         return "attribution"
     if _PLEASANTRY.fullmatch((question or "").strip()):
         return "other"
+    if _CAPABILITY_QUESTION.search(question or "") and not intent.metric:
+        return "other"
     if metric_explicit and intent.metric:
         return "data"
     if intent.metric and _FOLLOWUP_DATA_SIGNAL.search(question or ""):
@@ -1725,6 +1747,27 @@ def _build_understanding(
     request_type = raw_type or _infer_request_type(
         question, intent, metric_explicit=bool(model_metric)
     )
+    # **能力/口径问题不执行 SQL。** 模型偶尔把「营收怎么算的」判成 data，
+    # 把「现在有什么模块」判成 metric_list；用户问的不是某条 SQL 的结果。
+    if (
+        _CAPABILITY_QUESTION.search(question or "")
+        and not model_metric
+        and "指标" not in (question or "")
+    ):
+        request_type = "other"
+    if (
+        _VAGUE_QUALITY_QUESTION.search(question or "")
+        and (kb is None or kb.match_by_alias_in_text(question or "") is None)
+    ):
+        # 模型可能硬猜一个指标（user_total/dau）；问句里没有任何别名证据时不执行。
+        request_type = "other"
+        intent.metric = ""
+    if (
+        request_type == "data"
+        and _DEFINITION_QUESTION.search(question or "")
+        and not _VALUE_ASK.search(question or "")
+    ):
+        request_type = "knowledge"
     if raw_type != "other" and intent.attribution and request_type == "data":
         request_type = "attribution"
     if request_type == "attribution":
@@ -1740,7 +1783,11 @@ def _build_understanding(
 
     # 时间状态只对取数/归因有意义；查口径和闲聊不参与日期换算。
     time_status, final_expr, time_fragment = "absent", "", ""
-    if request_type in ("data", "attribution"):
+    if request_type in ("data", "attribution") and not intent.metric:
+        # 没指标时先问指标，不要让「最近」的时间错抢先——用户还不知道要查什么，
+        # 「没看懂时间最近」会把真正缺的东西藏起来。
+        time_status, final_expr, time_fragment = "absent", "", ""
+    elif request_type in ("data", "attribution"):
         anchor = _prepare_entry_today(today, kb, intent)
         time_status, final_expr, time_fragment = _validate_entry_time(
             question, data, intent, previous, is_followup, anchor
@@ -1754,6 +1801,12 @@ def _build_understanding(
         knowledge_kind, knowledge_target = _knowledge_slots(question, data, intent, kb)
 
     reply = _clean_slot(data.get("reply"))
+    if request_type == "other" and _VAGUE_QUALITY_QUESTION.search(question or "") and not reply:
+        reply = (
+            "「用户质量」不是一个已录入的指标。可以看 DAU、女端消息回复率"
+            "（female_reply_rate）、视频接通率（video_connect_rate）、退款率"
+            "（refund_rate）等；请说明要看哪个指标和时间范围。"
+        )
     if request_type == "other" and not reply and not _ENTRY_TIME_HINT.search(question or ""):
         # 纯空响应/没有可回答的内容：给用户一个能照着说的下一步。
         reply = ""

@@ -1536,3 +1536,15 @@ def test_组合卡声明非比率_斜杠不直接批准行和():
     assert "逐行如下" in headline, headline
     assert "合计" not in headline, headline
     assert "30" not in headline, headline
+
+
+def test_cast与行级表达式可跨组相加():
+    """`cast(sum(coalesce(x,0)*case …) as decimal)` 只是精度包装，仍可加。"""
+    expression = (
+        "cast(sum(coalesce(spend, 0) * case channel "
+        "when 'facebook' then 0.97 when 'tiktok' then 0.96 else 1 end) "
+        "as decimal(19,4))"
+    )
+    addable, reason = multitable.expression_additivity(expression)
+    assert addable, reason
+    assert multitable.metric_row_additivity(KnowledgeBase().match_metric("daily_profit"))[0]

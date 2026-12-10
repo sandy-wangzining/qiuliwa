@@ -22,7 +22,7 @@ from typing import Any
 
 from src.harness.base import ToolContext, ToolResult
 from src.harness.metrics import ERR_INVALID_CALL, ERR_TOOL_FAILED
-from src.catalog import MetricCatalog
+from src.catalog import MetricCatalog, metric_suggestions
 
 logger = logging.getLogger(__name__)
 
@@ -213,8 +213,12 @@ class QueryKnowledgeTool:
         if not kb.cards:
             return ToolResult(ok=False, message="知识库里还没有指标卡片", error_type=ERR_TOOL_FAILED)
         lines = [f"已录入 {len(kb.cards)} 个指标：", ""]
-        for card in kb.cards:
+        # 262 个指标全量列出有 5k+ 字符，聊天窗口读不完；给前 30 个 + 网页目录。
+        shown = kb.cards[:30]
+        for card in shown:
             lines.append(f"- {card.metric}：{card.definition}（来源 {' + '.join(card.tables)}）")
+        if len(kb.cards) > len(shown):
+            lines.append(f"…其余 {len(kb.cards) - len(shown)} 个见网页「指标目录」。")
         lines.append("")
         lines.append("问某个指标的详细口径，用 kind=metric_detail。")
         return ToolResult(
@@ -226,10 +230,17 @@ class QueryKnowledgeTool:
             return ToolResult(ok=False, message="要查哪个指标？请给指标名", error_type=ERR_INVALID_CALL)
         card = _match_card(kb, target)
         if card is None:
-            known = "、".join(c.metric for c in kb.cards)
+            suggestions = metric_suggestions(kb.cards, target)
+            hint = (
+                "相近的已录入指标：" + "、".join(suggestions) + "。"
+                if suggestions else "没有找到相近的已录入指标。"
+            )
             return ToolResult(
                 ok=False,
-                message=f"知识库里没有指标「{target}」。已录入的有：{known}",
+                message=(
+                    f"知识库里没有指标「{target}」。{hint}"
+                    f"完整目录见网页「指标目录」。"
+                ),
                 error_type=ERR_TOOL_FAILED,
             )
         lines = [

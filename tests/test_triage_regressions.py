@@ -773,3 +773,150 @@ def test_追问换成安卓保留平台实体(kb):
     parse._validate_entity_evidence(intent, "换成安卓", None, kb.cards, is_followup=True)
     assert intent.entity is not None
     assert intent.entity.value == "android"
+
+
+def test_未录入指标只给相近建议不倒全量目录(kb):
+    from src.catalog import MetricNotRecorded
+
+    with pytest.raises(MetricNotRecorded) as caught:
+        kb.match_metric("付费率")
+    message = str(caught.value)
+    assert len(message) < 300
+    assert "付费用户数" in message and "指标目录" in message
+    assert "ab_experiment_enroll_uv" not in message
+
+
+def test_你好走能力介绍不执行取数(tmp_path):
+    datasource = FixtureDataSource()
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("寒暄不该执行 SQL")
+
+    datasource.execute = forbidden
+    from src import agent
+
+    result = agent.ask(
+        "你好",
+        llm=StubLLM(intent={"metric": "", "request_type": "other", "time": {"expr": ""}}),
+        kb=KnowledgeBase(), datasource=datasource, today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok
+    assert "取数" in result.message and "口径" in result.message
+
+
+def test_口径问题不执行SQL(tmp_path):
+    """「营收怎么算的」问的是定义，即使模型判成 data 也不能跑查询。"""
+    datasource = FixtureDataSource()
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("口径问题不该执行 SQL")
+
+    datasource.execute = forbidden
+    from src import agent
+
+    result = agent.ask(
+        "营收怎么算的",
+        llm=StubLLM(intent={"metric": "payment_amount", "request_type": "data",
+                            "time": {"expr": "昨天"}}),
+        kb=KnowledgeBase(), datasource=datasource, today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok
+    assert "口径" in result.message or "支付成功" in result.message
+
+
+def test_没有国家语言维度时给出可理解的澄清(tmp_path):
+    result = pipeline.run(
+        "2026-09-12 美国和英语的日活是多少",
+        llm=StubLLM(intent={"metric": "dau", "request_type": "data",
+                            "entity": {"type": "country", "value": "美国"},
+                            "time": {"expr": "2026-09-12"}}),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok
+    assert "维度" in result.message and "country" in result.message
+
+
+def test_新增量是未录入并给候选(kb):
+    assert _recheck(kb, "appsflyer_install", "这个30天的新增量怎么样")[1]
+    _metric, error = _recheck(kb, "appsflyer_install", "这个30天的新增量怎么样")
+    assert "安装" in error or "注册" in error
+
+
+def test_女端转化率给女端指标候选(kb):
+    _metric, error = _recheck(kb, "payment_amount", "帮我看一下女端的转化率怎么样")
+    assert "female_reply_rate" in error or "video_connect_rate" in error
+
+
+def test_现在有什么模块走能力介绍而不是指标目录(tmp_path):
+    from src import agent
+
+    result = agent.ask(
+        "现在有什么模块",
+        llm=StubLLM(intent={"metric": "", "request_type": "knowledge",
+                            "knowledge": {"kind": "metric_list"}, "time": {"expr": ""}}),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok
+    assert "取数" in result.message and "口径" in result.message
+    assert "已录入 262 个指标" not in result.message
+
+
+def test_指标目录只列前30个(tmp_path):
+    from src import agent
+
+    result = agent.ask(
+        "有哪些指标",
+        llm=StubLLM(intent={"metric": "", "request_type": "knowledge",
+                            "knowledge": {"kind": "metric_list"}, "time": {"expr": ""}}),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok
+    assert "其余" in result.message and "指标目录" in result.message
+    assert len(result.message) < 4000
+
+
+def test_趋势问题强制按时间排序(tmp_path):
+    """模型把 order_by 写成 metric 时，趋势问法不能被按值大小排。"""
+    from src.ossie import OssieKnowledgeBase
+    from tests.test_ossie import SemanticStub
+
+    result = pipeline.run(
+        "近7天支付金额趋势", structured=True,
+        llm=SemanticStub({"metric": "payment_amount", "time": {"expr": "近7天"},
+                          "dimensions": ["天"]}, {"order_by": "metric"}),
+        kb=OssieKnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    order = result.sql.split("ORDER BY", 1)[1].split("LIMIT", 1)[0]
+    assert "ASC" in order.upper()
+    assert "pt" in order or "stat_date" in order
+
+
+def test_无额外条件不再调模型拿plan(tmp_path):
+    from tests.test_ossie import SemanticStub
+
+    from src.models import QueryConditions
+
+    stub = SemanticStub({"metric": "payment_amount", "time": {"expr": "昨天"}}, {"limit": 99})
+    result = pipeline.run(
+        "按条件查询", conditions=QueryConditions(metric="payment_amount", time="2026-09-25"),
+        structured=True, llm=stub, kb=KnowledgeBase(),
+        datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert stub.plan_calls == 0
+    assert "LIMIT 99" not in result.sql
+
+
+def test_用户质量怎么样给候选而不是指标目录(tmp_path):
+    from src import agent
+
+    result = agent.ask(
+        "最近用户质量怎么样",
+        llm=StubLLM(intent={"metric": "", "request_type": "knowledge",
+                            "knowledge": {"kind": "metric_list"}, "time": {"expr": ""}}),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok
+    assert "female_reply_rate" in result.message
+    assert "已录入 262 个指标" not in result.message

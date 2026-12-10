@@ -55,7 +55,9 @@ def test_list_metrics(tool, ctx):
     result = tool.run({"kind": KIND_METRIC_LIST}, ctx)
     assert result.ok and result.is_final
     assert "call_revenue" in result.message
-    assert "ug_spend" in result.message
+    # 聊天窗口只列前 30 个，完整清单仍在 data 里给程序用。
+    assert "其余" in result.message and "指标目录" in result.message
+    assert "sitin.ug_spend" in result.data["metrics"]
 
 
 def test_table_fields_returns_columns_with_comments(tool, ctx):

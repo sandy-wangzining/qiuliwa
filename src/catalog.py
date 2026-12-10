@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 import threading
 from pathlib import Path
@@ -56,15 +57,66 @@ class MetricNotRecorded(KnowledgeBaseError):
     不问不知道。
     """
 
-    def __init__(self, metric: str, known: list[str], mode: QueryMode = "knowledge") -> None:
+    def __init__(
+        self, metric: str, known: list[str], mode: QueryMode = "knowledge",
+        suggestions: list[str] | None = None,
+    ) -> None:
         self.metric = metric
         self.known = known
+        self.suggestions = list(suggestions or [])
         label = MODE_LABELS[mode]
-        known_text = "、".join(known) or f"（{label}为空）"
+        if self.suggestions:
+            hint = "相近的已录入指标：" + "、".join(self.suggestions) + "。"
+        else:
+            hint = "没有找到相近的已录入指标。"
         super().__init__(
-            f"「{metric}」还没有录入{label}。已知指标：{known_text}。"
+            f"「{metric}」还没有录入{label}。{hint}"
+            f"完整指标目录见网页「指标目录」；"
             f"如果要查的是派生指标（如付费率、留存率），需要口径 owner 先确认它的计算方式"
         )
+
+
+def metric_suggestions(
+    cards: list[MetricCard], phrase: str, limit: int = 5,
+) -> list[str]:
+    """按字面相近度给出 3～5 个已录入指标，不把全量内部指标名倒给用户。"""
+    needle = normalize_name(phrase)
+    if not needle:
+        return []
+    scored: list[tuple[float, MetricCard]] = []
+    for card in cards:
+        best = 0.0
+        for alias in [card.metric, *card.aliases]:
+            text = normalize_name(alias)
+            if not text:
+                continue
+            if needle == text:
+                best = 1.0
+            elif needle in text or text in needle:
+                best = max(best, 0.8)
+            else:
+                score = difflib.SequenceMatcher(None, needle, text).ratio()
+                # 「付费率」与「付费用户数」共享前缀「付费」，比只共享「费率」的
+                # 「退款率」更相关；SequenceMatcher 只看字符集合时会把后者排前面。
+                prefix = 0
+                for left, right in zip(needle, text, strict=False):
+                    if left != right:
+                        break
+                    prefix += 1
+                # 英文短前缀（`abc` vs `ab_experiment_*`）不算语义相关。
+                if prefix >= 2 and (not needle.isascii() or prefix >= 3):
+                    score = max(score, 0.6 + 0.05 * prefix)
+                best = max(best, score)
+        if best >= 0.45:
+            scored.append((best, card))
+    scored.sort(key=lambda item: (-item[0], item[1].metric))
+    suggestions: list[str] = []
+    for _score, card in scored:
+        label = card.aliases[0] if card.aliases else card.metric
+        suggestions.append(f"{label}（{card.metric}）")
+        if len(suggestions) >= limit:
+            break
+    return suggestions
 
 
 def load_entities(
@@ -217,7 +269,10 @@ class MetricCatalog:
             if any(normalize_name(alias) == needle for alias in card.aliases):
                 return card
 
-        raise MetricNotRecorded(name.strip(), sorted({c.metric for c in self.cards}), self.mode)
+        raise MetricNotRecorded(
+            name.strip(), sorted({c.metric for c in self.cards}), self.mode,
+            suggestions=metric_suggestions(self.cards, name),
+        )
 
     def match_metric_for_dimensions(self, card: MetricCard, dimensions: list[str]) -> list[str]:
         """校验"拆"的维度必须是卡片声明过的字段——模型不能自己发明维度名。"""
@@ -367,6 +422,11 @@ class MetricCatalog:
         needle = (value or "").strip().lower()
         if not needle:
             raise KnowledgeBaseError(f"没听出是哪个 {kind}，请说明")
+        if not entries:
+            raise KnowledgeBaseError(
+                f"当前指标体系没有「{kind}」这类筛选维度，本次没有执行取数；"
+                f"请去掉这个条件，或换一个支持该维度的指标。"
+            )
 
         for entry in entries:
             if entry.key.lower() == needle:

@@ -6,7 +6,7 @@ partitions:
 metrics:
   payment_amount:
     source: sitindw.dwd_trade_payment_di
-    aliases: [支付金额, 支付流水, 付费金额, 充值金额, 流水, 总收入]
+    aliases: [支付金额, 支付流水, 付费金额, 充值金额, 流水, 总收入, 收入, 营收, 支付额]
     required_filters: []
   pay_count:
     source: sitindw.dwd_trade_payment_di
@@ -14,18 +14,18 @@ metrics:
     required_filters: []
   pay_uv:
     source: sitindw.dwd_trade_payment_di
-    aliases: [付费用户数, 付费人数, 支付用户数, 充值用户数]
+    aliases: [付费用户数, 付费人数, 支付用户数, 充值用户数, 有多少人付费]
     required_filters: []
   call_revenue:
     source: sitindw.dwd_social_call_di
-    aliases: [通话收入, 通话金额, 通话流水, 女方收入, 通话营收]
+    aliases: [通话收入, 通话金额, 通话流水, 女方收入, 通话营收, 通话收益, 妹子挣的]
     required_filters:
       - "status = 'PAID'"
       - "order_type IN ('VIDEO_CALL','VOICE_CALL','MOCK_VIDEO')"
     dimension_labels: {order_type: 通话订单类型}
   ug_spend:
     source: sitindw.dws_ug_level_stat_di
-    aliases: [投放花费, 买量花费, 广告花费, 广告消耗, 投放费用]
+    aliases: [投放花费, 买量花费, 广告花费, 广告消耗, 投放费用, 媒体花费, 投放成本, 广告花了多少]
     required_filters: ["level = 'campaign'"]
     blocked_filters:
       currency: 广告计划层没有币种字段值，当前不支持按币种筛选。
@@ -33,7 +33,7 @@ metrics:
     dimension_labels: {level_name: 广告计划名称, status_name: 广告计划状态}
   ug_roas:
     source: sitindw.dws_ug_level_stat_di
-    aliases: [ROAS, 投放ROI, 广告ROI, 投放回报率]
+    aliases: [ROAS, 投放ROI, 广告ROI, 投放回报率, ROI, 投入产出比, 投放回报]
     is_ratio: true
     required_filters: ["level = 'campaign'"]
     blocked_filters:

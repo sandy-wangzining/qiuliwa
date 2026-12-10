@@ -329,12 +329,9 @@ def test_利润为负不按0兜底(card, kb, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_用金额分量解释粗粒度拒绝(card):
-    reason = multitable.unsupported_grain_reason(card, "month")
-    assert "只能逐日" in reason
-    assert "media_spend" in reason
-    assert "系统暂未证明" in reason
-    assert "跨天去重人数" not in reason
+def test_金额分量可加后允许按月汇总(card):
+    """media_spend 是行级 CASE 后求和，跨天/跨月相加不再被拒绝。"""
+    assert multitable.unsupported_grain_reason(card, "month") == ""
     assert multitable.unsupported_grain_reason(card, "day") == ""
     assert multitable.unsupported_grain_reason(card, None) == ""
 
@@ -448,9 +445,9 @@ def test_自然语言_2026年11月每天的利润(kb, tmp_path):
     assert result.card.definition in result.message
     assert "统计范围" in result.message
     assert "pt >= '20261101'" in result.message and "pt <= '20261130'" in result.message
-    # DP-01：投放是行级 CASE 后求和，系统只是还没证明可加，不能把可加的
-    # 金额写成「不能跨行相加」。
-    assert "系统暂未证明" in result.message
+    # DP-01：投放是行级 CASE 后求和，跨天合计可加；30 天应该给合计。
+    assert "合计" in result.message
+    assert "系统暂未证明" not in result.message
     assert "该指标不能跨行相加" not in result.message
     assert "当前日" not in result.message, "回溯区间不该触发当前日不完整提示"
     rows = _rows_by_pt(_to_df(result))
@@ -497,7 +494,7 @@ def test_自然语言_最近一个月按美东解析(kb, tmp_path):
     assert "pt <= '20261207'" in result.message
 
 
-def test_自然语言按月粒度被明确拒绝(kb, tmp_path):
+def test_自然语言按月粒度给出月度利润(kb, tmp_path):
     ds = _ds(_make_fixtures(tmp_path / "fixtures"))
     result = pipeline.run(
         "2026年11月的总利润",
@@ -507,8 +504,9 @@ def test_自然语言按月粒度被明确拒绝(kb, tmp_path):
         today=TODAY,
         output_dir=tmp_path,
     )
-    assert not result.ok
-    assert "只能逐日" in result.message
+    assert result.ok, result.message
+    assert result.card is not None and result.card.metric == "daily_profit"
+    assert result.result.row_count == 1
     assert "跨天去重人数" not in result.message
 
 

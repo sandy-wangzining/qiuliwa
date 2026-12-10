@@ -202,6 +202,10 @@ def expression_additivity(expression: str) -> tuple[bool, str]:
         tree = parse_expression(text, allow_agg=True)
     except ValueError:
         return False, f"聚合式 `{text}` 不是可验证的受限表达式"
+    # `cast(sum(...) as decimal(19,4))` 只是精度包装：跨组求和后 cast 与
+    # 先 cast 再相加最多差最后一位的四舍五入，不影响可加性。
+    while isinstance(tree, exp.Cast):
+        tree = tree.this
     if isinstance(tree, exp.Count) and not tree.find(exp.Distinct):
         if isinstance(tree.this, exp.Star):
             return True, ""
@@ -218,8 +222,9 @@ def expression_additivity(expression: str) -> tuple[bool, str]:
         return False, f"聚合式 `{text}` 不是普通求和（{shape}）"
     if tree.find(exp.Distinct):
         return False, f"聚合式 `{text}` 带 DISTINCT，不能跨组相加"
-    if not isinstance(tree.this, exp.Column):
-        return False, f"聚合式 `{text}` 不是对物理列的普通求和"
+    if tree.this.find(exp.AggFunc) or tree.this.find(exp.Window):
+        return False, f"聚合式 `{text}` 的求和参数里还有聚合/窗口函数，不能跨组相加"
+    # 行级表达式（coalesce、case、算术）逐行求值后求和，跨不相交分组天然可加。
     return True, ""
 
 

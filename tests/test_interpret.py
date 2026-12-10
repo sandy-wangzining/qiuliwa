@@ -614,3 +614,15 @@ def test_解读里的原始浮点压成两位小数():
     assert "5299.3199999999997" not in text
     assert "0.95" in text
     assert "5299.32" in text
+
+
+def test_数值维度也能给极值行做标签():
+    """「各新老用户的支付金额」结果只有 is_new_user + 度量，标签不能丢。"""
+    result = _result(
+        ["is_new_user", "payment_amount"],
+        [[0, 2200.09], [1, 417.77]],
+    )
+    text = interpret.build_headline(result, "当日支付金额", "payment_amount")
+    assert "2,200.09" in text
+    assert "0" in text or "老用户" in text
+    assert "417.77" in text
