@@ -920,3 +920,109 @@ def test_用户质量怎么样给候选而不是指标目录(tmp_path):
     assert result.ok
     assert "female_reply_rate" in result.message
     assert "已录入 262 个指标" not in result.message
+
+
+def test_ios_android_unified映射到支付来源而不是渠道字典(tmp_path):
+    """模型把 ios/android/unified 填成 channel 时，不应报「业务字典里没有 ios」。"""
+    result = pipeline.run(
+        "ios，andriod和unified最近30天的退款金额数据给我列出来",
+        llm=StubLLM(
+            sql="SELECT SUM(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
+                "WHERE pt >= '20260912' AND pt <= '20260925' "
+                "AND pay_source IN ('ios','android','unified')",
+            intent={"metric": "refund_amount",
+                    "entity": {"type": "channel", "value": ["ios", "andriod", "unified"]},
+                    "time": {"expr": "近7天"}, "dimensions": [], "filters": []},
+        ),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
+    assert "pay_source IN" in result.sql
+    assert "业务字典里没有" not in result.message
+
+
+def test_有哪些app走业务字典而不是指标目录(tmp_path):
+    from src import agent
+
+    result = agent.ask(
+        "现在都有哪些app，appid分别是什么",
+        llm=StubLLM(intent={"metric": "", "request_type": "knowledge",
+                            "knowledge": {"kind": "metric_list"}, "time": {"expr": ""}}),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok
+    assert "业务字典里有" in result.message and "haven" in result.message
+    assert "已录入 262 个指标" not in result.message
+
+
+def test_公司主体和血缘问题明确说没有映射(tmp_path):
+    from src import agent
+
+    for q, needle in (
+        ("Naya和mila对应哪个公司主体", "公司主体"),
+        ("雅典娜看板中IOS内购和Android内购数据取自哪张表", "血缘"),
+    ):
+        result = agent.ask(
+            q, llm=StubLLM(intent={"metric": "", "request_type": "knowledge",
+                                   "time": {"expr": ""}}),
+            kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+        )
+        assert result.ok, result.message
+        assert needle in result.message
+        assert "已录入 262" not in result.message
+
+
+def test_SQL和长订单号在时间解析前被拦下(tmp_path):
+    from src import agent
+
+    for q, needle in (
+        ("SELECT * FROM sitindw.dwd_trade_waffo_settlement_di WHERE payment_date >= '2026-09-01'",
+         "SQL"),
+        ("请导出这个订单号1526091108402260930的明细，包含所有字段", "明细"),
+    ):
+        result = agent.ask(
+            q, llm=StubLLM(intent={"metric": "", "request_type": "data",
+                                   "time": {"expr": "2026-09"}}),
+            kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+        )
+        assert not result.ok or "没看懂时间" not in result.message
+        assert needle in result.message
+
+
+def test_点名卡片之外的原始表不执行指标(tmp_path):
+    result = pipeline.run(
+        "请问在unified_payment_transactions表中，provider为clink,status为success，"
+        "2026年9月amount的合计为多少",
+        llm=StubLLM(intent={"metric": "payment_amount", "time": {"expr": "2026-09"},
+                            "dimensions": [], "filters": []}),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok
+    assert "原始表" in result.message and "unified_payment_transactions" in result.message
+
+
+def test_支付来源整句也能从实体值里拆出来():
+    from src.models import EntitySlot
+    from src.tools.query_metric import _pay_source_entity_filters
+
+    card = KnowledgeBase().match_metric("refund_amount")
+    filters = _pay_source_entity_filters(
+        EntitySlot(type="channel", value="ios，andriod和unified"), card,
+        "ios，andriod和unified最近30天的退款金额",
+    )
+    assert filters == {"pay_source": ["ios", "android", "unified"]}
+
+
+def test_fixture缺表不重试三次(tmp_path):
+    result = pipeline.run(
+        "昨天的日活是多少",
+        llm=StubLLM(
+            sql="select count(distinct user_id) AS dau from sitindw.dws_user_active_profile_df "
+                "where pt = '20260925' and last_visit_date = '2026-09-25'",
+            intent={"metric": "dau", "time": {"expr": "昨天"}, "dimensions": [], "filters": []},
+        ),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok
+    assert "本地样例数据缺少" in result.message
+    assert "重试 3 次" not in result.message

@@ -315,6 +315,75 @@ def _segment_qualifier_error(text: str, card: MetricCard) -> str:
     return ""
 
 
+_RAW_TABLE_TOKEN = re.compile(
+    # 不能用 \b：中文也是 \w，「在unified_...」里汉字和 u 之间没有词边界。
+    # 用「前一个非名字字符」消费式边界，避免另写一份 name_boundary_re 的 lookaround。
+    r"(?:^|[^a-z0-9_])((?:dwd|dws|dim|ods|ads|unified|payhub|luncharity)_[a-z0-9_]+)",
+    re.IGNORECASE,
+)
+
+
+_PAY_SOURCE_VALUES = frozenset({"ios", "android", "unified"})
+
+
+def _pay_source_entity_filters(
+    entity, card: MetricCard, question: str = "",
+) -> dict[str, list[str]] | None:
+    """ios/android/unified 是「支付来源」，不是 channel 字典里的值。
+
+    真实问法「ios、android 和 unified 最近 30 天的退款金额」被模型填成
+    entity.type=channel 时会报「业务字典里没有 ios（channel）」；卡片有
+    pay_source 列时按支付来源过滤，只有 platform 列时才落 platform。
+    """
+    if entity is None:
+        return None
+    values = entity.value if isinstance(entity.value, list) else [entity.value]
+    aliases = {"andriod": "android", "andro": "android", "安卓": "android", "苹果": "ios"}
+
+    def tokens_in(text: str) -> list[str]:
+        return [
+            aliases.get(token.lower(), token.lower())
+            for token in re.findall(r"ios|android|andriod|unified|安卓|苹果", text, re.I)
+        ]
+
+    tokens = tokens_in(" ".join(str(value) for value in values))
+    if "unified" in (question or "").lower() or str(getattr(entity, "type", "")).lower() == "channel":
+        # 模型常把整句「ios，andriod和unified」塞进一个 value，或把一部分放 filters；
+        # 问句里出现 unified 时按整句提取全部支付来源。
+        tokens.extend(tokens_in(question or ""))
+    tokens = list(dict.fromkeys(tokens))
+    if not tokens or not set(tokens) <= _PAY_SOURCE_VALUES:
+        return None
+    columns = {column.name.lower(): column.name for column in card.entity_columns}
+    if "pay_source" in columns:
+        return {columns["pay_source"]: tokens}
+    if "platform" in columns and set(tokens) <= {"ios", "android"}:
+        return {columns["platform"]: tokens}
+    return None
+
+
+def _foreign_table_error(text: str, card: MetricCard) -> str:
+    """问题点名了卡片之外的真实表名：不能拿指标卡的结果去代答。
+
+    「unified_payment_transactions 里 8 月 amount 合计」曾被路由到
+    payment_amount（sitin 的支付明细表），生产上会返回一个看着正常的错数。
+    点名的表不属于这张卡时澄清，不执行取数。
+    """
+    card_tables = {
+        str(table).replace("`", "").lower().split(".")[-1] for table in card.tables
+    }
+    foreign = sorted(
+        {match.group(1).lower() for match in _RAW_TABLE_TOKEN.finditer(text)} - card_tables
+    )
+    if not foreign:
+        return ""
+    return (
+        f"你问的是原始表「{'、'.join(foreign)}」，当前取数只按指标卡片查询"
+        f"（本次识别到的是「{card.metric}」），不能直接对任意表做聚合；"
+        f"请改用指标名提问，或先确认这张表是否在知识库/指标卡里。本次没有执行取数。"
+    )
+
+
 def _vague_metric_error(text: str, kb: MetricCatalog) -> str:
     """评价/排名问法但没有指标证据时，先澄清指标（Top N 还要问排名对象）。"""
     has_alias = kb.match_by_alias_in_text(text) is not None
@@ -2399,7 +2468,7 @@ def _filter_value_error(sql: str, card: MetricCard, kb: MetricCatalog) -> str:
 
 
 #: 出现这些词说明用户问的是「支付来源/内购」，`pay_source` 才是对的列。
-_PLATFORM_SOURCE_HINTS = ("内购", "支付来源", "网关", "应用内")
+_PLATFORM_SOURCE_HINTS = ("内购", "支付来源", "网关", "应用内", "unified")
 
 
 def _platform_column_error(question: str, sql: str, card: MetricCard) -> str:
@@ -2414,7 +2483,7 @@ def _platform_column_error(question: str, sql: str, card: MetricCard) -> str:
     tokens = list(dict.fromkeys(
         match.group(0).lower() for match in _PLATFORM_TOKEN.finditer(text)
     ))
-    if not tokens or any(hint in text for hint in _PLATFORM_SOURCE_HINTS):
+    if not tokens or any(hint.lower() in text.lower() for hint in _PLATFORM_SOURCE_HINTS):
         return ""
     literals = literal_comparisons(sql)
     bad = [
@@ -3232,6 +3301,9 @@ def _run_attribution(
             )
         if outcome.df is None:
             error_feedback = outcome.error_feedback
+            if error_feedback and "样例数据里没有" in error_feedback:
+                # fixture 缺表：重试只会拿到同一句错误，直接交付明确原因。
+                break
             # 拼出来的没成（没过护栏 / 跑不通）：拼装器在这张卡片的形状上支持不全。
             # 退回让模型写一遍——宁可慢一点，也不能因为拼装器覆盖不到就答不了。
             if slice_sql:
@@ -3260,13 +3332,21 @@ def _run_attribution(
         break
 
     if result is None:
+        # 本地 fixture 缺表不是 SQL 写错，重试三次也只会得到同一句「样例数据里没有」。
+        if error_feedback and "样例数据里没有" in error_feedback:
+            message = (
+                "本地样例数据缺少这张表，无法完成查询；这不是 SQL 写错，"
+                f"换真实数据源或补 fixture 后再试。\n\n最后一次的错误：{error_feedback}"
+            )
+        else:
+            message = (
+                f"重试 {settings.max_sql_retry} 次仍未成功，交给人工看一下。\n\n"
+                f"最后一版 SQL：\n{sql}\n\n最后一次的错误：{error_feedback}"
+            )
         return PipelineResult(
             ok=False,
             question=question,
-            message=(
-                f"重试 {settings.max_sql_retry} 次仍未成功，交给人工看一下。\n\n"
-                f"最后一版 SQL：\n{sql}\n\n最后一次的错误：{error_feedback}"
-            ),
+            message=message,
             sql=sql,
             card=card,
             intent=intent,
@@ -3694,6 +3774,19 @@ def _run_impl(
                 conversation_id=conversation.id if conversation else "",
             )
 
+        table_error = _foreign_table_error(question, card)
+        if table_error:
+            return _result(
+                ok=False,
+                question=question,
+                card=card,
+                intent=intent,
+                steps=steps,
+                final_answer=True,
+                message=table_error,
+                conversation_id=conversation.id if conversation else "",
+            )
+
         # ---- [2.5] 原话里**明确的**平台限定 / 排名 ----
         # 模型漏掉这些条件时，编译出来的 SQL 照样语法正确、数字看着正常，只是覆盖面
         # 完全不同（全平台 / 全量）。这里在执行之前用原话与卡片声明核对：
@@ -4117,7 +4210,9 @@ def _run_impl(
         )
 
         # ---- [3] 实体解析：只查字典，不猜 ----
-        entity_filters = resolve_entity(intent.entity, kb)
+        entity_filters = _pay_source_entity_filters(intent.entity, card, question)
+        if entity_filters is None:
+            entity_filters = resolve_entity(intent.entity, kb)
         entity_error = _entity_filter_error(entity_filters, card, kb)
         if entity_error:
             # 用户指定了实体、但这张卡片落不下这个条件。以前两种情况都是静默错数：
@@ -4436,6 +4531,13 @@ def _run_impl(
                 )
             if outcome.df is None:
                 error_feedback = outcome.error_feedback
+                if error_feedback and "样例数据里没有" in error_feedback:
+                    # fixture 缺表不是 SQL 写错，重试只会拿到同一句错误。
+                    failure_message = (
+                        "本地样例数据缺少这张表，无法完成查询；这不是 SQL 写错，"
+                        "换真实数据源或补 fixture 后再试。"
+                    )
+                    break
             else:
                 # 分组维度是**义务**，不是建议：模型把 platform 换成 pay_source
                 # 也会跑通、图也画得出来，只是数字回答的是另一个问题。

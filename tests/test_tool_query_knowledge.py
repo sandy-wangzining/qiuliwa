@@ -148,3 +148,10 @@ def test_never_touches_datasource(tool, ctx):
         {"kind": KIND_METRIC_DETAIL, "target": "call_revenue"},
     ):
         assert tool.run(args, ctx).ok, args
+
+
+def test_app_list(tool, ctx):
+    result = tool.run({"kind": "app_list"}, ctx)
+    assert result.ok and result.is_final
+    assert "业务字典里有" in result.message and "haven" in result.message
+    assert "haven" in result.data["apps"]
