@@ -385,16 +385,30 @@ def compile_sql(
             f"{measure} {item.op} {_literal(item.value)}" for item in plan.having
         )
     if groups:
-        trend = bool(re.search(r"趋势|走势|逐日|每天|按天|按日|变化", question or ""))
         rank = bool(re.search(r"前\s*\d+|top\s*\d+|最高|最低|最大|最小|排名", question or "", re.I))
+        # 原话明确要求按**值**排序（「按金额从高到低」）时保留指标排序。
+        value_order = bool(re.search(
+            r"按[^，。；]{0,12}(金额|收入|利润|退款|花费|成本|数量|笔数|人数|次数|值)"
+            r"[^，。；]{0,6}(从高到低|从低到高|降序|升序|排序|排列)"
+            r"|从高到低|从低到高",
+            question or "",
+        ))
         time_order = [alias for _, alias in grains] or time_dimensions
         if plan.order_by == "time" and grains:
             order, default_descending = [alias for _, alias in grains], False
         elif plan.order_by == "time" and time_dimensions:
             order, default_descending = time_dimensions, False
-        elif trend and time_order and not rank and plan.order_by != "dimension":
-            # 问趋势时模型把 order_by 写成 metric 会让图按值大小排，日期轴乱序。
-            # 带「前 N / 最高」的排名问法例外——那本来就要按值排。
+        elif (
+            time_order
+            and not rank
+            and not value_order
+            and required_rank is None
+            and plan.order_by != "dimension"
+        ):
+            # 有时间粒度但原话没有排名/按值排序诉求时，日期轴必须按时间升序。
+            # 模型默认的 order_by=metric 会把日期按金额大小打乱，趋势图就成了
+            # 一根乱序的折线；排名（前 N / 最高 / 最低，含代码解析出的
+            # required_rank）和明确按值排序例外。
             order, default_descending = time_order, False
         elif plan.order_by == "dimension" and ctx.dimensions:
             order, default_descending = ctx.dimensions, True

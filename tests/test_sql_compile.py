@@ -2,10 +2,11 @@
 
 import pytest
 
-from src import multitable, pipeline
+from src import multitable, pipeline, query_compile, retrieve
 from src.datasource import FixtureDataSource
 from src.guard import check_sql
 from src.kb import KnowledgeBase
+from src.models import Intent, QueryPlan
 from src.tools.query_metric import _build_query_sql
 from tests.test_pipeline import CALL_BY_APP_SQL, CALL_SQL, TODAY, StubLLM
 
@@ -130,3 +131,49 @@ def test_ranking_keeps_model_order_limit_and_truncation_notice(tmp_path):
     assert result.result.row_count == 1
     assert result.result.truncated
     assert "LIMIT 1" in result.message
+
+
+def _compile_payment(
+    question: str, plan: QueryPlan, *, grain: str | None = None, required_rank: int | None = None,
+) -> str:
+    """直接编译一条受限查询：plan 已确认，不调用模型。"""
+    kb = KnowledgeBase()
+    card = kb.match_metric("payment_amount")
+    ctx = retrieve.build_context(card, [], kb, time_grains=[grain] if grain else [])
+    intent = Intent(metric="payment_amount", plan=plan)
+    return query_compile.compile_sql(
+        question, ctx, intent, "pt >= '20260901' AND pt <= '20260930'", {}, 100,
+        llm=None, model="", table=kb.table(card.source_table), plan_confirmed=True,
+        required_rank=required_rank,
+    )
+
+
+def test_时间粒度查询_模型默认按值排序被纠正为按时间():
+    """R-P2-03：「各天」只要求时间粒度，模型默认 order_by=metric 不能打乱日期轴。"""
+    sql = _compile_payment("2026年9月各天的支付金额", QueryPlan(order_by="metric"), grain="day")
+    assert "ORDER BY stat_date ASC" in sql, sql
+
+
+def test_时间粒度排名查询_仍按指标降序():
+    """R-P2-03 对照：有排名词时保留按值排序。"""
+    sql = _compile_payment(
+        "2026年9月支付金额最高的前3天", QueryPlan(order_by="metric", limit=3), grain="day",
+    )
+    assert "ORDER BY payment_amount DESC" in sql, sql
+
+
+def test_时间粒度明确按值排序_保持按指标():
+    """R-P2-03 对照：原话明确「按金额从高到低」时不能被改成时间序。"""
+    sql = _compile_payment(
+        "2026年9月各天的支付金额，按金额从高到低", QueryPlan(order_by="metric"), grain="day",
+    )
+    assert "ORDER BY payment_amount DESC" in sql, sql
+
+
+def test_时间粒度中文数字排名_代码解析出的TopN保持按指标():
+    """R-P2-03 对照：「前十名」由代码解析成 required_rank，不能被改成时间序。"""
+    sql = _compile_payment(
+        "2026年9月各天支付金额前十名", QueryPlan(order_by="time"), grain="day", required_rank=10,
+    )
+    assert "ORDER BY payment_amount DESC" in sql, sql
+    assert "LIMIT 10" in sql, sql

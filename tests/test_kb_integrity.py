@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections import defaultdict
@@ -24,7 +25,9 @@ from src.kb import (
     MetricNotRecorded,
     load_entities,
     load_metric_cards,
+    load_schema_cache,
 )
+from src.sync_schema import ALLOWED_PREFIXES, SCHEMA_CACHE
 
 
 @pytest.fixture(scope="module")
@@ -62,6 +65,44 @@ def test_来源表在知识库里(kb):
             assert table.split(".")[-1] in kb.schema, (
                 f"{card.metric} 引用的表 {table} 不在 schema 缓存里，先跑 sync_schema 同步"
             )
+
+
+def test_运行时缓存不含ADS报表表(kb):
+    """ADS / AL 是报表层，不是指标来源：同步器不收，运行时加载层也不认。
+
+    历史缓存里混进过 18 张 ads_*：它们会进白名单和 prompt 字段清单，
+    模型于是有机会去查报表口径；护栏本来就禁止 ADS，加载层必须同口径。
+    """
+    rejected = ("ads_", "al_", "mid_al_")
+    raw = json.loads(SCHEMA_CACHE.read_text(encoding="utf-8"))
+    raw.pop("_meta", None)
+    assert raw, "schema 缓存不能为空"
+    assert not [name for name in raw if name.lower().startswith(rejected)], (
+        "schema 缓存里混进了报表层表："
+        + "、".join(name for name in raw if name.lower().startswith(rejected))
+    )
+    unexpected = [name for name in raw if not name.startswith(ALLOWED_PREFIXES)]
+    assert not unexpected, "schema 缓存里混进了数仓模型表以外的表：" + "、".join(unexpected)
+    assert not [
+        name for name in kb.allowed_table_names() if name.startswith(rejected)
+    ]
+    # 过滤只去掉报表层，卡片来源表必须一张不少。
+    for card in kb.cards:
+        for table in card.tables:
+            assert table.split(".")[-1] in kb.schema, f"{card.metric} 的来源表被误删：{table}"
+
+
+def test_加载层过滤旧缓存里的ADS表(tmp_path):
+    """旧缓存文件没重新同步时，加载层也必须把 ADS 挡在运行时目录之外。"""
+    raw = json.loads(SCHEMA_CACHE.read_text(encoding="utf-8"))
+    raw.pop("_meta", None)
+    dwd = next(name for name in raw if name.startswith("dwd_"))
+    raw["ads_legacy_report_di"] = {**raw[dwd], "name": "ads_legacy_report_di"}
+    path = tmp_path / "schema_cache.json"
+    path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    loaded = load_schema_cache(path)
+    assert dwd in loaded
+    assert "ads_legacy_report_di" not in loaded
 
 
 def test_多表卡片关联规则自洽(kb):

@@ -14,7 +14,7 @@ from src.catalog import load_entities as load_entities
 from src.config import ENTITIES_DIR as ENTITIES_DIR
 from src.config import KB_DIR
 from src.models import MetricCard, TableSchema
-from src.sync_schema import SCHEMA_CACHE, load_cache
+from src.sync_schema import ALLOWED_PREFIXES, SCHEMA_CACHE, load_cache
 
 logger = logging.getLogger(__name__)
 METRICS_DIR = KB_DIR / "metrics"
@@ -55,7 +55,14 @@ def load_schema_cache(path: Path = SCHEMA_CACHE) -> dict[str, TableSchema]:
     cache = load_cache(path)
     if not cache:
         raise KnowledgeBaseError("表结构缓存缺失或为空，请运行 src.sync_schema 同步")
-    return cache
+    # 运行时目录只收数仓模型表（dim_/dwd_/dws_），和同步器的收表范围保持同一口径。
+    # 历史缓存里混进过 18 张 ADS 报表表：它们会进白名单和 prompt 字段清单，
+    # 模型于是有机会去查报表口径；护栏本来也禁止 ADS，这里在加载层再挡一道，
+    # 旧缓存没有重新同步时也不会把 ADS 带回运行时。
+    return {
+        name: schema for name, schema in cache.items()
+        if schema.bare_name.startswith(ALLOWED_PREFIXES)
+    }
 
 
 class KnowledgeBase(MetricCatalog):

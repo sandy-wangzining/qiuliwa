@@ -181,13 +181,40 @@ def test_ossie_expression_is_authoritative_and_hot_reloads(tmp_path, monkeypatch
     assert model.match_metric("支付金额").compute.expression == "sum(amount) * 2"
 
 
-def test_missing_model_file_reports_clean_error(tmp_path):
+def test_missing_model_file_keeps_last_version(tmp_path):
+    """热更新读到坏文件/缺文件时保留上一版；首次构造仍 fail-fast。"""
     path = tmp_path / "semantic.yaml"
     path.write_text(MODEL_PATH.read_text(encoding="utf-8"), encoding="utf-8")
     model = OssieKnowledgeBase(path)
+    old = model.match_metric("支付金额").compute.expression
     path.unlink()
+    assert not model.refresh_if_changed()
+    assert model.reload_failures == 1
+    assert model.snapshot().match_metric("支付金额").compute.expression == old
     with pytest.raises(KnowledgeBaseError, match="无法读取"):
-        model.refresh_if_changed()
+        OssieKnowledgeBase(path)
+
+
+def test_invalid_model_keeps_last_version_and_recovers(tmp_path):
+    """手改出语法错误时 snapshot 继续服务旧版；修好后再热更新成功。"""
+    document = yaml.safe_load(MODEL_PATH.read_text(encoding="utf-8"))
+    path = tmp_path / "semantic.yaml"
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    model = OssieKnowledgeBase(path)
+    old = model.match_metric("支付金额").compute.expression
+    stamp = path.stat().st_mtime_ns
+    path.write_text("version: [broken\n", encoding="utf-8")
+    os.utime(path, ns=(stamp + 1_000_000_000, stamp + 1_000_000_000))
+    assert not model.refresh_if_changed()
+    assert model.reload_failures == 1
+    assert model.snapshot().match_metric("支付金额").compute.expression == old
+    metric = next(metric for metric in document["metrics"] if metric["name"] == "payment_amount")
+    metric["expression"]["dialects"][0]["expression"] += " * 2"
+    path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
+    os.utime(path, ns=(stamp + 2_000_000_000, stamp + 2_000_000_000))
+    assert model.refresh_if_changed()
+    assert model.reload_failures == 0
+    assert model.match_metric("支付金额").compute.expression == "sum(amount) * 2"
 
 
 OVERLAY_METRICS = [
@@ -665,6 +692,23 @@ def _export_snapshot(tmp_path):
     path = tmp_path / "exported.yaml"
     export_model(MarkdownKB(), path)
     return path
+
+
+def test_仓库Ossie快照与卡片导出一致(tmp_path):
+    """ossie/sitin.yaml 是发布快照：与卡片重新导出的结果必须逐字一致。
+
+    三套语义运行时并行，快照漂移时 Ossie 模式会悄悄给出另一套口径。
+    比较 `read_text()` 而不是 bytes：Windows 工作区的 CRLF 是 git 换行转换，
+    不是内容差异。不一致时按提示重新导出并提交。
+    """
+    from src.config import ROOT
+
+    exported = _export_snapshot(tmp_path)
+    committed = ROOT / "ossie" / "sitin.yaml"
+    assert committed.read_text(encoding="utf-8") == exported.read_text(encoding="utf-8"), (
+        "ossie/sitin.yaml 与 knowledge 卡片导出不一致；"
+        "请运行 python -m src.ossie --export ossie/sitin.yaml 后提交"
+    )
 
 
 def _product_reference(source):
