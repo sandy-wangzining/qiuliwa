@@ -3116,8 +3116,8 @@ def test_绝对区间条件复跑原样执行(march_env):
 
 
 def test_旧页面入口仍可用(march_env):
-    """`/api/ask` 保持兼容：自然语言 → 知识库模式写 SQL → 单次执行。"""
-    march_env.use_stub(_answers_for_windows())
+    """`/api/ask` 保持兼容的请求形状；默认改走受限参数编译 → 单次执行。"""
+    stub = march_env.use_stub(_answers_for_windows())
     response = march_env.client.post(
         "/api/ask", json={"question": "最近一个月各app的收入情况"}
     )
@@ -3129,6 +3129,8 @@ def test_旧页面入口仍可用(march_env):
     assert _rows(result["data"]["rows"]) == _expected(
         march_env.frame, date(2026, 2, 28), date(2026, 3, 30)
     )
+    assert stub.plan_calls > 0, "旧入口默认已改走受限参数生成"
+    assert stub.sql_calls == 0, "旧入口默认不再由模型写 SQL"
 
 
 # ---------------------------------------------------------------------------
@@ -3180,7 +3182,8 @@ def test_cli入口首问与追问都走首步理解(tmp_path, monkeypatch, capsy
     assert source.execute_calls == 2, "首问与追问各执行一次"
     assert stub.entry_calls == 2, "CLI 两条问句各理解一次"
     assert stub.tool_parse_calls == 0, "首步槽位被复用"
-    assert stub.sql_calls == 2, "知识库模式由模型写 SQL（每次一条）"
+    assert stub.plan_calls == 2, "CLI 默认走受限参数生成（每次一问）"
+    assert stub.sql_calls == 0, "CLI 默认不再由模型写 SQL"
 
 
 # ---------------------------------------------------------------------------

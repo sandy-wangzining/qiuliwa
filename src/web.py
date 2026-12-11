@@ -401,14 +401,22 @@ async def health() -> dict:
 
 @app.post("/api/ask", dependencies=[Depends(require_token)])
 async def ask(req: AskRequest, request: Request, owner_id: str = Depends(require_token)) -> StreamingResponse:
-    return await _ask(req, request, owner_id=owner_id)
+    """旧入口：默认也走受限参数编译；`QIULIWA_LEGACY_SQL=1` 回退一个 release。
+
+    `getattr` 是给测试替身的：大量测试把 `web.get_settings` 换成没有这个字段的
+    `SimpleNamespace`，缺少它时按"不启用旧路径"处理。
+    """
+    return await _ask(
+        req, request, owner_id=owner_id,
+        structured=not getattr(get_settings(), "legacy_sql", False),
+    )
 
 
 @app.post("/api/query", dependencies=[Depends(require_token)])
 async def query(
     req: AskRequest, request: Request, owner_id: str = Depends(require_token),
 ) -> StreamingResponse:
-    """页面主入口：各模式共用受限参数编译，旧 /api/ask 保持兼容。"""
+    """页面主入口：各模式共用受限参数编译，**不受** `QIULIWA_LEGACY_SQL` 影响。"""
     return await _ask(req, request, owner_id=owner_id, structured=True)
 
 

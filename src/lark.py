@@ -672,6 +672,8 @@ def handle_question(question: str, chat_id: str) -> None:
                 conversation=conversation,
                 # 审计里的"谁"：飞书这边是群/人（`chat_id`），和网页的 IP 一个用途
                 source=f"lark:{chat_id}",
+                # 默认与网页一样走受限参数编译；`QIULIWA_LEGACY_SQL=1` 回退旧路径。
+                structured=not get_settings().legacy_sql,
             )
             try:
                 store.save(conversation)

@@ -38,7 +38,8 @@ Ossie 模式读取独立语义模型，支持 Apache Ossie `0.3.0.dev0` 规范�
 取数的步骤是确定的——解析、检索、生成、校验、执行、呈现，顺序不变。让模型自由决定"下一步调什么工具"只会带来三个问题：可能跳步骤（不查 schema 直接编字段名）、可能乱调（浪费 token）、出了错难以定位。唯一的循环嵌在 SQL 生成环节：`生成 → 校验 → 失败带错误重来`，硬上限 3 次。
 
 **2. 网页单表取数由代码编译 SQL。** 模型解析问题并填写筛选、排序和 Top N，代码根据模式选定的指标定义生成 SQL。
-用户确认条件后可以直接复跑。模型也负责出图和解读，原有 CLI 及 `/api/ask` 的知识库模式仍使用 SQL 生成模型。
+用户确认条件后可以直接复跑。模型也负责出图和解读。CLI、飞书和旧 `/api/ask` 默认同样走受限参数编译；
+把 `QIULIWA_LEGACY_SQL` 设为 1 时，这三条入口回退到模型直接写 SQL 的旧路径（一个 release 的兼容开关）。
 
 **3. 信任放在代码上，不是提示词上。**
 MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张历史表。护栏在 `src/guard.py` 里硬拦，不指望模型自觉。
@@ -115,7 +116,8 @@ MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张�
 **这两条重试都是有界的**，不会无限烧。
 
 调小 `QIULIWA_MODEL_PARSE` / `QIULIWA_MODEL_INTERPRET` 到便宜模型是最直接的省钱办法——
-`QIULIWA_MODEL_SQL` 用于生成受限查询参数、旧入口的 SQL，以及 agent 路由，建议选择能稳定遵循结构约束的模型。
+`QIULIWA_MODEL_SQL` 用于生成受限查询参数、agent 路由，以及启用 `QIULIWA_LEGACY_SQL` 时的旧入口 SQL，
+建议选择能稳定遵循结构约束的模型。
 
 ### 扫描量
 
@@ -284,12 +286,13 @@ qiuliwa/
 | `QIULIWA_LLM_PROVIDER` | `openai` | `openai`（兼容端点，含 DeepSeek/内网网关）或 `anthropic` | 换供应商 |
 | `QIULIWA_LLM_BASE_URL` | 空 | 兼容端点的地址 | 内网网关；留空走官方 |
 | `QIULIWA_LLM_API_KEY` | 空 | 模型服务密钥，未配置时网页可浏览目录和历史 | 启用自然语言取数时填写 |
-| `QIULIWA_MODEL_SQL` | 空 | 网页取数的参数模型、旧入口的 SQL 生成模型、agent 路由模型 | 换模型 |
+| `QIULIWA_MODEL_SQL` | 空 | 网页取数的参数模型、agent 路由模型；启用 `QIULIWA_LEGACY_SQL` 时也生成旧入口 SQL | 换模型 |
 | `QIULIWA_MODEL_PARSE` | 空 | 意图解析的模型（留空回落到 `MODEL_SQL`） | 想省钱 |
 | `QIULIWA_MODEL_INTERPRET` | 空 | 解读的模型（同上） | 想省钱 |
 | `QIULIWA_MODEL_CHART` | 空 | 出图 option 的模型，留空依次回落到 `MODEL_INTERPRET` 和 `MODEL_SQL` | 单独指定出图模型 |
 | `QIULIWA_LLM_TIMEOUT_SECONDS` | `120` | 每次模型请求的上限，实际还取整轮剩余时间的较小值 | 网关慢/想更快失败 |
 | `QIULIWA_LLM_MAX_RETRIES` | `2` | 模型网络错误最多重试次数，退避和 `Retry-After` 计入整轮预算 | 同上 |
+| `QIULIWA_LEGACY_SQL` | `0` | 设为 1 时 CLI / 飞书 / 旧 `/api/ask` 回退到模型写 SQL；网页 `/api/query` 始终编译，不受影响 | 灰度回退时 |
 
 ### MaxCompute
 
@@ -459,7 +462,8 @@ curl -N -X POST http://127.0.0.1:18050/api/query \
 
 `/api/query` 使用 SSE 返回进度和结果。继续追问时传回结果里的 `conversation_id`，并沿用原 `query_mode`。
 支持 `knowledge`（默认）、`ossie` 和 `mcs`。需要复跑时提交结果返回的 `query_conditions`，请求字段名为 `conditions`。
-启用令牌的服务需传 `X-QIULIWA-Token` 请求头。`/api/ask` 保留旧调用方式。`GET /api/health` 是存活探针，
+启用令牌的服务需传 `X-QIULIWA-Token` 请求头。`/api/ask` 保留旧请求形状，默认同样走受限参数编译；
+把 `QIULIWA_LEGACY_SQL` 设为 1 可回退到模型写 SQL。`GET /api/health` 是存活探针，
 `GET /api/catalog?query_mode=ossie` 用来读取对应的指标目录。
 [请求字段和复跑示例](query-conditions.md#http-api)
 
@@ -659,7 +663,7 @@ call_revenue 的口径是什么
 | 2 指标定位 | 代码 | 指标名 → 卡片 | 匹配不到说"未录入"，不猜表 |
 | 3 实体解析 | 代码 | "sitin" → `app_name='sitin'` | 查不到就报错让用户确认 |
 | 4 时间换算 | 代码 | "昨天" → `pt='20260925'` | 分区未产出 → 回退或明确报错 |
-| 5 准备 SQL | LLM + 代码 | 网页单表编译结构化参数，多表按声明拼装，旧知识库入口生成 SQL | 自然语言请求可带错误重试，已确认条件校验不通过时直接返回原因 |
+| 5 准备 SQL | LLM + 代码 | 网页、CLI、飞书和旧 `/api/ask` 编译结构化参数，多表按声明拼装；`QIULIWA_LEGACY_SQL=1` 时旧入口回到模型生成 SQL | 自然语言请求可带错误重试，已确认条件校验不通过时直接返回原因 |
 | 6 护栏校验 | 代码 | SQL → 通过 / 拒绝+原因 | 拒绝原因回灌给模型重来 |
 | 7 执行 | 代码 | SQL → DataFrame | 报错信息回灌给模型重来 |
 | 8a 图表 | LLM+代码 | DataFrame → ECharts option | 校验不过重试，最终降级为只给数 |
@@ -803,7 +807,8 @@ partition: {key: pt, format: yyyymmdd, timezone: America/New_York} # 其他表�
 已编译的 SQL 执行失败时直接返回原因，避免重复提交。
 [查询条件](query-conditions.md)
 
-CLI 和 `/api/ask` 的旧知识库单表路径仍将原始问题、卡片口径和代码算出的约束交给 SQL 模型。
+CLI、飞书和 `/api/ask` 默认与网页一样编译受限参数。只有把 `QIULIWA_LEGACY_SQL` 设为 1 时，
+旧知识库单表路径才把原始问题、卡片口径和代码算出的约束交给 SQL 模型。
 多表指标和归因切片优先按声明拼装。
 
 prompt 不是手写的，是从知识库填出来的。四个来源拼在一起：
@@ -845,8 +850,8 @@ os  string  -- 操作系统：1=iOS, 2=Android        ← 模型知道要过滤 
 模型一次都不参与：
 
 ```
-网页单表：参数编译 SQL    → 护栏校验
-旧入口单表：模型生成 SQL  → 护栏校验
+网页/CLI/飞书/旧 API：参数编译 SQL → 护栏校验
+旧入口单表（QIULIWA_LEGACY_SQL=1）：模型生成 SQL → 护栏校验
 多表指标：按关联规则拼 SQL → 护栏校验
 归因切片：按口径和维度拼 SQL → 护栏校验
 ```
@@ -1295,7 +1300,7 @@ python -m src.card_draft knowledge/metrics/sitin.md --write  # 起草并写回
 
 | 层 | 位置 | 内容 |
 |---|---|---|
-| 生成期 | `src/query_compile.py` / `src/generate.py` | 网页使用受限参数和代码编译，旧入口用提示词约束 SQL。编译只接收声明过的字段、算子和值 |
+| 生成期 | `src/query_compile.py` / `src/generate.py` | 网页与默认的旧入口都使用受限参数和代码编译；`QIULIWA_LEGACY_SQL=1` 时旧入口用提示词约束 SQL。编译只接收声明过的字段、算子和值 |
 | 提交期 | `src/guard.py` | 结构检查 + **四族义务**（partition / row_filter / group_by / measure），见「[6] 护栏](#6-护栏结构检查--四族义务以及四个容易写错的地方)」。关键一条：义务要**在每个顶层 OR 分支里各自成立**——`pt='x' OR 1=1` 里字面量在场、分区裁剪却失效，只查"在不在"是拦不住的 |
 | 账号层 | RAM 子账号 | 只给 Select。SQL 被绕过也改不了数据 |
 
