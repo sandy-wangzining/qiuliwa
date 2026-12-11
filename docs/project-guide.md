@@ -1141,6 +1141,7 @@ python scripts/evaluate_queries.py --source fixture      # 真模型 + 样例数
 |---|---|
 | `test_guard.py` 参数化 | 坏 SQL 全部拦截，含 `t.*`、逗号 join、分区范围跑偏、口径过滤漏写、隐私字段；反过来，**语义一样就不许误拦**（口径过滤的空格 / 标点空格 / 表别名、`BETWEEN` 和单值 `IN` 分区、别的字段上的 8 位数字）；`extra_filters` 要认出**模型自己多写的过滤**（漏了就静默换了个口径），同时不能把分区裁剪 / 卡片口径 / 实体过滤 / 注释里的条件误报成"多写的" |
 | `test_kb_integrity.py` | **知识库自身**：别名不冲突、维度在表里存在、口径过滤可满足；**改了文件不用重启**（卡片 / 业务字典都按 mtime 热更新，改坏了保留上一版） |
+| `test_card_lint.py` | **schema-aware 列引用**：`compute.expression`、多表分量、`required_filters`、`blocked_filters`、计算维度里的列必须存在于来源表（`sum(amout)` 这类拼写错误不再等到线上执行） |
 | `test_partition.py` | 分区缺失时明确失败，**绝不返回 0**；任意区间端点、时间粒度词表；**跨年区间读成次年并说出来**（`2025年12月到2月`），而同月反日 / 显式写错年份的**仍然报错**（把它当跨年读会变成一年的区间） |
 | `test_invariants.py` | 跨模块的不变量（扫源码，不跑业务）：每个 `partition_exists` 调用点都传了 `is_cancelled`、**执行的那条 SQL 就是校验过的那条**。放在这里是因为这个项目反复踩"同一个教训只落在第一次踩坑的调用点" |
 | `test_attribution.py` | 归因（这是最厚的一处，因为它踩过的坑最多）：**工具回数据不回成品回答**（`data_only`）、**模型写的报告就是最终回答**、模型可以多查几次**每次换一个切片**（且拆切片那些问句也按归因处理——模式挂在轮次上）、每条 SQL 都带分区/口径/粒度列、**期列标了天数且不被加千分位**、没声明的维度会被拒并给出可拆清单、**`{date}` 锚定的卡片不做多天归因**、没有可拆维度的卡片不做归因。另有四组各钉一类真实故障：①**切片 SQL 的每个谓词都来自卡片或代码**（模型插入不进去），拼不出来或没过护栏时**退回让模型写**；②**报告格式在这一轮的系统提示词里**、材料里不许出现模板占位符，归因轮的输出上限比普通取数大（否则报告会被截断在半句话上）、步数上限装得下工具额度；③**会话历史里恰好一条、存的是模型写的报告**（不是给模型的材料），被拒的切片、模型没写报告、追问继承归因意图这几种形状各有一条；④**材料里的「已查 / 还没查」**账本，且本次这一片要算进「已查」。**反面**：普通取数仍然是工具原文当回答（不许模型复述） |
@@ -1394,7 +1395,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 
 | 想做什么 | 怎么做 | 要重启吗 |
 |---|---|---|
-| 加一个知识库指标 | 在 `knowledge/metrics/sitin.md` 补口径和参考 SQL，核对后运行 `python -m pytest tests/test_kb_integrity.py` | 不用 |
+| 加一个知识库指标 | 在 `knowledge/metrics/sitin.md` 补口径和参考 SQL，核对后运行 `python -m pytest tests/test_kb_integrity.py tests/test_card_lint.py` | 不用 |
 | 同步各模式的口径 | 更新启用该指标的模式定义，再分别与参考 SQL 对账。[口径验证](query-conditions.md#问题回放) | 不用 |
 | 导出完整 Ossie 模型 | `python -m src.ossie --dump output/ossie-model-0.3.yaml`，合并主模型与增量 | 不用 |
 | 加一张表 | `python -m src.sync_schema --source odps`（结构）+ `--ddl --etl`（建表语句 / 线上算法） | 不用 |
