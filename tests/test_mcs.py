@@ -131,20 +131,27 @@ def test_rejects_incomplete_or_ambiguous_query_contract(local_model, problem, re
         McsCatalog(path)
 
 
-def test_invalid_mcs_catalog_recovers_without_affecting_other_modes(local_model, monkeypatch):
+def test_invalid_mcs_catalog_keeps_last_valid_version(local_model, monkeypatch):
+    """热更新失败保留上一版继续服务；首次加载仍 fail-fast，不影响其他模式。"""
     path, rule_path = local_model
     catalog = McsCatalog(path)
     monkeypatch.setattr("src.mcs.get_mcs_catalog", lambda: catalog)
     old = catalog.snapshot()
     clean_rules = rule_path.read_text(encoding="utf-8")
     rule_path.write_text("partitions: {}\nmetrics: {}\n", encoding="utf-8")
-    with pytest.raises(KnowledgeBaseError):
-        web._query_kb("mcs").snapshot()
-    assert old.match_metric("支付金额").metric == "payment_amount"
+    assert not catalog.refresh_if_changed()
+    assert catalog.reload_failures == 1
+    assert catalog.snapshot().match_metric("支付金额").metric == "payment_amount"
     assert web._query_kb("knowledge").snapshot().match_metric("退款率")
+    # 首次加载没有已验证版本可退，必须把配置错误抛出来。
+    with pytest.raises(KnowledgeBaseError):
+        McsCatalog(path)
     rule_path.write_text(clean_rules.replace("支付金额,", "收款合计,"), encoding="utf-8")
-    current = web._query_kb("mcs").snapshot()
+    assert catalog.refresh_if_changed()
+    assert catalog.reload_failures == 0
+    current = catalog.snapshot()
     assert current.match_metric("收款合计").metric == "payment_amount"
+    assert old.match_metric("支付金额").metric == "payment_amount"
 
 
 # ---------------------------------------------------------------------------

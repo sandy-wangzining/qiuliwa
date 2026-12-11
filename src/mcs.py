@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 import threading
 from functools import lru_cache
@@ -26,6 +27,7 @@ from src.vendor.apache_ossie.loading import UniqueKeyLoader, unique_json_object
 _IDENTIFIER = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 _SOURCE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*){1,2}")
 RULES_NAME = "rules.yaml"
+logger = logging.getLogger(__name__)
 
 
 class MetricRules(BaseModel):
@@ -240,6 +242,9 @@ class McsCatalog(MetricCatalog):
         self._lock = threading.Lock()
         self._stamp = ()
         super().__init__([], {}, mode="mcs")
+        self.reloads = 0
+        self.reload_failures = 0
+        self._failed_stamp = None
         self.refresh_if_changed()
 
     def _files_stamp(self) -> tuple[tuple[int, int], ...]:
@@ -247,10 +252,14 @@ class McsCatalog(MetricCatalog):
         return tuple((item.st_mtime_ns, item.st_size) for item in info)
 
     def refresh_if_changed(self) -> bool:
+        # `_stamp == ()` 表示还没有成功加载过：构造时的首次失败必须抛出去
+        # （配置错要在启动时就暴露）。已经有可用版本后，热更新失败只记日志、
+        # 保留旧版继续服务——文件可能正写到一半，也可能是手改出了语法错误。
         with self._lock:
+            stamp = None
             try:
                 stamp = self._files_stamp()
-                if stamp == self._stamp:
+                if stamp == self._stamp or stamp == self._failed_stamp:
                     return False
                 export = _load_yaml(self.path)
                 rules = QueryRules.model_validate(_load_yaml(self.rules_path))
@@ -267,8 +276,27 @@ class McsCatalog(MetricCatalog):
                     location = ".".join(map(str, first["loc"]))
                     detail = f"配置 {location} 无效：{first['msg']}"
                 message = f"MaxCompute 本地语义包 {self.path.name} 无法加载：{detail}"
-                raise KnowledgeBaseError(message) from error
+                if self._stamp == ():
+                    raise KnowledgeBaseError(message) from error
+                if stamp is not None:
+                    self._failed_stamp = stamp
+                self.reload_failures += 1
+                level = logging.WARNING if self.reload_failures < 3 else logging.ERROR
+                logger.log(
+                    level,
+                    "MaxCompute 语义包更新失败，继续使用已验证版本（第 %d 次）：%s "
+                    "keyword=mcs_reload_failed",
+                    self.reload_failures, message,
+                )
+                return False
             self._pair, self._stamp = pair, stamp
+            self._failed_stamp = None
+            self.reloads += 1
+            self.reload_failures = 0
+            logger.info(
+                "MaxCompute 语义包已热更新 指标=%d 表=%d keyword=mcs_reloaded",
+                len(self.cards), len(self.schema),
+            )
             return True
 
 

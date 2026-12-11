@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import re
 import threading
 from collections import Counter
@@ -24,6 +25,8 @@ from src.guard import mask_literals
 from src.sql_expression import bare_measure, parse_expression
 
 MODEL_PATH = OSSIE_MODEL_PATH
+logger = logging.getLogger(__name__)
+
 # 手写的语义层增量：与导出的主模型同目录。重新导出主模型不会覆盖它。
 OVERRIDES_NAME = "extra.yaml"
 _IDENTIFIER = re.compile(r"^[a-zA-Z_]\w*$")
@@ -413,6 +416,8 @@ class OssieKnowledgeBase(MetricCatalog):
         self.document, cards, schema = self._read_version(self._model_stamp)
         super().__init__(cards, schema, mode="ossie")
         self.reloads = 0
+        self.reload_failures = 0
+        self._failed_stamp = None
 
     def _model_files_stamp(self) -> tuple[tuple[int, int], tuple[int, int] | None]:
         def stamp(path: Path) -> tuple[int, int]:
@@ -585,15 +590,37 @@ class OssieKnowledgeBase(MetricCatalog):
             raise KnowledgeBaseError(f"Ossie 模型 {self.path.name} 无法加载：{error}") from error
 
     def refresh_if_changed(self) -> bool:
+        # 热更新失败不能把已在服务的模型一起弄丢：文件可能正被写到一半，
+        # 也可能是手改出了语法错误。保留上一份**已验证**的 _pair/_stamp，
+        # snapshot() 继续服务旧版；构造时的首次加载仍然 fail-fast（见 __init__）。
         with self._reload_lock:
-            stamp = self._model_files_stamp()
-            if stamp == self._model_stamp:
+            stamp = None
+            try:
+                stamp = self._model_files_stamp()
+                if stamp == self._model_stamp or stamp == self._failed_stamp:
+                    return False
+                document, cards, schema = self._read_version(stamp)
+            except (KnowledgeBaseError, OSError, TypeError, ValueError) as error:
+                if stamp is not None:
+                    self._failed_stamp = stamp
+                self.reload_failures += 1
+                level = logging.WARNING if self.reload_failures < 3 else logging.ERROR
+                logger.log(
+                    level,
+                    "Ossie 模型更新失败，继续使用已验证版本（第 %d 次）：%s keyword=ossie_reload_failed",
+                    self.reload_failures, error,
+                )
                 return False
-            document, cards, schema = self._read_version(stamp)
             self.document = document
             self._pair = cards, schema
             self._model_stamp = stamp
+            self._failed_stamp = None
             self.reloads += 1
+            self.reload_failures = 0
+            logger.info(
+                "Ossie 模型已热更新 指标=%d 数据集=%d keyword=ossie_reloaded",
+                len(cards), len(schema),
+            )
             return True
 
 

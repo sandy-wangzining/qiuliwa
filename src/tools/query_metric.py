@@ -4577,27 +4577,71 @@ def _run_impl(
         result = to_query_result(df, sql, ctx.table, partition_clause)
         # 必需分量在某天为 NULL：分区可能存在但 0 行，或上游没有产出。compute 里的
         # coalesce 会把缺数当 0，利润/退款率会静默失真；必须在交付前停下。
-        # 只在没有业务分组/实体筛选时检查：按产品/渠道分组时，某个产品当天没有
-        # 支付或退款是正常的，不能误判成数据缺口。
-        if card.is_multi_table and not ctx_group_dimension and not entity_filters:
+        # 按产品/渠道分组时，**单个分组**没有支付或退款可能只是该产品当天确实
+        # 没有事件，不能误判成数据缺口；但整侧分量在所有结果行里都是 NULL，说明
+        # 本次查询窗口内这一侧一行都没有，仍是结构性缺数，必须拒绝。
+        if card.is_multi_table:
+            grouped = bool(ctx_group_dimension) or bool(entity_filters)
+
+            def _component_has_rows(component) -> bool:
+                """分量表在本次分区内是否**全局**有行。
+
+                分组/实体路径下「整列 NULL」有两种可能：该产品当天确实没有
+                支付/退款（合法，公式 coalesce 后可以是负数），或上游整侧 0 行
+                （结构性缺数）。只在可疑时做一次 `SELECT 1 ... LIMIT 1` 探测：
+                有行就保留结果，无行才拒绝。
+                """
+                probe = (
+                    f"SELECT 1 AS present FROM {component.table} "
+                    f"WHERE {partition_clause} LIMIT 1"
+                )
+                try:
+                    frame = datasource.execute(
+                        probe, is_cancelled=cancelled, deadline=deadline,
+                    )
+                except Exception as error:  # noqa: BLE001
+                    logger.warning("分量覆盖探测失败，按有数据处理：%s", error)
+                    return True
+                return frame is not None and len(frame) > 0
+
             missing_required = []
+            missing_but_covered: list[str] = []
             for component in card.components:
                 if component.missing == "zero" or component.key not in result.columns:
                     continue
                 index = result.columns.index(component.key)
-                if any(row[index] is None for row in result.rows):
+                values = [row[index] for row in result.rows]
+                if grouped:
+                    missing = bool(values) and all(value is None for value in values)
+                    if missing and _component_has_rows(component):
+                        # 表里别的产品/别的实体有数，当前分组没有事件是业务事实。
+                        missing = False
+                        missing_but_covered.append(component.key)
+                else:
+                    missing = any(value is None for value in values)
+                if missing:
                     missing_required.append(component.key)
+            if missing_but_covered:
+                note("guard", f"分量分组内缺数但表全局有数据：{'、'.join(missing_but_covered)}")
             if missing_required:
                 note("guard", f"必需分量缺数：{'、'.join(missing_required)}")
-                return _result(
-                    ok=False,
-                    question=question,
-                    message=(
+                if grouped:
+                    detail = (
+                        f"必需分量 {'、'.join(missing_required)} 在本次查询的所有分组里都没有数据。"
+                        f"整侧分量在查询区间内一行都没有，把缺数当成 0 会让结果静默失真，"
+                        f"所以这次没有交付。请核对对应表的 ETL 产出后再查。"
+                    )
+                else:
+                    detail = (
                         f"必需分量 {'、'.join(missing_required)} 在部分日期没有数据。"
                         f"分区可能存在但 0 行，也可能上游没有产出；"
                         f"把缺数当成 0 会让结果静默失真，所以这次没有交付。"
                         f"请核对对应表的 ETL 产出后再查。"
-                    ),
+                    )
+                return _result(
+                    ok=False,
+                    question=question,
+                    message=detail,
                     sql=sql,
                     card=card,
                     intent=intent,

@@ -4842,6 +4842,75 @@ def test_多表按周汇总_必需分量某天0行必须拒绝(tmp_path, out):
         assert "必需分量" in result.message
 
 
+@pytest.mark.parametrize(
+    ("question", "intent"),
+    [
+        (
+            "昨天各产品的净收入",
+            {"metric": "net_revenue", "entity": None, "time": {"expr": "昨天"},
+             "dimensions": ["产品"], "filters": []},
+        ),
+        (
+            "昨天haven的净收入",
+            {"metric": "net_revenue", "entity": {"type": "app", "value": "haven"},
+             "time": {"expr": "昨天"}, "dimensions": [], "filters": []},
+        ),
+    ],
+    ids=["按产品分组", "实体筛选"],
+)
+def test_多表分组路径_必需分量整列NULL必须拒绝(tmp_path, out, question, intent):
+    """R-P0-02：支付分区声明就绪但 0 行时，分组/实体路径不能交付 -退款额。
+
+    未分组路径原有「任意一行 NULL 即拒绝」；分组路径此前整段跳过检查，
+    于是 haven 的支付整列为 NULL 仍交付 net_revenue=-10。单个分组没有支付
+    可能只是该产品当天没有事件，不能误判；但所有行都为 NULL 是整侧分量缺数。
+    """
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[],
+        refunds=[_row("u1", 10.0, "20260925")],
+        ready={
+            "dwd_trade_payment_di": ["20260925"],
+            "dwd_trade_refund_di": ["20260925"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=fixture)
+    result = pipeline.run(
+        question, llm=StubLLM(intent=intent), kb=KnowledgeBase(), datasource=ds,
+        today=TODAY, output_dir=out, structured=True,
+    )
+    assert not result.ok and result.result is None, result.message
+    assert "必需分量" in result.message and "pay" in result.message, result.message
+
+
+def test_多表分组路径_可选分量0行按0计且支付有数正常交付(tmp_path, out):
+    """R-P0-02 对照：退款声明 missing: zero，分组路径下 0 行补齐为 0 照常交付。"""
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 10.0, "20260925")],
+        refunds=[],
+        ready={
+            "dwd_trade_payment_di": ["20260925"],
+            "dwd_trade_refund_di": ["20260925"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天各产品的净收入",
+        llm=StubLLM(intent={
+            "metric": "net_revenue", "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": ["产品"], "filters": [],
+        }),
+        kb=KnowledgeBase(), datasource=ds, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    row = result.result.rows[0]
+    columns = result.result.columns
+    assert row[columns.index("app_name")] == "haven"
+    # 可选分量的原始列保留 NULL（公式里 coalesce 按 0 计），净收入仍是 10。
+    assert float(row[columns.index("net_revenue")]) == pytest.approx(10.0)
+
+
 def test_单值_HAVING_不补0(tmp_path, out):
     """QH-09：被 HAVING 排除的空结果不能再按 missing: zero 补成 0。"""
     from src.models import QueryConditions
@@ -5060,3 +5129,57 @@ def test_单日查询的首段范围只写日期(kb, ds, out):
     assert result.ok, result.message
     scope = result.message.split("\n\n", 1)[0]
     assert "查询范围：20260925" in scope and "haven" in scope
+
+
+def test_多表实体筛选_单产品只有退款但支付表全局有数_正常交付(tmp_path, out):
+    """R2-P1-01：不能因为当前产品只有退款就拒绝；支付表全局有别的产品即可。"""
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 10.0, "20260925")],
+        refunds=[_row("u2", 7.0, "20260925", app="sitin")],
+        ready={
+            "dwd_trade_payment_di": ["20260925"],
+            "dwd_trade_refund_di": ["20260925"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天 sitin 的净收入",
+        llm=StubLLM(intent={
+            "metric": "net_revenue",
+            "entity": {"type": "app", "value": "sitin"},
+            "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+        }),
+        kb=KnowledgeBase(), datasource=ds, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    rows = result.result.rows
+    columns = result.result.columns
+    assert float(rows[0][columns.index("net_revenue")]) == pytest.approx(-7.0)
+
+
+def test_多表分组_退款专用产品不被误拒_与实体筛选一致(tmp_path, out):
+    """同一份数据：按产品分组能看到 sitin=-7，实体筛选到 sitin 也不能拒绝。"""
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 10.0, "20260925")],
+        refunds=[_row("u2", 7.0, "20260925", app="sitin")],
+        ready={
+            "dwd_trade_payment_di": ["20260925"],
+            "dwd_trade_refund_di": ["20260925"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天各产品的净收入",
+        llm=StubLLM(intent={
+            "metric": "net_revenue", "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": ["产品"], "filters": [],
+        }),
+        kb=KnowledgeBase(), datasource=ds, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    columns = result.result.columns
+    rows = {row[columns.index("app_name")]: row for row in result.result.rows}
+    assert float(rows["sitin"][columns.index("net_revenue")]) == pytest.approx(-7.0)
+    assert float(rows["haven"][columns.index("net_revenue")]) == pytest.approx(10.0)
