@@ -22,7 +22,7 @@ from typing import Any
 
 from src.harness.base import ToolContext, ToolResult
 from src.harness.metrics import ERR_INVALID_CALL, ERR_TOOL_FAILED
-from src.catalog import KnowledgeBaseError, MetricCatalog, load_entities, metric_suggestions
+from src.catalog import KnowledgeBaseError, MODE_LABELS, MetricCatalog, load_entities, metric_suggestions
 
 logger = logging.getLogger(__name__)
 
@@ -177,7 +177,7 @@ class QueryKnowledgeTool:
                 message="表结构缓存是空的，先跑 sync_schema 同步",
                 error_type=ERR_TOOL_FAILED,
             )
-        lines = [f"知识库里共 {len(kb.schema)} 张表：", ""]
+        lines = [f"{MODE_LABELS[kb.mode]}里共 {len(kb.schema)} 张表：", ""]
         for _name, schema in sorted(kb.schema.items()):
             parts = "、".join(f"{p.name}" for p in schema.partitions) or "无分区"
             comment = schema.comment or "（无表注释）"
@@ -192,8 +192,8 @@ class QueryKnowledgeTool:
             return ToolResult(
                 ok=False,
                 message=(
-                    f"知识库里没有表「{target}」。相近的有：{_suggest_tables(kb, target)}。"
-                    f"如果确实需要这张表，先把它同步进知识库"
+                    f"{MODE_LABELS[kb.mode]}里没有表「{target}」。相近的有：{_suggest_tables(kb, target)}。"
+                    f"如果确实需要这张表，先把它同步进当前模式"
                 ),
                 error_type=ERR_TOOL_FAILED,
             )
@@ -236,7 +236,10 @@ class QueryKnowledgeTool:
 
     def _metric_list(self, kb: MetricCatalog, target: str) -> ToolResult:
         if not kb.cards:
-            return ToolResult(ok=False, message="知识库里还没有指标卡片", error_type=ERR_TOOL_FAILED)
+            return ToolResult(
+                ok=False, message=f"{MODE_LABELS[kb.mode]}里还没有指标卡片",
+                error_type=ERR_TOOL_FAILED,
+            )
         lines = [f"已录入 {len(kb.cards)} 个指标：", ""]
         # 262 个指标全量列出有 5k+ 字符，聊天窗口读不完；给前 30 个 + 网页目录。
         shown = kb.cards[:30]
@@ -263,7 +266,7 @@ class QueryKnowledgeTool:
             return ToolResult(
                 ok=False,
                 message=(
-                    f"知识库里没有指标「{target}」。{hint}"
+                    f"{MODE_LABELS[kb.mode]}里没有指标「{target}」。{hint}"
                     f"完整目录见网页「指标目录」。"
                 ),
                 error_type=ERR_TOOL_FAILED,

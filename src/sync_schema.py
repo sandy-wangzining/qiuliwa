@@ -51,7 +51,14 @@ DEFAULT_DDL_DIR = Path(os.environ.get("QIULIWA_DDL_DIR", ""))
 ALLOWED_PREFIXES = ("dim_", "dwd_", "dws_")
 # 临时备份表（如 dwd_trade_waffo_settlement_di_bak_20261020）不是数仓模型的一部分：
 # 口径与主表相同、通常没有注释，收进数据字典只会让 agent 把备份当正式表去查。
-_BACKUP_TABLE = re.compile(r"_bak_\d{8}$", re.IGNORECASE)
+_BACKUP_TABLE = re.compile(
+    r"(?:^|_)(?:bak|backup)(?:_\d{8})?(?:_|$)", re.IGNORECASE,
+)
+# 影子/临时测试表（如 dws_x_wf_test_20261207、..._wf_shadow_test_20261207）
+# 也不是数仓模型：它们通常没有注释、口径随时会变，收进来只会污染路由。
+_TEST_TABLE = re.compile(
+    r"(?:^|_)(?:test|shadow_test|tmp|temp)(?:_\d{8})?(?:_|$)", re.IGNORECASE,
+)
 
 _CREATE = re.compile(
     r"create\s+(?:external\s+)?table\s+(?:if\s+not\s+exists\s+)?([\w.`]+)\s*\(",
@@ -248,7 +255,7 @@ def sync_from_ddl(ddl_dir: Path) -> tuple[dict[str, TableSchema], list[str]]:
             continue
         if not schema.bare_name.startswith(ALLOWED_PREFIXES):
             continue
-        if _BACKUP_TABLE.search(schema.bare_name):
+        if _BACKUP_TABLE.search(schema.bare_name) or _TEST_TABLE.search(schema.bare_name):
             continue
         # 用裸表名当 key，和 odps 源、和现网的 schema_cache.json 保持一致——
         # 用 DDL 里的 `sitindw.xxx` 当 key 会让所有按裸名查表的地方
@@ -272,7 +279,7 @@ def sync_from_odps(project: str, endpoint: str, prefixes: tuple[str, ...] = ALLO
     cache: dict[str, TableSchema] = {}
     for prefix in prefixes:
         for t in o.list_tables(prefix=prefix):
-            if _BACKUP_TABLE.search(t.name):
+            if _BACKUP_TABLE.search(t.name) or _TEST_TABLE.search(t.name):
                 continue
             schema = o.get_table(t.name)
             cache[schema.name] = TableSchema(

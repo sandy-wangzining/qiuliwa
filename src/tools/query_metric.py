@@ -46,6 +46,7 @@ from src.catalog import (
     MetricCatalog,
     MetricNotRecorded,
     load_entities,
+    metric_suggestions,
     name_boundary_re,
     normalize_name,
 )
@@ -1752,6 +1753,25 @@ def _recheck_metric_by_alias(
     unrecorded = _unrecorded_metric_error(text, kb)
     if unrecorded:
         return card, unrecorded
+    # **比率问法不能落到普通金额/计数卡。** 「复购率」不在已知短语表里时，
+    # 模型会选一张最近似的已录入卡并执行；问句带「率/比例/占比/除以」而所选卡
+    # 不是比率卡、也没有未遮别名证据时，先澄清并给相近指标。
+    ratio_match = _RATIO_QUESTION_RE.search(text)
+    if ratio_match:
+        is_ratio = card.compute.is_ratio
+        if is_ratio is None:
+            is_ratio = "/" in card.compute.expression
+        if not is_ratio and not kb.has_unblocked_alias(card, text):
+            suggestions = metric_suggestions(kb.cards, text)
+            hint = (
+                "相近的已录入指标：" + "、".join(suggestions) + "。"
+                if suggestions else "没有找到相近的已录入指标。"
+            )
+            return card, (
+                f"「{ratio_match.group(0)}」是比率类问法，但「{card.metric}」是普通"
+                f"金额/计数指标，不能按它代答；本次没有执行取数。{hint}"
+                f"如果确实需要这个比率，请让口径 owner 补充指标卡片。"
+            )
     # 模糊评价/裸排名问法：没有指标证据时先澄清指标，0 执行。
     if allow_vague:
         vague = _vague_metric_error(text, kb)
@@ -2535,6 +2555,45 @@ def _membership_filter_error(question: str, sql: str, card: MetricCard) -> str:
     )
 
 
+_ROW_LEVEL_HINT = re.compile(r"单笔|每笔|逐笔|明细|每一条|每条")
+_AGGREGATE_AMOUNT_HINT = re.compile(
+    r"(金额|收入|营收|退款|花费|成本|利润|付费)[^。；;！!？?\n]{0,12}"
+    r"(大于|超过|高于|小于|低于|不少于|不超过|>=|<=|>|<)"
+)
+_ROW_AMOUNT_FILTER = re.compile(r"\bwhere\b[\s\S]{0,500}?\bamount\b\s*(?:>|<|>=|<=|=)\s*\d", re.I)
+
+
+def _aggregate_threshold_row_filter(question: str, sql: str, card: MetricCard) -> str:
+    """聚合金额条件被写成行级 WHERE 时拦下（旧模型 SQL 路径）。
+
+    「支付金额大于 1 的金额合计」在网页编译器里是 `HAVING sum(amount) > 1`；
+    CLI/飞书/旧 `/api/ask` 的模型 SQL 可能写成 `WHERE amount > 1`，于是只统计
+    单笔大于 1 的交易，2599.05 而不是全量 2617.86。只对 `sum(amount)` 单表卡、
+    且原话没有「单笔/每笔/明细」时生效；让模型按 HAVING 重写，重试仍失败就
+    如实放弃，不交付行级过滤后的数。
+    """
+    if card.is_multi_table:
+        return ""
+    # 退款配对卡的「金额大于 N」是**单笔明细**筛选，由
+    # `_amount_threshold_requirement` 专门处理，不属于聚合 HAVING。
+    if card.metric in {"refund_count", "refund_amount"}:
+        return ""
+    if not re.search(r"\bsum\s*\(\s*amount\s*\)", card.compute.expression, re.I):
+        return ""
+    if _ROW_LEVEL_HINT.search(question or ""):
+        return ""
+    if not _AGGREGATE_AMOUNT_HINT.search(question or ""):
+        return ""
+    if not _ROW_AMOUNT_FILTER.search(sql or ""):
+        return ""
+    return (
+        "原话是聚合金额条件（如「支付金额大于 1」），SQL 却把阈值写成了行级 "
+        "`WHERE amount > 1`，只统计单笔大于阈值的交易。请把条件改写成 "
+        "`HAVING sum(amount) > 1`；如果用户确实说的是「单笔/每笔」金额，"
+        "再保留行级筛选并说明。"
+    )
+
+
 def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     """跑一遍 [5][6][7]。**不重试**——重试循环留在调用方（`_run_impl` / 归因各自决定）。"""
     card = spec.card
@@ -2741,6 +2800,13 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
                 ),
             )
         return _Outcome(sql=sql, error_feedback=f"SQL 校验未通过：{verdict.reason}")
+
+    # 旧模型 SQL 路径：聚合金额条件不能写成行级 WHERE。
+    if not structured:
+        aggregate_error = _aggregate_threshold_row_filter(spec.question, sql, card)
+        if aggregate_error:
+            note("guard", "聚合金额条件被写成了行级过滤")
+            return _Outcome(sql=sql, error_feedback=aggregate_error)
 
     # **平台词必须落在 platform 列。** 写成 pay_source 时数字差 20%+，而 SQL
     # 语法完全正常；自然语言路径允许重写一次，编译/拼装路径直接澄清。

@@ -303,7 +303,7 @@ qiuliwa/
 | `QIULIWA_MCS_MODEL_PATH` | `mcs/sitin.osi.yaml` | mcs 的 OSI 导出路径。相对路径以仓库根目录为准，`rules.yaml` 与导出同目录 | 需要换本地语义包时 |
 | `QIULIWA_FIXTURE_DIR` | `./tests/fixtures` | fixture 模式的 CSV 目录 | 换样例数据 |
 | `QIULIWA_ODPS_QUERY_TIMEOUT_SECONDS` | `900` | 单次 MC 查询的墙钟上限；超时会 `instance.stop()` 掐掉实例 | 查询普遍快时调小，尽早失败 |
-| `QIULIWA_ODPS_MAX_SCAN_BYTES` | `53687091200`（50GB） | 预估扫描量的硬门控（映射 `odps.sql.metering.value.max`），超了由 MC 直接拒绝执行**且不计费** | 护栏之外**唯一**的成本防线。正常查询有分区裁剪、远在 1GB 内；被挡了会明确报错，调大或设 0 即可 |
+| `QIULIWA_ODPS_MAX_SCAN_BYTES` | `53687091200`（50GB；下发 MC 时换算为 GB） | 预估扫描量的硬门控（映射 `odps.sql.metering.value.max`），超了由 MC 直接拒绝执行**且不计费** | 护栏之外**唯一**的成本防线。正常查询有分区裁剪、远在 1GB 内；被挡了会明确报错，调大或设 0 即可 |
 
 ### 链路与预算
 
@@ -746,7 +746,7 @@ call_revenue 的口径是什么
 **代价：**
 
 - **每个新指标必须手写别名。** 写漏了，用户换个说法就问不出来——但会推飞书通知，形成"缺什么补什么"的闭环，所以漏了是**可见的**，不是静默的。
-- 别名清单会随指标数量线性增长，全塞进 prompt 迟早塞不下。当前 21 个指标完全没问题。
+- 别名清单会随指标数量线性增长，全塞进 prompt 迟早塞不下。当前 262 个指标已接近单 prompt 的舒适上限，下一步应做两阶段候选收窄（设计评审 R-P1-07）。
 - 处理不了知识库之外的同义表述。但这里的取舍很明确：**宁可不认识，也不要认错。**
 
 **什么时候该换向量库：**
@@ -974,7 +974,7 @@ class DataSource(Protocol):
 **执行成本的两个闸（都只在 odps 这条路上生效）**：
 
 - **查询超时 + 主动掐断**：`QIULIWA_ODPS_QUERY_TIMEOUT_SECONDS`（默认 900 秒）。超时后调 `instance.stop()` 停掉 MC 侧实例——按扫描量计费，客户端放手了它照样跑、照样计费，挂着的查询还会一直占着工作线程。
-- **执行前的成本硬门控**：`QIULIWA_ODPS_MAX_SCAN_BYTES`（默认 **50GB**）映射到 MC 的 `odps.sql.metering.value.max`，预估扫描量超阈值时**由 MC 直接拒绝执行、且不计费**。
+- **执行前的成本硬门控**：`QIULIWA_ODPS_MAX_SCAN_BYTES`（默认 **50GB**）映射到 MC 的 `odps.sql.metering.value.max`（配置按字节，代码按 1024^3 换算成 GB 后下发），预估扫描量超阈值时**由 MC 直接拒绝执行、且不计费**。
   它是「兜底」不是「精确控制」：正常取数有护栏强制分区裁剪，单日查询远在 1GB 以内；它要挡的是**某一环失效导致扫了整张历史表**——那一次就是几百 GB 到 TB。
   被挡住时**报错是明确的**（不是静默给错数），调大或设 0 关掉即可；想收窄就先观察几天 `COST SQL` 的真实分布。
 
@@ -1081,7 +1081,7 @@ LIMIT 10000
 | `src/harness/loop.py` | think → act → observe 主循环（含打转检测、归因轮预算放宽、最后回答的交付优先级） | 753 |
 | `src/harness/budget.py` | 四层预算：步数 / 单工具次数 / 时间 / token | 108 |
 | `src/harness/metrics.py` | 终止原因 / 错误分桶 / 治理摘要 | 135 |
-| `src/tools/query_metric.py` | 取数流水线、查询参数与 SQL 路径分流、归因分支 | 1878 |
+| `src/tools/query_metric.py` | 取数流水线、查询参数与 SQL 路径分流、归因分支 | 5327 |
 | `src/tools/query_knowledge.py` | 查知识库（表结构 / 指标清单，零 SQL） | 253 |
 | `src/attribution.py` | 归因：把这一片数据 + 还能按什么拆交给模型；报告格式（`REPORT_SPEC`）归系统提示词 | 294 |
 | `src/multitable.py` | 多表指标的 SQL 拼装、时间粒度外层聚合、关联规则校验 | 371 |
@@ -1100,7 +1100,7 @@ LIMIT 10000
 | `src/entity.py` | [3] 实体解析 | 41 |
 | `src/partition.py` | [4] 时间解析（含任意区间）+ 时间粒度 + 分区检查 + 粒度分桶边界 | 702 |
 | `src/generate.py` | [5] SQL 生成 prompt | 180 |
-| `src/guard.py` | [6] 护栏：结构检查 + obligations 四族（partition / row_filter / group_by / measure）+ `extra_filters` | 1784 |
+| `src/guard.py` | [6] 护栏：结构检查 + obligations 四族（partition / row_filter / group_by / measure）+ `extra_filters` | 2375 |
 | `src/report_check.py` | 归因报告的**数字核对 + 结构体检**（模型写的数字有没有出处、有没有没依据的章节） | 314 |
 | `src/datasource.py` | [7] 执行抽象（fixture / odps） | 467 |
 | `src/chart.py` | [8a] 图表 + HTML 模板 | 529 |
@@ -1455,7 +1455,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 
 **2026-11-18，网页结构化取数与 Ossie `0.3.0.dev0` 接入**
 
-- Windows / Python 3.12 全量回归通过 **1281 项**，`ruff` 和 `git diff --check` 通过。
+- Windows / Python 3.12 全量回归通过 **4000+ 项**（约 35–40 分钟），`ruff` 和 `git diff --check` 通过。
 - Apache Ossie 官方验证器接受合并模型和卡片导出模型 **2/2**。MaxCompute 方言表达式由项目校验并执行验证。
 - 真实模型在 fixture 上回放初始双模式用例 **30/30**，Ossie 更新后复验 **15/15**。
 - MaxCompute 以 2026-11-16 分区为主做独立 SQL 对账。Ossie 常用问法和追问 **9/9**，
@@ -1573,7 +1573,7 @@ QIULIWA_LARK_NOTIFY_ID_TYPE=open_id    # open_id | user_id | email | chat_id
 ## 还差什么
 
 口径已经从「我推的」变成了「线上 ETL 证实的」——62 个 ETL 脚本在 `knowledge/tables/etl/`，
-21 个指标的公式和坑都对着 ADS 脚本与 ETL 核过了（口径来源见 `knowledge/sitin_指标 wiki.md`）。
+262 个指标的公式和坑都对着 ADS 脚本与 ETL 核过了（口径来源见 `knowledge/sitin_指标 wiki.md`）。
 剩下的按优先级：
 
 | 缺口 | 说明 |

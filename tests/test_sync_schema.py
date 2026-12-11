@@ -651,3 +651,26 @@ def test_业务字典里的非法值不许落盘(tmp_path, caplog):
     assert "haven" in text, "合法的那条要照写"
     assert "OR" not in text and "multiline" not in text, f"非法值被写进去了：{text}"
     assert "entity_value_rejected" in caplog.text, "跳过要留痕（别静默丢）"
+
+
+def test_临时test与shadow表不进知识库(tmp_path):
+    """生产里出现过 `_wf_test_YYYYMMDD` / `_wf_shadow_test_YYYYMMDD` 影子表。"""
+    (tmp_path / "dwd_ok.sql").write_text(DDL, encoding="utf-8")
+    for suffix in ("wf_test_20261207", "wf_shadow_test_20261207"):
+        name = f"dws_demo_df_{suffix}"
+        (tmp_path / f"{name}.sql").write_text(
+            DDL.replace("dwd_demo_di", name), encoding="utf-8"
+        )
+    cache, _ = sync_from_ddl(tmp_path)
+    assert list(cache) == ["dwd_demo_di"]
+
+
+def test_任意段的test与bak表都不进知识库(tmp_path):
+    """不仅带日期的影子表；`_test`/`_bak`/`_backup` 作为名字段出现也要排除。"""
+    (tmp_path / "dwd_ok.sql").write_text(DDL, encoding="utf-8")
+    for name in ("dws_demo_df_test", "dws_demo_df_bak", "dws_demo_df_backup_20260101"):
+        (tmp_path / f"{name}.sql").write_text(
+            DDL.replace("dwd_demo_di", name), encoding="utf-8"
+        )
+    cache, _ = sync_from_ddl(tmp_path)
+    assert list(cache) == ["dwd_demo_di"]
