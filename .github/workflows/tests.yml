@@ -30,7 +30,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      # 顺序有讲究：静态检查先跑，它几秒钟就出结果，测试要半分钟
+      # 顺序有讲究：静态检查先跑，它几秒钟就出结果；全量测试要数十分钟，本地先跑定向。
       - name: 静态检查
         run: ruff check src tests scripts run.py
 

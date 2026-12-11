@@ -155,3 +155,16 @@ def test_app_list(tool, ctx):
     assert result.ok and result.is_final
     assert "业务字典里有" in result.message and "haven" in result.message
     assert "haven" in result.data["apps"]
+
+
+def test_ossie_模式标签不是知识库():
+    from src.harness.base import ToolContext
+    from src.ossie import OssieKnowledgeBase
+
+    result = QueryKnowledgeTool().run(
+        {"kind": KIND_METRIC_DETAIL, "target": "复购率"},
+        ToolContext(kb=OssieKnowledgeBase()),
+    )
+    assert not result.ok
+    assert "Ossie" in result.message
+    assert "知识库里没有" not in result.message

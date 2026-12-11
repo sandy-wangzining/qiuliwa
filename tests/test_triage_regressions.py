@@ -1026,3 +1026,41 @@ def test_fixture缺表不重试三次(tmp_path):
     assert not result.ok
     assert "本地样例数据缺少" in result.message
     assert "重试 3 次" not in result.message
+
+
+def test_黑名单外的比率词不落普通金额卡(kb):
+    """「复购率」不在已知短语表里，也不能被模型映射成支付金额执行。"""
+    _metric, error = _recheck(kb, "payment_amount", "复购率是多少")
+    assert error
+    assert "比率" in error
+    assert _recheck(kb, "refund_rate", "退款率是多少") == ("refund_rate", "")
+
+
+def test_旧路径聚合金额条件不能用行级WHERE(tmp_path):
+    """R-P0-01 的已复现错数：支付金额大于 1 不能写成 WHERE amount > 1。"""
+    result = pipeline.run(
+        "2026-09-25 支付金额大于1的金额合计",
+        llm=StubLLM(
+            sql="SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+                "WHERE pt = '20260925' AND amount > 1",
+            intent={"metric": "payment_amount", "time": {"expr": "2026-09-25"},
+                    "dimensions": [], "filters": []},
+        ),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert not result.ok
+    assert "HAVING" in result.message
+
+
+def test_旧路径聚合金额条件写HAVING正常执行(tmp_path):
+    result = pipeline.run(
+        "2026-09-25 支付金额大于1的金额合计",
+        llm=StubLLM(
+            sql="SELECT sum(amount) AS payment_amount FROM sitindw.dwd_trade_payment_di "
+                "WHERE pt = '20260925' HAVING sum(amount) > 1",
+            intent={"metric": "payment_amount", "time": {"expr": "2026-09-25"},
+                    "dimensions": [], "filters": []},
+        ),
+        kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,
+    )
+    assert result.ok, result.message
