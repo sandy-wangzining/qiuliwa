@@ -417,6 +417,7 @@ class OssieKnowledgeBase(MetricCatalog):
         super().__init__(cards, schema, mode="ossie")
         self.reloads = 0
         self.reload_failures = 0
+        self._failed_stamp = None
 
     def _model_files_stamp(self) -> tuple[tuple[int, int], tuple[int, int] | None]:
         def stamp(path: Path) -> tuple[int, int]:
@@ -593,12 +594,15 @@ class OssieKnowledgeBase(MetricCatalog):
         # 也可能是手改出了语法错误。保留上一份**已验证**的 _pair/_stamp，
         # snapshot() 继续服务旧版；构造时的首次加载仍然 fail-fast（见 __init__）。
         with self._reload_lock:
+            stamp = None
             try:
                 stamp = self._model_files_stamp()
-                if stamp == self._model_stamp:
+                if stamp == self._model_stamp or stamp == self._failed_stamp:
                     return False
                 document, cards, schema = self._read_version(stamp)
             except (KnowledgeBaseError, OSError, TypeError, ValueError) as error:
+                if stamp is not None:
+                    self._failed_stamp = stamp
                 self.reload_failures += 1
                 level = logging.WARNING if self.reload_failures < 3 else logging.ERROR
                 logger.log(
@@ -610,6 +614,7 @@ class OssieKnowledgeBase(MetricCatalog):
             self.document = document
             self._pair = cards, schema
             self._model_stamp = stamp
+            self._failed_stamp = None
             self.reloads += 1
             self.reload_failures = 0
             logger.info(

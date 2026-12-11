@@ -134,16 +134,17 @@ def test_ranking_keeps_model_order_limit_and_truncation_notice(tmp_path):
 
 
 def _compile_payment(
-    question: str, plan: QueryPlan, *, grain: str | None = None, required_rank: int | None = None,
+    question: str, plan: QueryPlan, *, grain: str | None = None,
+    required_rank: int | None = None, plan_confirmed: bool = False,
 ) -> str:
-    """直接编译一条受限查询：plan 已确认，不调用模型。"""
+    """直接编译一条受限查询：不调用模型。"""
     kb = KnowledgeBase()
     card = kb.match_metric("payment_amount")
     ctx = retrieve.build_context(card, [], kb, time_grains=[grain] if grain else [])
     intent = Intent(metric="payment_amount", plan=plan)
     return query_compile.compile_sql(
         question, ctx, intent, "pt >= '20260901' AND pt <= '20260930'", {}, 100,
-        llm=None, model="", table=kb.table(card.source_table), plan_confirmed=True,
+        llm=None, model="", table=kb.table(card.source_table), plan_confirmed=plan_confirmed,
         required_rank=required_rank,
     )
 
@@ -177,3 +178,29 @@ def test_时间粒度中文数字排名_代码解析出的TopN保持按指标():
     )
     assert "ORDER BY payment_amount DESC" in sql, sql
     assert "LIMIT 10" in sql, sql
+
+
+def test_时间粒度最多N天_按指标降序而不是最早N天():
+    """R2-P0-01：「最多的3天」不能被时间序改成 9 月 1~3 日。"""
+    sql = _compile_payment(
+        "2026年9月各天支付金额最多的3天", QueryPlan(order_by="time", limit=3), grain="day",
+    )
+    assert "ORDER BY payment_amount DESC" in sql, sql
+    assert "LIMIT 3" in sql, sql
+
+
+def test_时间粒度最高_按指标降序():
+    """R2-P0-01：「最高」即使模型 plan 写了 time，也要按值排序。"""
+    sql = _compile_payment(
+        "近7天支付金额最高的一天", QueryPlan(order_by="time"), grain="day",
+    )
+    assert "ORDER BY payment_amount DESC" in sql, sql
+
+
+def test_条件编辑器显式按指标降序不被时间序覆盖():
+    """R2-P1-02：用户已确认 order_by=metric + descending，必须尊重。"""
+    sql = _compile_payment(
+        "2026年9月各天的支付金额",
+        QueryPlan(order_by="metric", descending=True), grain="day", plan_confirmed=True,
+    )
+    assert "ORDER BY payment_amount DESC" in sql, sql

@@ -61,7 +61,10 @@ def load_schema_cache(path: Path = SCHEMA_CACHE) -> dict[str, TableSchema]:
     # 旧缓存没有重新同步时也不会把 ADS 带回运行时。
     return {
         name: schema for name, schema in cache.items()
-        if schema.bare_name.startswith(ALLOWED_PREFIXES)
+        # key 与 body 的 name 都要过：历史上出现过 key 是 ads_、body 指向
+        # dwd_ 的不一致缓存，只看其中一个会把它放进运行时目录。
+        if name.startswith(ALLOWED_PREFIXES)
+        and schema.bare_name.startswith(ALLOWED_PREFIXES)
     }
 
 

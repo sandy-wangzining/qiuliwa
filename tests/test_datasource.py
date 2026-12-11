@@ -95,7 +95,8 @@ def test_执行时把成本门控传下去(monkeypatch):
 
     df = ds.execute("SELECT 1")
 
-    assert fake.hints == {"odps.sql.metering.value.max": str(50 * 1024**3)}
+    # MC 的该 hint 单位是 GB；50GiB 必须写成 "50"，不能写字节数。
+    assert fake.hints == {"odps.sql.metering.value.max": "50"}
     assert len(df) == 1
     assert instance.stopped is False, "正常结束的查询不该被停"
 

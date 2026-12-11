@@ -5129,3 +5129,57 @@ def test_单日查询的首段范围只写日期(kb, ds, out):
     assert result.ok, result.message
     scope = result.message.split("\n\n", 1)[0]
     assert "查询范围：20260925" in scope and "haven" in scope
+
+
+def test_多表实体筛选_单产品只有退款但支付表全局有数_正常交付(tmp_path, out):
+    """R2-P1-01：不能因为当前产品只有退款就拒绝；支付表全局有别的产品即可。"""
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 10.0, "20260925")],
+        refunds=[_row("u2", 7.0, "20260925", app="sitin")],
+        ready={
+            "dwd_trade_payment_di": ["20260925"],
+            "dwd_trade_refund_di": ["20260925"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天 sitin 的净收入",
+        llm=StubLLM(intent={
+            "metric": "net_revenue",
+            "entity": {"type": "app", "value": "sitin"},
+            "time": {"expr": "昨天"}, "dimensions": [], "filters": [],
+        }),
+        kb=KnowledgeBase(), datasource=ds, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    rows = result.result.rows
+    columns = result.result.columns
+    assert float(rows[0][columns.index("net_revenue")]) == pytest.approx(-7.0)
+
+
+def test_多表分组_退款专用产品不被误拒_与实体筛选一致(tmp_path, out):
+    """同一份数据：按产品分组能看到 sitin=-7，实体筛选到 sitin 也不能拒绝。"""
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[_row("u1", 10.0, "20260925")],
+        refunds=[_row("u2", 7.0, "20260925", app="sitin")],
+        ready={
+            "dwd_trade_payment_di": ["20260925"],
+            "dwd_trade_refund_di": ["20260925"],
+        },
+    )
+    ds = FixtureDataSource(fixture_dir=fixture)
+    result = pipeline.run(
+        "昨天各产品的净收入",
+        llm=StubLLM(intent={
+            "metric": "net_revenue", "entity": None,
+            "time": {"expr": "昨天"}, "dimensions": ["产品"], "filters": [],
+        }),
+        kb=KnowledgeBase(), datasource=ds, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    columns = result.result.columns
+    rows = {row[columns.index("app_name")]: row for row in result.result.rows}
+    assert float(rows["sitin"][columns.index("net_revenue")]) == pytest.approx(-7.0)
+    assert float(rows["haven"][columns.index("net_revenue")]) == pytest.approx(10.0)

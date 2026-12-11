@@ -479,8 +479,12 @@ class OdpsDataSource:
         hints: dict[str, str] = {}
         if settings.odps_max_scan_bytes > 0:
             # 执行前的成本硬门控：预估扫描量超阈值时 MC 直接拒绝执行。
-            # 默认 0 = 不限（见 config.py 的说明），要用就显式配。
-            hints["odps.sql.metering.value.max"] = str(settings.odps_max_scan_bytes)
+            # 配置按字节保存（便于和其它阈值统一），但 MC 的
+            # `odps.sql.metering.value.max` 单位是 **GB**；直接写字节数会把
+            # 50GB 变成约 537 亿 GB，门控等于没有。
+            gib = 1024 ** 3
+            max_scan_gb = max(1, (settings.odps_max_scan_bytes + gib - 1) // gib)
+            hints["odps.sql.metering.value.max"] = str(max_scan_gb)
         instance = self._client.execute_sql(sql, hints=hints or None)
         finish_by = time.monotonic() + timeout
         try:

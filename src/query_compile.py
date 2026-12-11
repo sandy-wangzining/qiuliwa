@@ -385,7 +385,9 @@ def compile_sql(
             f"{measure} {item.op} {_literal(item.value)}" for item in plan.having
         )
     if groups:
-        rank = bool(re.search(r"前\s*\d+|top\s*\d+|最高|最低|最大|最小|排名", question or "", re.I))
+        rank = bool(re.search(
+            r"前\s*\d+|top\s*\d+|最高|最低|最大|最小|最多|最少|排名", question or "", re.I,
+        ))
         # 原话明确要求按**值**排序（「按金额从高到低」）时保留指标排序。
         value_order = bool(re.search(
             r"按[^，。；]{0,12}(金额|收入|利润|退款|花费|成本|数量|笔数|人数|次数|值)"
@@ -393,22 +395,25 @@ def compile_sql(
             r"|从高到低|从低到高",
             question or "",
         ))
+        # 排名/明确按值排序/显式 Top N 都要求按指标排序；条件编辑器里用户
+        # 明确选了 order_by=metric 时也不能被「时间趋势」覆盖。
+        wants_value_order = (
+            rank
+            or value_order
+            or required_rank is not None
+            or plan.limit is not None
+            or (plan_confirmed and plan.order_by == "metric")
+        )
         time_order = [alias for _, alias in grains] or time_dimensions
-        if plan.order_by == "time" and grains:
+        if plan.order_by == "time" and grains and not wants_value_order:
             order, default_descending = [alias for _, alias in grains], False
-        elif plan.order_by == "time" and time_dimensions:
+        elif plan.order_by == "time" and time_dimensions and not wants_value_order:
             order, default_descending = time_dimensions, False
-        elif (
-            time_order
-            and not rank
-            and not value_order
-            and required_rank is None
-            and plan.order_by != "dimension"
-        ):
+        elif time_order and not wants_value_order and plan.order_by != "dimension":
             # 有时间粒度但原话没有排名/按值排序诉求时，日期轴必须按时间升序。
             # 模型默认的 order_by=metric 会把日期按金额大小打乱，趋势图就成了
-            # 一根乱序的折线；排名（前 N / 最高 / 最低，含代码解析出的
-            # required_rank）和明确按值排序例外。
+            # 一根乱序的折线；排名（前 N / 最高 / 最低 / 最多 / 最少）和明确
+            # 按值排序、显式 Top N 例外。
             order, default_descending = time_order, False
         elif plan.order_by == "dimension" and ctx.dimensions:
             order, default_descending = ctx.dimensions, True

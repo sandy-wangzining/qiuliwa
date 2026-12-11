@@ -103,6 +103,11 @@ def test_加载层过滤旧缓存里的ADS表(tmp_path):
     loaded = load_schema_cache(path)
     assert dwd in loaded
     assert "ads_legacy_report_di" not in loaded
+    # key 是 ads_、body 的 name 是 dwd_ 的不一致缓存也要挡（按 key 再判一次）。
+    raw["ads_key_only_di"] = dict(raw[dwd])
+    path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    loaded = load_schema_cache(path)
+    assert "ads_key_only_di" not in loaded
 
 
 def test_多表卡片关联规则自洽(kb):

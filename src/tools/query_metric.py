@@ -4582,7 +4582,30 @@ def _run_impl(
         # 本次查询窗口内这一侧一行都没有，仍是结构性缺数，必须拒绝。
         if card.is_multi_table:
             grouped = bool(ctx_group_dimension) or bool(entity_filters)
+
+            def _component_has_rows(component) -> bool:
+                """分量表在本次分区内是否**全局**有行。
+
+                分组/实体路径下「整列 NULL」有两种可能：该产品当天确实没有
+                支付/退款（合法，公式 coalesce 后可以是负数），或上游整侧 0 行
+                （结构性缺数）。只在可疑时做一次 `SELECT 1 ... LIMIT 1` 探测：
+                有行就保留结果，无行才拒绝。
+                """
+                probe = (
+                    f"SELECT 1 AS present FROM {component.table} "
+                    f"WHERE {partition_clause} LIMIT 1"
+                )
+                try:
+                    frame = datasource.execute(
+                        probe, is_cancelled=cancelled, deadline=deadline,
+                    )
+                except Exception as error:  # noqa: BLE001
+                    logger.warning("分量覆盖探测失败，按有数据处理：%s", error)
+                    return True
+                return frame is not None and len(frame) > 0
+
             missing_required = []
+            missing_but_covered: list[str] = []
             for component in card.components:
                 if component.missing == "zero" or component.key not in result.columns:
                     continue
@@ -4590,10 +4613,16 @@ def _run_impl(
                 values = [row[index] for row in result.rows]
                 if grouped:
                     missing = bool(values) and all(value is None for value in values)
+                    if missing and _component_has_rows(component):
+                        # 表里别的产品/别的实体有数，当前分组没有事件是业务事实。
+                        missing = False
+                        missing_but_covered.append(component.key)
                 else:
                     missing = any(value is None for value in values)
                 if missing:
                     missing_required.append(component.key)
+            if missing_but_covered:
+                note("guard", f"分量分组内缺数但表全局有数据：{'、'.join(missing_but_covered)}")
             if missing_required:
                 note("guard", f"必需分量缺数：{'、'.join(missing_required)}")
                 if grouped:

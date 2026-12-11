@@ -244,6 +244,7 @@ class McsCatalog(MetricCatalog):
         super().__init__([], {}, mode="mcs")
         self.reloads = 0
         self.reload_failures = 0
+        self._failed_stamp = None
         self.refresh_if_changed()
 
     def _files_stamp(self) -> tuple[tuple[int, int], ...]:
@@ -255,9 +256,10 @@ class McsCatalog(MetricCatalog):
         # （配置错要在启动时就暴露）。已经有可用版本后，热更新失败只记日志、
         # 保留旧版继续服务——文件可能正写到一半，也可能是手改出了语法错误。
         with self._lock:
+            stamp = None
             try:
                 stamp = self._files_stamp()
-                if stamp == self._stamp:
+                if stamp == self._stamp or stamp == self._failed_stamp:
                     return False
                 export = _load_yaml(self.path)
                 rules = QueryRules.model_validate(_load_yaml(self.rules_path))
@@ -276,6 +278,8 @@ class McsCatalog(MetricCatalog):
                 message = f"MaxCompute 本地语义包 {self.path.name} 无法加载：{detail}"
                 if self._stamp == ():
                     raise KnowledgeBaseError(message) from error
+                if stamp is not None:
+                    self._failed_stamp = stamp
                 self.reload_failures += 1
                 level = logging.WARNING if self.reload_failures < 3 else logging.ERROR
                 logger.log(
@@ -286,6 +290,7 @@ class McsCatalog(MetricCatalog):
                 )
                 return False
             self._pair, self._stamp = pair, stamp
+            self._failed_stamp = None
             self.reloads += 1
             self.reload_failures = 0
             logger.info(
