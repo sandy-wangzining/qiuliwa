@@ -53,6 +53,14 @@ class Settings(BaseSettings):
     ossie_model_path: Path = OSSIE_MODEL_PATH
     mcs_model_path: Path = MCS_MODEL_PATH
 
+    # ---- 入口兼容 ----
+    # **一个 release 的逃生门**，默认关闭。关闭时 CLI / 飞书 / 旧 `/api/ask`
+    # 和网页一样走受限参数编译：模型自行加的筛选、分组会被 `compile_sql` 拒绝，
+    # 不再静默交付另一个问题的数。设 1 后这三条入口回到"模型直接写 SQL"的旧路径。
+    # 网页 `/api/query` 始终走编译路径，不受这个开关影响；`generate.generate_sql`
+    # 与旧路径代码全部保留，本开关只切换入口传入的 `structured`。
+    legacy_sql: bool = False
+
     @field_validator("ossie_model_path", mode="before")
     @classmethod
     def _empty_ossie_model_path_means_default(cls, value: object) -> object:

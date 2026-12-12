@@ -147,6 +147,8 @@ def _interactive(args, settings, approver) -> int:
                 approve=approver,
                 conversation=conversation,
                 source="cli",
+                # 默认与网页一样走受限参数编译；`QIULIWA_LEGACY_SQL=1` 回退旧路径。
+                structured=not settings.legacy_sql,
             )
         except Exception as e:  # noqa: BLE001 — 一轮出错不该把整个交互会话带走
             print(f"\n这一轮出错：{public_error_text(e)}", file=sys.stderr)
@@ -190,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
             emit=emit,
             approve=approver,
             source="cli",
+            structured=not settings.legacy_sql,
         )
         return _report(result, settings, args.dry_run)
     # 这里是命令行的最后一道网：知识库读不出来（卡片写坏了）、数据源建不起来

@@ -38,7 +38,8 @@ Ossie 模式读取独立语义模型，支持 Apache Ossie `0.3.0.dev0` 规范�
 取数的步骤是确定的——解析、检索、生成、校验、执行、呈现，顺序不变。让模型自由决定"下一步调什么工具"只会带来三个问题：可能跳步骤（不查 schema 直接编字段名）、可能乱调（浪费 token）、出了错难以定位。唯一的循环嵌在 SQL 生成环节：`生成 → 校验 → 失败带错误重来`，硬上限 3 次。
 
 **2. 网页单表取数由代码编译 SQL。** 模型解析问题并填写筛选、排序和 Top N，代码根据模式选定的指标定义生成 SQL。
-用户确认条件后可以直接复跑。模型也负责出图和解读，原有 CLI 及 `/api/ask` 的知识库模式仍使用 SQL 生成模型。
+用户确认条件后可以直接复跑。模型也负责出图和解读。CLI、飞书和旧 `/api/ask` 默认同样走受限参数编译；
+把 `QIULIWA_LEGACY_SQL` 设为 1 时，这三条入口回退到模型直接写 SQL 的旧路径（一个 release 的兼容开关）。
 
 **3. 信任放在代码上，不是提示词上。**
 MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张历史表。护栏在 `src/guard.py` 里硬拦，不指望模型自觉。
@@ -115,7 +116,8 @@ MaxCompute 按扫描量计费，一句没有分区过滤的 SQL 能扫掉整张�
 **这两条重试都是有界的**，不会无限烧。
 
 调小 `QIULIWA_MODEL_PARSE` / `QIULIWA_MODEL_INTERPRET` 到便宜模型是最直接的省钱办法——
-`QIULIWA_MODEL_SQL` 用于生成受限查询参数、旧入口的 SQL，以及 agent 路由，建议选择能稳定遵循结构约束的模型。
+`QIULIWA_MODEL_SQL` 用于生成受限查询参数、agent 路由，以及启用 `QIULIWA_LEGACY_SQL` 时的旧入口 SQL，
+建议选择能稳定遵循结构约束的模型。
 
 ### 扫描量
 
@@ -284,12 +286,13 @@ qiuliwa/
 | `QIULIWA_LLM_PROVIDER` | `openai` | `openai`（兼容端点，含 DeepSeek/内网网关）或 `anthropic` | 换供应商 |
 | `QIULIWA_LLM_BASE_URL` | 空 | 兼容端点的地址 | 内网网关；留空走官方 |
 | `QIULIWA_LLM_API_KEY` | 空 | 模型服务密钥，未配置时网页可浏览目录和历史 | 启用自然语言取数时填写 |
-| `QIULIWA_MODEL_SQL` | 空 | 网页取数的参数模型、旧入口的 SQL 生成模型、agent 路由模型 | 换模型 |
+| `QIULIWA_MODEL_SQL` | 空 | 网页取数的参数模型、agent 路由模型；启用 `QIULIWA_LEGACY_SQL` 时也生成旧入口 SQL | 换模型 |
 | `QIULIWA_MODEL_PARSE` | 空 | 意图解析的模型（留空回落到 `MODEL_SQL`） | 想省钱 |
 | `QIULIWA_MODEL_INTERPRET` | 空 | 解读的模型（同上） | 想省钱 |
 | `QIULIWA_MODEL_CHART` | 空 | 出图 option 的模型，留空依次回落到 `MODEL_INTERPRET` 和 `MODEL_SQL` | 单独指定出图模型 |
 | `QIULIWA_LLM_TIMEOUT_SECONDS` | `120` | 每次模型请求的上限，实际还取整轮剩余时间的较小值 | 网关慢/想更快失败 |
 | `QIULIWA_LLM_MAX_RETRIES` | `2` | 模型网络错误最多重试次数，退避和 `Retry-After` 计入整轮预算 | 同上 |
+| `QIULIWA_LEGACY_SQL` | `0` | 设为 1 时 CLI / 飞书 / 旧 `/api/ask` 回退到模型写 SQL；网页 `/api/query` 始终编译，不受影响 | 灰度回退时 |
 
 ### MaxCompute
 
@@ -459,7 +462,8 @@ curl -N -X POST http://127.0.0.1:18050/api/query \
 
 `/api/query` 使用 SSE 返回进度和结果。继续追问时传回结果里的 `conversation_id`，并沿用原 `query_mode`。
 支持 `knowledge`（默认）、`ossie` 和 `mcs`。需要复跑时提交结果返回的 `query_conditions`，请求字段名为 `conditions`。
-启用令牌的服务需传 `X-QIULIWA-Token` 请求头。`/api/ask` 保留旧调用方式。`GET /api/health` 是存活探针，
+启用令牌的服务需传 `X-QIULIWA-Token` 请求头。`/api/ask` 保留旧请求形状，默认同样走受限参数编译；
+把 `QIULIWA_LEGACY_SQL` 设为 1 可回退到模型写 SQL。`GET /api/health` 是存活探针，
 `GET /api/catalog?query_mode=ossie` 用来读取对应的指标目录。
 [请求字段和复跑示例](query-conditions.md#http-api)
 
@@ -659,7 +663,7 @@ call_revenue 的口径是什么
 | 2 指标定位 | 代码 | 指标名 → 卡片 | 匹配不到说"未录入"，不猜表 |
 | 3 实体解析 | 代码 | "sitin" → `app_name='sitin'` | 查不到就报错让用户确认 |
 | 4 时间换算 | 代码 | "昨天" → `pt='20260925'` | 分区未产出 → 回退或明确报错 |
-| 5 准备 SQL | LLM + 代码 | 网页单表编译结构化参数，多表按声明拼装，旧知识库入口生成 SQL | 自然语言请求可带错误重试，已确认条件校验不通过时直接返回原因 |
+| 5 准备 SQL | LLM + 代码 | 网页、CLI、飞书和旧 `/api/ask` 编译结构化参数，多表按声明拼装；`QIULIWA_LEGACY_SQL=1` 时旧入口回到模型生成 SQL | 自然语言请求可带错误重试，已确认条件校验不通过时直接返回原因 |
 | 6 护栏校验 | 代码 | SQL → 通过 / 拒绝+原因 | 拒绝原因回灌给模型重来 |
 | 7 执行 | 代码 | SQL → DataFrame | 报错信息回灌给模型重来 |
 | 8a 图表 | LLM+代码 | DataFrame → ECharts option | 校验不过重试，最终降级为只给数 |
@@ -803,7 +807,8 @@ partition: {key: pt, format: yyyymmdd, timezone: America/New_York} # 其他表�
 已编译的 SQL 执行失败时直接返回原因，避免重复提交。
 [查询条件](query-conditions.md)
 
-CLI 和 `/api/ask` 的旧知识库单表路径仍将原始问题、卡片口径和代码算出的约束交给 SQL 模型。
+CLI、飞书和 `/api/ask` 默认与网页一样编译受限参数。只有把 `QIULIWA_LEGACY_SQL` 设为 1 时，
+旧知识库单表路径才把原始问题、卡片口径和代码算出的约束交给 SQL 模型。
 多表指标和归因切片优先按声明拼装。
 
 prompt 不是手写的，是从知识库填出来的。四个来源拼在一起：
@@ -845,8 +850,8 @@ os  string  -- 操作系统：1=iOS, 2=Android        ← 模型知道要过滤 
 模型一次都不参与：
 
 ```
-网页单表：参数编译 SQL    → 护栏校验
-旧入口单表：模型生成 SQL  → 护栏校验
+网页/CLI/飞书/旧 API：参数编译 SQL → 护栏校验
+旧入口单表（QIULIWA_LEGACY_SQL=1）：模型生成 SQL → 护栏校验
 多表指标：按关联规则拼 SQL → 护栏校验
 归因切片：按口径和维度拼 SQL → 护栏校验
 ```
@@ -1136,6 +1141,7 @@ python scripts/evaluate_queries.py --source fixture      # 真模型 + 样例数
 |---|---|
 | `test_guard.py` 参数化 | 坏 SQL 全部拦截，含 `t.*`、逗号 join、分区范围跑偏、口径过滤漏写、隐私字段；反过来，**语义一样就不许误拦**（口径过滤的空格 / 标点空格 / 表别名、`BETWEEN` 和单值 `IN` 分区、别的字段上的 8 位数字）；`extra_filters` 要认出**模型自己多写的过滤**（漏了就静默换了个口径），同时不能把分区裁剪 / 卡片口径 / 实体过滤 / 注释里的条件误报成"多写的" |
 | `test_kb_integrity.py` | **知识库自身**：别名不冲突、维度在表里存在、口径过滤可满足；**改了文件不用重启**（卡片 / 业务字典都按 mtime 热更新，改坏了保留上一版） |
+| `test_card_lint.py` | **schema-aware 列引用**：`compute.expression`、多表分量、`required_filters`、`blocked_filters`、计算维度里的列必须存在于来源表（`sum(amout)` 这类拼写错误不再等到线上执行） |
 | `test_partition.py` | 分区缺失时明确失败，**绝不返回 0**；任意区间端点、时间粒度词表；**跨年区间读成次年并说出来**（`2025年12月到2月`），而同月反日 / 显式写错年份的**仍然报错**（把它当跨年读会变成一年的区间） |
 | `test_invariants.py` | 跨模块的不变量（扫源码，不跑业务）：每个 `partition_exists` 调用点都传了 `is_cancelled`、**执行的那条 SQL 就是校验过的那条**。放在这里是因为这个项目反复踩"同一个教训只落在第一次踩坑的调用点" |
 | `test_attribution.py` | 归因（这是最厚的一处，因为它踩过的坑最多）：**工具回数据不回成品回答**（`data_only`）、**模型写的报告就是最终回答**、模型可以多查几次**每次换一个切片**（且拆切片那些问句也按归因处理——模式挂在轮次上）、每条 SQL 都带分区/口径/粒度列、**期列标了天数且不被加千分位**、没声明的维度会被拒并给出可拆清单、**`{date}` 锚定的卡片不做多天归因**、没有可拆维度的卡片不做归因。另有四组各钉一类真实故障：①**切片 SQL 的每个谓词都来自卡片或代码**（模型插入不进去），拼不出来或没过护栏时**退回让模型写**；②**报告格式在这一轮的系统提示词里**、材料里不许出现模板占位符，归因轮的输出上限比普通取数大（否则报告会被截断在半句话上）、步数上限装得下工具额度；③**会话历史里恰好一条、存的是模型写的报告**（不是给模型的材料），被拒的切片、模型没写报告、追问继承归因意图这几种形状各有一条；④**材料里的「已查 / 还没查」**账本，且本次这一片要算进「已查」。**反面**：普通取数仍然是工具原文当回答（不许模型复述） |
@@ -1295,7 +1301,7 @@ python -m src.card_draft knowledge/metrics/sitin.md --write  # 起草并写回
 
 | 层 | 位置 | 内容 |
 |---|---|---|
-| 生成期 | `src/query_compile.py` / `src/generate.py` | 网页使用受限参数和代码编译，旧入口用提示词约束 SQL。编译只接收声明过的字段、算子和值 |
+| 生成期 | `src/query_compile.py` / `src/generate.py` | 网页与默认的旧入口都使用受限参数和代码编译；`QIULIWA_LEGACY_SQL=1` 时旧入口用提示词约束 SQL。编译只接收声明过的字段、算子和值 |
 | 提交期 | `src/guard.py` | 结构检查 + **四族义务**（partition / row_filter / group_by / measure），见「[6] 护栏](#6-护栏结构检查--四族义务以及四个容易写错的地方)」。关键一条：义务要**在每个顶层 OR 分支里各自成立**——`pt='x' OR 1=1` 里字面量在场、分区裁剪却失效，只查"在不在"是拦不住的 |
 | 账号层 | RAM 子账号 | 只给 Select。SQL 被绕过也改不了数据 |
 
@@ -1389,7 +1395,7 @@ rg "keyword=agent_governance_summary" log.txt   # 复盘某一轮：为什么结
 
 | 想做什么 | 怎么做 | 要重启吗 |
 |---|---|---|
-| 加一个知识库指标 | 在 `knowledge/metrics/sitin.md` 补口径和参考 SQL，核对后运行 `python -m pytest tests/test_kb_integrity.py` | 不用 |
+| 加一个知识库指标 | 在 `knowledge/metrics/sitin.md` 补口径和参考 SQL，核对后运行 `python -m pytest tests/test_kb_integrity.py tests/test_card_lint.py` | 不用 |
 | 同步各模式的口径 | 更新启用该指标的模式定义，再分别与参考 SQL 对账。[口径验证](query-conditions.md#问题回放) | 不用 |
 | 导出完整 Ossie 模型 | `python -m src.ossie --dump output/ossie-model-0.3.yaml`，合并主模型与增量 | 不用 |
 | 加一张表 | `python -m src.sync_schema --source odps`（结构）+ `--ddl --etl`（建表语句 / 线上算法） | 不用 |
