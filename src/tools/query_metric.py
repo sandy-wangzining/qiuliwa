@@ -433,6 +433,44 @@ def _payment_channel_entity_filters(entity, card: MetricCard, kb: MetricCatalog)
         return None
 
 
+_RAW_PROVIDERS = {
+    "usolvepay": "unified_payment_transactions",
+    "payhub": "payhub_transactions / payhub_orders",
+    "luncharity": "luncharity_payments",
+}
+_PAYMENT_METRIC_TABLES = frozenset({
+    "dwd_trade_payment_di",
+    "dwd_trade_refund_di",
+    "dwd_trade_clink_settlement_di",
+    "dwd_trade_onerway_settlement_di",
+    "dwd_trade_waffo_settlement_di",
+})
+
+
+def _raw_provider_error(text: str, card: MetricCard) -> str:
+    """只存在于原始表的 provider，别拿治理指标代答。
+
+    DWD 支付/退款表的 channel 只有 apple pay / google pay / waffo / clink /
+    onerway；USOLVEPAY、payhub、luncharity 这些只在原始同步表里。模型常把它们
+    当 app 实体，最后报「业务字典里没有 USOLVEPAY（app）」——用户看不出是
+    「没接入这个口径」，而不是名字写错。这里直接说清边界和去哪查。
+    """
+    if card.is_multi_table:
+        return ""
+    table = str(card.source_table).replace("`", "").strip().lower().split(".")[-1]
+    if table not in _PAYMENT_METRIC_TABLES:
+        return ""
+    lowered = (text or "").lower()
+    for provider, raw_table in _RAW_PROVIDERS.items():
+        if provider in lowered:
+            return (
+                f"「{provider.upper()}」只存在于原始表 {raw_table}，没有纳入治理的"
+                f"支付/退款指标卡片；DWD 支付表的 channel 只有 apple pay、google pay、"
+                f"waffo、clink、onerway。请到数据平台直接查原始表，或换成已录入的渠道。"
+            )
+    return ""
+
+
 def _foreign_table_error(text: str, card: MetricCard) -> str:
     """问题点名了卡片之外的真实表名：不能拿指标卡的结果去代答。
 
@@ -758,6 +796,11 @@ _AGGREGATE_VERB_RE = re.compile(
 _AGGREGATE_MEASURE_RE = re.compile(
     r"金额|总额|总金额|退款额|行数|笔数|条数|数量|个数|多少钱|多少条|多少笔|"
     r"多少单|多少行|多少个|收入|营收|退款率|人数|多少\s*$",
+)
+
+
+_EXTERNAL_SHEET_RE = re.compile(
+    r"https?://[^\s]*feishu\.cn/(?:sheets|wiki|docx)/", re.IGNORECASE,
 )
 
 
@@ -3892,6 +3935,21 @@ def _run_impl(
         # （导出全部订单信息 / 全部字段 / 原始记录），而模型可能把它映射成某个
         # 单表指标，执行一个函数正确、口径完全无关的 SUM。这种情况必须在执行前
         # 确定性拒答；结果页的 CSV 导出只导出本次查询的聚合结果，不是按表导明细。
+        if conditions is None and _EXTERNAL_SHEET_RE.search(question or ""):
+            note("parse", "识别到飞书表格/文档链接，本轮不读取外部内容")
+            return _result(
+                ok=False,
+                question=question,
+                intent=intent,
+                steps=steps,
+                final_answer=True,
+                message=(
+                    "我读不了飞书表格/文档链接里的内容，也不能按外部表格逐用户查询。"
+                    "请把要查的指标、时间范围和筛选条件直接写出来（例如「昨天支付金额」），"
+                    "或把表格里的关键条件整理成文字。"
+                ),
+                conversation_id=conversation.id if conversation else "",
+            )
         if conditions is None and _raw_detail_request(question):
             note("parse", "识别到明细/导出类问法，本轮不执行指标聚合")
             return _result(
@@ -4024,6 +4082,18 @@ def _run_impl(
                 conversation_id=conversation.id if conversation else "",
             )
 
+        raw_provider_error = _raw_provider_error(question, card)
+        if raw_provider_error:
+            return _result(
+                ok=False,
+                question=question,
+                card=card,
+                intent=intent,
+                steps=steps,
+                final_answer=True,
+                message=raw_provider_error,
+                conversation_id=conversation.id if conversation else "",
+            )
         table_error = _foreign_table_error(question, card)
         if table_error:
             return _result(
