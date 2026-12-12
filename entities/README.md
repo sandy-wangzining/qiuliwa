@@ -4,6 +4,8 @@
 三种模式各自维护指标、维度和计算口径。
 
 - `apps.yaml` 由产品维表同步。
+- `app_aliases.yaml` 是人工维护的 app 别名覆盖层；同步 `apps.yaml` 不会覆盖它，
+  loader 会把覆盖层里、自动生成文件没有的 key 合并进来（例如 `KVIO -> jovia_android`）。
 - `channels.yaml` 由配置的渠道维表同步。未配置渠道维表时保留现有文件。
 
 更新字典从仓库根目录运行 `python -m src.sync_schema --source odps --entities`。

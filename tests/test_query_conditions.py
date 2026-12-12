@@ -1592,7 +1592,9 @@ def test_目录粒度按卡片真实能力收窄(product_service):
     metrics = {item["metric"]: item for item in catalog["metrics"]}
     assert metrics["refund_user_rate"]["time_grains"] == ["天"]
     assert metrics["refund_rate"]["time_grains"] == ["天", "周", "月"]
+    # dau 是逐日口径；月活是区间去重口径（只能按月/整段看）。
     assert metrics["dau"]["time_grains"] == ["天"]
+    assert metrics["mau"]["time_grains"] == ["月"]
     assert metrics["payment_amount"]["time_grains"] is None
 
 

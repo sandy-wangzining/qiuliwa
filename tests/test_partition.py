@@ -14,6 +14,7 @@ from src.datasource import FixtureDataSource, QueryCancelled
 from src.partition import (
     PartitionCheckUnavailable,
     PartitionNotReady,
+    _expected_hourly_count,
     format_partition,
     normalize_time_grain,
     resolve_partition_multi,
@@ -254,6 +255,41 @@ def test_粒度表达式只碰分区列():
         assert "pt" in expression
         assert alias.startswith("stat_")
         assert "select" not in expression.lower()
+
+
+def test_小时分区的按天粒度先截到8位():
+    """pt=yyyyMMddHH 的小时表：按天分组必须用 substr(pt,1,8)，不能直接用 pt。"""
+    expression, alias = time_grain_sql("day", "pt", hourly=True)
+    assert expression == "substr(pt, 1, 8)"
+    assert alias == "stat_date"
+    month, _ = time_grain_sql("month", "pt", hourly=True)
+    assert month == "substr(substr(pt, 1, 8), 1, 6)"
+
+
+def test_小时分区按天解析返回8位日边界():
+    """一天 24 个小时分区都在才算完整；返回给调用方的是 8 位日边界。"""
+    slot = resolve_time("2026-09-20", today=TODAY)
+    checker = FakeChecker({f"20260920{hour:02d}" for hour in range(24)})
+    start, end, _note = resolve_partition_or_raise(
+        slot, "dwd_byteplus_event_hi", checker, hourly=True, is_cancelled=None,
+    )
+    assert (start, end) == ("20260920", "20260920")
+
+
+def test_小时分区不足24小时不会被当成完整一天():
+    slot = resolve_time("2026-09-20", today=TODAY)
+    checker = FakeChecker({f"20260920{hour:02d}" for hour in range(23)})
+    with pytest.raises(PartitionNotReady):
+        resolve_partition_or_raise(
+            slot, "dwd_byteplus_event_hi", checker, hourly=True, is_cancelled=None,
+        )
+
+
+def test_春令时23小时日按23个分区算完整():
+    """2026-03-08 美东春令时只有 23 个墙钟小时；不能因此判成缺数。"""
+    assert _expected_hourly_count("20260308", "America/New_York") == 23
+    assert _expected_hourly_count("20261101", "America/New_York") == 24
+    assert _expected_hourly_count("20260920", "America/New_York") == 24
 
 
 class FakeChecker:

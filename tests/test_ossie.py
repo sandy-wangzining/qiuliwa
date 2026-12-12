@@ -236,12 +236,18 @@ def test_overlay_adds_metrics_and_computed_dimensions(semantic_kb):
 
 def test_single_table_cards_do_not_inherit_physical_columns_as_dimensions(semantic_kb):
     """单表卡只能拆卡片声明的维度 + 增量文件的计算维度，不能继承全部物理字段。"""
-    for name in ("dau", "female_reply_rate", "pwa_video_income"):
+    for name in ("female_reply_rate", "pwa_video_income"):
         card = semantic_kb.match_metric(name)
         assert [column.name for column in card.entity_columns] == []
         for dimension in ("user_id", "latitude", "longitude", "record_id", "video_ring_ctr"):
             with pytest.raises(KnowledgeBaseError):
                 resolve_dimensions(card, [dimension], semantic_kb)
+    # dau 只有明确声明的 3 个维度，绝不是整张埋点表的全部物理字段。
+    dau = semantic_kb.match_metric("dau")
+    assert [column.name for column in dau.entity_columns] == ["platform"]
+    for dimension in ("user_id", "ssid", "event", "params", "raw_value"):
+        with pytest.raises(KnowledgeBaseError):
+            resolve_dimensions(dau, [dimension], semantic_kb)
     assert resolve_dimensions(
         semantic_kb.match_metric("payment_amount"), ["金额档位", "支付小时"], semantic_kb,
     ).columns == ["amount_band", "pay_hour"]

@@ -1,0 +1,13 @@
+# 人工维护的 app 别名覆盖层。
+#
+# `apps.yaml` 由 `sync_schema --entities` 从维表自动生成，重新同步会覆盖；
+# 这里放**主档名与数仓历史命名不一致**的别名，loader 会把它们合并进 app 字典。
+# 只允许新增 key；与 apps.yaml 已有的 key 冲突时以自动生成的为准。
+kind: app
+column: app_name
+entries:
+  # 主档 matrix_app_info 里 appid=12 的原始名是 KVIO，dim_pub_app_df 做了
+  # 历史命名保留（jovia_android）；dw_bot 实测两处交叉核对一致。
+  - key: KVIO
+    value: jovia_android
+    platform: android

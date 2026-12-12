@@ -235,23 +235,17 @@ def test_分区条件以代码算的为准_问题里的日期不能覆盖它(kb,
     assert "超出了统计区间" in result.message
 
 
-def test_date_锚定的卡片普通跨天取数要明确拒绝(kb, ds, out):
-    """`last_visit_date = '{date}'` 只能锚一天。普通跨天取数以前会拿起始日算，
-    正文却把整个区间写成「统计范围」——数字是单日的、标签是一周的。
+def test_date_锚定卡片的判据仍然可用(kb):
+    """`{date}` 锚定的快照卡仍必须被识别——当前 dau 已改用埋点事件表，
+    但机制保留给未来快照类卡片；这里用合成卡片钉住判据，不依赖某张真实卡。
     """
-    llm = StubLLM(
-        intent={
-            "metric": "dau",
-            "entity": None,
-            "time": {"expr": "2026-09-19到2026-09-25"},
-            "dimensions": [],
-        }
-    )
-    result = pipeline.run("9月19到25的日活", llm=llm, kb=kb, datasource=ds, today=TODAY, output_dir=out)
+    from src.tools.query_metric import _date_anchored_card, _date_anchored_message
 
-    assert not result.ok
-    assert "只能一天一天地问" in result.message
-    assert not llm.calls, "被拒的查询不该再让模型写 SQL"
+    card = kb.match_metric("payment_amount").model_copy(
+        update={"required_filters": ["last_visit_date = '{date}'（必须锁当天）"]}
+    )
+    assert _date_anchored_card(card)
+    assert "只能一天一天地问" in _date_anchored_message(card, attribution=False)
 
 
 def test_滚动窗口卡片跨天不分组要明确拒绝(kb, ds, out):
@@ -2750,6 +2744,35 @@ def test_退款金额单日缺分区按0计(out, tmp_path):
     assert result.result.columns == ["refund_amount"]
     assert float(result.result.rows[0][0]) == 0.0
     assert "按 0 计" in result.message
+
+
+def test_退款区间分组_末端缺分区不再整段拒绝(out, tmp_path):
+    """最近30天按渠道看退款时，末端几天没产出不能把整段查询拒掉。
+
+    实测（2026-12-12）真实问法「最近30天每一天的三个渠道的退款金额」被
+    `20261211 分区还没有数据` 拒绝；退款声明 missing: zero，区间+分组也应
+    保留请求区间，缺的日期按 0 计。
+    """
+    fixture = _trade_fixture(
+        tmp_path,
+        payments=[],
+        refunds=[_row("u1", 10.0, "20260920")],
+        ready={"dwd_trade_payment_di": [], "dwd_trade_refund_di": ["20260920"]},
+    )
+    source = _CountingSource(fixture_dir=fixture)
+    from src.models import QueryConditions, QueryPlan
+
+    result = pipeline.run(
+        "最近7天每天各渠道的退款金额",
+        conditions=QueryConditions(
+            metric="refund_amount", time="最近7天", dimensions=["渠道"], plan=QueryPlan(),
+        ),
+        llm=StubLLM(intent={"metric": "refund_amount", "time": {"expr": "最近7天"}}),
+        kb=KnowledgeBase(), datasource=source, today=TODAY, output_dir=out, structured=True,
+    )
+    assert result.ok, result.message
+    assert source.executions == 1
+    assert "按 0 计" in result.message, result.message
 
 
 def test_退款金额分区存在但0行按0计(out, tmp_path):

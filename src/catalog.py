@@ -131,13 +131,21 @@ def load_entities(
     path = _entities_path(kind, entities_dir)
     if path is None:
         return ("", [])
+    normalized = (kind or "").strip().lower()
+    overlay = entities_dir / "app_aliases.yaml" if normalized in ("app", "apps") else None
+    if overlay is not None and not overlay.exists():
+        overlay = None
     # mtime 进 cache key：以前注释写着"mtime 变了才重读"，代码里却没有这个判断，
     # 于是改完业务字典必须重启服务才生效，而文档写的是改完就能用。
     try:
         stamp = path.stat().st_mtime_ns
     except OSError:  # 正好被删/改名，当成未命中
         stamp = 0
-    cache_key = (str(path), stamp)
+    try:
+        overlay_stamp = overlay.stat().st_mtime_ns if overlay is not None else 0
+    except OSError:
+        overlay_stamp = 0
+    cache_key = (str(path), stamp, str(overlay), overlay_stamp)
     if use_cache:
         with _ENTITIES_CACHE_LOCK:
             cached = _ENTITIES_CACHE.get(cache_key)
@@ -156,7 +164,29 @@ def load_entities(
         raise KnowledgeBaseError(f"业务字典 {path.name} 不是合法 YAML：{e}") from e
     except (OSError, ValueError) as e:
         raise KnowledgeBaseError(f"业务字典 {path.name} 里有条目写错了：{e}") from e
-    result: tuple[str, list[EntityEntry]] = (str(raw.get("column") or "").strip(), entries)
+    column = str(raw.get("column") or "").strip()
+    # 自动生成的 apps.yaml 每次同步都会覆盖；人工别名放在覆盖层里，冲突时以
+    # 自动生成的为准，只补它没有的 key（例如 KVIO -> jovia_android）。
+    if overlay is not None:
+        try:
+            overlay_raw = yaml.safe_load(overlay.read_text(encoding="utf-8"))
+            if not isinstance(overlay_raw, dict) or not isinstance(
+                overlay_raw.get("entries"), list
+            ):
+                raise ValueError("顶层必须是对象，entries 必须是列表")
+            overlay_column = str(overlay_raw.get("column") or "").strip()
+            if overlay_column and column and overlay_column != column:
+                raise ValueError(
+                    f"column 必须与 {path.name} 一致（{column}），收到 {overlay_column}"
+                )
+            aliases = [EntityEntry.model_validate(item) for item in overlay_raw["entries"]]
+        except yaml.YAMLError as e:
+            raise KnowledgeBaseError(f"业务字典 {overlay.name} 不是合法 YAML：{e}") from e
+        except (OSError, ValueError) as e:
+            raise KnowledgeBaseError(f"业务字典 {overlay.name} 里有条目写错了：{e}") from e
+        existing = {entry.key.lower() for entry in entries}
+        entries.extend(entry for entry in aliases if entry.key.lower() not in existing)
+    result: tuple[str, list[EntityEntry]] = (column, entries)
     if use_cache:
         with _ENTITIES_CACHE_LOCK:
             # 顺手清掉这个文件的旧版本，别让缓存随改文件一直涨。

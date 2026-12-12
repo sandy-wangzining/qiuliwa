@@ -482,11 +482,17 @@ Ossie 另有 ARPPU、客单价及金额档位、支付小时等指标和计算�
 | 社交 | 通话收入 / 通话订单数 / 通话付费用户数 | `dwd_social_call_di` |
 | 消息 | 消息条数 / 发消息用户数 | `dwd_social_message_di` |
 | 消息 | 多气泡占比 / 绿灯率 | `dws_sitin_message_di` |
-| 用户 | **日活 DAU** | `dws_user_active_profile_df` |
+| 用户 | **日活 DAU / 月活 MAU** | `dwd_byteplus_event_hi`（app_launch，ssid 去重） |
 | 用户 | 恋爱铃 CTR / 视频通话接通率 | `dws_user_active_profile_df` |
 | 用户 | 女方消息回复率 | `dws_female_profile_df` |
 | 投放 | 投放花费 / 投放 ROAS | `dws_ug_level_stat_di` |
 | 投放 | XMP 投放花费 | `dwd_traffic_xmp_ad_di` |
+
+日活/月活的口径要分开：`dau` 是 `dwd_byteplus_event_hi` 的 `app_launch`
+（美国 + 英语、`platform in ('ios','Android')`、`ssid` 去重），`pt` 是小时分区；
+「最近 N 天日活」默认展开成逐日序列，不是把每天 DAU 相加。
+区间去重（30 天 MAU / 一周 WAU）用 `mau`；`mau` 没说时间时默认上一个完整自然月。
+埋点表与 BytePlus OpenAPI 是两套计算源，人数允许个位数到 10% 级差异。
 
 生成的 SQL 一律**带全限定表名**（`sitindw.xxx`）——模型常只写表名不写项目前缀，
 在本项目里能跑通，但你拿它去 DataWorks 控制台复现就失败。代码统一补齐，不指望模型记得。
@@ -581,9 +587,10 @@ call_revenue 的口径是什么
   最后一桶 5 天），拿 5 天比 7 天算出来的"跌了三成"全是日历造成的。
 - **窗口不足两期时往前扩**并说明扩到了哪。「昨天订单为什么跌」按天分桶只有一行，
   序列退化成单点、没东西可比，而且**不会报错**（它只会写"数据不足以判断"）。
-- **`{date}` 锚定单日的卡片不做多天归因**（`dau` 这类"末次活跃日期 = 当天"的快照）：
-  它的口径要求 `last_visit_date = '{date}'`，而 `{date}` 只能锚一天——跨多天分组时
-  每一期都用同一天的值，序列是同一个数的 N 份拷贝，模型会答"很平稳"。
+- **`{date}` 锚定单日的卡片不做多天归因**：这类卡片的口径要求
+  `last_visit_date = '{date}'`，而 `{date}` 只能锚一天——跨多天分组时每一期都用
+  同一天的值，序列是同一个数的 N 份拷贝，模型会答"很平稳"。当前 `dau` 已改为
+  埋点事件口径（不再用 `{date}`），但机制保留给未来快照类卡片。
 - **没有可拆维度的卡片不做归因**，如实说明并给趋势（多表卡片就是这种）。
 
 代码另外给一份**可核对的凭据**：「归因查询的 SQL」折叠块列出每次查询的原文；
@@ -750,7 +757,7 @@ call_revenue 的口径是什么
 **代价：**
 
 - **每个新指标必须手写别名。** 写漏了，用户换个说法就问不出来——但会推飞书通知，形成"缺什么补什么"的闭环，所以漏了是**可见的**，不是静默的。
-- 别名清单会随指标数量线性增长，全塞进 prompt 迟早塞不下。当前 262 个指标已接近单 prompt 的舒适上限，下一步应做两阶段候选收窄（设计评审 R-P1-07）。
+- 别名清单会随指标数量线性增长，全塞进 prompt 迟早塞不下。当前 260+ 个指标已接近单 prompt 的舒适上限，下一步应做两阶段候选收窄（设计评审 R-P1-07）。
 - 处理不了知识库之外的同义表述。但这里的取舍很明确：**宁可不认识，也不要认错。**
 
 **什么时候该换向量库：**
@@ -785,6 +792,7 @@ python -m src.sync_schema --source odps --entities
 ```yaml
 partition: {key: pt, format: yyyymmdd, timezone: Asia/Shanghai}   # 投放表
 partition: {key: pt, format: yyyymmdd, timezone: America/New_York} # 其他表（也是默认值）
+partition: {key: pt, format: yyyymmddhh, timezone: America/New_York} # 埋点小时表；按天查询扩成 00~23 时
 ```
 
 它还兼职**分区存在性检查**：
@@ -1579,7 +1587,7 @@ QIULIWA_LARK_NOTIFY_ID_TYPE=open_id    # open_id | user_id | email | chat_id
 ## 还差什么
 
 口径已经从「我推的」变成了「线上 ETL 证实的」——62 个 ETL 脚本在 `knowledge/tables/etl/`，
-262 个指标的公式和坑都对着 ADS 脚本与 ETL 核过了（口径来源见 `knowledge/sitin_指标 wiki.md`）。
+知识库里 260+ 个指标的公式和坑都对着 ETL/明细表核过了（口径来源见 `knowledge/sitin_指标 wiki.md`）。
 剩下的按优先级：
 
 | 缺口 | 说明 |

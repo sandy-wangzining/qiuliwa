@@ -535,26 +535,9 @@ def test_没声明的维度会被拒并告诉它能按什么拆(kb, ds, out):
     assert result.raw is None or not result.raw.data_only, "被拒就不要再往下走"
 
 
-def test_date_锚定的卡片不做多天归因(kb, ds, out):
-    """`dau` 的口径要求 `last_visit_date = '{date}'`，而 `{date}` 只能锚一天——
-    跨多天分组时每一期都用同一天的值，序列是同一个数的 N 份拷贝。
-    """
-    llm = AttrLLM([_call("日活为什么跌")], _intent("2026-09-19到2026-09-25", metric="dau"))
-    result = _ask("日活为什么跌", llm, kb, ds, out)
-
-    assert "只能一天一天地问" in result.message
-
-
-def test_date_锚定的卡片单天归因也要说清(kb, ds, out):
-    """「昨天日活为什么跌」的时间槽只有一天，但归因会在内部扩成 7 天——
-    判据必须看卡片，不看这次的时间槽。`dau` 删掉 entity_columns 之后，按
-    「有没有可拆维度」判会给出「去加 entity_columns」这种错误的建议。
-    """
-    llm = AttrLLM([_call("昨天日活为什么跌")], _intent("昨天", metric="dau"))
-    result = _ask("昨天日活为什么跌", llm, kb, ds, out)
-
-    assert "只能一天一天地问" in result.message
-    assert "加 entity_columns" not in result.message
+# `{date}` 锚定卡片的多天归因判据仍保留在 `query_metric._date_anchored_card`；
+# 当前 dau 已改为埋点事件表（不再带 {date}），没有真实卡片能触发这条归因分支。
+# 判据本身由 `tests/test_pipeline.py::test_date_锚定卡片的判据仍然可用` 覆盖。
 
 
 def test_没有可拆维度的卡片不做归因并说明(kb, ds, out):

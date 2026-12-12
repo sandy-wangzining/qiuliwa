@@ -253,6 +253,14 @@ def ask(
             understanding = None
 
     if understanding is not None:
+        # 首步偶尔把「最近一周的新用户付费率怎么样」判成知识问答，随后 catalog
+        # 直接把 262 个指标倒给用户。带时间 + 数值诉求的问法按取数处理，
+        # 让 query_metric 用「未录入指标」的澄清逻辑回答。
+        if understanding.request_type == "knowledge" and _looks_like_metric_data_question(question):
+            logger.info("首步判成知识但更像取数，改走取数：%r", question[:60])
+            understanding.request_type = "data"
+            understanding.knowledge_kind = ""
+            understanding.knowledge_target = ""
         result = _route_understanding(question, understanding, tools, ctx, turn_budget)
     if result is None and understanding is None and (
         conditions is not None or (settings.fast_path and not _needs_loop(question, conversation))
@@ -336,6 +344,36 @@ _OTHER_REPLY = (
 )
 
 
+_KNOWLEDGE_QUESTION_HINTS = re.compile(
+    r"怎么算|口径|定义|字段|含义|什么意思|区别|关系|哪张表|哪些表|哪些指标|有哪些|"
+    r"为什么|是谁|在哪|支持吗|可以吗|能不能",
+)
+_DATA_VALUE_HINTS = re.compile(r"多少|怎么样|如何|情况|趋势|走势|数据|表现|排名")
+_TIME_HINTS = re.compile(
+    r"昨天|今天|前天|最近|近\d|上周|本周|本月|上月|今年|去年|\d{4}年|\d+月|\d+[日号]|\d+天"
+)
+
+
+def _looks_like_metric_data_question(text: str) -> bool:
+    """带时间与数值诉求、且不像口径/结构提问的问法，应走取数而不是知识目录。"""
+    question = text or ""
+    if _KNOWLEDGE_QUESTION_HINTS.search(question):
+        return False
+    return bool(_DATA_VALUE_HINTS.search(question) and _TIME_HINTS.search(question))
+
+
+_APP_PLATFORM_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9_\-]{1,40})\s*(?:是|属于)\s*(?:android|ios|安卓|苹果)",
+    re.IGNORECASE,
+)
+
+
+def _app_platform_target(text: str) -> str:
+    """「KVIO 是 Android 还是 iOS」→ KVIO；不是这种问法返回空串。"""
+    match = _APP_PLATFORM_RE.search(text or "")
+    return match.group(1) if match else ""
+
+
 def _route_understanding(
     question: str,
     understanding: parse.Understanding,
@@ -351,6 +389,13 @@ def _route_understanding(
         "other": "其他请求",
     }
     ctx.note("route", f"首步分流：{labels.get(understanding.request_type, '其他')}")
+    # 「KVIO 是 Android 还是 iOS」：模型常判成 other 或 catalog。这是 app 字典
+    # 能回答的问题，直接查字典；查不到会如实说没有，而不是倒一份指标目录。
+    app_target = _app_platform_target(question)
+    if app_target:
+        understanding.request_type = "knowledge"
+        understanding.knowledge_kind = "app_list"
+        understanding.knowledge_target = app_target
     if understanding.request_type == "data":
         # 已解析的意图只对**本轮原问题**有效；工具按 `parsed_question` 严格比对复用。
         ctx.parsed_question = question
@@ -372,6 +417,12 @@ def _route_understanding(
         return None
 
     if understanding.request_type == "knowledge":
+        # 「KVIO 是 Android 还是 iOS」这类问法是在问 app 字典，不是要整份目录。
+        if understanding.knowledge_kind in ("catalog", "app_list"):
+            app_target = _app_platform_target(question)
+            if app_target:
+                understanding.knowledge_kind = "app_list"
+                understanding.knowledge_target = app_target
         result = _direct_knowledge(understanding, tools, ctx, budget)
         return result
 

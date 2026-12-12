@@ -14,7 +14,7 @@ import calendar
 import logging
 import re
 from collections.abc import Callable, Iterable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
@@ -88,22 +88,28 @@ def normalize_time_grain(text: str) -> str:
     return ""
 
 
-def time_grain_sql(grain: str, partition_key: str = "pt") -> tuple[str, str]:
+def time_grain_sql(
+    grain: str, partition_key: str = "pt", *, hourly: bool = False,
+) -> tuple[str, str]:
     """时间粒度的 (SQL 表达式, 建议别名)。
 
     表达式由代码算好交给模型照抄，而不是让模型自由发挥——模型会写出
     `date_format`、`concat` 各种花样，还可能在 WHERE 里也套一层函数、把分区裁剪弄没。
+
+    `hourly=True` 用于 pt=yyyyMMddHH 的埋点小时表：按天/周分组时先截到 8 位日，
+    否则 `to_date(pt,'yyyymmdd')` 解析不了 10 位值，GROUP BY 也会变成按小时。
     """
     key = partition_key or "pt"
+    day_key = f"substr({key}, 1, 8)" if hourly else key
     if grain == "day":
-        return key, "stat_date"
+        return day_key, "stat_date"
     if grain == "week":
         # ISO 周的**年份**必须单独算，不能拿 `substr(pt,1,4)`（日历年）来拼：
         # `weekofyear` 给的是 ISO 周号，两者在跨年那一周会打架。`pt='20251229'`
         # 是个周一、属于 ISO **2026**-W01，按日历年拼出来却是 `2025-W1`——
         # 读的人以为是一年前那一周，`bucket_bounds` 也正是这么解析的
         # （于是那一期的"天数"跟着错一年）。
-        day = f"to_date({key}, 'yyyymmdd')"
+        day = f"to_date({day_key}, 'yyyymmdd')"
         iso_year = (
             f"case when weekofyear({day}) = 1 and month({day}) = 12 then year({day}) + 1 "
             f"when weekofyear({day}) >= 52 and month({day}) = 1 then year({day}) - 1 "
@@ -114,17 +120,17 @@ def time_grain_sql(grain: str, partition_key: str = "pt") -> tuple[str, str]:
             "stat_week",
         )
     if grain == "month":
-        return f"substr({key}, 1, 6)", "stat_month"
+        return f"substr({day_key}, 1, 6)", "stat_month"
     if grain == "quarter":
         return (
             (
-                f"concat(substr({key}, 1, 4), '-Q', "
-                f"cast(quarter(to_date({key}, 'yyyymmdd')) as string))"
+                f"concat(substr({day_key}, 1, 4), '-Q', "
+                f"cast(quarter(to_date({day_key}, 'yyyymmdd')) as string))"
             ),
             "stat_quarter",
         )
     if grain == "year":
-        return f"substr({key}, 1, 4)", "stat_year"
+        return f"substr({day_key}, 1, 4)", "stat_year"
     raise ValueError(f"不认识的时间粒度：{grain}（可选 day / week / month / quarter / year）")
 
 
@@ -1360,7 +1366,7 @@ def to_partition_literals(slot: TimeSlot, fmt: str = DEFAULT_PARTITION_FORMAT) -
 _COST_WARN_PARTITIONS = 90
 
 
-def _cost_hint(start: str, end: str) -> str:
+def _cost_hint(start: str, end: str, partitions_per_day: int = 1) -> str:
     """要扫的分区多到值得提醒时给一句，否则空串。
 
     区间两端都是**代码算出来**的（`resolve_time` → `to_partition_literals`），所以
@@ -1371,10 +1377,16 @@ def _cost_hint(start: str, end: str) -> str:
         days = (datetime.strptime(end, "%Y%m%d") - datetime.strptime(start, "%Y%m%d")).days + 1
     except ValueError:  # 非 yyyyMMdd 的分区格式（少数表按月）——算不出来就别说
         return ""
-    if days <= _COST_WARN_PARTITIONS:
+    partitions = days * max(1, partitions_per_day)
+    if partitions <= _COST_WARN_PARTITIONS:
         return ""
+    scope = (
+        f"{partitions} 个分区（{days} 天 × {partitions_per_day} 个小时分区）"
+        if partitions_per_day > 1
+        else f"{partitions} 个分区（{start} ~ {end}）"
+    )
     return (
-        f"这一问要扫 {days} 个分区（{start} ~ {end}），扫描量按区间线性放大——"
+        f"这一问要扫 {scope}，扫描量按区间线性放大——"
         f"能把时间问窄一点就问窄一点"
     )
 
@@ -1685,6 +1697,29 @@ def _covered_range_multi(
     return format_partition(effective_start), format_partition(candidate), "；".join(notes)
 
 
+def _expected_hourly_count(day: str, tz_name: str) -> int:
+    """一个自然日应有多少个小时分区。
+
+    春令时切换日只有 23 个墙钟小时；秋令时 25 小时但表的 pt 标签通常仍是
+    00~23（重复的 01 时合并），按 24 计。时区信息缺失时退回 24。
+    """
+    if not tz_name:
+        return 24
+    try:
+        zone = ZoneInfo(tz_name)
+        current = date(int(day[:4]), int(day[4:6]), int(day[6:8]))
+        start = datetime.combine(current, datetime.min.time(), tzinfo=zone)
+        end = datetime.combine(current + timedelta(days=1), datetime.min.time(), tzinfo=zone)
+        # 同一 tzinfo 的 aware datetime 相减按墙钟算，得到恒 24；必须换成 UTC 再减。
+        hours = int(
+            (end.astimezone(timezone.utc) - start.astimezone(timezone.utc)).total_seconds()
+            // 3600
+        )
+    except Exception:  # noqa: BLE001 — 时区数据缺失/日期非法时按常规日
+        return 24
+    return 23 if hours == 23 else 24
+
+
 def resolve_partition_or_raise(
     slot: TimeSlot,
     table: str,
@@ -1695,6 +1730,11 @@ def resolve_partition_or_raise(
     # 卡片声明「缺分区按 0 计」时：单日不回退到前一天，区间不缩末端，
     # 缺的日期保留在统计范围里，由调用方补 0 并注明。
     zero_when_missing: bool = False,
+    # 埋点小时表：pt=yyyyMMddHH。返回给调用方的是 **8 位日边界**，SQL 渲染时
+    # 再扩成当天 00~23 时；这样消息、成本提示和日粒度分组都仍按天走。
+    hourly: bool = False,
+    # 小时表所在时区：用于判断夏令时切换日（春令时 23 小时）需要多少个分区。
+    timezone_name: str = "",
     # `is_cancelled` **不留默认值**：留了之后"忘了传"是静默的——调用方以为
     # 取消了会停，实际那一串网络往返照跑（用户关掉页面还在花钱）。
     # 必填之后忘传就是 TypeError，任何走到这条路径的测试都会立刻发现。
@@ -1724,12 +1764,55 @@ def resolve_partition_or_raise(
     def _say(text: str, actual_start: str | None = None, actual_end: str | None = None) -> str:
         # 事前成本预估按**实际要扫的区间**算：区间被裁到历史起点或末端回退之后，
         # 拿请求区间去提醒会多报（甚至把一次几天的查询说成要扫几百天）。
-        cost = _cost_hint(actual_start or start, actual_end or end)
+        cost = _cost_hint(
+            actual_start or start,
+            actual_end or end,
+            partitions_per_day=24 if hourly else 1,
+        )
         parts = [part for part in (_sub, cost, text) if part]
         return "；".join(parts)
 
     def _single(value: str, note: str) -> tuple[str, str, str]:
         return value, value, _say(note, value, value)
+
+    if hourly:
+        values = _metadata_partitions(checker, table, partition_key, is_cancelled, deadline)
+        if values is None:
+            # 没有元数据（fixture / 旧桩）：探几个代表小时，全部存在才算一天完整。
+            requested_start, requested_end = _slot_bounds(slot)
+            complete_days: list[str] = []
+            cursor = requested_start
+            while cursor <= requested_end:
+                day = format_partition(cursor)
+                probes = ("00", "06", "12", "18", "23")
+                if all(
+                    checker.partition_exists(
+                        table, partition_key, day + hour, is_cancelled=is_cancelled
+                    )
+                    for hour in probes
+                ):
+                    complete_days.append(day)
+                cursor += timedelta(days=1)
+            day_values = complete_days
+        else:
+            # 一天完整 = 24 个小时分区都在；末端未跑完的日子不能被当成整天，
+            # 否则 DAU 会被静默低估。
+            counts: dict[str, int] = {}
+            for value in values:
+                text = str(value)
+                if len(text) >= 10 and text[:8].isdigit():
+                    counts[text[:8]] = counts.get(text[:8], 0) + 1
+            day_values = sorted(
+                day for day, count in counts.items()
+                if count >= _expected_hourly_count(day, timezone_name)
+            )
+        try:
+            actual_start, actual_end, coverage_note = _covered_range(
+                slot, table, day_values, fallback_days, zero_when_missing=zero_when_missing
+            )
+        except PartitionNotReady as error:
+            raise PartitionNotReady(_say(str(error))) from None
+        return actual_start, actual_end, _say(coverage_note, actual_start, actual_end)
 
     # `and not slot.is_range`：区间问法会**塌成一天**——"本周""本月"在周一/月初
     # 的 range_start 就等于 range_end。那种情况下回退到前一天，就是拿上周日/上月末

@@ -110,7 +110,9 @@ def build_prompt(
     for grain in ctx.time_grains:
         # 时间粒度的表达式由代码算好，模型照抄——它自己发挥的话，很容易在 WHERE 里
         # 也套一层函数，把分区裁剪弄没（那就是全表扫描）
-        expression, alias = time_grain_sql(grain, card.partition.key)
+        expression, alias = time_grain_sql(
+            grain, card.partition.key, hourly=card.partition.is_hourly
+        )
         wants.append(
             f"{GRAIN_LABELS.get(grain, grain)}（SELECT 里写 `{expression} AS {alias}`，"
             f"并 `GROUP BY {expression}`）"
