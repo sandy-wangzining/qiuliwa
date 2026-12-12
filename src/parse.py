@@ -34,6 +34,11 @@ KNOWLEDGE_KINDS = (
 #: 意图队列消耗两次；真实模型不受影响。
 ENTRY_SYSTEM_SUFFIX = "\n\n【首步理解】"
 
+#: 飞书表格/文档链接：内容不在数据库里，先明确说读不了，别让下游当时间/指标去猜。
+_EXTERNAL_SHEET_LINK = re.compile(
+    r"https?://[^\s]*feishu\.cn/(?:sheets|wiki|docx)/", re.IGNORECASE,
+)
+
 
 class UnderstandingError(ValueError):
     """首步理解的**模型输出可用但语义不成立**。
@@ -1948,6 +1953,16 @@ def understand(
     调用方据此给提示且不执行任何取数 SQL。JSON 解析失败仍由 `LLMError` 表达，
     与"语义不成立"分开，便于上层决定是否回落到旧路由。
     """
+    if _EXTERNAL_SHEET_LINK.search(question or ""):
+        return Understanding(
+            request_type="other",
+            intent=Intent(),
+            reply=(
+                "我读不了飞书表格/文档链接里的内容，也不能按外部表格逐用户查询。"
+                "请把要查的指标、时间范围和筛选条件直接写出来（例如「昨天支付金额」），"
+                "或把表格里的关键条件整理成文字。"
+            ),
+        )
     cards = getattr(kb, "cards", []) if kb is not None else []
     if previous is not None:
         user = _followup_user(question, previous, cards, today)

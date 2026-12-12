@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "recorded_at": "2026-12-13",
+  "model": "deepseek-chat",
+  "today": "2026-12-13",
+  "cases": [
+    "profit_week",
+    "pay_source_ios",
+    "refund_three_sources",
+    "dau_yesterday",
+    "clink_payment",
+    "refund_zero_normal"
+  ]
+}

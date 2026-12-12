@@ -115,6 +115,17 @@ def test_全球日活月活是独立核对卡(kb):
         assert any(c.name == "app_name" for c in card.entity_columns)
 
 
+def test_飞书表格链接不交给模型猜时间():
+    from src import parse
+
+    result = parse.understand(
+        "https://presence.feishu.cn/sheets/LM9zsGh0th7JM8tD2g1cJvaXnqd 查一下这些用户的通话订单数",
+        llm=None, model="stub", kb=None,
+    )
+    assert result.request_type == "other"
+    assert "读不了飞书表格" in result.reply
+
+
 def test_支付渠道字典与广告渠道分开(kb):
     from src.models import EntitySlot
 
