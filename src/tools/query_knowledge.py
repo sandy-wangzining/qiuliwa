@@ -222,6 +222,19 @@ class QueryKnowledgeTool:
             return ToolResult(ok=False, message=str(error), error_type=ERR_TOOL_FAILED)
         if not entries:
             return ToolResult(ok=False, message="业务字典里还没有 app", error_type=ERR_TOOL_FAILED)
+
+        def details(entry, *, package: bool) -> str:
+            parts = []
+            if entry.platform:
+                parts.append(f"平台：{entry.platform}")
+            if entry.app_id:
+                parts.append(f"app_id：{entry.app_id}")
+            if entry.byteplus_id:
+                parts.append(f"byteplus_id：{entry.byteplus_id}")
+            if package and entry.package:
+                parts.append(f"包名：{entry.package}")
+            return f"（{'；'.join(parts)}）" if parts else ""
+
         needle = (target or "").strip().lower()
         if needle:
             hits = [
@@ -240,8 +253,7 @@ class QueryKnowledgeTool:
                 )
             lines = [f"业务字典里匹配「{target}」的 app：", ""]
             for entry in hits:
-                platform = f"（平台：{entry.platform}）" if entry.platform else ""
-                lines.append(f"- {entry.key} → {entry.value}{platform}")
+                lines.append(f"- {entry.key} → {entry.value}{details(entry, package=True)}")
             return ToolResult(
                 ok=True,
                 message="\n".join(lines),
@@ -249,10 +261,12 @@ class QueryKnowledgeTool:
             )
         lines = [f"业务字典里有 {len(entries)} 个 app：", ""]
         for entry in entries:
-            platform = f"（平台：{entry.platform}）" if entry.platform else ""
-            lines.append(f"- {entry.key}{platform}")
+            lines.append(f"- {entry.key}{details(entry, package=False)}")
         lines.append("")
-        lines.append("appid/包名不在业务字典里；按 app 取数时直接用上面的名称。")
+        if any(entry.app_id or entry.package for entry in entries):
+            lines.append("app_id/byteplus_id/包名来自维表快照；按 app 取数时直接用上面的名称。")
+        else:
+            lines.append("appid/包名不在业务字典里；按 app 取数时直接用上面的名称。")
         return ToolResult(
             ok=True,
             message="\n".join(lines),

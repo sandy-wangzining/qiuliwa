@@ -383,19 +383,33 @@ def sync_entities_from_odps(
 
     latest = latest_partition_value(table, partition_key)
     cols = {c.name.lower() for c in table.table_schema.columns}
-    select_cols = [column] + (["platform"] if "platform" in cols else [])
+    extra_cols = [
+        name for name in ("platform", "app_id", "byteplus_id", "app_package")
+        if name in cols
+    ]
+    select_cols = [column, *extra_cols]
     sql = f"SELECT {', '.join(select_cols)} FROM {dim_table} WHERE {partition_key} = '{latest}'"
     with o.execute_sql(sql).open_reader() as reader:
         rows = reader.to_pandas()
 
+    def _text(value: object) -> str:
+        text = str(value).strip()
+        return "" if text.lower() in ("nan", "none", "<na>") else text
+
     entries = []
     for _, row in rows.iterrows():
-        value = str(row[column]).strip()
-        if not value or value.lower() == "nan":
+        value = _text(row[column])
+        if not value:
             continue
         entry = {"key": value, "value": value}
-        if "platform" in select_cols:
-            entry["platform"] = str(row["platform"]).strip()
+        if "platform" in extra_cols:
+            entry["platform"] = _text(row["platform"])
+        if "app_id" in extra_cols:
+            entry["app_id"] = _text(row["app_id"])
+        if "byteplus_id" in extra_cols:
+            entry["byteplus_id"] = _text(row["byteplus_id"])
+        if "app_package" in extra_cols:
+            entry["package"] = _text(row["app_package"])
         entries.append(entry)
     return sorted(entries, key=lambda e: e["key"])
 
@@ -507,6 +521,9 @@ def write_entities(entries: list[dict[str, str]], kind: str, column: str, path: 
         ]
         if entry.get("platform"):
             parts.append(f"    platform: {_yaml_scalar(entry['platform'])}")
+        for field in ("app_id", "byteplus_id", "package"):
+            if entry.get(field):
+                parts.append(f"    {field}: {_yaml_scalar(entry[field])}")
         lines.append("\n".join(parts))
     # 原子写：这份字典被截断的话，**所有带实体的取数全挂**（见 write_text_atomic）
     write_text_atomic(path, "\n".join(lines) + "\n")

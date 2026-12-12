@@ -11,3 +11,6 @@ entries:
   - key: KVIO
     value: jovia_android
     platform: android
+    app_id: "12"
+    byteplus_id: "906534"
+    package: com.qiga.vio

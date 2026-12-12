@@ -374,6 +374,18 @@ def _app_platform_target(text: str) -> str:
     return match.group(1) if match else ""
 
 
+_APP_IDENTITY_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9_\-]{1,40})\s*(?:的)?\s*(?:app[_ ]?id|应用\s*id|包名)",
+    re.IGNORECASE,
+)
+
+
+def _app_identity_target(text: str) -> str:
+    """「KVIO 的 appid/包名是什么」→ KVIO。"""
+    match = _APP_IDENTITY_RE.search(text or "")
+    return match.group(1) if match else ""
+
+
 def _route_understanding(
     question: str,
     understanding: parse.Understanding,
@@ -391,7 +403,7 @@ def _route_understanding(
     ctx.note("route", f"首步分流：{labels.get(understanding.request_type, '其他')}")
     # 「KVIO 是 Android 还是 iOS」：模型常判成 other 或 catalog。这是 app 字典
     # 能回答的问题，直接查字典；查不到会如实说没有，而不是倒一份指标目录。
-    app_target = _app_platform_target(question)
+    app_target = _app_platform_target(question) or _app_identity_target(question)
     if app_target:
         understanding.request_type = "knowledge"
         understanding.knowledge_kind = "app_list"

@@ -172,6 +172,13 @@ def test_app_list_未知目标不倾倒全量目录(tool, ctx):
     assert "已录入" not in result.message
 
 
+def test_app_list_附带appid与包名(tool, ctx):
+    result = tool.run({"kind": "app_list", "target": "KVIO"}, ctx)
+    assert result.ok
+    assert "app_id：12" in result.message
+    assert "包名：com.qiga.vio" in result.message
+
+
 def test_ossie_模式标签不是知识库():
     from src.harness.base import ToolContext
     from src.ossie import OssieKnowledgeBase

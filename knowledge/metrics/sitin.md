@@ -1488,6 +1488,11 @@ required_filters:
 - 'region = ''US''（事件地区=美国；对应正式口径的美国画像）'
 - 'language = ''en''（系统语言=英语；对应正式口径的英语画像）'
 entity_columns:
+- name: app_name
+  desc: 应用名（去掉 rangers_1952_ 前缀；埋点表原始命名）
+  expression: "regexp_replace(app_name, '^rangers_1952_', '')"
+  synonyms: [app, 应用, 产品]
+  values: [aif, attune_ios, bala, blok, blush_android, buzzme, buzzme_android, calories, central_ios, dina_ios, doni_android, dora, doraandroid, earning_android, earningai_android, ellie, elowen_ios, elsewhere_ios, encore_ios, fav, flicker, haven, hazel, howsy_ios, kairo, kira, kira_android, leno_android, lobby_ios, lovia, lovia_android, luka_android, luma, lynx_ios, meepl, mila_android, minutes_ios, mora, myisland_ios, nalo_android, naya_android, nico_ios, nina_ios, noches_ios, nooning_ios, nova_ios, pitch, popmate_ios, prism_ios, pulse_android, pwa_gracechat, quad, rocco_rn_android, romi, romi_android, ruby_android, sitin, social_android, synca_android, tapln, tastetrace_ios, tova_ios, umi_android, vale_ios, vico_android, waffle_android]
 - {name: platform, desc: 运行形态：ios / Android / app / web / wap / h5, values: [ios, Android], synonyms: [平台, 系统, 操作系统]}
 refresh: 小时级实时产出（pt = 美东事件小时 yyyyMMddHH）
 owner: 待口径 owner 确认
@@ -1540,7 +1545,9 @@ where {partition}
 - 一天完整 = 24 个小时分区都在。末端只产出了部分小时时，代码会回退到最近完整的一天，不会把半天当整天。
 - 实时表：昨日/当日数据仍可能小幅回补；需要冻结口径时隔 1~2 个自然日再取。
 - `ssid` 是 BytePlus 的默认用户标识；未登录/多设备用户的合并规则由 BytePlus SDK 决定。
-- 用户量级的表，别按 `user_id` 拆明细；可按 `app_name`、`platform`、`region`、`language` 等声明维度看。
+- 用户量级的表，别按 `user_id` 拆明细；可按 `app_name`（去掉 `rangers_1952_` 前缀的埋点名）、
+  `platform` 两个声明维度看。app 维度只接受埋点表当前存在的名称（YAML 里的 values 快照）；
+  名称不在表里的 app 会明确拒绝，不会静默返回 0。
 
 ### mau 月活
 
@@ -1560,6 +1567,11 @@ required_filters:
 - 'region = ''US''（事件地区=美国；对应正式口径的美国画像）'
 - 'language = ''en''（系统语言=英语；对应正式口径的英语画像）'
 entity_columns:
+- name: app_name
+  desc: 应用名（去掉 rangers_1952_ 前缀；埋点表原始命名）
+  expression: "regexp_replace(app_name, '^rangers_1952_', '')"
+  synonyms: [app, 应用, 产品]
+  values: [aif, attune_ios, bala, blok, blush_android, buzzme, buzzme_android, calories, central_ios, dina_ios, doni_android, dora, doraandroid, earning_android, earningai_android, ellie, elowen_ios, elsewhere_ios, encore_ios, fav, flicker, haven, hazel, howsy_ios, kairo, kira, kira_android, leno_android, lobby_ios, lovia, lovia_android, luka_android, luma, lynx_ios, meepl, mila_android, minutes_ios, mora, myisland_ios, nalo_android, naya_android, nico_ios, nina_ios, noches_ios, nooning_ios, nova_ios, pitch, popmate_ios, prism_ios, pulse_android, pwa_gracechat, quad, rocco_rn_android, romi, romi_android, ruby_android, sitin, social_android, synca_android, tapln, tastetrace_ios, tova_ios, umi_android, vale_ios, vico_android, waffle_android]
 - {name: platform, desc: 运行形态：ios / Android / app / web / wap / h5, values: [ios, Android], synonyms: [平台, 系统, 操作系统]}
 refresh: 小时级实时产出（pt = 美东事件小时 yyyyMMddHH）
 owner: 待口径 owner 确认
@@ -1592,6 +1604,101 @@ where {partition}
 - 与 `dau` 共用同一张小时表；区别只是问法与时间窗口：`dau` 是逐日，`mau` 是区间去重。
 - 自然月边界按美东时区（pt 的小时分区是美东）；跨月查询会把边界日按小时裁开。
 - 不要用它回答「最近 30 天每天日活」——那要 `dau` 并按天分组。
+
+### dau_global 全球日活
+
+```yaml
+metric: dau_global
+aliases: [全球日活, 全量日活, 不限地区日活, 全球DAU]
+domain: sitin
+definition: 当日 app_launch 的去重用户数（ssid；全部地区/语言，埋点事件口径）
+source_table: sitindw.dwd_byteplus_event_hi
+layer: DWD
+partition: {key: pt, format: yyyymmddhh, timezone: America/New_York}
+compute: {expression: count(distinct ssid) AS dau_global}
+required_filters:
+- 'event = ''app_launch''（BytePlus app_launch 事件；event 列沿用源 event_name）'
+- 'log_type = ''launch''（只取启动日志，排除同名服务端事件）'
+- 'platform in (''ios'', ''Android'')（只算移动 App 启动；web/wap/h5 不算 DAU/MAU）'
+entity_columns:
+- name: app_name
+  desc: 应用名（去掉 rangers_1952_ 前缀；埋点表原始命名）
+  expression: "regexp_replace(app_name, '^rangers_1952_', '')"
+  synonyms: [app, 应用, 产品]
+  values: [aif, attune_ios, bala, blok, blush_android, buzzme, buzzme_android, calories, central_ios, dina_ios, doni_android, dora, doraandroid, earning_android, earningai_android, ellie, elowen_ios, elsewhere_ios, encore_ios, fav, flicker, haven, hazel, howsy_ios, kairo, kira, kira_android, leno_android, lobby_ios, lovia, lovia_android, luka_android, luma, lynx_ios, meepl, mila_android, minutes_ios, mora, myisland_ios, nalo_android, naya_android, nico_ios, nina_ios, noches_ios, nooning_ios, nova_ios, pitch, popmate_ios, prism_ios, pulse_android, pwa_gracechat, quad, rocco_rn_android, romi, romi_android, ruby_android, sitin, social_android, synca_android, tapln, tastetrace_ios, tova_ios, umi_android, vale_ios, vico_android, waffle_android]
+- {name: platform, desc: 运行形态：ios / Android / app / web / wap / h5, values: [ios, Android], synonyms: [平台, 系统, 操作系统]}
+refresh: 小时级实时产出（pt = 美东事件小时 yyyyMMddHH）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+与 `dau` 同一张小时表、同一组事件/平台过滤，但**不限制国家语言**。
+正式「日活」是 `dau`（美国+英语）；本卡是全量核对口径，二者人数不同，不能混用。
+区间查询同样默认展开成逐日序列。
+
+#### 参考 SQL
+
+```sql
+select count(distinct ssid) AS dau_global
+from sitindw.dwd_byteplus_event_hi
+where {partition}
+  and event = 'app_launch'
+  and log_type = 'launch'
+  and platform in ('ios', 'Android')
+```
+
+#### 坑
+
+- 全量口径只用于核对；对外报「日活」默认用 `dau` 的美国+英语口径。
+- 小时分区完整性、实时回补、app 维度 values 快照与 `dau` 相同。
+
+### mau_global 全球月活
+
+```yaml
+metric: mau_global
+aliases: [全球月活, 全量月活, 不限地区月活, 全球MAU]
+domain: sitin
+definition: 区间内 app_launch 的去重用户数（ssid；全部地区/语言，埋点事件口径）
+source_table: sitindw.dwd_byteplus_event_hi
+layer: DWD
+partition: {key: pt, format: yyyymmddhh, timezone: America/New_York}
+compute: {expression: count(distinct ssid) AS mau_global}
+required_filters:
+- 'event = ''app_launch''（BytePlus app_launch 事件；event 列沿用源 event_name）'
+- 'log_type = ''launch''（只取启动日志，排除同名服务端事件）'
+- 'platform in (''ios'', ''Android'')（只算移动 App 启动；web/wap/h5 不算 DAU/MAU）'
+entity_columns:
+- name: app_name
+  desc: 应用名（去掉 rangers_1952_ 前缀；埋点表原始命名）
+  expression: "regexp_replace(app_name, '^rangers_1952_', '')"
+  synonyms: [app, 应用, 产品]
+  values: [aif, attune_ios, bala, blok, blush_android, buzzme, buzzme_android, calories, central_ios, dina_ios, doni_android, dora, doraandroid, earning_android, earningai_android, ellie, elowen_ios, elsewhere_ios, encore_ios, fav, flicker, haven, hazel, howsy_ios, kairo, kira, kira_android, leno_android, lobby_ios, lovia, lovia_android, luka_android, luma, lynx_ios, meepl, mila_android, minutes_ios, mora, myisland_ios, nalo_android, naya_android, nico_ios, nina_ios, noches_ios, nooning_ios, nova_ios, pitch, popmate_ios, prism_ios, pulse_android, pwa_gracechat, quad, rocco_rn_android, romi, romi_android, ruby_android, sitin, social_android, synca_android, tapln, tastetrace_ios, tova_ios, umi_android, vale_ios, vico_android, waffle_android]
+- {name: platform, desc: 运行形态：ios / Android / app / web / wap / h5, values: [ios, Android], synonyms: [平台, 系统, 操作系统]}
+refresh: 小时级实时产出（pt = 美东事件小时 yyyyMMddHH）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+与 `mau` 同一张小时表、同一组事件/平台过滤，但**不限制国家语言**。
+正式月活是 `mau`（美国+英语）；本卡是全量核对口径。
+
+#### 参考 SQL
+
+```sql
+select count(distinct ssid) AS mau_global
+from sitindw.dwd_byteplus_event_hi
+where {partition}
+  and event = 'app_launch'
+  and log_type = 'launch'
+  and platform in ('ios', 'Android')
+```
+
+#### 坑
+
+- 全量口径只用于核对；对外报「月活」默认用 `mau` 的美国+英语口径。
+- 与 `mau` 一样是区间去重，不是每日相加。
 
 ### video_ring_ctr 恋爱铃CTR
 

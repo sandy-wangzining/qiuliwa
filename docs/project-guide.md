@@ -492,7 +492,11 @@ Ossie 另有 ARPPU、客单价及金额档位、支付小时等指标和计算�
 （美国 + 英语、`platform in ('ios','Android')`、`ssid` 去重），`pt` 是小时分区；
 「最近 N 天日活」默认展开成逐日序列，不是把每天 DAU 相加。
 区间去重（30 天 MAU / 一周 WAU）用 `mau`；`mau` 没说时间时默认上一个完整自然月。
+`dau_global` / `mau_global` 是不限国家语言的全量核对口径；`dau` / `mau` 支持按
+`app_name`（去掉 `rangers_1952_` 前缀）和 `platform` 拆。
 埋点表与 BytePlus OpenAPI 是两套计算源，人数允许个位数到 10% 级差异。
+支付卡上的“渠道”走 `entities/payment_channels.yaml`（clink/onerway/waffo 等），
+与广告渠道 `channels.yaml` 分开。
 
 生成的 SQL 一律**带全限定表名**（`sitindw.xxx`）——模型常只写表名不写项目前缀，
 在本项目里能跑通，但你拿它去 DataWorks 控制台复现就失败。代码统一补齐，不指望模型记得。

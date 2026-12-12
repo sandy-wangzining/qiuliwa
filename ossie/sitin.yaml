@@ -1632,6 +1632,83 @@ datasets:
     datatype: String
     expression:
       sql: app_name
+    label: 应用名（header.app_name）
+    ai_context:
+      synonyms:
+      - 产品
+      - 应用
+      - app
+      - 产品名称
+    nonportable_extensions:
+    - vendor_name: QIULIWA
+      data:
+        values:
+        - aif
+        - attune_ios
+        - bala
+        - blok
+        - blush_android
+        - buzzme
+        - buzzme_android
+        - calories
+        - central_ios
+        - dina_ios
+        - doni_android
+        - dora
+        - doraandroid
+        - earning_android
+        - earningai_android
+        - ellie
+        - elowen_ios
+        - elsewhere_ios
+        - encore_ios
+        - fav
+        - flicker
+        - haven
+        - hazel
+        - howsy_ios
+        - kairo
+        - kira
+        - kira_android
+        - leno_android
+        - lobby_ios
+        - lovia
+        - lovia_android
+        - luka_android
+        - luma
+        - lynx_ios
+        - meepl
+        - mila_android
+        - minutes_ios
+        - mora
+        - myisland_ios
+        - nalo_android
+        - naya_android
+        - nico_ios
+        - nina_ios
+        - noches_ios
+        - nooning_ios
+        - nova_ios
+        - pitch
+        - popmate_ios
+        - prism_ios
+        - pulse_android
+        - pwa_gracechat
+        - quad
+        - rocco_rn_android
+        - romi
+        - romi_android
+        - ruby_android
+        - sitin
+        - social_android
+        - synca_android
+        - tapln
+        - tastetrace_ios
+        - tova_ios
+        - umi_android
+        - vale_ios
+        - vico_android
+        - waffle_android
   - name: app_version
     description: 应用版本（header.app_version）
     datatype: String
@@ -1930,6 +2007,7 @@ datasets:
         raw_value: STRING
         pt: STRING
       query_dimensions:
+      - app_name
       - platform
 - name: dwd_currency_flow_di
   source: sitindw.dwd_currency_flow_di
@@ -14559,6 +14637,82 @@ metrics:
         format: yyyymmddhh
         timezone: America/New_York
       entity_columns:
+      - name: app_name
+        desc: 应用名（去掉 rangers_1952_ 前缀；埋点表原始命名）
+        synonyms:
+        - app
+        - 应用
+        - 产品
+        values:
+        - aif
+        - attune_ios
+        - bala
+        - blok
+        - blush_android
+        - buzzme
+        - buzzme_android
+        - calories
+        - central_ios
+        - dina_ios
+        - doni_android
+        - dora
+        - doraandroid
+        - earning_android
+        - earningai_android
+        - ellie
+        - elowen_ios
+        - elsewhere_ios
+        - encore_ios
+        - fav
+        - flicker
+        - haven
+        - hazel
+        - howsy_ios
+        - kairo
+        - kira
+        - kira_android
+        - leno_android
+        - lobby_ios
+        - lovia
+        - lovia_android
+        - luka_android
+        - luma
+        - lynx_ios
+        - meepl
+        - mila_android
+        - minutes_ios
+        - mora
+        - myisland_ios
+        - nalo_android
+        - naya_android
+        - nico_ios
+        - nina_ios
+        - noches_ios
+        - nooning_ios
+        - nova_ios
+        - pitch
+        - popmate_ios
+        - prism_ios
+        - pulse_android
+        - pwa_gracechat
+        - quad
+        - rocco_rn_android
+        - romi
+        - romi_android
+        - ruby_android
+        - sitin
+        - social_android
+        - synca_android
+        - tapln
+        - tastetrace_ios
+        - tova_ios
+        - umi_android
+        - vale_ios
+        - vico_android
+        - waffle_android
+        expression: regexp_replace(app_name, '^rangers_1952_', '')
+        type: string
+        is_time: false
       - name: platform
         desc: 运行形态：ios / Android / app / web / wap / h5
         synonyms:
@@ -14592,7 +14746,8 @@ metrics:
       - 一天完整 = 24 个小时分区都在。末端只产出了部分小时时，代码会回退到最近完整的一天，不会把半天当整天。
       - 实时表：昨日/当日数据仍可能小幅回补；需要冻结口径时隔 1~2 个自然日再取。
       - '`ssid` 是 BytePlus 的默认用户标识；未登录/多设备用户的合并规则由 BytePlus SDK 决定。'
-      - 用户量级的表，别按 `user_id` 拆明细；可按 `app_name`、`platform`、`region`、`language` 等声明维度看。
+      - 用户量级的表，别按 `user_id` 拆明细；可按 `app_name`（去掉 `rangers_1952_` 前缀的埋点名）、 `platform` 两个声明维度看。app 维度只接受埋点表当前存在的名称（YAML
+        里的 values 快照）； 名称不在表里的 app 会明确拒绝，不会静默返回 0。
       compute_note: '`dwd_byteplus_event_hi` 一行 = 一条埋点事件，`event=''app_launch''` 是该次启动。
 
         当天日活 = 当天所有 app_launch 事件里 `ssid` 的去重数。
@@ -14662,6 +14817,82 @@ metrics:
         format: yyyymmddhh
         timezone: America/New_York
       entity_columns:
+      - name: app_name
+        desc: 应用名（去掉 rangers_1952_ 前缀；埋点表原始命名）
+        synonyms:
+        - app
+        - 应用
+        - 产品
+        values:
+        - aif
+        - attune_ios
+        - bala
+        - blok
+        - blush_android
+        - buzzme
+        - buzzme_android
+        - calories
+        - central_ios
+        - dina_ios
+        - doni_android
+        - dora
+        - doraandroid
+        - earning_android
+        - earningai_android
+        - ellie
+        - elowen_ios
+        - elsewhere_ios
+        - encore_ios
+        - fav
+        - flicker
+        - haven
+        - hazel
+        - howsy_ios
+        - kairo
+        - kira
+        - kira_android
+        - leno_android
+        - lobby_ios
+        - lovia
+        - lovia_android
+        - luka_android
+        - luma
+        - lynx_ios
+        - meepl
+        - mila_android
+        - minutes_ios
+        - mora
+        - myisland_ios
+        - nalo_android
+        - naya_android
+        - nico_ios
+        - nina_ios
+        - noches_ios
+        - nooning_ios
+        - nova_ios
+        - pitch
+        - popmate_ios
+        - prism_ios
+        - pulse_android
+        - pwa_gracechat
+        - quad
+        - rocco_rn_android
+        - romi
+        - romi_android
+        - ruby_android
+        - sitin
+        - social_android
+        - synca_android
+        - tapln
+        - tastetrace_ios
+        - tova_ios
+        - umi_android
+        - vale_ios
+        - vico_android
+        - waffle_android
+        expression: regexp_replace(app_name, '^rangers_1952_', '')
+        type: string
+        is_time: false
       - name: platform
         desc: 运行形态：ios / Android / app / web / wap / h5
         synonyms:
@@ -14703,6 +14934,274 @@ metrics:
         与 `dau` 相同，事件表 `region/language` 口径比 dw_bot 的画像 US+EN 口径约高 4%，
 
         对外报数需注明。'
+      is_ratio: null
+      dataset: dwd_byteplus_event_hi
+- name: dau_global
+  description: 当日 app_launch 的去重用户数（ssid；全部地区/语言，埋点事件口径）
+  ai_context:
+    synonyms:
+    - 全球日活
+    - 全量日活
+    - 不限地区日活
+    - 全球DAU
+  expression:
+    dialects:
+    - dialect: MAXCOMPUTE
+      expression: count(distinct dwd_byteplus_event_hi.ssid)
+  nonportable_extensions:
+  - vendor_name: QIULIWA
+    data:
+      alias_blockers: []
+      domain: sitin
+      missing: fail
+      components: []
+      join: null
+      layer: DWD
+      partition:
+        key: pt
+        format: yyyymmddhh
+        timezone: America/New_York
+      entity_columns:
+      - name: app_name
+        desc: 应用名（去掉 rangers_1952_ 前缀；埋点表原始命名）
+        synonyms:
+        - app
+        - 应用
+        - 产品
+        values:
+        - aif
+        - attune_ios
+        - bala
+        - blok
+        - blush_android
+        - buzzme
+        - buzzme_android
+        - calories
+        - central_ios
+        - dina_ios
+        - doni_android
+        - dora
+        - doraandroid
+        - earning_android
+        - earningai_android
+        - ellie
+        - elowen_ios
+        - elsewhere_ios
+        - encore_ios
+        - fav
+        - flicker
+        - haven
+        - hazel
+        - howsy_ios
+        - kairo
+        - kira
+        - kira_android
+        - leno_android
+        - lobby_ios
+        - lovia
+        - lovia_android
+        - luka_android
+        - luma
+        - lynx_ios
+        - meepl
+        - mila_android
+        - minutes_ios
+        - mora
+        - myisland_ios
+        - nalo_android
+        - naya_android
+        - nico_ios
+        - nina_ios
+        - noches_ios
+        - nooning_ios
+        - nova_ios
+        - pitch
+        - popmate_ios
+        - prism_ios
+        - pulse_android
+        - pwa_gracechat
+        - quad
+        - rocco_rn_android
+        - romi
+        - romi_android
+        - ruby_android
+        - sitin
+        - social_android
+        - synca_android
+        - tapln
+        - tastetrace_ios
+        - tova_ios
+        - umi_android
+        - vale_ios
+        - vico_android
+        - waffle_android
+        expression: regexp_replace(app_name, '^rangers_1952_', '')
+        type: string
+        is_time: false
+      - name: platform
+        desc: 运行形态：ios / Android / app / web / wap / h5
+        synonyms:
+        - 平台
+        - 系统
+        - 操作系统
+        values:
+        - ios
+        - Android
+        expression: ''
+        type: string
+        is_time: false
+      rolling_window: false
+      required_filters:
+      - event = 'app_launch'（BytePlus app_launch 事件；event 列沿用源 event_name）
+      - log_type = 'launch'（只取启动日志，排除同名服务端事件）
+      - platform in ('ios', 'Android')（只算移动 App 启动；web/wap/h5 不算 DAU/MAU）
+      blocked_filters: {}
+      reference_sql: "select count(distinct ssid) AS dau_global\nfrom sitindw.dwd_byteplus_event_hi\nwhere {partition}\n\
+        \  and event = 'app_launch'\n  and log_type = 'launch'\n  and platform in ('ios', 'Android')"
+      upstream: ''
+      refresh: 小时级实时产出（pt = 美东事件小时 yyyyMMddHH）
+      owner: 待口径 owner 确认
+      caveats:
+      - 全量口径只用于核对；对外报「日活」默认用 `dau` 的美国+英语口径。
+      - 小时分区完整性、实时回补、app 维度 values 快照与 `dau` 相同。
+      compute_note: '与 `dau` 同一张小时表、同一组事件/平台过滤，但**不限制国家语言**。
+
+        正式「日活」是 `dau`（美国+英语）；本卡是全量核对口径，二者人数不同，不能混用。
+
+        区间查询同样默认展开成逐日序列。'
+      is_ratio: null
+      dataset: dwd_byteplus_event_hi
+- name: mau_global
+  description: 区间内 app_launch 的去重用户数（ssid；全部地区/语言，埋点事件口径）
+  ai_context:
+    synonyms:
+    - 全球月活
+    - 全量月活
+    - 不限地区月活
+    - 全球MAU
+  expression:
+    dialects:
+    - dialect: MAXCOMPUTE
+      expression: count(distinct dwd_byteplus_event_hi.ssid)
+  nonportable_extensions:
+  - vendor_name: QIULIWA
+    data:
+      alias_blockers: []
+      domain: sitin
+      missing: fail
+      components: []
+      join: null
+      layer: DWD
+      partition:
+        key: pt
+        format: yyyymmddhh
+        timezone: America/New_York
+      entity_columns:
+      - name: app_name
+        desc: 应用名（去掉 rangers_1952_ 前缀；埋点表原始命名）
+        synonyms:
+        - app
+        - 应用
+        - 产品
+        values:
+        - aif
+        - attune_ios
+        - bala
+        - blok
+        - blush_android
+        - buzzme
+        - buzzme_android
+        - calories
+        - central_ios
+        - dina_ios
+        - doni_android
+        - dora
+        - doraandroid
+        - earning_android
+        - earningai_android
+        - ellie
+        - elowen_ios
+        - elsewhere_ios
+        - encore_ios
+        - fav
+        - flicker
+        - haven
+        - hazel
+        - howsy_ios
+        - kairo
+        - kira
+        - kira_android
+        - leno_android
+        - lobby_ios
+        - lovia
+        - lovia_android
+        - luka_android
+        - luma
+        - lynx_ios
+        - meepl
+        - mila_android
+        - minutes_ios
+        - mora
+        - myisland_ios
+        - nalo_android
+        - naya_android
+        - nico_ios
+        - nina_ios
+        - noches_ios
+        - nooning_ios
+        - nova_ios
+        - pitch
+        - popmate_ios
+        - prism_ios
+        - pulse_android
+        - pwa_gracechat
+        - quad
+        - rocco_rn_android
+        - romi
+        - romi_android
+        - ruby_android
+        - sitin
+        - social_android
+        - synca_android
+        - tapln
+        - tastetrace_ios
+        - tova_ios
+        - umi_android
+        - vale_ios
+        - vico_android
+        - waffle_android
+        expression: regexp_replace(app_name, '^rangers_1952_', '')
+        type: string
+        is_time: false
+      - name: platform
+        desc: 运行形态：ios / Android / app / web / wap / h5
+        synonyms:
+        - 平台
+        - 系统
+        - 操作系统
+        values:
+        - ios
+        - Android
+        expression: ''
+        type: string
+        is_time: false
+      rolling_window: false
+      required_filters:
+      - event = 'app_launch'（BytePlus app_launch 事件；event 列沿用源 event_name）
+      - log_type = 'launch'（只取启动日志，排除同名服务端事件）
+      - platform in ('ios', 'Android')（只算移动 App 启动；web/wap/h5 不算 DAU/MAU）
+      blocked_filters: {}
+      reference_sql: "select count(distinct ssid) AS mau_global\nfrom sitindw.dwd_byteplus_event_hi\nwhere {partition}\n\
+        \  and event = 'app_launch'\n  and log_type = 'launch'\n  and platform in ('ios', 'Android')"
+      upstream: ''
+      refresh: 小时级实时产出（pt = 美东事件小时 yyyyMMddHH）
+      owner: 待口径 owner 确认
+      caveats:
+      - 全量口径只用于核对；对外报「月活」默认用 `mau` 的美国+英语口径。
+      - 与 `mau` 一样是区间去重，不是每日相加。
+      compute_note: '与 `mau` 同一张小时表、同一组事件/平台过滤，但**不限制国家语言**。
+
+        正式月活是 `mau`（美国+英语）；本卡是全量核对口径。'
       is_ratio: null
       dataset: dwd_byteplus_event_hi
 - name: video_ring_ctr
