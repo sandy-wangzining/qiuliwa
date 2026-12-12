@@ -707,8 +707,20 @@ def _to_intent(
         expr = fallback_time.expr
     time_slot = TimeSlot(expr=expr)
 
+    # 模型偶尔把 metric 填成数组（「净收入和投放花费…盈利」会返回
+    # [net_revenue, ug_spend, daily_profit]）。直接 str() 会变成
+    # "['net_revenue', ...]" 这种不存在的指标名。复合利润问法优先取
+    # daily_profit；其余多指标交给并列守卫澄清，至少保留第一个可解析项。
+    raw_metric = data.get("metric")
+    metric_value = _clean_slot(raw_metric)
+    if isinstance(raw_metric, list):
+        names = [name for name in (_clean_slot(item) for item in raw_metric) if name]
+        metric_value = (
+            "daily_profit" if "daily_profit" in names
+            else (names[0] if names else "")
+        )
     intent = Intent(
-        metric=_clean_slot(data.get("metric")) or fallback_metric,
+        metric=metric_value or fallback_metric,
         entity=entity,
         time=time_slot,
         dimensions=data.get("dimensions") or [],

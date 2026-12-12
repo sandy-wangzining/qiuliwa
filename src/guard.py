@@ -105,15 +105,15 @@ _ADS_PREFIX = re.compile(r"\b(?:ads_|al_|mid_al_)\w*", re.IGNORECASE)
 # 只认**绑定在该分区列上**的写法。以前这里的 range 检查是"全文抓 8 位数字"，
 # 于是一个业务字段 `ext_id = '20240101'` 也会被当成分区值判成"超出统计区间"，
 # 把正确的 SQL 误拦下来——所以值必须从这些 key 绑定的正则里取。
-_PARTITION_EQ = r"{key}\s*=\s*'\d{{8}}'"
+_PARTITION_EQ = r"{key}\s*=\s*'\d{{8}}(?:\d{{2}})?'"
 _PARTITION_RANGE = (
-    r"{key}\s*>=\s*'\d{{8}}'\s*(?:and|,)\s*(?:[`\w]+\.)?{key}\s*<=\s*'\d{{8}}'"
+    r"{key}\s*>=\s*'\d{{8}}(?:\d{{2}})?'\s*(?:and|,)\s*(?:[`\w]+\.)?{key}\s*<=\s*'\d{{8}}(?:\d{{2}})?'"
 )
-_PARTITION_BETWEEN = r"{key}\s+between\s+'?(\d{{8}})'?\s+and\s+'?(\d{{8}})'?"
-_PARTITION_VALUE = r"{key}\s*(?:=|>=|<=|>|<)\s*'?(\d{{8}})'?"
+_PARTITION_BETWEEN = r"{key}\s+between\s+'?(\d{{8}}(?:\d{{2}})?)'?\s+and\s+'?(\d{{8}}(?:\d{{2}})?)'?"
+_PARTITION_VALUE = r"{key}\s*(?:=|>=|<=|>|<)\s*'?(\d{{8}}(?:\d{{2}})?)'?"
 # 只有一个取值的 IN 和等值完全等价（`pt in ('20260925')` = `pt = '20260925'`），
 # 放行；多值的 IN 不认——那可能是一次跨很多分区的扫描，让错误信息引导模型改写。
-_PARTITION_IN_ONE = r"{key}\s+in\s*\(\s*'?(\d{{8}})'?\s*\)"
+_PARTITION_IN_ONE = r"{key}\s+in\s*\(\s*'?(\d{{8}}(?:\d{{2}})?)'?\s*\)"
 
 
 def _partition_key(partition_key: str) -> str:
@@ -962,6 +962,10 @@ def _check_partition_range(
     start, end = expected
     if not literals:
         return ""
+    # 小时分区（pt=yyyyMMddHH）的 SQL 边界是 10 位；统计区间仍是 8 位日边界。
+    # 按日前缀比较，否则 '2026121100' > '20261211' 会被误判成越界。
+    if any(len(value) == 10 for value in literals):
+        literals = [value[:8] for value in literals]
     # 先报"写宽"：它同时是成本问题和数字问题，比写窄更该先说
     outside = sorted(v for v in literals if not (start <= v <= end))
     if outside:
@@ -969,7 +973,7 @@ def _check_partition_range(
             f"SQL 里的分区值 {outside} 超出了统计区间 {start}~{end}——"
             f"多扫的分区会按扫描量计费，而且数字也不对"
         )
-    missing = sorted({start, end} - literals)
+    missing = sorted({start, end} - set(literals))
     if missing:
         return (
             f"SQL 里的分区值只有 {sorted(literals)}，没有覆盖算出来的统计区间 {start}~{end}"
@@ -2046,8 +2050,8 @@ def _check_partition_binding(
     # 加过这个边界（`_partition_key` 就是为它写的），这条漏了。
     pattern = re.compile(
         rf"(?:(?P<qual>[`\w]+)\.)?{_partition_key(partition_key)}\s*"
-        rf"(?:(?:=|>=|<=|>|<)\s*'?\d{{8}}'?|"
-        rf"between\s+'?\d{{8}}'?\s+and\s+'?\d{{8}}'?|in\s*\(\s*'?\d{{8}}'?\s*\))",
+        rf"(?:(?:=|>=|<=|>|<)\s*'?\d{{8}}(?:\d{{2}})?'?|"
+        rf"between\s+'?\d{{8}}(?:\d{{2}})?'?\s+and\s+'?\d{{8}}(?:\d{{2}})?'?|in\s*\(\s*'?\d{{8}}(?:\d{{2}})?'?\s*\))",
         re.IGNORECASE,
     )
     # 同一查询块里，同一分区列重复写、或上下界各写一次，都只能覆盖一次扫描。

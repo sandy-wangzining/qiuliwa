@@ -1470,6 +1470,13 @@ def catalog_time_grains(card: MetricCard, kb: MetricCatalog) -> list[str] | None
         if _date_anchored_card(card) or card.rolling_window or unsupported_grain_reason(card, "week"):
             return ["天"]
         return None
+    # 日活/月活的口径与时间粒度绑定：dau 只能逐日（区间默认展开成日序列），
+    # mau 是区间去重值，只能按月/整段看；在目录层就收窄，别让编辑器给出
+    # 服务端一定会拒绝的选项。
+    if card.metric == "dau":
+        return ["天"]
+    if card.metric == "mau":
+        return ["月"]
     # 单表卡的粒度由模型/编译器作用在分区列上；滚动窗口和日期锚定卡只能逐日。
     if _date_anchored_card(card) or card.rolling_window:
         return ["天"]

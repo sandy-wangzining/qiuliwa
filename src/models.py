@@ -89,22 +89,23 @@ class PartitionSpec(BaseModel):
 
     @field_validator("format")
     @classmethod
-    def _only_yyyymmdd(cls, value: str) -> str:
-        """分区值只支持 `yyyymmdd`，其他取值在**加载卡片时**就报错。
+    def _only_supported_formats(cls, value: str) -> str:
+        """分区值只支持 `yyyymmdd` / `yyyymmddhh`，其他取值在加载时就报错。
 
-        以前这个字段是**死的**：`format_partition` 的两个分支都返回 `%Y%m%d`，
-        于是卡片里写 `yyyy-MM-dd` 等于没写——SQL 里照样生成 `pt = '20260925'`，
-        而表里若真是 `'2026-09-25'`，查出来是**空**，还会被当成"这一天没有数据"。
-        静默查空比报错难查得多，所以在加载阶段就拦住，并且说清为什么。
+        `yyyymmddhh` 用于 BytePlus 埋点小时表（pt=yyyyMMddHH）：按天查询时
+        代码仍返回 8 位日边界，渲染 SQL 时扩成当天 00~23 时。
         """
         normalized = (value or "").strip().lower()
-        if normalized != "yyyymmdd":
+        if normalized not in ("yyyymmdd", "yyyymmddhh"):
             raise ValueError(
-                f"分区格式只支持 yyyymmdd，收到 {value!r}。"
-                f"分区值恒为 8 位数字（yyyyMMdd），写别的格式不会生效、只会静默查空；"
-                f"表里若确实不是 8 位数字，需要先改 `format_partition` 的实现"
+                f"分区格式只支持 yyyymmdd 或 yyyymmddhh，收到 {value!r}。"
+                f"写别的格式不会生效、只会静默查空"
             )
         return normalized
+
+    @property
+    def is_hourly(self) -> bool:
+        return self.format == "yyyymmddhh"
 
 
 class ComputeSpec(BaseModel):

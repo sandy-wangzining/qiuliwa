@@ -222,6 +222,31 @@ class QueryKnowledgeTool:
             return ToolResult(ok=False, message=str(error), error_type=ERR_TOOL_FAILED)
         if not entries:
             return ToolResult(ok=False, message="业务字典里还没有 app", error_type=ERR_TOOL_FAILED)
+        needle = (target or "").strip().lower()
+        if needle:
+            hits = [
+                entry for entry in entries
+                if needle in {entry.key.lower(), str(entry.value).lower()}
+            ]
+            if not hits:
+                return ToolResult(
+                    ok=False,
+                    message=(
+                        f"业务字典里没有 app「{target}」。"
+                        f"appid/包名不在业务字典里；按 app 取数时用业务字典里的名称。"
+                    ),
+                    error_type=ERR_TOOL_FAILED,
+                    data={"apps": [entry.key for entry in entries]},
+                )
+            lines = [f"业务字典里匹配「{target}」的 app：", ""]
+            for entry in hits:
+                platform = f"（平台：{entry.platform}）" if entry.platform else ""
+                lines.append(f"- {entry.key} → {entry.value}{platform}")
+            return ToolResult(
+                ok=True,
+                message="\n".join(lines),
+                data={"apps": [entry.key for entry in hits]},
+            )
         lines = [f"业务字典里有 {len(entries)} 个 app：", ""]
         for entry in entries:
             platform = f"（平台：{entry.platform}）" if entry.platform else ""

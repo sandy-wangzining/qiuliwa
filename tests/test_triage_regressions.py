@@ -14,10 +14,15 @@ import src.partition as partition_module
 from src import pipeline
 from src.datasource import FixtureDataSource
 from src.kb import KnowledgeBase
+from src.agent import _app_platform_target, _looks_like_metric_data_question
 from src.tools.query_metric import (
     _metrics_in_text,
     _parallel_metrics,
     _parallel_terms,
+    _pay_source_entity_filters,
+    _period_active_card,
+    _platform_requirement,
+    _profit_composite_card,
     _recheck_metric_by_alias,
 )
 from tests.test_pipeline import TODAY, StubLLM
@@ -40,6 +45,66 @@ def _terms(kb: KnowledgeBase, question: str) -> list[str]:
         term.card.metric if term.card is not None else f"未录入:{term.phrase}"
         for term in _parallel_terms(question, kb)
     ]
+
+
+def test_收入投放盈利复合问法纠正到daily_profit(kb):
+    """用户原话「净收入和投放花费…每天能盈利多少钱」不是两个独立指标。
+
+    实测（2026-12-12，真实 dw_bot 问法）被并列守卫拒绝；这里钉住确定性纠正。
+    """
+    question = "最近一周的每日净收入和投放花费都是多少，每天能盈利多少钱"
+    assert _profit_composite_card(question, kb).metric == "daily_profit"
+
+    card, error = _recheck_metric_by_alias(
+        kb.match_metric("net_revenue"), question, kb, lambda _step, _message: None
+    )
+    assert error == ""
+    assert card.metric == "daily_profit"
+
+
+def test_非利润双指标问法不触发复合纠正(kb):
+    assert _profit_composite_card("昨天支付金额和退款金额分别是多少", kb) is None
+
+
+def test_原话明确pay_source时按支付来源列筛选(kb):
+    """「pay_source 为 ios」不能用 platform 代答：两者真实数据差 20%+。"""
+    question = "2026年9月 pay_source 为 ios 的支付金额"
+    card = kb.match_metric("payment_amount")
+    assert _pay_source_entity_filters(None, card, question) == {"pay_source": ["ios"]}
+    assert _platform_requirement(question, card, kb) == (None, "")
+
+
+def test_带时间与数值诉求的知识分流被纠回取数():
+    assert _looks_like_metric_data_question("最近一周的新用户付费率怎么样？")
+    assert not _looks_like_metric_data_question("通话收入怎么算")
+    assert not _looks_like_metric_data_question("KVIO是Android还是IOS")
+
+
+def test_区间活跃用户数纠正到mau(kb):
+    """「最近30天活跃用户数」是区间去重，不是逐日 DAU 序列。"""
+    dau = kb.match_metric("dau")
+    assert _period_active_card("最近30天活跃用户数是多少", dau, kb).metric == "mau"
+    assert _period_active_card("最近30天日活是多少", dau, kb) is None
+    assert _period_active_card("昨天活跃用户数是多少", dau, kb) is None
+
+
+def test_dau和mau都走埋点小时表(kb):
+    from src.models import PartitionSpec
+
+    dau = kb.match_metric("dau")
+    mau = kb.match_metric("mau")
+    for card in (dau, mau):
+        assert card.source_table == "sitindw.dwd_byteplus_event_hi"
+        assert card.partition.is_hourly
+        assert any("app_launch" in item for item in card.required_filters)
+        assert any("launch" in item for item in card.required_filters)
+        assert any("platform" in item for item in card.required_filters)
+    assert PartitionSpec(format="yyyymmddhh").is_hourly
+
+
+def test_app平台归属问题抽取app名():
+    assert _app_platform_target("KVIO是Android还是IOS") == "KVIO"
+    assert _app_platform_target("昨天支付金额是多少") == ""
 
 
 # ---------------------------------------------------------------------------
@@ -925,7 +990,7 @@ def test_用户质量怎么样给候选而不是指标目录(tmp_path):
 def test_ios_android_unified映射到支付来源而不是渠道字典(tmp_path):
     """模型把 ios/android/unified 填成 channel 时，不应报「业务字典里没有 ios」。"""
     result = pipeline.run(
-        "ios，andriod和unified最近30天的退款金额数据给我列出来",
+        "ios，andriod和unified最近30天的退款金额",
         llm=StubLLM(
             sql="SELECT SUM(amount) AS refund_amount FROM sitindw.dwd_trade_refund_di "
                 "WHERE pt >= '20260912' AND pt <= '20260925' "
@@ -1017,8 +1082,10 @@ def test_fixture缺表不重试三次(tmp_path):
     result = pipeline.run(
         "昨天的日活是多少",
         llm=StubLLM(
-            sql="select count(distinct user_id) AS dau from sitindw.dws_user_active_profile_df "
-                "where pt = '20260925' and last_visit_date = '2026-09-25'",
+            sql="select count(distinct ssid) AS dau from sitindw.dwd_byteplus_event_hi "
+                "where pt >= '2026092500' and pt <= '2026092523' "
+                "and event = 'app_launch' and log_type = 'launch' "
+                "and platform in ('ios', 'Android') and region = 'US' and language = 'en'",
             intent={"metric": "dau", "time": {"expr": "昨天"}, "dimensions": [], "filters": []},
         ),
         kb=KnowledgeBase(), datasource=FixtureDataSource(), today=TODAY, output_dir=tmp_path,

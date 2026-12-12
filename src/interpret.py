@@ -68,11 +68,15 @@ PROMPT = """根据查询结果写一段简短解读（3 句以内，中文）。
 
 【用户问题】{question}
 【指标口径】{definition}
+【实际查询分区】{partition}
 【数据】（共 {row_count} 行）
 {data}
 
 【要求】
-- 指出最大值 / 最小值 / 明显的变化趋势；有分组时指出排名的头部和尾部
+- 结果只有 1 行、且用户问的是单日/单值：直接说明这个数是什么；不要谈最大值、最小值、趋势或排名。
+- 结果有多行：只讲趋势和结构；最大值/最小值/合计已由系统给出，不要重复具体数字。
+- 用户问题里的「昨天/今天/最近」可能因分区回退与实际日期不同：正文必须使用实际分区对应的日期，
+  不能沿用相对说法。
 - **不要自己写具体数值。** 系统已经在回答里给出准确数字了，你复述一遍只会多一次出错的机会。
   要指代时用「最高」「最低」「排第一」这样的说法；确实需要引用数字时**逐字照抄**上面数据里的原文
 - 不要编造数据里没有的因果关系。不要写"因为""这说明用户更喜欢"这类没有依据的推断
@@ -763,8 +767,17 @@ def interpret(
         lines.append(f"...（其余 {result.row_count - max_rows} 行略）")
 
     prompt = PROMPT.format(
-        question=question, definition=definition, row_count=result.row_count, data="\n".join(lines),
+        question=question,
+        definition=definition,
+        partition=result.partition or "（未提供）",
+        row_count=result.row_count,
+        data="\n".join(lines),
     )
+    if measure_name in ("refund_count", "refund_amount"):
+        prompt += (
+            "\n- 如果用户问「正常吗」且结果是单日零退款：直接说「正常，单日没有发生是"
+            "常见波动」，不要再说「无法判断」；也不要声称做过历史对比。"
+        )
     if truncated:
         prompt += (
             f"\n- 结果被截断，只取了前 {result.row_count} 行：上面的数字只针对已展示的行，"

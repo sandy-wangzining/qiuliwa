@@ -1476,47 +1476,122 @@ where {partition}
 metric: dau
 aliases: [日活, 日活跃用户数, 活跃用户数, 日活跃用户, 当天活跃用户数]
 domain: sitin
-definition: 当日活跃的去重用户数（末次活跃日期 = 当天的用户）
-source_table: sitindw.dws_user_active_profile_df
-layer: DWS
-partition: {key: pt, format: yyyymmdd, timezone: America/New_York}
-compute: {expression: count(distinct user_id) AS dau}
-required_filters: ['last_visit_date = ''{date}''（必须锁当天。不加这个条件统计的是所有有档案的用户，不是活跃用户）']
-refresh: 每日产出 T-1
+definition: 当日 app_launch 的去重用户数（ssid；美国 + 英语，埋点事件地区/语言口径）
+source_table: sitindw.dwd_byteplus_event_hi
+layer: DWD
+partition: {key: pt, format: yyyymmddhh, timezone: America/New_York}
+compute: {expression: count(distinct ssid) AS dau}
+required_filters:
+- 'event = ''app_launch''（BytePlus app_launch 事件；event 列沿用源 event_name）'
+- 'log_type = ''launch''（只取启动日志，排除同名服务端事件）'
+- 'platform in (''ios'', ''Android'')（只算移动 App 启动；web/wap/h5 不算 DAU/MAU）'
+- 'region = ''US''（事件地区=美国；对应正式口径的美国画像）'
+- 'language = ''en''（系统语言=英语；对应正式口径的英语画像）'
+entity_columns:
+- {name: platform, desc: 运行形态：ios / Android / app / web / wap / h5, values: [ios, Android], synonyms: [平台, 系统, 操作系统]}
+refresh: 小时级实时产出（pt = 美东事件小时 yyyyMMddHH）
 owner: 待口径 owner 确认
 ```
 
 #### 口径
 
-底表是**用户粒度的每日快照**（每个用户一行），带 last_visit_time / last_visit_date 两个字段。
-所以「当天活跃」= last_visit_date = 当天，再对 user_id 去重。
-用 count(distinct user_id) 而不是 count(1)：底表按 user_id 关联多个来源， 万一上游出现重复行，count(1) 会把同一个人算两次。
-required_filters 里的 {date} 是日期占位符，取数时由代码换成 '2026-09-25' 这种格式 （pt 是紧凑的 20260925，last_visit_date 是带横线的，两者格式不同）。
+`dwd_byteplus_event_hi` 一行 = 一条埋点事件，`event='app_launch'` 是该次启动。
+当天日活 = 当天所有 app_launch 事件里 `ssid` 的去重数。
+用 `ssid`（BytePlus 默认用户统计口径 ID），不是 `session_id`，也不是 `user_id`；
+若业务要「登录用户」口径，应改用 `user_unique_id`，那是一个需要 owner 确认的新指标，不能在这里偷换。
+这与 BytePlus/DataFinder 的官方定义一致：活跃用户 = 区间内触发有效事件（这里取
+`app_launch`、`app_platform=app`）的去重 SSID；SQL 里用 `platform in ('ios','Android')`
+落实移动 App 范围，web/wap/h5 不计入。
+正式口径再限定美国 + 英语：`region='US' AND language='en'`。
+注意事件表的 `region/language` 是事件头地区/系统语言，不等于 dw_bot 使用的用户画像
+`last_loc_country_id/last_language`；ODPS 埋点表与 BytePlus OpenAPI 是两套计算源，
+人数允许有个位数到 10% 级差异，对外报数时需注明。
+dw_bot 的 2026-09-05 校准：API 事件属性 `region=US + language=en` 为 48,180，
+API 画像 `last_loc_country_id + last_language` 为 46,361，前者比后者高约 3.9%；
+本卡与前者同源，预期比正式画像口径高约 4%。
 
-#### 上游
+`pt` 是**小时分区**（美东 `yyyyMMddHH`）。按天查询时，代码把 8 位日边界扩成
+`pt >= 'yyyyMMdd00' AND pt <= 'yyyyMMdd23'`；按天分组的表达式是 `substr(pt,1,8)`。
 
-以 dim_user_info_df（pt = 业务日期）的全量用户为基准，左关联近 7 日的恋爱铃曝光点击 和视频通话接通情况。
-所以这张表**每个用户一行，活跃与否看 last_visit_date**。
+区间查询的语义：
+- 「最近 30 天日活」「最近 30 天每天的日活」= 逐日 DAU 序列（30 行）；
+- 「最近 30 天月活/活跃用户数」= 这 30 天内有过 app_launch 的去重用户数（区间活跃，30 天即 MAU 口径），交给 `mau`；
+- **不是**把每天的 DAU 相加，那会把跨天重复登录的用户重复计数。
 
 #### 参考 SQL
 
 ```sql
-select count(distinct user_id) AS dau
-from sitindw.dws_user_active_profile_df
+select count(distinct ssid) AS dau
+from sitindw.dwd_byteplus_event_hi
 where {partition}
-  and last_visit_date = '{date}'
+  and event = 'app_launch'
+  and log_type = 'launch'
+  and platform in ('ios', 'Android')
+  and region = 'US'
+  and language = 'en'
 ```
 
 #### 坑
 
-- **last_visit_date 是美东日期、格式带横线**（2026-09-25），和分区 pt（20260925）不是同一种写法。
-  卡片里的 {date} 占位符由代码渲染，不要手写成固定日期
-- 活跃的定义是「有末次活跃时间」，口径由 dim_user_info_df 决定——具体什么行为算活跃，要问 owner 确认
-- 这是**末次活跃**，不是当天的行为明细。
-  要问「当天做了什么」得用埋点表（dwd_byteplus_event_hi / dwd_appsflyer_event_di）
-- **只能问单天**。`{date}` 只能锚一天，跨天问会被直接拒绝（不会拿起始日糊弄）；要看一段时间请一天一天地问，不要指望按天分组把区间展开——每一期仍是同一个日期的值
-- 用户量级的表，别按 user_id 拆维度看明细
-- 本表没有 `app_name` / 渠道 / 性别等业务维度，只能看整体；时间粒度由 `pt` 自动算，不要把 `last_visit_date` 当维度
+- 这是**埋点事件口径**，不是 `dws_user_active_profile_df` 的「末次活跃日期」口径；
+  两者会给出不同的数，不能混用。
+- 埋点表从 **2026-09-13** 起才有分区；问更早的日期会明确报「历史起点」而不是返回 0。
+- `pt` 是小时分区，不能写 `pt = '20260925'`——小时表里没有 8 位分区。
+- 一天完整 = 24 个小时分区都在。末端只产出了部分小时时，代码会回退到最近完整的一天，不会把半天当整天。
+- 实时表：昨日/当日数据仍可能小幅回补；需要冻结口径时隔 1~2 个自然日再取。
+- `ssid` 是 BytePlus 的默认用户标识；未登录/多设备用户的合并规则由 BytePlus SDK 决定。
+- 用户量级的表，别按 `user_id` 拆明细；可按 `app_name`、`platform`、`region`、`language` 等声明维度看。
+
+### mau 月活
+
+```yaml
+metric: mau
+aliases: [月活, 月活跃用户数, 月活用户数, 区间活跃用户数]
+domain: sitin
+definition: 区间内 app_launch 的去重用户数（ssid；美国 + 英语，自然月/30 天即 MAU，周区间即 WAU）
+source_table: sitindw.dwd_byteplus_event_hi
+layer: DWD
+partition: {key: pt, format: yyyymmddhh, timezone: America/New_York}
+compute: {expression: count(distinct ssid) AS mau}
+required_filters:
+- 'event = ''app_launch''（BytePlus app_launch 事件；event 列沿用源 event_name）'
+- 'log_type = ''launch''（只取启动日志，排除同名服务端事件）'
+- 'platform in (''ios'', ''Android'')（只算移动 App 启动；web/wap/h5 不算 DAU/MAU）'
+- 'region = ''US''（事件地区=美国；对应正式口径的美国画像）'
+- 'language = ''en''（系统语言=英语；对应正式口径的英语画像）'
+entity_columns:
+- {name: platform, desc: 运行形态：ios / Android / app / web / wap / h5, values: [ios, Android], synonyms: [平台, 系统, 操作系统]}
+refresh: 小时级实时产出（pt = 美东事件小时 yyyyMMddHH）
+owner: 待口径 owner 确认
+```
+
+#### 口径
+
+区间内触发过 `app_launch` 的 `ssid` 去重数（美国 + 英语，事件地区/语言口径）。
+`pt` 是小时分区，按区间查询时代码扩成 `00~23` 时；一个完整的 30 天窗口即
+30 天 MAU，一个自然月即月活。它**不是**每日 DAU 相加：同一个人多天启动只算一次。
+按天看 DAU 用 `dau`；按天看月活没有意义，月活是区间去重值。
+与 `dau` 相同，事件表 `region/language` 口径比 dw_bot 的画像 US+EN 口径约高 4%，
+对外报数需注明。
+
+#### 参考 SQL
+
+```sql
+select count(distinct ssid) AS mau
+from sitindw.dwd_byteplus_event_hi
+where {partition}
+  and event = 'app_launch'
+  and log_type = 'launch'
+  and platform in ('ios', 'Android')
+  and region = 'US'
+  and language = 'en'
+```
+
+#### 坑
+
+- 与 `dau` 共用同一张小时表；区别只是问法与时间窗口：`dau` 是逐日，`mau` 是区间去重。
+- 自然月边界按美东时区（pt 的小时分区是美东）；跨月查询会把边界日按小时裁开。
+- 不要用它回答「最近 30 天每天日活」——那要 `dau` 并按天分组。
 
 ### video_ring_ctr 恋爱铃CTR
 

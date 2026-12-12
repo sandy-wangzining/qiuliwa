@@ -104,6 +104,34 @@ _PARALLEL_WORDS = re.compile(
 #: （「支付金额和退款金额的比例」），不能当成「两个独立指标」拒绝。
 _RATIO_QUESTION_RE = re.compile(r"比例|占比|率|占|除以|百分比|比率")
 
+#: 「分别/列出来/各」这类词表示多值要拆开看，不能只给一个合计。
+_MULTI_VALUE_BREAKDOWN_RE = re.compile(
+    r"分别|各|每个|列出来|列出|拆开|分开|对比|比较", re.IGNORECASE,
+)
+
+#: 区间 + 「活跃用户数」但没明确说「日活/每天」时，用户要的是区间去重
+#: （30 天 MAU / 一周 WAU），不是逐日 DAU 序列。
+_PERIOD_ACTIVE_RE = re.compile(
+    r"(?:近|最近|过去)\s*(?:\d+|[一二三四五六七八九十百]+)\s*(?:天|日|周)|"
+    r"近一个月|最近一个月|过去一个月|上周|本周|上月|本月|上个?季度",
+    re.IGNORECASE,
+)
+_DAILY_ACTIVE_HINTS = ("日活", "每天", "每日", "逐日", "dau")
+
+
+#: 「收入 + 投放 + 盈利」同句出现时，用户要的是复合指标 daily_profit，
+#: 而不是把净收入和投放花费当成两个独立指标拒绝。实测原话：
+#: 「最近一周的每日净收入和投放花费都是多少，每天能盈利多少钱」——
+#: 这是用户最初要的「收入-退款-投放」利润问法，不能被并列指标守卫拦住。
+_PROFIT_COMPOSITE_RE = re.compile(
+    r"(?:净收入|净营收|收入|营收)[^。；;！!？?\n]{0,24}"
+    r"(?:投放|花费|广告|成本)[^。；;！!？?\n]{0,24}"
+    r"(?:盈利|利润|赚)"
+    r"|(?:盈利|利润)[^。；;！!？?\n]{0,24}"
+    r"(?:投放|花费|广告|成本)",
+    re.IGNORECASE,
+)
+
 #: 「只看 / 仅 iOS」这类**明确的平台限定**。普通「按平台看」只是分组，不在这里。
 _PLATFORM_FOCUS = re.compile(
     r"只看|仅看|只要|只统计|仅统计|只查|仅查|只留|仅留|只限|仅限|限定(?:为|在|于)?|"
@@ -336,9 +364,19 @@ def _pay_source_entity_filters(
     entity.type=channel 时会报「业务字典里没有 ios（channel）」；卡片有
     pay_source 列时按支付来源过滤，只有 platform 列时才落 platform。
     """
-    if entity is None:
+    # unified 只存在于 pay_source（platform 没有这个值）。问句里出现
+    # ios/android/unified 并列时，模型常把它填成 platform；按支付来源处理。
+    explicit_pay_source = bool(
+        re.search(r"pay[_ ]?source|支付来源|支付通道", question or "", re.I)
+        or re.search(r"\bunified\b", question or "", re.I)
+    )
+    if entity is None and not explicit_pay_source:
         return None
-    values = entity.value if isinstance(entity.value, list) else [entity.value]
+    values = (
+        entity.value if entity is not None and isinstance(entity.value, list)
+        else [entity.value] if entity is not None
+        else []
+    )
     aliases = {"andriod": "android", "andro": "android", "安卓": "android", "苹果": "ios"}
 
     def tokens_in(text: str) -> list[str]:
@@ -348,6 +386,8 @@ def _pay_source_entity_filters(
         ]
 
     tokens = tokens_in(" ".join(str(value) for value in values))
+    if explicit_pay_source:
+        tokens.extend(tokens_in(question or ""))
     if "unified" in (question or "").lower() or str(getattr(entity, "type", "")).lower() == "channel":
         # 模型常把整句「ios，andriod和unified」塞进一个 value，或把一部分放 filters；
         # 问句里出现 unified 时按整句提取全部支付来源。
@@ -590,6 +630,39 @@ def _parallel_metrics(question: str, kb: MetricCatalog) -> list[MetricCard]:
     return [term.card for term in _parallel_terms(question, kb) if term.card is not None]
 
 
+def _period_active_card(
+    text: str, card: MetricCard, kb: MetricCatalog,
+) -> MetricCard | None:
+    """区间 + 「活跃用户数」但没说「日活/每天」→ 纠正到 mau。
+
+    实测：「最近30天活跃用户数」会被模型选成 dau；dau 的区间语义是逐日序列，
+    直接答会给出 30 行，而用户要的是一个区间去重值（30 天 MAU）。
+    """
+    if card.metric != "dau" or not _PERIOD_ACTIVE_RE.search(text or ""):
+        return None
+    lowered = (text or "").lower()
+    if any(hint in lowered for hint in _DAILY_ACTIVE_HINTS):
+        return None
+    try:
+        return kb.match_metric("mau")
+    except KnowledgeBaseError:
+        return None
+
+
+def _profit_composite_card(question: str, kb: MetricCatalog) -> MetricCard | None:
+    """问句同时要收入、投放和「盈利/利润」时，返回 daily_profit。
+
+    这不是并列两个指标：用户要的是三者相减后的复合指标。只在知识库确有
+    daily_profit 时返回，避免在 MCS 等没有该卡的模式里凭空造指标。
+    """
+    if not _PROFIT_COMPOSITE_RE.search(question or ""):
+        return None
+    try:
+        return kb.match_metric("daily_profit")
+    except KnowledgeBaseError:
+        return None
+
+
 #: 明细/导出类问法：要的是「按表看原始行」，不是指标聚合。模型偶尔会把
 #: 「导出…全部订单信息」映射成某个单表指标并执行一个无关的 SUM——那个数
 #: 看着正常，却完全不是用户要的东西。这里做确定性识别，在执行前拒答。
@@ -754,6 +827,10 @@ def _platform_requirement(
     普通「按平台看」不触发（那只是分组）；模型既没写进筛选、计划又为空时，
     代码不能静默查所有平台。
     """
+    # 原话明确点名 pay_source 时，ios/android 是支付来源，不是用户主档平台；
+    # 不能再按 platform 兜底（两者在真实数据里差 20%+）。
+    if re.search(r"pay[_ ]?source|支付来源|支付通道|\bunified\b", question or "", re.I):
+        return None, ""
     values: list[str] = []
     for match in _PLATFORM_FOCUS.finditer(question or ""):
         values.extend(_platform_values_after((question or "")[match.end() :]))
@@ -1748,6 +1825,25 @@ def _recheck_metric_by_alias(
             f"不能按其它指标代答；本次没有执行取数。"
             f"请换成已录入的指标名重新提问，或让口径 owner 补充该指标。"
         )
+    # 收入、投放、盈利同句：这是 daily_profit 的复合问法。模型若只选了
+    # 净营收或投放花费，按别名契约纠正到复合卡；不然后面的并列守卫会把
+    # 它当成两个独立指标拒绝（实测用户原话被拒）。
+    profit_composite = _profit_composite_card(text, kb)
+    if profit_composite is not None and card.metric != profit_composite.metric:
+        note(
+            "retrieve",
+            f"问句同时提到收入、投放与盈利，模型选的是「{card.metric}」，"
+            f"按复合指标纠正为「{profit_composite.metric}」",
+        )
+        return profit_composite, ""
+    period_active = _period_active_card(text, card, kb)
+    if period_active is not None and period_active.metric != card.metric:
+        note(
+            "retrieve",
+            f"区间 + 活跃用户数但没要逐日，模型选的是「{card.metric}」，"
+            f"按区间去重纠正为「{period_active.metric}」",
+        )
+        return period_active, ""
     # 已知未录入短语（付费率/ARPU/GMV/毛利/投放效果…）：不能因为模型选了一张
     # 已录入的卡就交付；当前模式里恰好有同名卡片/别名时放行。
     unrecorded = _unrecorded_metric_error(text, kb)
@@ -2488,7 +2584,7 @@ def _filter_value_error(sql: str, card: MetricCard, kb: MetricCatalog) -> str:
 
 
 #: 出现这些词说明用户问的是「支付来源/内购」，`pay_source` 才是对的列。
-_PLATFORM_SOURCE_HINTS = ("内购", "支付来源", "网关", "应用内", "unified")
+_PLATFORM_SOURCE_HINTS = ("内购", "支付来源", "支付通道", "pay_source", "网关", "应用内", "unified")
 
 
 def _platform_column_error(question: str, sql: str, card: MetricCard) -> str:
@@ -2703,6 +2799,27 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     # ——一个隐形的后置改写通道。目前它只动 LIMIT，风险低，但这条不变量一旦破了，
     # 以后任何后置改写都会绕过护栏而没人发现。
     sql = ensure_limit(sql, spec.row_limit, spec.partition_key)
+    # 小时表的分区边界必须是 10 位、且覆盖 00 与 23 时。模型若写成 8 位日边界
+    # （pt='20261211'）或只覆盖半天，SQL 能跑但结果会静默偏小/为空。
+    if card.partition.is_hourly and spec.partition_clause:
+        expected_hours = set(re.findall(r"'(\d{10})'", spec.partition_clause))
+        present_hours = set(
+            re.findall(
+                rf"{re.escape(spec.partition_key)}\s*(?:=|>=|<=|>|<)\s*['\"]?(\d{{10}})",
+                sql,
+                re.I,
+            )
+        )
+        if expected_hours - present_hours:
+            return _Outcome(
+                sql=sql,
+                error_feedback=(
+                    "小时表的分区必须用 10 位 yyyyMMddHH 边界，并覆盖算出来的 "
+                    f"{'、'.join(sorted(expected_hours))}；"
+                    "例如 pt >= '2026121100' AND pt <= '2026121123'。"
+                    "写成 8 位日分区或只覆盖半天会让 DAU/MAU 静默偏小。"
+                ),
+            )
     # **时间粒度义务放在真正聚合的那层。** 产品路径把 GROUP BY 下推到各分量子查询，
     # 最终组装语句外层没有 GROUP BY；只按最外层核会把一条正确的 SQL 误拦。
     # 所以先逐分量按「单表严格档」核对分区、该侧过滤、粒度表达式和**完整分组键**，
@@ -3301,7 +3418,9 @@ def _run_attribution(
             intent=intent,
             steps=steps,
         )
-    time_expr, grain_alias = time_grain_sql(grain, partition_key)
+    time_expr, grain_alias = time_grain_sql(
+        grain, partition_key, hourly=card.partition.is_hourly
+    )
 
     sql = ""
     error_feedback = ""
@@ -3550,7 +3669,9 @@ def _zero_fill_single_table(
             return "没有命中行，按 0 计"
         return ""
 
-    alias = time_grain_sql(grain, partition_key)[1]
+    alias = time_grain_sql(
+        grain, partition_key, hourly=card.partition.is_hourly
+    )[1]
     if alias not in result.columns:
         return ""
     label_index = result.columns.index(alias)
@@ -3747,7 +3868,7 @@ def _run_impl(
         # 识别到的指标，执行 0 次 SQL（见 `_parallel_terms` 的最长别名匹配）。
         # 未录入的指标短语（「业务利润和收入」里的业务利润）同样要保留在澄清里，
         # 不能删掉后静默只答收入。
-        if conditions is None:
+        if conditions is None and _profit_composite_card(question, kb) is None:
             parallel_terms = _parallel_terms(question, kb)
             if parallel_terms:
                 labels = "、".join(
@@ -3825,6 +3946,21 @@ def _run_impl(
         # 用户看到的是一句"这次没做归因"。
         if card.metric and card.metric != intent.metric:
             intent.metric = card.metric
+        # 退款卡本身只统计退款；原话里的「类型为 REFUND」是冗余限定。
+        # 模型会把它当成无法表达的筛选而整轮失败（实测 q082）。
+        if card.metric in ("refund_amount", "refund_count"):
+            redundant = [
+                phrase for phrase in intent.filters
+                if re.search(
+                    r"(?:类型|transaction_type)\s*(?:为|是|=)?\s*['\"]?refund\b"
+                    r"|\brefund\b\s*(?:类型|transaction_type)",
+                    phrase, re.I,
+                ) and not re.search(r"chargeback|alert|\bpay\b|支付", phrase, re.I)
+            ]
+            if redundant:
+                intent.filters = [
+                    phrase for phrase in intent.filters if phrase not in redundant
+                ]
 
         # 「女端/男端」这类限定词模型很容易直接丢掉，SQL 会变成全平台合计。
         segment_error = _segment_qualifier_error(question, card)
@@ -4279,6 +4415,27 @@ def _run_impl(
         entity_filters = _pay_source_entity_filters(intent.entity, card, question)
         if entity_filters is None:
             entity_filters = resolve_entity(intent.entity, kb)
+        # unified 是 pay_source 独有的值；首步有时把 ios/android/unified 填成
+        # app_name 或 platform，甚至什么都不填。这里按原话做确定性兜底，
+        # 避免同一句话因为模型波动在 汇总/错维度 之间跳。
+        if (
+            not card.is_multi_table
+            and re.search(r"\bunified\b", question or "", re.I)
+            and "pay_source" in {str(column.name).lower() for column in card.entity_columns}
+        ):
+            tokens = [
+                {"andriod": "android", "andro": "android", "安卓": "android", "苹果": "ios"}.get(
+                    token.lower(), token.lower()
+                )
+                for token in re.findall(r"ios|android|andriod|unified|安卓|苹果", question or "", re.I)
+            ]
+            tokens = list(dict.fromkeys(tokens))
+            if tokens:
+                entity_filters = {
+                    key: value for key, value in (entity_filters or {}).items()
+                    if str(key).lower() not in ("app_name", "platform")
+                }
+                entity_filters["pay_source"] = tokens
         entity_error = _entity_filter_error(entity_filters, card, kb)
         if entity_error:
             # 用户指定了实体、但这张卡片落不下这个条件。以前两种情况都是静默错数：
@@ -4291,8 +4448,75 @@ def _run_impl(
             )
         if entity_filters:
             note("entity", f"实体过滤：{', '.join(f'{k}={v}' for k, v in entity_filters.items())}")
+        # pay_source 已折叠成实体过滤：原话短语不能再留在 intent.filters 里，
+        # 否则编译层会认为"还有额外筛选没解析"而拒绝（实测 q065）。
+        if any(str(key).lower() == "pay_source" for key in entity_filters):
+            pay_source_phrases = [
+                phrase for phrase in intent.filters
+                if re.search(r"pay[_ ]?source|支付来源|支付通道", phrase, re.I)
+            ]
+            if pay_source_phrases:
+                intent.filters = [
+                    phrase for phrase in intent.filters if phrase not in pay_source_phrases
+                ]
+            pay_values = next(
+                (
+                    value for key, value in entity_filters.items()
+                    if str(key).lower() == "pay_source"
+                ),
+                None,
+            )
+            # ios/android/unified 是支付来源，不是产品也不是平台：模型常把它们
+            # 填成 app/平台维度，GROUP BY app_name/platform 会得到错误的拆分。
+            # 先摘掉这两个错误维度，再按用户是否要"分别看"决定是否按 pay_source 分组。
+            if not card.is_multi_table:
+                keep_product = bool(re.search(
+                    r"各产品|按产品|分产品|每个产品|各\s*app|按\s*app|各应用", question or "", re.I,
+                ))
+                keep_platform = bool(re.search(
+                    r"各平台|按平台|分平台|每个平台", question or "", re.I,
+                ))
+                dimensions = [
+                    item for item in dimensions
+                    if not (
+                        (str(item).lower() == "app_name" and not keep_product)
+                        or (str(item).lower() == "platform" and not keep_platform)
+                    )
+                ]
+                if (
+                    isinstance(pay_values, list) and len(pay_values) > 1
+                    and _MULTI_VALUE_BREAKDOWN_RE.search(question or "")
+                ):
+                    dimensions = [*dimensions, "pay_source"]
+                ctx = retrieve.build_context(
+                    card, dimensions, kb, time_grains=ctx.time_grains,
+                )
+        # 原话点名了多个产品、又没要"合计"时，默认按产品拆开；直接求和会
+        # 把「gcv2 和 waffle 的支付金额」答成一个总数。
+        app_values = next(
+            (value for key, value in entity_filters.items() if str(key).lower() == "app_name"),
+            None,
+        )
+        if (
+            not card.is_multi_table
+            and isinstance(app_values, list) and len(app_values) > 1
+            and "app_name" not in [str(item).lower() for item in dimensions]
+            and not re.search(
+                r"合计|总共|一共|整体|总和|总计|合起来|合并|加起来|加总|汇总",
+                question or "",
+            )
+        ):
+            dimensions = [*dimensions, "app_name"]
+            ctx = retrieve.build_context(
+                card, dimensions, kb, time_grains=ctx.time_grains,
+            )
 
         # ---- [4] 时间换算 + 分区存在性检查 ----
+        # 「月活」本身隐含一个完整自然月；没说时间时不能默认成昨天，否则会拿
+        # 一天的活跃用户数冒充月活。显式说了时间（本月/上月/最近30天）就尊重原话。
+        if card.metric == "mau" and not (intent.time.expr or "").strip():
+            intent.time.expr = "上月"
+            note("time", "月活默认看上一个完整自然月")
         # 时间换算提到归因分支之前：它是纯计算，而归因要拿它算对照区间。
         time_slot = resolve_time_safe(intent, card, today)
         # 实际统计日期：区间轮记录完整区间（「近7天」→ 2026-09-19 到
@@ -4303,6 +4527,40 @@ def _run_impl(
             if time_slot.is_range else time_slot.resolved
         )
         partition_key = card.partition.key
+        # 日活是逐日指标：区间查询不按天分组时，count(distinct ssid) 得到的是
+        # 「区间内活跃过的去重用户数」（30 天即 MAU），不是日活，也不能叫日均 DAU。
+        # 用户没说「每天」时默认展开成日序列；要区间去重请看月活/MAU。
+        if card.metric == "dau" and time_slot.is_range and not ctx.time_grains:
+            ctx.time_grains = ["day"]
+            note("retrieve", "日活是逐日指标，区间查询按天展开；区间去重请用月活/MAU")
+        if (
+            card.metric == "dau" and time_slot.is_range
+            and any(grain != "day" for grain in ctx.time_grains)
+        ):
+            return _result(
+                ok=False, question=question, card=card, intent=intent, steps=steps,
+                final_answer=True,
+                message=(
+                    "日活只能按天看（逐日去重）；按周/月分组得到的是周活/月活，"
+                    "不是日活。看周活/月活请直接问「周活」「月活/MAU」。"
+                ),
+            )
+        if card.metric == "mau" and not time_slot.is_range:
+            return _result(
+                ok=False, question=question, card=card, intent=intent, steps=steps,
+                final_answer=True,
+                message=(
+                    "月活是区间去重指标，不能只看单日；单日活跃用户数请用日活。"
+                ),
+            )
+        if card.metric == "mau" and any(grain != "month" for grain in ctx.time_grains):
+            return _result(
+                ok=False, question=question, card=card, intent=intent, steps=steps,
+                final_answer=True,
+                message=(
+                    "月活是区间去重值，不能按天/周拆开；看每天的活跃用户数请用日活。"
+                ),
+            )
 
         # ---- [4.5] 归因：问"为什么变"时，工具回数据、报告由模型写 ----
         # **判据是"这一轮是不是归因轮"**（`attribution_mode`），不只是这一句问话：
@@ -4411,9 +4669,17 @@ def _run_impl(
                     fallback_days=settings.partition_fallback_days,
                     zero_when_missing=(
                         card.missing == "zero"
-                        and not ctx.dimensions
-                        and not ctx_group_dimension
+                        and (
+                            # 区间查询即使带业务分组也要保留请求区间：退款这类
+                            # 「某天可以没有发生」的口径，缺分区不能把整段查询
+                            # 直接拒掉。分组结果里缺的日期不会凭空造行，但合计
+                            # 按 0 计、缺口会写进分区说明。
+                            time_slot.is_range
+                            or (not ctx.dimensions and not ctx_group_dimension)
+                        )
                     ),
+                    hourly=card.partition.is_hourly,
+                    timezone_name=card.partition.timezone,
                     is_cancelled=cancelled,
                     deadline=deadline,
                 )
@@ -4445,11 +4711,17 @@ def _run_impl(
             partition_note = "；".join(
                 part for part in (partition_note, incomplete_note) if part
             )
-        partition_clause = (
-            f"{partition_key} = '{p_start}'"
-            if p_start == p_end
-            else f"{partition_key} >= '{p_start}' AND {partition_key} <= '{p_end}'"
-        )
+        if card.partition.is_hourly:
+            # 日边界 → 当天 00~23 时；小时表不能只查 pt='yyyyMMdd'（不存在）。
+            partition_clause = (
+                f"{partition_key} >= '{p_start}00' AND {partition_key} <= '{p_end}23'"
+            )
+        else:
+            partition_clause = (
+                f"{partition_key} = '{p_start}'"
+                if p_start == p_end
+                else f"{partition_key} >= '{p_start}' AND {partition_key} <= '{p_end}'"
+            )
         note(
             "partition",
             f"统计分区 {partition_clause}" + (f"｜{partition_note}" if partition_note else ""),
@@ -4511,11 +4783,17 @@ def _run_impl(
         # 时间粒度（按月/按年…）的表达式由代码算好，交给模型照抄、护栏再核对一遍。
         # 单表才算：多表的粒度由关联规则决定（上面已经拦掉了）。
         time_expressions = [
-            time_grain_sql(grain, partition_key)[0] for grain in ctx.time_grains
+            time_grain_sql(
+                grain, partition_key, hourly=card.partition.is_hourly
+            )[0]
+            for grain in ctx.time_grains
         ]
         # 粒度列的别名也是代码造的：按天时它的值就是 pt（一串数字），
         # 不排除掉会被"发明指标"那道检查误伤
-        grain_aliases = [time_grain_sql(grain, partition_key)[1] for grain in ctx.time_grains]
+        grain_aliases = [
+            time_grain_sql(grain, partition_key, hourly=card.partition.is_hourly)[1]
+            for grain in ctx.time_grains
+        ]
         if ctx.time_grains:
             labels = "、".join(GRAIN_LABELS.get(grain, grain) for grain in ctx.time_grains)
             note("retrieve", f"按 {labels} 汇总：分组表达式 {'、'.join(time_expressions)}")
@@ -4881,6 +5159,33 @@ def _run_impl(
             )
         if attribution_notice:
             answer += attribution_notice
+        if card.metric in ("dau", "mau"):
+            # 埋点表与 BytePlus OpenAPI 是两套计算源；不写这句，用户会把两个数
+            # 当成同一个口径直接对账（dw_bot 文档实测允许个位数到 10% 级差异）。
+            answer += (
+                "\n\n（埋点事件口径：与 BytePlus OpenAPI 官方日活/月活使用不同计算源，"
+                "人数可能有个位数到 10% 级差异；实时表昨日数据仍可能小幅回补，"
+                "需要冻结口径时隔 1~2 天再取。）"
+            )
+        # 用户问「昨天一条退款都没有，正常吗」时，模型容易只说"无法判断"。
+        # 退款卡片明确声明 missing: zero，单日零值本身就是正常波动；把这句话
+        # 由代码补上，不依赖模型自己下结论。
+        if (
+            card.missing == "zero"
+            and result.row_count == 1
+            and card.metric in result.columns
+            and re.search(r"正常|异常|有问题|故障", question or "")
+        ):
+            value = result.rows[0][result.columns.index(card.metric)]
+            try:
+                is_zero = value is None or float(value) == 0
+            except (TypeError, ValueError):
+                is_zero = False
+            if is_zero:
+                answer += (
+                    "\n\n（某一天没有退款是正常波动，不代表取数或上游链路故障；"
+                    "如果连续多天为 0，才需要排查分区产出。）"
+                )
 
         html_path = None
         if option is not None:

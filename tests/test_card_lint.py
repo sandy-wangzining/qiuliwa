@@ -93,8 +93,20 @@ def test_计算维度表达式拼错列会被报出(kb):
 
 
 def test_日期占位符按确定日期渲染(kb):
-    """`last_visit_date = '{date}'` 不能因为占位符解析失败被误报。"""
-    card = _card(kb, "dau")
+    """`last_visit_date = '{date}'` 不能因为占位符解析失败被误报。
+
+    dau 已改成埋点事件表（不带 {date} 占位符），这里用一张合成卡片继续钉住
+    lint 的日期占位符处理，不依赖某张具体指标卡。
+    """
+    base = _card(kb, "dau")
+    card = base.model_copy(update={
+        "source_table": "sitindw.dws_user_active_profile_df",
+        "compute": base.compute.model_copy(
+            update={"expression": "count(distinct user_id) AS dau"}
+        ),
+        "required_filters": ["last_visit_date = '{date}'（必须锁当天）"],
+        "partition": base.partition.model_copy(update={"format": "yyyymmdd"}),
+    })
     assert any("{date}" in fragment for fragment in card.required_filters)
     assert lint_card(card, kb) == []
 

@@ -218,6 +218,10 @@ def compile_sql(
         "用户没有额外筛选时 filters 必须为空，不得自行缩小范围。"
         "原话明确列举维度值时也属于筛选，例如 ios和安卓分别多少必须 platform IN ('ios','android')，"
         "不能仅按平台分组并把 unknown 等其他值也返回。"
+        "原话明确写 pay_source／支付来源／支付通道时，ios/安卓是支付来源，"
+        "必须筛 pay_source，不得改写成 platform（用户主档平台）。"
+        "问句出现 unified（如 ios，andriod和unified）时，这三个值都是 pay_source 的取值，"
+        "必须用 pay_source IN (...)，platform 没有 unified。"
         "同一字段多个可选值使用 in / not in 数组。"
         "针对指标聚合结果的条件（如「支付金额超过200」）必须放 having；"
         "等于也一样：『各产品支付金额恰好等于12.34』应输出 having=[{\"op\":\"=\",\"value\":12.34}]，"
@@ -362,7 +366,10 @@ def compile_sql(
         if domain and value is not None:
             value = _match_domain_value(field, value, domain)
         conditions.append(f"{field} {op.upper()} {_value_literal(value, field_type)}")
-    grains = [time_grain_sql(grain, ctx.card.partition.key) for grain in ctx.time_grains]
+    grains = [
+        time_grain_sql(grain, ctx.card.partition.key, hourly=ctx.card.partition.is_hourly)
+        for grain in ctx.time_grains
+    ]
     select_dimensions, group_dimensions = [], []
     for dimension in ctx.dimensions:
         expression = dimension_expressions.get(dimension)

@@ -309,6 +309,19 @@ def test_partition_range_passes_when_consistent():
     assert result.ok
 
 
+def test_小时表的分区边界是10位也照常通过():
+    """pt=yyyyMMddHH：SQL 边界 10 位，统计区间仍按 8 位日比较。"""
+    result = check_sql(
+        "SELECT count(distinct ssid) AS dau FROM sitindw.dwd_byteplus_event_hi "
+        "WHERE pt >= '2026091900' AND pt <= '2026092523' AND event = 'app_launch'",
+        ALLOWED | {"dwd_byteplus_event_hi"},
+        partition_range=("20260919", "20260925"),
+        required_filters=["event = 'app_launch'"],
+        required_measure="count(distinct ssid) AS dau",
+    )
+    assert result.ok, result.reason
+
+
 def test_other_eight_digit_literals_are_not_mistaken_for_partitions():
     """别的字段上的 8 位数字不能当成分区值。
 

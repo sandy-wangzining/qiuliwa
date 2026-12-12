@@ -157,6 +157,21 @@ def test_app_list(tool, ctx):
     assert "haven" in result.data["apps"]
 
 
+def test_app_list_指定目标只返回匹配项(tool, ctx):
+    result = tool.run({"kind": "app_list", "target": "jovia_android"}, ctx)
+    assert result.ok
+    assert "jovia_android" in result.message
+    # 主档名与历史命名都可能命中同一个 app，一并返回，不能倒全量目录。
+    assert set(result.data["apps"]) == {"jovia_android", "KVIO"}
+
+
+def test_app_list_未知目标不倾倒全量目录(tool, ctx):
+    result = tool.run({"kind": "app_list", "target": "ZZZ_NOT_AN_APP"}, ctx)
+    assert not result.ok
+    assert "没有 app「ZZZ_NOT_AN_APP」" in result.message
+    assert "已录入" not in result.message
+
+
 def test_ossie_模式标签不是知识库():
     from src.harness.base import ToolContext
     from src.ossie import OssieKnowledgeBase
