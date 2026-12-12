@@ -244,7 +244,7 @@ def test_single_table_cards_do_not_inherit_physical_columns_as_dimensions(semant
                 resolve_dimensions(card, [dimension], semantic_kb)
     # dau 只有明确声明的 3 个维度，绝不是整张埋点表的全部物理字段。
     dau = semantic_kb.match_metric("dau")
-    assert [column.name for column in dau.entity_columns] == ["platform"]
+    assert [column.name for column in dau.entity_columns] == ["app_name", "platform"]
     for dimension in ("user_id", "ssid", "event", "params", "raw_value"):
         with pytest.raises(KnowledgeBaseError):
             resolve_dimensions(dau, [dimension], semantic_kb)

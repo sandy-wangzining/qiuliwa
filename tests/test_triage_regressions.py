@@ -20,6 +20,7 @@ from src.tools.query_metric import (
     _parallel_metrics,
     _parallel_terms,
     _pay_source_entity_filters,
+    _payment_channel_entity_filters,
     _period_active_card,
     _platform_requirement,
     _profit_composite_card,
@@ -99,7 +100,33 @@ def test_dau和mau都走埋点小时表(kb):
         assert any("app_launch" in item for item in card.required_filters)
         assert any("launch" in item for item in card.required_filters)
         assert any("platform" in item for item in card.required_filters)
+        app_col = next(c for c in card.entity_columns if c.name == "app_name")
+        assert "regexp_replace" in app_col.expression
+        assert "haven" in app_col.values
     assert PartitionSpec(format="yyyymmddhh").is_hourly
+
+
+def test_全球日活月活是独立核对卡(kb):
+    for name in ("dau_global", "mau_global"):
+        card = kb.match_metric(name)
+        assert card.source_table == "sitindw.dwd_byteplus_event_hi"
+        assert not any("region" in item for item in card.required_filters)
+        assert not any("language" in item for item in card.required_filters)
+        assert any(c.name == "app_name" for c in card.entity_columns)
+
+
+def test_支付渠道字典与广告渠道分开(kb):
+    from src.models import EntitySlot
+
+    card = kb.match_metric("payment_amount")
+    entity = EntitySlot(type="channel", value="clink")
+    assert _payment_channel_entity_filters(entity, card, kb) == {"channel": "clink"}
+    # 首步把它填成 app 时也要能落到支付渠道
+    app_slot = EntitySlot(type="app", value="clink")
+    assert _payment_channel_entity_filters(app_slot, card, kb) == {"channel": "clink"}
+    # 广告渠道卡不套支付渠道字典
+    spend = kb.match_metric("ug_spend")
+    assert _payment_channel_entity_filters(entity, spend, kb) is None
 
 
 def test_app平台归属问题抽取app名():

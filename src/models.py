@@ -398,6 +398,10 @@ class EntityEntry(BaseModel):
     value: str = ""  # 该列的取值；留空表示与 key 相同
     pkg_name: str = ""  # 兼容按包名过滤的表
     platform: str = ""
+    # 仅用于目录展示/对账，不参与过滤；pkg_name 才是按包名过滤的语义字段。
+    app_id: str = ""
+    byteplus_id: str = ""
+    package: str = ""
     note: str = ""
 
     def as_filter(self, default_column: str) -> dict[str, str]:

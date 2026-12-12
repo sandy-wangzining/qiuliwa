@@ -1,0 +1,16 @@
+# 支付渠道/收单机构字典（与广告渠道 channels.yaml 分开）。
+# 取值来自 dwd_trade_payment_di / dwd_trade_refund_di 的 channel 列；
+# 用户说“clink/onerway/waffo/apple pay/google pay 渠道”时落到 channel 过滤。
+kind: payment_channel
+column: channel
+entries:
+  - key: apple pay
+    value: apple pay
+  - key: google pay
+    value: google pay
+  - key: waffo
+    value: waffo
+  - key: clink
+    value: clink
+  - key: onerway
+    value: onerway

@@ -106,6 +106,7 @@ def test_日期占位符按确定日期渲染(kb):
         ),
         "required_filters": ["last_visit_date = '{date}'（必须锁当天）"],
         "partition": base.partition.model_copy(update={"format": "yyyymmdd"}),
+        "entity_columns": [],
     })
     assert any("{date}" in fragment for fragment in card.required_filters)
     assert lint_card(card, kb) == []

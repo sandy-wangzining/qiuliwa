@@ -117,6 +117,9 @@ _PERIOD_ACTIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _DAILY_ACTIVE_HINTS = ("日活", "每天", "每日", "逐日", "dau")
+#: 事件日活/月活卡片（含全球核对口径）；口径与时间粒度绑定，多处共用。
+_DAU_METRICS = frozenset({"dau", "dau_global"})
+_MAU_METRICS = frozenset({"mau", "mau_global"})
 
 
 #: 「收入 + 投放 + 盈利」同句出现时，用户要的是复合指标 daily_profit，
@@ -403,6 +406,33 @@ def _pay_source_entity_filters(
     return None
 
 
+_PAYMENT_CHANNEL_TABLES = frozenset({
+    "dwd_trade_payment_di",
+    "dwd_trade_refund_di",
+})
+
+
+def _payment_channel_entity_filters(entity, card: MetricCard, kb: MetricCatalog):
+    """支付/退款卡上的「渠道」是收单机构，不是广告渠道。
+
+    clink / onerway / waffo / apple pay / google pay 只存在于支付事实表的
+    channel 列，和 channels.yaml 里的 Facebook/Google/TikTok 不是一套字典。
+    在支付卡上按 payment_channel 字典解析，避免「业务字典里没有 clink（channel）」。
+    """
+    if entity is None or card.is_multi_table:
+        return None
+    table = str(card.source_table).replace("`", "").strip().lower().split(".")[-1]
+    if table not in _PAYMENT_CHANNEL_TABLES:
+        return None
+    # 首步有时把 clink/onerway 填成 app；只要值能落到支付渠道字典就按渠道处理，
+    # 落不下再退回 app/广告渠道解析。
+    slot = EntitySlot(type="payment_channel", value=entity.value)
+    try:
+        return resolve_entity(slot, kb)
+    except KnowledgeBaseError:
+        return None
+
+
 def _foreign_table_error(text: str, card: MetricCard) -> str:
     """问题点名了卡片之外的真实表名：不能拿指标卡的结果去代答。
 
@@ -638,13 +668,18 @@ def _period_active_card(
     实测：「最近30天活跃用户数」会被模型选成 dau；dau 的区间语义是逐日序列，
     直接答会给出 30 行，而用户要的是一个区间去重值（30 天 MAU）。
     """
-    if card.metric != "dau" or not _PERIOD_ACTIVE_RE.search(text or ""):
+    if card.metric not in _DAU_METRICS or not _PERIOD_ACTIVE_RE.search(text or ""):
         return None
     lowered = (text or "").lower()
     if any(hint in lowered for hint in _DAILY_ACTIVE_HINTS):
         return None
+    target = (
+        "mau_global"
+        if re.search(r"全球|全量|不限地区|不限国家", text or "")
+        else "mau"
+    )
     try:
-        return kb.match_metric("mau")
+        return kb.match_metric(target)
     except KnowledgeBaseError:
         return None
 
@@ -2690,6 +2725,19 @@ def _aggregate_threshold_row_filter(question: str, sql: str, card: MetricCard) -
     )
 
 
+def _entity_requirement_fragments(spec: _QuerySpec) -> list[str]:
+    """实体过滤在护栏里的期望片段；计算维度要按表达式写，不能按物理列写。"""
+    expressions = {
+        column.name: column.expression
+        for column in spec.card.entity_columns if column.expression
+    }
+    rendered = {
+        (f"({expressions[column]})" if column in expressions else column): value
+        for column, value in spec.entity_filters.items()
+    }
+    return entity_filter_fragments(rendered)
+
+
 def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
     """跑一遍 [5][6][7]。**不重试**——重试循环留在调用方（`_run_impl` / 归因各自决定）。"""
     card = spec.card
@@ -2859,7 +2907,7 @@ def _generate_guard_execute(spec: _QuerySpec) -> _Outcome:
         # 拿到的就是全平台的金额。
         required_filters=[
             *multitable.declared_filters(card, spec.partition_clause),
-            *entity_filter_fragments(spec.entity_filters),
+            *_entity_requirement_fragments(spec),
             # 「只看 iOS」是用户明确条件，不是卡片口径：模型/编译结果都必须真的
             # 落到 WHERE 里，不能静默改回全平台。
             *(
@@ -4414,6 +4462,8 @@ def _run_impl(
         # ---- [3] 实体解析：只查字典，不猜 ----
         entity_filters = _pay_source_entity_filters(intent.entity, card, question)
         if entity_filters is None:
+            entity_filters = _payment_channel_entity_filters(intent.entity, card, kb)
+        if entity_filters is None:
             entity_filters = resolve_entity(intent.entity, kb)
         # unified 是 pay_source 独有的值；首步有时把 ios/android/unified 填成
         # app_name 或 platform，甚至什么都不填。这里按原话做确定性兜底，
@@ -4514,7 +4564,7 @@ def _run_impl(
         # ---- [4] 时间换算 + 分区存在性检查 ----
         # 「月活」本身隐含一个完整自然月；没说时间时不能默认成昨天，否则会拿
         # 一天的活跃用户数冒充月活。显式说了时间（本月/上月/最近30天）就尊重原话。
-        if card.metric == "mau" and not (intent.time.expr or "").strip():
+        if card.metric in _MAU_METRICS and not (intent.time.expr or "").strip():
             intent.time.expr = "上月"
             note("time", "月活默认看上一个完整自然月")
         # 时间换算提到归因分支之前：它是纯计算，而归因要拿它算对照区间。
@@ -4530,11 +4580,11 @@ def _run_impl(
         # 日活是逐日指标：区间查询不按天分组时，count(distinct ssid) 得到的是
         # 「区间内活跃过的去重用户数」（30 天即 MAU），不是日活，也不能叫日均 DAU。
         # 用户没说「每天」时默认展开成日序列；要区间去重请看月活/MAU。
-        if card.metric == "dau" and time_slot.is_range and not ctx.time_grains:
+        if card.metric in _DAU_METRICS and time_slot.is_range and not ctx.time_grains:
             ctx.time_grains = ["day"]
             note("retrieve", "日活是逐日指标，区间查询按天展开；区间去重请用月活/MAU")
         if (
-            card.metric == "dau" and time_slot.is_range
+            card.metric in _DAU_METRICS and time_slot.is_range
             and any(grain != "day" for grain in ctx.time_grains)
         ):
             return _result(
@@ -4545,7 +4595,7 @@ def _run_impl(
                     "不是日活。看周活/月活请直接问「周活」「月活/MAU」。"
                 ),
             )
-        if card.metric == "mau" and not time_slot.is_range:
+        if card.metric in _MAU_METRICS and not time_slot.is_range:
             return _result(
                 ok=False, question=question, card=card, intent=intent, steps=steps,
                 final_answer=True,
@@ -4553,7 +4603,7 @@ def _run_impl(
                     "月活是区间去重指标，不能只看单日；单日活跃用户数请用日活。"
                 ),
             )
-        if card.metric == "mau" and any(grain != "month" for grain in ctx.time_grains):
+        if card.metric in _MAU_METRICS and any(grain != "month" for grain in ctx.time_grains):
             return _result(
                 ok=False, question=question, card=card, intent=intent, steps=steps,
                 final_answer=True,
@@ -5159,7 +5209,7 @@ def _run_impl(
             )
         if attribution_notice:
             answer += attribution_notice
-        if card.metric in ("dau", "mau"):
+        if card.metric in _DAU_METRICS | _MAU_METRICS:
             # 埋点表与 BytePlus OpenAPI 是两套计算源；不写这句，用户会把两个数
             # 当成同一个口径直接对账（dw_bot 文档实测允许个位数到 10% 级差异）。
             answer += (

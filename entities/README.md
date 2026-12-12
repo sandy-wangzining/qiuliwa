@@ -6,7 +6,9 @@
 - `apps.yaml` 由产品维表同步。
 - `app_aliases.yaml` 是人工维护的 app 别名覆盖层；同步 `apps.yaml` 不会覆盖它，
   loader 会把覆盖层里、自动生成文件没有的 key 合并进来（例如 `KVIO -> jovia_android`）。
-- `channels.yaml` 由配置的渠道维表同步。未配置渠道维表时保留现有文件。
+- `channels.yaml` 由配置的渠道维表同步。未配置渠道维表时保留现有文件，存广告渠道（Facebook / Google / TikTok）。
+- `payment_channels.yaml` 是支付/退款事实表 `channel` 列的收单机构（apple pay /
+  google pay / waffo / clink / onerway），与广告渠道分开；支付卡上的“渠道”按它解析。
 
 更新字典从仓库根目录运行 `python -m src.sync_schema --source odps --entities`。
 服务会在请求时识别文件更新。文件暂时读不出来时，依赖该字典的查询会收到错误提示。

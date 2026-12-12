@@ -336,9 +336,16 @@ def compile_sql(
                 f"如果条件针对指标聚合结果，请从 filters 移除这些比较，改为 having={correction}；"
                 "如果确实要筛选单笔明细，请在原话里写明「单笔」或「每笔」。"
             )
+    # 实体过滤也要走计算维度：埋点表的 app_name 需要去掉 rangers_1952_ 前缀，
+    # 直接写 `app_name = 'haven'` 会查 0 行。plan.filters 已经有这层包装，
+    # entity_filters 以前漏了。
+    rendered_entity_filters = {
+        (f"({dimension_expressions[column]})" if column in dimension_expressions else column): value
+        for column, value in entity_filters.items()
+    }
     conditions = [partition_clause, *required_filter_fragments(render_card_filters(
         ctx.card.required_filters, partition_clause,
-    )), *filter_fragments(entity_filters)]
+    )), *filter_fragments(rendered_entity_filters)]
     for predicate in plan.filters:
         if predicate.column in ctx.card.blocked_filters:
             raise ValueError(ctx.card.blocked_filters[predicate.column])
